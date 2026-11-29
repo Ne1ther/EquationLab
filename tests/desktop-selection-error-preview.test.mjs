@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
+import {publicEquationLatex} from '../src/public-latex.mjs';
 
 const app=await readFile(new URL('../desktop/app.js',import.meta.url),'utf8');
 const macros=await readFile(new URL('../desktop/editable-macros.js',import.meta.url),'utf8');
@@ -19,7 +20,7 @@ function editor(){
  const element=id=>{if(!nodes.has(id))nodes.set(id,node());return nodes.get(id);};
  const context=vm.createContext({MathfieldElement:{},
   document:{getElementById:element,querySelector:()=>element('editor-card'),createElement:node},
-  window:{webkit:{messageHandlers:{native:{postMessage:request=>requests.push(request)}}},desktopFontPreview:svg=>previews.push(svg)},
+  window:{publicEquationLatex,webkit:{messageHandlers:{native:{postMessage:request=>requests.push(request)}}},desktopFontPreview:svg=>previews.push(svg)},
   requestWorkbenchSync(){},loadObjectLayout(){},renderObjects(){return Promise.resolve();},
   setTimeout:fn=>{const id=++nextTimer;timers.set(id,fn);return id;},clearTimeout:id=>timers.delete(id)});
  vm.runInContext(macros,context);

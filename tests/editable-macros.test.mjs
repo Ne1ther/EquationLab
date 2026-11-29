@@ -7,6 +7,8 @@ import {pathToFileURL} from 'node:url';
 import vm from 'node:vm';
 import {makeOle,inspectOle,oleLatex,replaceOleLatex} from '../src/native.mjs';
 import {renderNative} from '../src/font-renderer.mjs';
+import {publicEquationLatex} from '../src/public-latex.mjs';
+import {validateLatex} from 'mathlive/ssr';
 
 const directory=await mkdtemp(join(tmpdir(),'equation-editable-macro-test-'));
 let mathlive;
@@ -30,6 +32,37 @@ function direct(node){return [...Object.values(node._branches||{}).flat(),...(no
 function all(root){const result=[];function walk(n){result.push(n);for(const c of direct(n))walk(c);}walk(root);return result;}
 function editLiteral(root,from,to){const atom=all(root).find(n=>n.value===from&&n.type!=='first');assert.ok(atom,`literal ${from} exists`);atom.value=to;atom.command=to;atom.isDirty=true;return atom;}
 const tex=String.raw;
+
+test('A public copy of a native pile with a diagonal fraction pastes back as one editable fraction',()=>{
+ const original=makeOle(tex`\left\{\mtpile{1}{1}{\begin{gathered}w_j=\mtfrac{6}{\left(N\times P(j)\right)^{-\beta}}{\max\nolimits_i w_i}\\w_i=\left(N\times P(i)\right)^{-\beta}\end{gathered}}\right.`);
+ const copied=publicEquationLatex(oleLatex(original));
+ assert.doesNotMatch(copied,/\\(?:mt[A-Za-z]+|!)/);
+ assert.deepEqual(validateLatex(copied),[]);
+ const pasted=parse(copied);context.window.syncEquationMacros(pasted.mf);
+ const decoded=oleLatex(makeOle(pasted.value()));
+ assert.match(decoded,/\\frac\{\\left\(N\\times /);
+ assert.match(decoded,/\{\\max\\nolimits _\{i\}w_\{i\}\}/);
+ assert.equal(decoded.split('\\frac').length,2);
+});
+
+test('Copied overbrackets and strikeouts retain their native meaning when pasted',()=>{
+ const original=tex`\overbracket{AB}^{n}+\sout{xy}+\mtembO{z}`;
+ const copied=publicEquationLatex(oleLatex(makeOle(original)));
+ assert.equal(copied,tex`\overbracket{AB}^{n}+\sout{xy}+\sout{z}`);
+ const pasted=parse(copied);context.window.syncEquationMacros(pasted.mf);
+ const parsed=inspectOle(makeOle(pasted.value())).parsed.records;
+ const templates=parsed.find(n=>n.type===1).children.filter(n=>n.type===3);
+ assert.deepEqual(templates.map(n=>[n.selector,n.variation]),[[25,1],[36,1],[36,1]]);
+});
+
+test('A public copy of a native joint-status mark pastes back into the same template',()=>{
+ const original=makeOle(tex`\mtjstat{AB}`);
+ const copied=publicEquationLatex(oleLatex(original));
+ assert.equal(copied,tex`\overgroup{AB}`);
+ assert.deepEqual(validateLatex(copied),[]);
+ const pasted=parse(copied);context.window.syncEquationMacros(pasted.mf);
+ assert.deepEqual(makeOle(pasted.value()),original);
+});
 
 test('Every quick-access entry survives actual MathLive parsing and native preview',async()=>{
  const app=await readFile(new URL('../desktop/app.js',import.meta.url),'utf8');
@@ -114,6 +147,88 @@ test('Actual MathLive integral glyph normalization preserves Native decorations 
   editLiteral(state.root,'a','q');context.window.syncEquationMacros(state.mf);
   assert.deepEqual(makeOle(state.value()),makeOle(reopened.replace('{a}','{q}')),`${command}/${placement}: editing a bound retains the original decoration and placement`);
  }
+});
+test('Public compound integrals paste through MathLive with their native limit placement',()=>{
+ for(const command of ['iint','iiint','oint','oiint','oiiint','varointclockwise','ointctrclockwise']){
+  for(const [placement,selector,variation] of [['nolimits',21,0x30],['limits',22,0x70]]){
+   const source=makeOle('\\'+command+(placement==='limits'?'\\limits':'')+'_a^b x');
+   const editor=parse(oleLatex(source));context.window.syncEquationMacros(editor.mf);
+   const copied=publicEquationLatex(editor.value());
+   assert.equal(copied,'\\'+command+'\\'+placement+'_{a}^{b}{x}');
+   assert.deepEqual(validateLatex(copied),[]);
+   const pasted=parse(copied);context.window.syncEquationMacros(pasted.mf);
+   assert.equal(all(pasted.root).find(atom=>atom.command==='\\'+command)?.subsupPlacement,placement==='limits'?'over-under':'adjacent');
+   const rebuilt=makeOle(pasted.value());
+   const operator=inspectOle(rebuilt).parsed.records.find(n=>n.type===1).children.find(n=>n.type===3);
+   assert.deepEqual([operator.selector,operator.variation],[selector,variation],copied);
+   assert.deepEqual(rebuilt,source);
+  }
+ }
+});
+test('Public compound integrals with one bound paste through MathLive as T21',()=>{
+ const forms=[['iint','∫∫'],['iiint','∫∫∫'],['oint','∮'],['oiint','∯'],['oiiint','∰'],['varointclockwise','∲'],['ointctrclockwise','∳']];
+ for(const [command,glyph] of forms){
+  for(const [variation,script,lower,upper] of [[0x10,'_{a}','a','{}'],[0x20,'^{b}','{}','b']]){
+   const source=makeOle('\\mtbigop{21}{'+variation+'}{'+glyph+'}{x}{'+lower+'}{'+upper+'}');
+   const editor=parse(oleLatex(source));context.window.syncEquationMacros(editor.mf);
+   const copied=publicEquationLatex(editor.value());
+   assert.equal(copied,'\\mathop{\\'+command+'}\\nolimits'+script+'{x}');
+   assert.deepEqual(validateLatex(copied),[]);
+   const pasted=parse(copied);context.window.syncEquationMacros(pasted.mf);
+   assert.equal(all(pasted.root).find(atom=>atom.command==='\\mathop')?.subsupPlacement,'adjacent');
+   const rebuilt=makeOle(pasted.value());
+   const operator=inspectOle(rebuilt).parsed.records.find(n=>n.type===1).children.find(n=>n.type===3);
+   assert.deepEqual([operator.selector,operator.variation],[21,variation],copied);
+   assert.deepEqual(rebuilt,source);
+  }
+ }
+});
+test('MathLive serializes native large-operator boundaries and min/max placement during edits',()=>{
+ const source=makeOle(tex`\sum_i^n{}z_1+\sum_k{x}b_2+\min\nolimits_j u+\max_t v+\min(x,y)`),state=parse(oleLatex(source));
+ editLiteral(state.root,'z','w');
+ context.window.syncEquationMacros(state.mf);
+ const edited=replaceOleLatex(source,state.value()+'+q'),root=inspectOle(edited).parsed.records.find(n=>n.type===1);
+ const visible=root.children.filter(n=>n.type===2||n.type===3);
+ const [empty,following,script,,populated,external,externalScript]=visible;
+ assert.deepEqual([empty.selector,following.code,script.selector],[16,119,27]);
+ assert.equal(empty.children.find(n=>n.type===1).children.length,0);
+ assert.deepEqual([populated.selector,external.code,externalScript.selector],[16,98,27]);
+ assert.equal(populated.children.find(n=>n.type===1).children.find(n=>n.type===2).code,120);
+ assert.deepEqual(visible.filter(n=>n.type===3).map(n=>n.selector),[16,27,16,27,27,23]);
+});
+test('MathLive edits outside unbounded large operators preserve their constructor variation',()=>{
+ for(const [command,selector,variation] of [['sum',16,0x40],['prod',17,0],['coprod',18,0],['bigcup',19,0],['bigcap',20,0]]){
+  const source=makeOle(`\\${command} x+z`),state=parse(oleLatex(source));
+  editLiteral(state.root,'z','w');context.window.syncEquationMacros(state.mf);
+  const ole=replaceOleLatex(source,state.value()+'+q');
+  const operator=inspectOle(ole).parsed.records.find(n=>n.type===1).children.find(n=>n.type===3);
+  assert.deepEqual([operator.selector,operator.variation],[selector,variation],state.value());
+ }
+});
+test('Nested native large operators and named limits stay stacked in the real MathLive AST',async()=>{
+ for(const command of ['sum','lim','sup','inf','min','max','limsup','liminf','operatorname*{argmax}']){
+  const operator=command==='sum'?tex`\sum\limits_{i}^{n}{x}`:`\\${command}_{i}`;
+  const source=makeOle(`a_{${operator}}+z`),state=parse(oleLatex(source));
+  const limitAtom=root=>all(root).find(n=>n.subscript&&n.command!==''&&n.explicitSubsupPlacement);
+  const atom=limitAtom(state.root);
+  assert.equal(atom?.subsupPlacement,'over-under',state.value());
+  editLiteral(state.root,'z','w');context.window.syncEquationMacros(state.mf);
+  const ole=replaceOleLatex(source,state.value()+'+q');
+  const preview=await renderNative(ole,{raster:false});
+  assert.match(preview.svg,command==='sum'?/data-mml-node="munderover"/:/data-mml-node="munder"/);
+  const rebuilt=parse(oleLatex(ole));
+  assert.equal(limitAtom(rebuilt.root)?.subsupPlacement,'over-under');
+ }
+});
+test('A matrix cell keeps native sum limits stacked in the MathLive editor',()=>{
+ const source=makeOle(tex`\begin{matrix}\sum_i^n{x}&z\end{matrix}`);
+ const state=parse(oleLatex(source)),operator=root=>all(root).find(n=>n.command==='\\sum');
+ assert.equal(operator(state.root)?.subsupPlacement,'over-under',state.value());
+ editLiteral(state.root,'z','w');context.window.syncEquationMacros(state.mf);
+ const rebuilt=replaceOleLatex(source,state.value()+'+q');
+ assert.equal(operator(parse(oleLatex(rebuilt)).root)?.subsupPlacement,'over-under');
+ const matrix=inspectOle(rebuilt).parsed.records.find(n=>n.type===1).children.find(n=>n.type===5);
+ assert.equal(matrix.children.find(n=>n.type===1).children.find(n=>n.type===3).variation,0x70);
 });
 test('Nested same-name macros and the editable sfrac helper commit inside-out without leaking markers',async()=>{
  const state=parse(tex`\mtfrac{3}{\mtfrac{6}{a}{b}}{c}`);editLiteral(state.root,'a','z');context.window.syncEquationMacros(state.mf);

@@ -219,6 +219,12 @@ const primeEmbellishments=[5,6,18];
 const seqNode = items => ({kind:'seq',items});
 const emptyNode = n => !n || n.kind==='seq' && n.items.every(emptyNode);
 const onlyChar = n => n?.kind==='char' ? n : n?.kind==='seq' && n.items.length===1 ? onlyChar(n.items[0]) : null;
+function compoundIntegralGlyphs(command){
+  const {value,variant}=bigOperators[command];
+  return command==='iint'||command==='iiint'
+    ?seqNode(Array.from({length:variant},()=>({kind:'char',value:'∫'})))
+    :{kind:'char',value};
+}
 const preservedMacro=(command,...args)=>'\\'+command+args.map(value=>`{${value===''?'{}':value}}`).join('');
 const embellishmentMacro=id=>'mtemb'+(id-2<26?String.fromCharCode(65+id-2):'A'+String.fromCharCode(65+id-28));
 const embellishmentMacroIds=new Map(Array.from({length:36},(_,i)=>[embellishmentMacro(i+2),i+2]));
@@ -295,7 +301,7 @@ export function latexAst(input) {
   }
   function atom(){
     white();const c=text[p++];if(c===undefined)throw Error('Missing formula operand');
-    if(c==='{')return seq('}');
+    if(c==='{')return {...seq('}'),explicitGroup:true};
     if(c==='\\'){
       p--;const command=control();
       if(command==='eltab')return {kind:'char',value:'\t'};
@@ -333,7 +339,7 @@ export function latexAst(input) {
         const parts=Array.from({length:count},()=>group());return {kind:'tabbedRow',parts,ruler:positions.map((position,i)=>({position,type:types[i]}))};
       }
       if(embellishmentMacroIds.has(command))return {kind:'accent',body:group(),embellishment:embellishmentMacroIds.get(command)};
-      if(command==='mtjstat')return {kind:'wideaccent',command:'mtjstat',body:group()};
+      if(command==='mtjstat'||command==='overgroup')return {kind:'wideaccent',command:'mtjstat',body:group()};
       if(command==='mtdoublearrow'){
         const raw=textGroup();if(!/^[0-9]+$/.test(raw))throw Error('Invalid native double-arrow variation');const variation=Number(raw);
         if(![5,9,13,21,25,29,37,41,45,6,10,14,22,26,30,38,42,46].includes(variation))throw Error('Unknown original double-arrow variation');
@@ -373,7 +379,7 @@ export function latexAst(input) {
         const at=body.items?.findIndex(n=>n.kind==='char'&&n.value==='|')??-1;if(at<0)throw Error('Braket requires a separating vertical bar');
         return {kind:'braket',left:seqNode(body.items.slice(0,at)),right:seqNode(body.items.slice(at+1))};
       }
-      if(command==='mathop')return {kind:'limitbox',body:group()};
+      if(command==='mathop')return {kind:'limitbox',body:group(),explicitMathop:true};
       if(command==='enclose'){
         const notation=textGroup().split(/[ ,]+/).filter(Boolean),body=group();
         if(notation.length===1&&notation[0]==='longdiv')return {kind:'longdiv',body};
@@ -398,8 +404,16 @@ export function latexAst(input) {
       }
       if(command==='text'||command==='textrm')return {kind:'text',value:textGroup()};
       if(['mathrm','mathbf','mathit','boldsymbol','mathsf','mathtt'].includes(command))return {kind:'style',style:command,body:group()};
-      if(command==='operatorname'){let limits=false;if(text[p]==='*'){p++;limits=true;}const value=textGroup();if(!/^[A-Za-z ]+$/.test(value))throw Error('Operator name must contain Latin letters/spaces');return limits?{kind:'limit',value}:{kind:'function',value};}
-      if(['lim','limsup','liminf','sup','inf','max','min'].includes(command))return {kind:'limit',value:command};
+      if(command==='operatorname'){
+        const limits=text[p]==='*';if(limits)p++;
+        // MathLive serializes the roman operator name with a \mathrm wrapper.
+        white();if(text[p]!=='{')throw Error('Operator name requires a braced argument');
+        const roman=/^\{\s*\\mathrm\s*\{([A-Za-z ]+)\}\s*\}/.exec(text.slice(p));
+        const value=roman?(p+=roman[0].length,roman[1]):textGroup();
+        if(!/^[A-Za-z ]+$/.test(value))throw Error('Operator name must contain Latin letters/spaces');
+        return {kind:limits?'limit':'function',value};
+      }
+      if(['lim','limsup','liminf','sup','inf','max','min'].includes(command))return {kind:'limit',value:command,allowSideScripts:['min','max'].includes(command)};
       if(bigOperators[command])return {kind:'bigop',command};
       if(functions.has(command))return {kind:'function',value:command};
       if(command==='overline'||command==='underline')return {kind:'bar',under:command==='underline',body:group()};
@@ -430,7 +444,11 @@ export function latexAst(input) {
       if(text.startsWith('\\nolimits',p)&&!/[A-Za-z]/.test(text[p+9]||'')){p+=9;limits=false;continue;}
       break;
     }
-    if(n.kind==='bigop'||n.kind==='limit'||n.kind==='limitbox'||n.kind==='hbrace')return {...n,sub:sub??n.sub,sup:sup??n.sup,limits};
+    if(n.kind==='bigop')return {...n,sub,sup,limits};
+    if(n.allowSideScripts&&(limits===false||limits===undefined&&!sub&&!sup)){
+      n={kind:'function',value:n.value};limits=undefined;
+    }
+    if(n.kind==='limit'||n.kind==='limitbox'||n.kind==='hbrace')return {...n,sub:sub??n.sub,sup:sup??n.sup,limits};
     if(n.kind==='seq'&&n.items.length===0&&(sub||sup)){const base=atom();return {kind:'script',base,sub,sup,pre:true};}
     if(limits!==undefined)throw Error('Limits placement is supported on large operators only');
     return sub||sup?{kind:'script',base:n,sub,sup}:n;
@@ -441,7 +459,19 @@ export function latexAst(input) {
       let n=items[i];
       if(n.kind==='mathstyle'){displayStyle=n.style==='display';continue;}
       if(displayStyle)n={...n,displayStyle:true};
-      if(n.kind==='bigop'){
+      if(n.explicitMathop&&n.limits===false&&Boolean(n.sub)!==Boolean(n.sup)&&items[i+1]?.explicitGroup){
+        const [base,extra]=n.body.items??[],op=base?.kind==='bigop'?bigOperators[base.command]:null;
+        // The public single-limit T21 spelling wraps just the integral in a
+        // mathop. Leave ordinary authored single limits and other mathops alone.
+        if(!extra&&op?.selector===15&&op.variant!==1&&!base.sub&&!base.sup&&base.limits===undefined&&!base.displayStyle&&emptyNode(base.body)){
+          n={...n,kind:'custombigop',selector:21,variation:n.sub?0x10:0x20,operator:compoundIntegralGlyphs(base.command),body:items[++i]};
+        }
+      }
+      // A braced operand is the native main slot, including an empty slot.
+      // Only ungrouped author input needs an inferred operand boundary.
+      if(n.kind==='bigop'&&items[i+1]?.explicitGroup){
+        n={...n,body:items[++i]};
+      }else if(n.kind==='bigop'){
         const body=[];let j=i+1;
         for(;j<items.length;j++){
           const x=items[j],space=x.kind==='seq'&&x.items.length>0&&x.items.every(c=>c.kind==='char'&&/^\s$/u.test(c.value));
@@ -484,6 +514,15 @@ function charRecord(value,{typeface,options=0,embellishments=[],fontPosition,wid
 }
 const inheritedSize=ctx=>10+(ctx.logicalSize??0);
 const scriptSize=ctx=>10+([1,2,2,4,4,5,6][ctx.logicalSize??0]??1);
+// MathType's symbol-size mask maps FULL to SYM and SUB to SUBSYM.
+// Smaller or already-symbol sizes retain their logical size.
+const nativeOperatorSize=logical=>10+([3,4][logical]??logical);
+function operatorSize(ctx,selector,variant=0){
+  const logical=ctx.logicalSize??0;
+  const source=ctx.legacyOperatorSizes?.get(operatorScope(selector,variant,logical));
+  if(source?.legacy[source.next++])return 13;
+  return nativeOperatorSize(logical);
+}
 function slot(node,ctx,size=inheritedSize(ctx),style){return emptyNode(node)?Buffer.from([1,1]):cat([size,1,0],emit(node,{...ctx,logicalSize:size-10},style),[0]);}
 function rulerRecord(tabs){return cat([7,tabs.length],...tabs.map(({position,type})=>cat([type],u16(position))));}
 function pileLine(node,ctx,style,lineSpacing=0){
@@ -518,13 +557,59 @@ function nativePointSize(d){
   const factor={0:72,1:72/2.54,2:1,3:12}[d[0]],value=Number(raw)*factor;
   return Number.isFinite(value)&&value>0&&value<=512?value:undefined;
 }
-function sourceContext(parsed,implicitStixBindings){
+const operatorKey=(selector,variant=0)=>selector*16+variant;
+const operatorScope=(selector,variant,logical)=>operatorKey(selector,variant)*8+logical;
+function hasLegacyOperatorSize(n,operatorType){
+  // The old writer placed one SYM immediately after the upper-limit LINE.
+  // It emitted direct operator glyphs without a font-position field.
+  const operator=n.children.at(-1);
+  return n.children.at(-3)?.type===1&&n.children.at(-2)?.type===13&&operator?.type===operatorType&&operator.fontPosition===undefined;
+}
+function sourceOperatorBindings(parsed,compareLegacySizes=false){
+  const bindings=new Map(),legacySizes=compareLegacySizes?new Map():null;
+  let logical=0;
+  function keepSourceSize(n,legacy){
+    if(nativeOperatorSize(logical)===13)return;
+    const scope=operatorScope(n.selector,n.variation&15,logical);
+    let source=legacySizes.get(scope);
+    if(!source){source={legacy:[],next:0};legacySizes.set(scope,source);}
+    source.legacy.push(legacy);
+  }
+  function visit(records){
+    for(const n of records){
+      if(legacySizes&&isSizeRecord(n.type))logical=n.type===9?n.logicalSize:n.type-10;
+      if(n.type===3&&n.selector>=15&&n.selector<=20&&!(n.variation&0x100)){
+        const key=operatorKey(n.selector,n.variation&15);
+        const glyphs=n.children.filter(c=>c.type===2).map(c=>({
+          code:c.code,typeface:c.typeface<0?null:c.typeface,
+          fontPosition:c.fontPosition,widePosition:c.fontPositionSize===2,
+        }));
+        const previous=bindings.get(key);
+        // Distinct source appearances of the same operator do not have a
+        // distinguishing editable TeX token. Retain homogeneous bindings.
+        if(previous===undefined)bindings.set(key,glyphs);
+        else if(previous&&(previous.length!==glyphs.length||previous.some((c,i)=>c.code!==glyphs[i].code||c.typeface!==glyphs[i].typeface)))bindings.set(key,null);
+        // Older Equation Lab wrote an unconditional SYM directly before the
+        // final glyph (or the custom operator LINE below). Recognize the
+        // legacy spelling when validating the same formula. Full structural
+        // rebuilds use contextual defaults and need no source occurrence map.
+        if(legacySizes)keepSourceSize(n,glyphs.length===1&&hasLegacyOperatorSize(n,2));
+      }else if(legacySizes&&n.type===3&&[21,22].includes(n.selector)){
+        keepSourceSize(n,hasLegacyOperatorSize(n,1));
+      }
+      if(n.children)visit(n.children);
+    }
+  }
+  visit(parsed.records);
+  return {bindings,legacySizes};
+}
+function sourceContext(parsed,implicitStixBindings,operators=sourceOperatorBindings(parsed)){
   const fonts=[],styles=[],preferenceStyles=[];
   for(const n of parsed.records){if(n.type===17)fonts.push(n);if(n.type===8)styles.push(n);if(n.type===18)preferenceStyles.splice(0,preferenceStyles.length,...n.styles);}
   const extras=[];
   const fullPointSize=nativePointSize(parsed.records.find(n=>n.type===18)?.sizes?.[0])??12;
   const encodings=parsed.records.filter(n=>n.type===19).map(n=>n.name),colors=parsed.records.filter(n=>n.type===16).map(n=>n.components);
-  return {fonts,styles,preferenceStyles,extras,fullPointSize,implicitStixBindings,color(color){
+  return {fonts,styles,preferenceStyles,extras,fullPointSize,implicitStixBindings,operatorGlyphs:operators.bindings,legacyOperatorSizes:operators.legacySizes,color(color){
     const components=[1,3,5].map(i=>Math.round(parseInt(color.slice(i,i+2),16)*1000/255));let index=colors.findIndex(c=>JSON.stringify(c)===JSON.stringify(components));
     if(index<0){index=colors.length;colors.push(components);extras.push(cat([16,0],...components.map(u16)));}return index+1;
   },textTypeface(value,eastAsianFont=eastAsianTextFont(value)){
@@ -667,28 +752,38 @@ function emit(n,ctx,style){
     return tmpl(selector,[slot(n.body,ctx,undefined,style),...fenceChars(selector,n.left,n.right)],variation);
   }
   if(n.kind==='bigop'){
-    const op=bigOperators[n.command];let sum=n.limits===undefined?(ctx.displayStyle?true:!!op.sum):n.limits,sub=n.sub;
-    // The recovered constructor table has no upper-only pair. Its visible
-    // lower slot may be empty; retain that real pair rather than inventing one.
-    if(n.sup&&!sub)sub=seqNode([]);
-    if(!sub&&!n.sup&&op.selector!==16)sum=false;
+    const op=bigOperators[n.command],sub=n.sub??(n.sup?seqNode([]):undefined),hasLimits=!!(sub||n.sup);
+    // In the stock constructor table, upper limits also enable the lower
+    // slot. With no limits, only the SUM constructor has the stacking bit.
+    const sum=hasLimits?n.limits??(ctx.displayStyle||!!op.sum):op.selector===16;
     const variation=(op.variant||0)|(sub?0x10:0)|(n.sup?0x20:0)|(sum?0x40:0);
     if(op.selector===15&&(op.variant!==1)&&n.sup){
-      const operator=n.command==='iint'||n.command==='iiint'?seqNode(Array.from({length:op.variant},()=>({kind:'char',value:'∫'}))):{kind:'char',value:op.value},selector=sum?22:21;
+      const operator=compoundIntegralGlyphs(n.command),selector=sum?22:21;
       return emit({kind:'custombigop',selector,variation:(sub?16:0)|(n.sup?32:0)|(sum?64:0),operator,body:n.body,sub,sup:n.sup},ctx,style);
     }
+    const glyphSize=operatorSize(ctx,op.selector,op.variant);
     // MathType-generated records use main, LOWER, UPPER, operator. The public
     // MTEF web page reverses the two limit slots in its prose.
-    return tmpl(op.selector,[slot(n.body,ctx,undefined,style),slot(sub,ctx,scriptSize(ctx),style),slot(n.sup,ctx,scriptSize(ctx),style),Buffer.from([13]),charRecord(op.value,{typeface:nativeMathGlyphs.has(op.value)?ctx.explicit({family:'math',bits:0},op.value):6})],variation);
+    const slots=[slot(n.body,ctx,undefined,style),slot(sub,ctx,scriptSize(ctx),style),slot(n.sup,ctx,scriptSize(ctx),style)];
+    const glyphs=ctx.operatorGlyphs.get(operatorKey(op.selector,op.variant))??[{code:op.value.charCodeAt(0)}];
+    const glyphRecords=glyphs.map(({code,typeface,fontPosition,widePosition})=>{
+      const value=String.fromCharCode(code);
+      const face=typeface??(nativeMathGlyphs.has(value)?ctx.explicit({family:'math',bits:0},value):6);
+      return cat([glyphSize],charRecord(value,{typeface:face,fontPosition,widePosition}));
+    });
+    return tmpl(op.selector,slots.concat(glyphRecords),variation);
   }
   if(n.kind==='limit'){
     if(n.limits===false)throw Error('Inline placement on named limit operators is unsupported');
     return tmpl(23,[slot({kind:'function',value:n.value},ctx),slot(n.sub,ctx,scriptSize(ctx),style),slot(n.sup,ctx,scriptSize(ctx),style)],(n.sub?0x10:0)|(n.sup?0x20:0));
   }
   if(n.kind==='limitbox')return tmpl(23,[slot(n.body,ctx,undefined,style),slot(n.sub,ctx,scriptSize(ctx),style),slot(n.sup,ctx,scriptSize(ctx),style)],(n.sub?0x10:0)|(n.sup?0x20:0));
-  if(n.kind==='custombigop')return tmpl(n.selector,[slot(n.body,ctx,undefined,style),slot(n.sub,ctx,scriptSize(ctx),style),slot(n.sup,ctx,scriptSize(ctx),style),slot(n.operator,ctx,13,style)],n.variation);
+  if(n.kind==='custombigop'){
+    const glyphSize=operatorSize(ctx,n.selector);
+    return tmpl(n.selector,[slot(n.body,ctx,undefined,style),slot(n.sub,ctx,scriptSize(ctx),style),slot(n.sup,ctx,scriptSize(ctx),style),slot(n.operator,ctx,glyphSize,style)],n.variation);
+  }
   if(n.kind==='expandedintegral'){
-    const glyphSize=10+([3,4,2,3,4,5,6][ctx.logicalSize??0]??3);
+    const glyphSize=nativeOperatorSize(ctx.logicalSize??0);
     return tmpl(15,[slot(n.body,ctx,undefined,style),slot(n.sub,ctx,scriptSize(ctx),style),slot(n.sup,ctx,scriptSize(ctx),style),...integralGlyphs(n.variation).map(g=>cat([glyphSize],charRecord(String.fromCharCode(g.code),{typeface:g.typeface})))],n.variation,n.templateOptions);
   }
   if(n.kind==='hbrace'){
@@ -807,7 +902,7 @@ function rebuildNative(sourceNative,latex,provenLegacy){
   const legacyAutomaticStix=provenLegacy||parsed.legacyAutomaticStix;
   const {prefix,bytes}=rebuildPrefix(data,parsed.records,start,legacyAutomaticStix);
   const implicitStixBindings=!legacyAutomaticStix&&!latex.includes('\\mtstix')?sourceStixBindings(parsed):undefined;
-  const ctx=sourceContext({records:prefix},implicitStixBindings),body=slot(ast,ctx);
+  const ctx=sourceContext({records:prefix},implicitStixBindings,sourceOperatorBindings(parsed)),body=slot(ast,ctx);
   // Whole-equation comments can appear before or after the root. Keep their
   // bytes and relative order. Comments nested inside the replaced expression
   // may describe its old contents, so only exact edits retain those comments.
@@ -887,17 +982,71 @@ export function replaceOleLatex(sourceOle,latex,prepareSource){
     return Buffer.from(sourceOle);
   }
   const rebuilding=latex!==current;
+  if(rebuilding&&!prepareSource&&!original.parsed.legacyAutomaticStix){
+    const exact=preserveCharacterEdits(sourceOle,original.parsed,current,latex);
+    if(exact)return exact;
+  }
   if(prepareSource)sourceOle=prepareSource(sourceOle,{inspected:original,rebuildFrom:rebuilding?formulaOffset(original.parsed):undefined});
   if(!rebuilding)return Buffer.from(sourceOle);
   const {native}=prepareSource?inspectOle(sourceOle):original,result=wrapNative(rebuildNative(native,latex,original.parsed.legacyAutomaticStix),sourceOle);
   const ruler=nativeRuler(original.parsed),updated=ruler.length?patchRuler(result,ruler):result;oleLatex(updated);return updated;
 }
 
+function* characterRecords(records){
+  for(const n of records){
+    if(n.type===2&&n.codeOffset!==undefined)yield n;
+    if(n.children)yield* characterRecords(n.children);
+  }
+}
+
+function hasNestedComments(records){
+  return records.some(n=>n.children?.some(child=>child.type===COMMENT_RECORD)||n.children&&hasNestedComments(n.children));
+}
+
+// A character substitution in the structure editor can use the original
+// glyph map. Re-encoding every CHAR would also change punctuation and font
+// aliases that have the same editable LaTeX but different advances.
+function preserveCharacterEdits(sourceOle,parsed,current,latex){
+  if(hasNestedComments(parsed.records))return;
+  function encode(text){
+    const ctx=sourceContext(parsed,text.includes('\\mtstix')?undefined:sourceStixBindings(parsed)),body=slot(latexAst(text),ctx),skeleton=Buffer.from(body);
+    const glyphs=[...characterRecords(new MtefReader(cat(body,[0])).list())];
+    for(const n of glyphs){
+      skeleton.fill(0,n.codeOffset,n.codeOffset+2);
+      if(n.fontPositionOffset!==undefined)skeleton.fill(0,n.fontPositionOffset,n.fontPositionOffset+n.fontPositionSize);
+    }
+    return {body,glyphs,skeleton,definitions:cat(...ctx.extras)};
+  }
+  try{
+    const before=encode(current),after=encode(latex);
+    if(!before.skeleton.equals(after.skeleton)||!before.definitions.equals(after.definitions))return;
+    const source=[...characterRecords(parsed.records)];
+    if(source.length!==before.glyphs.length)return;
+    const replacements={};
+    for(const [i,n] of before.glyphs.entries()){
+      // Structural edits still upgrade legacy expanding fence decorations.
+      if(source[i].typeface===22&&source[i].code!==n.code)return;
+      const code=after.glyphs[i].code;
+      if(n.code===code)continue;
+      if(source[i].code!==n.code)return;
+      replacements[source[i].codeOffset]=String.fromCharCode(code);
+    }
+    if(!Object.keys(replacements).length)return;
+    const edited=editCharacters(sourceOle,replacements),decoded=oleLatex(edited);
+    if(decoded===latex)return edited;
+    // MathLive may serialize the same edit with different LaTeX grouping.
+    const verified=encode(decoded);
+    if(verified.body.equals(after.body)&&verified.definitions.equals(after.definitions))return edited;
+  }catch{
+    // The normal structural writer remains responsible for unsupported edits.
+  }
+}
+
 export function characters(parsed){
   // File inspection can report character offsets even when an unrelated
   // color or layout record makes that equation's preview unavailable.
-  const result=[],ctx=decodedFonts(parsed);function walk(nodes){for(const n of nodes){if(n.type===2&&n.codeOffset!==undefined)result.push({offset:n.codeOffset,code:n.code,char:String.fromCharCode(n.code),typeface:n.typeface,fontPosition:n.fontPosition,fontPositionOffset:n.fontPositionOffset,fontPositionSize:n.fontPositionSize,...characterEditing(n,ctx)});if(n.children)walk(n.children);}}
-  walk(parsed.records);return result;
+  const ctx=decodedFonts(parsed);
+  return Array.from(characterRecords(parsed.records),n=>({offset:n.codeOffset,code:n.code,char:String.fromCharCode(n.code),typeface:n.typeface,fontPosition:n.fontPosition,fontPositionOffset:n.fontPositionOffset,fontPositionSize:n.fontPositionSize,...characterEditing(n,ctx)}));
 }
 
 // Exact letter entries of the original Symbol encoder at 0x944a60, plus its
@@ -1040,7 +1189,7 @@ function decoderContext(parsed){
     if(n.children)colorWalk(n.children);
   }}colorWalk(parsed.records);
   const fullPointSize=nativePointSize(parsed.records.find(n=>n.type===18)?.sizes?.[0])??12;
-  return {...fonts,fullPointSize,charColors,recordColors,inheritedColor:colors[0],legacyAutomaticStix:parsed.legacyAutomaticStix};
+  return {...fonts,fullPointSize,charColors,recordColors,inheritedColor:colors[0],legacyAutomaticStix:parsed.legacyAutomaticStix,operatorGlyphs:sourceOperatorBindings(parsed).bindings};
 }
 function stixBinding(node,ctx){
   if(ctx.legacyAutomaticStix||node.typeface>=0||node.code===undefined||node.code===0xf700)return null;
@@ -1159,8 +1308,27 @@ function slotsFor(n,count,{chars=0,oldRoot=false}={}){
 function matchesExpandingGlyphs(decor,codes){
   return decor.every((glyph,index)=>glyph.typeface===22&&glyph.code===codes[index]&&!glyph.children?.length);
 }
+const operatorSymbolPositions={0x220f:0xd5,0x2211:0xe5,0x2229:0xc7,0x222a:0xc8,0x222b:0xf2};
+function standardOperatorPosition(glyph,ctx){
+  if(glyph.fontPosition===undefined)return true;
+  const encoding=characterEncoding(glyph,ctx);
+  if(encoding==='Symbol')return glyph.fontPosition===operatorSymbolPositions[glyph.code];
+  return encoding==='MTCode'&&glyph.fontPosition===glyph.code;
+}
+function standardOperatorFace(glyph,op,ctx){
+  if(!nativeMathGlyphs.has(op.value))return glyph.typeface===6;
+  if(glyph.typeface>=0)return false;
+  const style=ctx.styles[-glyph.typeface-1],family=windowsMathFont(glyph.code).toLowerCase();
+  const defaultFont=ctx.fonts.findIndex(font=>font.name.toLowerCase()===family)+1;
+  return defaultFont!==0&&style?.font===defaultFont&&style.style===0;
+}
 function renderTemplate(n,ctx){
-  try{return renderTemplateContents(n,ctx);}
+  try{
+    if(!ctx.fontToken&&!ctx.copying&&n.children.some(c=>c.type===2&&ctx.charColors.get(c.start)!==ctx.recordColors.get(n.start))){
+      layoutError('An independently colored native template glyph cannot be faithfully represented',2);
+    }
+    return renderTemplateContents(n,ctx);
+  }
   catch(error){
     if(error.code==='native-unsupported'&&error.recordType===undefined)Object.assign(error,{recordType:3,templateSelector:n.selector,templateVariation:n.variation});
     throw error;
@@ -1170,6 +1338,8 @@ function renderTemplateContents(n,ctx){
   const selector=n.selector,variation=n.variation;
   if(n.templateOptions&&!([0,1,2,3,4,5,6,7,8,9].includes(selector)&&[1,2].includes(n.templateOptions))&&!(selector===15&&n.templateOptions===1))previewError('Unknown template options');
   const value=(s,context=ctx)=>s?.type===1?renderLine(s,context):s?renderNodes([s],context):'';
+  const scriptContext=ctx.fontToken||ctx.nonDisplayMath?ctx:{...ctx,nonDisplayMath:true};
+  const scriptValue=s=>value(s,scriptContext);
   if(selector<=9){
     if(n.templateOptions&&!ctx.fontToken&&!ctx.copying)throw nativeError('Native fence alignment cannot be faithfully represented','native-layout',{recordType:3,templateSelector:selector,templateVariation:variation});
     let left,right;
@@ -1181,7 +1351,7 @@ function renderTemplateContents(n,ctx){
     const escape=d=>({'{':'\\{','}':'\\}','⟨':'\\langle ','⟩':'\\rangle ','‖':'\\|','⌊':'\\lfloor ','⌋':'\\rfloor ','⌈':'\\lceil ','⌉':'\\rceil '}[d]||d);
     return `\\left${escape(left)}${value(slots[0])}\\right${escape(right)}`;
   }
-  if(selector===10){if(variation!==0&&variation!==1)previewError('Unknown root variation');const {slots}=slotsFor(n,2,{oldRoot:variation===0});if(variation===0&&slots[1]&&!(slots[1].options&1)&&value(slots[1]))previewError('Unexpected square-root index');return `\\sqrt${variation?`[${value(slots[1])}]`:''}{${value(slots[0])}}`;}
+  if(selector===10){if(variation!==0&&variation!==1)previewError('Unknown root variation');const {slots}=slotsFor(n,2,{oldRoot:variation===0});if(variation===0&&slots[1]&&!(slots[1].options&1)&&value(slots[1]))previewError('Unexpected square-root index');return `\\sqrt${variation?`[${scriptValue(slots[1])}]`:''}{${value(slots[0])}}`;}
   if(selector===11){
     if(![0,1,2,3,6].includes(variation))previewError('Unknown fraction variation');
     const {slots}=slotsFor(n,2),inside=ctx.fontToken?ctx:{...ctx,nonDisplayMath:true};
@@ -1193,14 +1363,14 @@ function renderTemplateContents(n,ctx){
     if([5,9,13,21,25,29,37,41,45,6,10,14,22,26,30,38,42,46].includes(variation)){
       const {slots,decor}=slotsFor(n,2,{chars:2}),expected=(variation&3)===2?[0x21c0,0x21bd]:[0x2192,0x2190];
       if(decor.some((c,i)=>c.code!==expected[i]||c.typeface!==22))previewError('Unknown double-arrow decoration');
-      const above=value(slots[0]),below=value(slots[1]);
+      const above=scriptValue(slots[0]),below=scriptValue(slots[1]);
       if(!(variation&4)&&above||!(variation&8)&&below)previewError('Hidden arrow annotation contains content');
       return ctx.fontToken?`\\elDoubleArrow{${variation}}{${above}}{${below}}`:preservedMacro('mtdoublearrow',variation,above,below);
     }
     if(![0x14,0x18,0x1c,0x24,0x28,0x2c,0x34,0x38,0x3c].includes(variation))previewError('Double/asymmetric arrows require exact native rendering');
     const {slots,decor}=slotsFor(n,2,{chars:1}),direction=variation&0x30,command=direction===0x10?'xleftarrow':direction===0x30?'xleftrightarrow':'xrightarrow';
     if(decor[0].code!==({0x10:0x2190,0x20:0x2192,0x30:0x2194}[direction]))previewError('Unknown arrow decoration');
-    const above=value(slots[0]),below=value(slots[1]);
+    const above=scriptValue(slots[0]),below=scriptValue(slots[1]);
     if(!(variation&4)&&above||!(variation&8)&&below)previewError('Hidden arrow annotation contains content');
     return `\\${command}${variation&8?`[${below}]`:''}{${above}}`;
   }
@@ -1209,36 +1379,50 @@ function renderTemplateContents(n,ctx){
     const kids=contentChildren(n),slots=kids.filter(c=>c.type===1),decor=kids.filter(c=>c.type===2);if(slots.length!==3||kids.some(c=>![1,2].includes(c.type)))previewError('Invalid large-operator slots');
     let command;if(selector===15){command={1:'int',2:'iint',3:'iiint',5:'oint',6:'oiint',7:'oiiint',9:'varointclockwise',13:'ointctrclockwise'}[variation&15];if(!command)previewError('Unsupported integral variation');}
     else {if(variation&15)previewError('Unknown big-operator variation');command={16:'sum',17:'prod',18:'coprod',19:'bigcup',20:'bigcap'}[selector];}
-    const legacy=decor.length===1&&decor[0].code===bigOperators[command].value.charCodeAt(0)&&!decor[0].children?.length;
-    const low=variation&15,loopCodes={5:0xee11,6:0xee12,7:0xee13,9:0xee01,13:0xee00},expected=selector===15?[...(loopCodes[low]?[{code:loopCodes[low],typeface:11}]:[]),...Array.from({length:low&3},()=>({code:0x222b,typeface:variation&0x100?22:6}))]:[{code:bigOperators[command].value.charCodeAt(0),typeface:6}];
+    const op=bigOperators[command],legacy=decor.length===1&&decor[0].code===op.value.charCodeAt(0)&&!decor[0].children?.length;
+    const low=variation&15,loopCodes={5:0xee11,6:0xee12,7:0xee13,9:0xee01,13:0xee00},expected=selector===15?[...(loopCodes[low]?[{code:loopCodes[low],typeface:11}]:[]),...Array.from({length:low&3},()=>({code:0x222b,typeface:variation&0x100?22:6}))]:[{code:op.value.charCodeAt(0),typeface:selector>=18?11:6}];
     const original=decor.length===expected.length&&decor.every((c,i)=>c.code===expected[i].code&&c.typeface===expected[i].typeface&&!c.children?.length);
     if(!legacy&&!original)previewError('Custom large-operator glyph is unsupported');
-    if(!(variation&0x10)&&value(slots[1])||!(variation&0x20)&&value(slots[2]))previewError('Hidden operator limits contain unrepresented content');
-    const sum=!!(variation&0x40),defaultSum=!!bigOperators[command].sum;
-    // Under a fraction the editor defaults movable limits to side scripts.
+    if(!ctx.fontToken&&!ctx.copying&&(ctx.operatorGlyphs.get(operatorKey(selector,low))===null||!original&&!standardOperatorFace(decor[0],op,ctx)||decor.some(c=>c.options&2||!standardOperatorPosition(c,ctx)))){
+      layoutError('A native large-operator glyph override cannot be faithfully represented',2);
+    }
+    const body=value(slots[0]),lower=scriptValue(slots[1]),upper=scriptValue(slots[2]);
+    if(!(variation&0x10)&&lower||!(variation&0x20)&&upper)previewError('Hidden operator limits contain unrepresented content');
+    const sum=!!(variation&0x40),defaultSum=!!op.sum;
+    // In fractions and scripts the editor defaults movable limits to side scripts.
     // MathType records their placement explicitly regardless of math style.
     const forceStacked=ctx.nonDisplayMath&&sum&&!!(variation&0x30);
     const placement=sum===defaultSum&&!forceStacked?'':sum?'\\limits':'\\nolimits';
-    if(ctx.fontToken&&(variation&0x100||original&&!legacy))return `\\elStretchIntegral{${variation}}{${value(slots[0])}}{${value(slots[1])}}{${value(slots[2])}}`;
-    if(variation&0x100)return preservedMacro(integralMacroName(variation),n.templateOptions,value(slots[0]),value(slots[1]),value(slots[2]));
+    if(ctx.fontToken&&(variation&0x100||original&&!legacy))return `\\elStretchIntegral{${variation}}{${body}}{${lower}}{${upper}}`;
+    if(variation&0x100)return preservedMacro(integralMacroName(variation),n.templateOptions,body,lower,upper);
     // Symbol has the single integral outline, but no Unicode double/triple
     // integral glyph. Those are compound templates; use the layout engine's
     // template drawing rather than requesting a nonexistent Symbol character.
     const compound=selector===15&&(['iint','iiint'].includes(command)||original&&!legacy);
     const operator=ctx.fontToken&&!compound?`\\mathop{${renderChar(decor[0],ctx)}}${sum?'\\limits':'\\nolimits'}`:`\\${command}${placement}`;
-    return `${operator}${variation&0x10?`_{${value(slots[1])}}`:''}${variation&0x20?`^{${value(slots[2])}}`:''}{${value(slots[0])}}`;
+    return `${operator}${variation&0x10?`_{${lower}}`:''}${variation&0x20?`^{${upper}}`:''}{${body}}`;
   }
   if(selector===23){
-    if(variation&~0x30)previewError('Unknown limit variation');const {slots}=slotsFor(n,3);let base=value(slots[0]);
-    if(base.startsWith('\\operatorname{'))base=base.replace('\\operatorname{','\\operatorname*{');
-    if(!(variation&0x10)&&value(slots[1])||!(variation&0x20)&&value(slots[2]))previewError('Hidden named limits contain content');
-    const known=base.startsWith('\\operatorname*{')||/^\\(?:lim|limsup|liminf|sup|inf|max|min)\s/.test(base)||ctx.fontToken&&base.startsWith('\\mathop{');
-    if(!known){if(variation===0x10)return `\\underset{${value(slots[1])}}{${base}}`;if(variation===0x20)return `\\overset{${value(slots[2])}}{${base}}`;return `\\overset{${value(slots[2])}}{\\underset{${value(slots[1])}}{${base}}}`;}
-    return `${base}${variation&0x10?`_{${value(slots[1])}}`:''}${variation&0x20?`^{${value(slots[2])}}`:''}`;
+    if(variation&~0x30)previewError('Unknown limit variation');const {slots}=slotsFor(n,3);
+    const base=value(slots[0]),lower=scriptValue(slots[1]),upper=scriptValue(slots[2]);
+    if(!(variation&0x10)&&lower||!(variation&0x20)&&upper)previewError('Hidden named limits contain content');
+    const scripts=`${variation&0x10?`_{${lower}}`:''}${variation&0x20?`^{${upper}}`:''}`;
+    if(ctx.fontToken)return variation?`\\mathop{${base}}\\limits${scripts}`:base;
+    const name=/^\\(lim|limsup|liminf|sup|inf|max|min)(?:\\nolimits)? $/.exec(base)?.[1];
+    if(name){
+      // In MathLive \limsup and \liminf are macros whose serialization
+      // drops attached limits. A starred named operator retains those slots.
+      const operator=name==='limsup'||name==='liminf'?`\\operatorname*{${name}}`:`\\${name}`;
+      return `${operator}${variation||name==='min'||name==='max'?'\\limits':''} ${scripts}`;
+    }
+    if(/^\\operatorname\{[A-Za-z ]+\}$/.test(base))return `${base.replace('\\operatorname','\\operatorname*')}${variation?'\\limits':''}${scripts}`;
+    if(variation===0x10)return `\\underset{${lower}}{${base}}`;
+    if(variation===0x20)return `\\overset{${upper}}{${base}}`;
+    return `\\mathop{${base}}\\limits${scripts}`;
   }
   if(selector===21||selector===22){
     const allowed=selector===21?[0x10,0x20,0x30]:[0x50,0x60,0x70];if(!allowed.includes(variation))previewError('Unknown custom large-operator variation');const {slots}=slotsFor(n,4);
-    const body=value(slots[0]),sub=value(slots[1]),sup=value(slots[2]),operator=value(slots[3]);
+    const body=value(slots[0]),sub=scriptValue(slots[1]),sup=scriptValue(slots[2]),operator=value(slots[3]);
     if(!(variation&16)&&sub||!(variation&32)&&sup)previewError('Hidden custom-operator limit contains data');
     return ctx.fontToken?`\\mathop{${operator}}${selector===22?'\\limits':'\\nolimits'}${variation&16?`_{${sub}}`:''}${variation&32?`^{${sup}}`:''}{${body}}`:preservedMacro('mtbigop',selector,variation,operator,body,sub,sup);
   }
@@ -1248,18 +1432,19 @@ function renderTemplateContents(n,ctx){
     const code=selector===24?(variation?0xfe37:0xfe38):(variation?0xec0d:0xec0c);
     if(!matchesExpandingGlyphs(decor,[code]))previewError('Custom horizontal fence decoration is unsupported');
     const command=(variation?'over':'under')+(selector===24?'brace':'bracket');
-    return `\\${command}{${value(slots[0])}}${value(slots[1])?`${variation?'^':'_'}{${value(slots[1])}}`:''}`;
+    const annotation=scriptValue(slots[1]);
+    return `\\${command}{${value(slots[0])}}${annotation?`${variation?'^':'_'}{${annotation}}`:''}`;
   }
   if(selector===26){
     if(variation&~1)previewError('Unknown long-division variation');
-    const {slots}=slotsFor(n,2),body=`\\enclose{longdiv}{${value(slots[0])}}`,quotient=value(slots[1]);
+    const {slots}=slotsFor(n,2),body=`\\enclose{longdiv}{${value(slots[0])}}`,quotient=scriptValue(slots[1]);
     if(!variation&&quotient)previewError('Hidden long-division quotient contains content');
     return variation?`\\overset{${quotient}}{${body}}`:body;
   }
   if([27,28,29].includes(selector)){
     if(variation&~1)previewError('Unknown script variation');const {slots}=slotsFor(n,2);
     if(selector===28&&value(slots[0])||selector===27&&value(slots[1]))previewError('Hidden script slot contains content');
-    return (variation?'{}':'')+(selector!==28?`_{${value(slots[0])}}`:'')+(selector!==27?`^{${value(slots[1])}}`:'');
+    return (variation?'{}':'')+(selector!==28?`_{${scriptValue(slots[0])}}`:'')+(selector!==27?`^{${scriptValue(slots[1])}}`:'');
   }
   if(selector===31){
     if(![1,2,3,5,6,7,10,14].includes(variation))previewError('Unknown vector variation');const {slots,decor}=slotsFor(n,1,{chars:1});
@@ -1362,11 +1547,12 @@ function renderNodes(nodes,ctx,{top=false}={}){
         let name=String.fromCharCode(n.code),j=i+1;
         for(;j<nodes.length;j++){const c=nodes[j];if(c.type!==2||c.typeface!==2||c.children?.length||c.options&0xc2||!/[A-Za-z]/.test(String.fromCharCode(c.code))||characterStyle(c,ctx)!=='function'||ctx.charColors.get(c.start)!==ctx.charColors.get(n.start))break;name+=String.fromCharCode(c.code);}
         characterStyle(n,ctx);
-        if(/^[A-Za-z]+$/.test(name)){const expression=functions.has(name)||['lim','limsup','liminf','sup','inf','max','min'].includes(name)?`\\${name} `:`\\operatorname{${name}}`,color=ctx.charColors?.get(n.start);out.push(editableColor(expression,color,ctx));i=j-1;}else out.push(renderChar(n,ctx));
+        if(/^[A-Za-z]+$/.test(name)){const expression=['min','max'].includes(name)?`\\${name}\\nolimits `:functions.has(name)||['lim','limsup','liminf','sup','inf'].includes(name)?`\\${name} `:`\\operatorname{${name}}`,color=ctx.charColors?.get(n.start);out.push(editableColor(expression,color,ctx));i=j-1;}else out.push(renderChar(n,ctx));
       }else out.push(renderChar(n,ctx));
     }
     else if(n.type===3){const script=[27,28,29].includes(n.selector)&&!n.variation,local=script?ctx:structureColorContext(n,ctx),latex=renderTemplate(n,local),rendered=ctx.template?ctx.template(n,latex,local):script?latex:editableColor(latex,local.inheritedColor,ctx),previous=nodes.slice(0,i).findLast(c=>[1,2,3,4,5].includes(c.type)),previousScript=previous?.type===3&&[27,28,29].includes(previous.selector)&&!previous.variation;
       if(script&&previousScript){let base=out.pop()??'';if(!lastScriptCombined)base=(out.pop()??'{}')+base;out.push(`{${base}}${rendered}`);lastScriptCombined=true;}
+      else if(script&&!ctx.fontToken&&previous?.type===3&&previous.selector>=15&&previous.selector<=20){out.push(`{${out.pop()}}${rendered}`);}
       else {out.push(rendered);lastScriptCombined=false;}
     }
     else if(n.type===5){
@@ -1375,7 +1561,7 @@ function renderNodes(nodes,ctx,{top=false}={}){
       const cells=n.children.filter(c=>c.type===1);if(cells.length!==n.rows*n.cols||n.children.some(c=>c.type!==1&&c.type!==7&&!isSizeRecord(c.type)&&!isDefinition(c.type)))previewError('Matrix cell count/structure is invalid',{recordType:5});
       const unpack=(bytes,count)=>Array.from({length:count+1},(_,i)=>(bytes[i>>2]>>((i&3)*2))&3),rowRules=unpack(n.rowPartitions,n.rows),colRules=unpack(n.colPartitions,n.cols);
       if([...rowRules,...colRules].some(x=>x>1))previewError('Dashed/dotted matrix partition styles require native renderer',{recordType:5});
-      const local=structureColorContext(n,ctx),partitioned=rowRules.some(Boolean)||colRules.some(Boolean),rows=[];for(let r=0;r<n.rows;r++)rows.push((rowRules[r]?'\\hline ':'')+cells.slice(r*n.cols,(r+1)*n.cols).map(c=>renderLine(c,local)).join('&'));
+      const local=structureColorContext(n,ctx),cellContext=ctx.fontToken?local:{...local,nonDisplayMath:true},partitioned=rowRules.some(Boolean)||colRules.some(Boolean),rows=[];for(let r=0;r<n.rows;r++)rows.push((rowRules[r]?'\\hline ':'')+cells.slice(r*n.cols,(r+1)*n.cols).map(c=>renderLine(c,cellContext)).join('&'));
       const env=hjust===1&&!partitioned?'matrix':'array',align=hjust===0?'l':hjust===2?'r':'c',columns=env==='matrix'?'':`{${Array.from({length:n.cols},(_,c)=>(colRules[c]?'|':'')+align).join('')+(colRules[n.cols]?'|':'')}}`;
       const latex=`\\begin{${env}}${columns}${rows.join('\\\\')}${rowRules[n.rows]?'\\\\\\hline ':''}\\end{${env}}`,rendered=(n.hjust|n.vjust)&0x80||n.valign!==1?`\\mtmatrix{${n.hjust}}{${n.vjust}}{${n.valign}}{${latex}}`:latex;out.push(ctx.matrix?ctx.matrix(n,latex,local):editableColor(rendered,local.inheritedColor,ctx));
     }
@@ -1401,50 +1587,68 @@ function renderNodes(nodes,ctx,{top=false}={}){
 }
 function sizeEffects(nodes){
   let logical=0,recordType=10,hasLocalSizes=false;
-  const visible=[];
+  // SIZE changes are stream state, including across slot boundaries. Compare
+  // the state at each visible item within its own slot.
   function walk(records,owner){
-    let previousIntegralGlyph=false;
+    const items=[],decorations=[],template=owner?.type===3,table=owner?.type===4||owner?.type===5;
     for(const n of records){
       if(isSizeRecord(n.type)){
         logical=n.type===9?n.logicalSize:n.type-10;
         recordType=n.type;
         hasLocalSizes||=!!owner||n.type!==10;
-      }else if([3,4,5].includes(n.type)||n.type===2&&!(n.typeface===23&&n.code===9&&n.fontPosition===9)){
-        // Verified ordinary integral aliases may spell a compound operator
-        // with one CHAR or multiple pieces. Coalesce their identical logical
-        // sizes only. A distinct size on any piece remains visible.
-        const integralGlyph=n.type===2&&owner?.type===3&&owner.selector===15&&!(owner.variation&0x100);
-        if(!integralGlyph||!previousIntegralGlyph||visible.at(-1).logical!==logical)visible.push({type:n.type,logical,recordType});
-        previousIntegralGlyph=integralGlyph;
+        continue;
       }
-      if(n.children)walk(n.children,n);
+      const size={logical,recordType};
+      const children=n.children?walk(n.children,n):[];
+      if(template&&[1,4,5].includes(n.type)||table&&n.type===1){
+        // A template can hold a pile or matrix directly or in one LINE.
+        items.push({type:1,children:n.type===1?children:[{type:n.type,...size,children}]});
+      }else if(n.type===1){
+        items.push(...children);
+      }else if(n.type===2&&template){
+        // An ordinary compound integral can use one glyph or several pieces.
+        // Separate sizes on those pieces remain significant.
+        const ordinaryIntegral=owner.selector===15&&!(owner.variation&0x100);
+        if(!ordinaryIntegral||decorations.at(-1)?.logical!==size.logical)decorations.push({type:2,...size,children:[]});
+      }else if([3,4,5].includes(n.type)||n.type===2&&!(n.typeface===23&&n.code===9&&n.fontPosition===9)){
+        items.push({type:n.type,...size,children});
+      }
     }
+    if(template&&owner.selector===10&&owner.variation===0&&items.length===1)items.push({type:1,children:[]});
+    return decorations.length?items.concat(decorations):items;
   }
-  walk(nodes);
-  return {visible,hasLocalSizes};
+  const items=walk(nodes);
+  return {items,hasLocalSizes};
+}
+function firstSizeChange(before,after){
+  for(let i=0;i<before.length;i++){
+    const item=before[i],other=after[i];
+    if(item.type!==other?.type||item.logical!==other.logical)return item.recordType??9;
+    const changed=firstSizeChange(item.children,other.children);
+    if(changed!==undefined)return changed;
+  }
+  if(before.length!==after.length)return 9;
 }
 function validateStructuralSizes(parsed,nodes,latex){
   const before=sizeEffects(nodes);
-  if(!before.hasLocalSizes||!before.visible.length)return;
-  // Compare effective size settings at visible content. The existing writer
-  // already knows which slots naturally inherit SUB, SUB2, SYM and SUBSYM.
-  // Unused size markers and alternate encodings of the same size are safe.
+  if(!before.hasLocalSizes||!before.items.length)return;
   let after;
   try{
-    const ctx=sourceContext(parsed,sourceStixBindings(parsed)),body=slot(latexAst(latex),ctx);
-    after=sizeEffects(new MtefReader(cat(body,[0])).list()).visible;
+    const ctx=sourceContext(parsed,sourceStixBindings(parsed),sourceOperatorBindings(parsed,true)),body=slot(latexAst(latex),ctx);
+    after=sizeEffects(new MtefReader(cat(body,[0])).list()).items;
   }catch{
     layoutError('Local logical sizes cannot be faithfully represented',9);
   }
-  const changed=before.visible.find((item,i)=>item.type!==after[i]?.type||item.logical!==after[i].logical);
-  if(changed||before.visible.length!==after.length)layoutError('Local logical sizes cannot be faithfully represented',changed?.recordType??9);
+  const changed=firstSizeChange(before.items,after);
+  if(changed!==undefined)layoutError('Local logical sizes cannot be faithfully represented',changed);
 }
 export function nativeLatex(parsed){
   const nodes=displayRecords(parsed,'edit'),latex=renderNodes(nodes,decoderContext(parsed),{top:true});
   validateStructuralSizes(parsed,nodes,latex);
   return latex;
 }
-/** Text for copying only. Unknown records and native positioning may be absent. */
+/** Recognized editor text for a protected formula. Public clipboard text
+ * passes through publicEquationLatex at the export boundary. */
 export function nativePreviewLatex(parsed){return renderNodes(displayRecords(parsed,'copy'),{...decoderContext(parsed),copying:true},{top:true});}
 export function oleLatex(ole){return nativeLatex(inspectOle(ole).parsed);}
 /** Render-only glyph callback, separate from editable LaTeX. Font and size
@@ -1456,7 +1660,7 @@ export function oleRenderLatex(ole,fontToken,options={}){
 
 export function editCharacters(ole,replacements){
   const {native,parsed}=inspectOle(ole),ctx=decodedFonts(parsed),allowed=new Map();
-  function walk(nodes){for(const n of nodes){if(n.type===2&&n.codeOffset!==undefined)allowed.set(n.codeOffset,n);if(n.children)walk(n.children);}}walk(parsed.records);
+  for(const n of characterRecords(parsed.records))allowed.set(n.codeOffset,n);
   const edited=Buffer.from(native);let changed=false;
   for(const [offsetText,value]of Object.entries(replacements)){
     const offset=Number(offsetText),old=allowed.get(offset);

@@ -27,6 +27,30 @@ function change(ole,edits){
 }
 function insert(ole,at,raw){return change(ole,[{at,raw}]);}
 function all(ole){return records(inspectOle(ole).parsed.records);}
+function rootChildren(ole){return inspectOle(ole).parsed.records.find(n=>n.type===1).children;}
+function slots(node){return node.children.filter(n=>n.type===1);}
+function visible(nodes){return nodes.filter(n=>n.type>=1&&n.type<=5);}
+function renamed(ole,nodes,name){
+  return change(ole,nodes.map((n,index)=>({at:n.codeOffset,end:n.codeOffset+2,raw:[name.charCodeAt(index),0]})));
+}
+async function rebuildLastLetter(ole){
+  const canonical=oleLatex(ole);
+  assert.deepEqual(replaceOleLatex(ole,canonical),ole);
+  const exact=editCharacters(ole,{[all(ole).find(n=>n.code===122).codeOffset]:'w'});
+  const changed=canonical.replace(/z(?=[^z]*$)/,'w');
+  const edited=replaceOleLatex(ole,changed);
+  const visual=async value=>{
+    const {width,height,depth,svg}=await renderNative(value,{raster:false});
+    return {width,height,depth,svg};
+  };
+  const preview=await visual(edited);
+  assert.deepEqual(preview,await visual(exact));
+  assert.equal(oleLatex(edited),oleLatex(exact));
+  const rebuilt=replaceOleLatex(ole,changed+'+q');
+  const nodes=visible(rootChildren(rebuilt));
+  assert.equal(nodes.at(-1).code,113);
+  return {nodes:nodes.slice(0,-2),svg:preview.svg};
+}
 function comments(ole){
   const {parsed,data}=inspectOle(ole);
   return records(parsed.records).filter(n=>n.type===102).map(n=>data.subarray(n.start,n.end));
@@ -304,6 +328,228 @@ test('effective local logical sizes are protected while equivalent states stay e
   const equivalent=insert(ordinary,subsubscript.start,[9,2,128]);
   assert.equal(oleLatex(equivalent),oleLatex(ordinary));
   assert.equal(oleLatex(replaceOleLatex(equivalent,'r_{a_1}')),'r_{a_{1}}');
+});
+
+test('summation and product rebuilds preserve the main slot and its following siblings',async()=>{
+  const fixtures=[
+    [tex`\sum\nolimits_{i_0}^{n}`,16,48],
+    [tex`\sum`,16,64],
+    [tex`\sum_{i_0}`,16,80],
+    [tex`\sum_{i_0}^{n}`,16,112],
+    [tex`\prod_{i_0}^{n}`,17,112],
+  ];
+  for(const [head,selector,variation] of fixtures){
+    const seed=makeOle(head+' x+z_1'),[op,plus]=visible(rootChildren(seed));
+    const [main]=slots(op);
+    for(const empty of [true,false]){
+      const edits=[{at:plus.start,end:plus.end,raw:[]}];
+      if(empty)edits.push({at:main.start,end:main.end,raw:[1,1]});
+      const ole=change(seed,edits);
+      const {nodes:[rebuilt,following,script]}=await rebuildLastLetter(ole);
+      assert.equal(rebuilt.selector,selector);
+      assert.equal(rebuilt.variation,variation);
+      assert.deepEqual(slots(rebuilt)[0].children.filter(n=>n.type===2).map(charToken),empty?[]:['x']);
+      assert.equal(following.code,119,'the edited letter stays outside the large operator');
+      assert.equal(script.selector,27,'the edited letter keeps its sibling subscript');
+    }
+  }
+  const power=makeOle(tex`{\sum{x}}^2+z`);
+  const {nodes:[op,sup]}=await rebuildLastLetter(power);
+  assert.equal(op.selector,16);
+  assert.equal(sup.selector,28,'the power on a completed operator stays outside its main slot');
+});
+
+test('ordinary min and max keep function characters and right scripts while native limits stay stacked',async()=>{
+  for(const name of ['min','max']){
+    for(const script of ['', '_{i_0}']){
+      const seed=makeOle(tex`\sin`+script+' z');
+      const ole=renamed(seed,visible(rootChildren(seed)).slice(0,3),name);
+      const {nodes:rebuilt,svg}=await rebuildLastLetter(ole);
+      assert.equal(rebuilt.slice(0,3).map(charToken).join(''),name);
+      assert.ok(rebuilt.slice(0,3).every(n=>n.type===2&&n.typeface===2));
+      assert.deepEqual(rebuilt.slice(3).map(n=>n.selector??n.code),script?[27,119]:[119]);
+      assert.doesNotMatch(svg,/data-mml-node="munder"/);
+      if(script)assert.match(svg,/data-mml-node="msub"/);
+    }
+
+    const seed=makeOle(tex`\lim_{i_0}z`),[limit]=visible(rootChildren(seed));
+    const ole=renamed(seed,slots(limit)[0].children,name);
+    const {nodes:[rebuilt,following],svg}=await rebuildLastLetter(ole);
+    assert.equal(rebuilt.selector,23);
+    assert.equal(rebuilt.variation,16);
+    assert.equal(slots(rebuilt)[0].children.filter(n=>n.type===2).map(charToken).join(''),name);
+    assert.equal(following.code,119);
+    assert.match(svg,/data-mml-node="munder"/);
+  }
+});
+
+test('nested default size switches preserve edits and local overrides still lock them',async()=>{
+  const seed=makeOle(tex`\sum_{i_0}^{n}x+z_1`),[op,plus,z]=visible(rootChildren(seed));
+  const [,lower]=slots(op);
+  const [nested]=lower.children.filter(n=>n.type===3),[subsub]=slots(nested);
+  const glyph=op.children.find(n=>n.type===2);
+  const ordinary=change(seed,[
+    {at:plus.start,end:plus.end,raw:[13,10,10]},
+    {at:lower.start,raw:[10,13,11,11]},
+    {at:subsub.start,raw:[11,12,12]},
+    {at:glyph.start,raw:[10,11,14,13,9,3,128]},
+  ]);
+  const {nodes}=await rebuildLastLetter(ordinary);
+  assert.equal(nodes[1].code,119);
+
+  const ordinaryNodes=all(ordinary);
+  for(const [code,raw] of [
+    [z.code,[12]],
+    [glyph.code,[12]],
+    [glyph.code,[9,2,128]],
+    [z.code,[9,101,32,3]],
+    [z.code,[9,0,160]],
+  ]){
+    const target=ordinaryNodes.find(n=>n.code===code);
+    const overridden=insert(ordinary,target.start,raw);
+    const expected=diagnostic('native-layout',raw[0]);
+    assert.throws(()=>oleLatex(overridden),expected);
+    assert.throws(()=>editCharacters(overridden,{[all(overridden).find(n=>n.code===122).codeOffset]:'w'}),expected);
+    assert.throws(()=>replaceOleLatex(overridden,oleLatex(ordinary).replace(/z(?=[^z]*$)/,'w')),expected);
+  }
+});
+
+test('logical sizes follow operator slots even when the direct glyph is written first',()=>{
+  const clean=makeOle(tex`\sum_{i_0}^{n}{x}z_1`),[op]=visible(rootChildren(clean));
+  const [main]=slots(op),glyph=op.children.at(-1),mark=op.children.at(-2);
+  const glyphBytes=inspectOle(clean).data.subarray(glyph.start,glyph.end);
+  const withGlyphSize=size=>change(clean,[
+    {at:main.start,raw:bytes([size],glyphBytes,[10])},
+    {at:mark.start,end:glyph.end,raw:[]},
+  ]);
+  const equivalent=withGlyphSize(13),latex=oleLatex(clean);
+  assert.equal(oleLatex(equivalent),latex);
+  assert.equal(oleLatex(replaceOleLatex(equivalent,latex+'+q')),latex+'+q');
+  assert.throws(()=>oleLatex(withGlyphSize(12)),diagnostic('native-layout',12));
+});
+
+test('independent ink and native character overrides on large-operator glyphs block editing',async()=>{
+  const red=[16,0,232,3,0,0,0,0,15,1],expected=diagnostic('native-layout',2);
+  for(const [command,selector] of [['int',15],['sum',16],['prod',17]]){
+    const clean=makeOle(`\\${command}_{i}{x}`),[op]=visible(rootChildren(clean));
+    const [main]=slots(op),glyph=op.children.at(-1),mark=op.children.at(-2);
+    const wire=inspectOle(clean).data.subarray(glyph.start,glyph.end);
+    const colored=change(clean,[
+      {at:main.start,raw:bytes(red,[13],wire,[15,0,10])},
+      {at:mark.start,end:glyph.end,raw:[]},
+    ]);
+    const fontOverride=change(clean,[{at:glyph.start+2,end:glyph.start+3,raw:[128+7]}]);
+    const positionOverride=change(clean,[{at:glyph.start,end:glyph.end,raw:bytes([2,4],wire.subarray(2),[0x41])}]);
+    assert.equal(op.selector,selector);
+    assert.match((await renderNative(colored,{raster:false})).svg,/#ff0000/);
+    for(const protectedOle of [colored,fontOverride,positionOverride]){
+      const copy=nativePreviewLatex(inspectOle(protectedOle).parsed);
+      assert.throws(()=>oleLatex(protectedOle),expected);
+      assert.deepEqual(replaceOleLatex(protectedOle,copy),protectedOle);
+      assert.throws(()=>replaceOleLatex(protectedOle,copy.replace('{x}','{w}')),expected);
+      const x=all(protectedOle).find(n=>n.code===120);
+      assert.throws(()=>editCharacters(protectedOle,{[x.codeOffset]:'w'}),expected);
+    }
+    const whole=makeOle(`\\textcolor{#ff0000}{\\${command}_{i}{x}}`);
+    const edited=replaceOleLatex(whole,oleLatex(whole).replace('{x}','{w}')+'+z');
+    assert.match((await renderNative(edited,{raster:false})).svg,/#ff0000/);
+  }
+});
+
+test('large-operator constructors complete upper-only variants with a legal empty lower slot',()=>{
+  for(const [command,selector,low] of [['int',15,1],['sum',16,0],['prod',17,0],['coprod',18,0],['bigcup',19,0],['bigcap',20,0]]){
+    for(const [placement,limitBits] of [['limits',0x70],['nolimits',0x30]]){
+      const ole=makeOle(`\\${command}\\${placement}^{n}{x}`),[operator]=visible(rootChildren(ole));
+      assert.equal(operator.selector,selector);
+      assert.equal(operator.variation,low|limitBits,`${command}/${placement}`);
+      const [main,lower,upper]=slots(operator);
+      assert.equal(main.children.find(n=>n.type===2).code,120);
+      assert.ok(lower.options&1,'the wire representation has an empty lower slot');
+      assert.equal(upper.children.find(n=>n.type===2).code,110);
+    }
+    const bare=makeOle(`\\${command}\\limits{x}`),[operator]=visible(rootChildren(bare));
+    assert.equal(operator.variation,selector===16?0x40:low,`unbounded ${command}`);
+  }
+});
+
+test('nested operator glyphs follow the native symbol size mask at SUB and SUB2',()=>{
+  for(const [command,selector] of [['int',15],['sum',16],['prod',17]]){
+    for(const [wrap,expected] of [[body=>`a_{${body}}+z`,14],[body=>`a_{b_{${body}}}+z`,12]]){
+      const clean=makeOle(wrap(`\\${command}_{i}{x}`));
+      const operator=all(clean).find(n=>n.type===3&&n.selector===selector),marker=operator.children.at(-2);
+      const original=change(clean,[{at:marker.start,end:marker.end,raw:[expected]}]);
+      const latex=oleLatex(original);
+      assert.deepEqual(replaceOleLatex(original,latex),original);
+      assert.equal(marker.type,expected,`native ${command} constructor`);
+      const edited=replaceOleLatex(original,latex.replace('x','w')+'+q');
+      const saved=all(edited).find(n=>n.type===3&&n.selector===selector);
+      assert.equal(saved.children.at(-2).type,expected,`rebuilt ${command} glyph`);
+      assert.equal(slots(saved)[0].children.find(n=>n.type===2).code,119);
+      const overridden=change(original,[{at:marker.start,end:marker.end,raw:[9,3,128]}]);
+      assert.throws(()=>oleLatex(overridden),diagnostic('native-layout',9));
+    }
+  }
+});
+
+test('the 0.7.12 nested sum remains editable and uses current sizes on structural rebuild',()=>{
+  const seed=makeOle('z'),root=inspectOle(seed).parsed.records.find(n=>n.type===1);
+  // Formula LINE from ba29f4c makeOle('a_{\\sum_i{x}}+z'), excluding the
+  // unchanged preference prefix and following stream terminator.
+  const wire=Buffer.from('0100020083610003001b00000b010003001050000b01000200837800000c010002008369000001010d0200861122000b000101000a0200862b000200837a0000','hex');
+  const source=change(seed,[{at:root.start,end:root.end,raw:wire}]);
+  const latex=oleLatex(source);
+  assert.equal(latex,tex`a_{\sum\limits_{i}{x}}+z`);
+  assert.deepEqual(replaceOleLatex(source,latex),source);
+  const markers=ole=>all(ole).filter(n=>n.type===3&&n.selector===16).map(n=>n.children.at(-2).type);
+  assert.deepEqual(markers(source),[13]);
+  const z=all(source).find(n=>n.code===122);
+  const exact=editCharacters(source,{[z.codeOffset]:'w'});
+  assert.deepEqual(markers(exact),[13]);
+  assert.deepEqual(replaceOleLatex(source,latex.replace('+z','+w')),exact);
+  const rebuilt=replaceOleLatex(source,tex`b_{\sum_i{y}}+`+latex);
+  assert.deepEqual(markers(rebuilt),[14,14],'all rebuilt glyphs use the contextual SUBSYM default');
+  assert.equal(oleLatex(rebuilt),tex`b_{\sum\limits_{i}{y}}+a_{\sum\limits_{i}{x}}+z`);
+});
+
+test('an explicit SYM override after a nested operator default keeps the equation read-only',async()=>{
+  const clean=makeOle(tex`a_{\sum_i{x}}+z`);
+  const operator=all(clean).find(n=>n.type===3&&n.selector===16);
+  const [defaultSize,glyph]=operator.children.slice(-2);
+  assert.deepEqual([defaultSize.type,glyph.type],[14,2]);
+  const overridden=insert(clean,glyph.start,[13]);
+  const latex=nativePreviewLatex(inspectOle(overridden).parsed),preview=await renderNative(overridden,{raster:false});
+  const locked=diagnostic('native-layout',13);
+  assert.ok(preview.width>(await renderNative(clean,{raster:false})).width);
+  assert.throws(()=>oleLatex(overridden),locked);
+  assert.throws(()=>replaceOleLatex(overridden,latex.replace('+z','+{z}')),locked);
+  const saved=replaceOleLatex(overridden,latex);
+  assert.deepEqual(saved,overridden);
+  assert.equal((await renderNative(saved,{raster:false})).width,preview.width);
+});
+
+test('a native Symbol-positioned sum cannot use the legacy nested SYM allowance',()=>{
+  const clean=makeOle(tex`a_{\sum_i{x}}+z`);
+  const operator=all(clean).find(n=>n.type===3&&n.selector===16);
+  const [defaultSize,glyph]=operator.children.slice(-2);
+  const symbolGlyph=[2,4,0x86,0x11,0x22,0xe5];
+  const positioned=change(clean,[{at:glyph.start,end:glyph.end,raw:symbolGlyph}]);
+  assert.equal(oleLatex(positioned),oleLatex(clean));
+
+  const overridden=change(clean,[{at:defaultSize.start,end:glyph.end,raw:[13,...symbolGlyph]}]);
+  const latex=nativePreviewLatex(inspectOle(overridden).parsed),locked=diagnostic('native-layout',13);
+  assert.throws(()=>oleLatex(overridden),locked);
+  assert.throws(()=>replaceOleLatex(overridden,latex.replace('+z','+{z}')),locked);
+  assert.deepEqual(replaceOleLatex(overridden,latex),overridden);
+});
+
+test('a glyph-only edit through LaTeX preserves the source punctuation outline and spacing',async()=>{
+  const clean=makeOle('f(x,z_1)'),punctuation=all(clean).filter(n=>[40,41,44].includes(n.code));
+  const original=change(clean,punctuation.map(n=>({at:n.start+2,end:n.start+3,raw:[130]})));
+  const exact=editCharacters(original,{[all(original).find(n=>n.code===122).codeOffset]:'w'});
+  const edited=replaceOleLatex(original,'f(x,w_1)');
+  assert.deepEqual(edited,exact,'the native edit retains the function-face punctuation');
+  const preview=await renderNative(edited,{raster:false});
+  assert.equal(preview.width,(await renderNative(exact,{raster:false})).width);
 });
 
 test('effective sizes of integral and summation glyphs cannot disappear during rebuild',async()=>{

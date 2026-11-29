@@ -1,6 +1,7 @@
 import {readFile,writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {join} from 'node:path';
+import {publicLatexBrowserScript} from '../src/public-latex.mjs';
 
 /** The pinned, readable upstream bundle keeps this adapter independent of
  * minifier naming. Fail closed if npm or upstream render structure changes.
@@ -53,7 +54,7 @@ export async function buildMathLiveEditor({root,mathliveDirectory,output}){
  const contour=await readFile(join(root,'src','radical-contour.mjs'),'utf8');
  if(contour.split('export function radicalContour(').length!==2)throw Error('Radical contour browser export mismatch');
  const adapter=await readFile(join(root,'desktop','radical-rendering.js'),'utf8');
- const prelude=contour.replace('export function radicalContour(','globalThis.equationRadicalContour=function radicalContour(')+'\n;\n'+adapter+'\n';
+ const prelude=publicLatexBrowserScript()+contour.replace('export function radicalContour(','globalThis.equationRadicalContour=function radicalContour(')+'\n;\n'+adapter+'\n';
  const bundle=prelude+source.replace(marker,'  globalThis.installEquationRadicalRenderer(SurdAtom.prototype);\n\n'+marker)
   .replace(renderMarker,renderMarker+'\n'+revealHook)
   .replace(pointerEnd,matrixPointerEnd)

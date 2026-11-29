@@ -1,5 +1,13 @@
 # 版本记录
 
+## 0.7.13 · build117
+
+恢复 22 条原版 MathType 求和与 min/max 公式的编辑。修复大运算符模板变体、嵌套字号与脚标，统一复制到剪贴板的 LaTeX，并修复双限和单限积分及 `\overgroup` 的回导。
+
+Restores editing for 22 original MathType sum and min/max equations. Fixes large-operator template variants, nested sizes and scripts, makes copied LaTeX consistent, and fixes reimport of integrals with one or two limits and `\overgroup`.
+
+[下载 0.7.13 · Download 0.7.13](https://github.com/Ne1ther/EquationLab/releases/tag/v0.7.13)
+
 ## 0.7.12 · build116
 
 更新下载现在会持续显示进度，失败时会说明原因，「关闭 App 并更新」会自动关闭更新窗口并启动安装。新公式使用 Windows 11 自带字体显示中日韩和扩展文本。独立草稿插入 Word 时会保护已经修改过的编号设置，同时修复了含注释公式的编辑和预览黑块。

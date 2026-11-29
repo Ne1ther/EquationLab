@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
+import {publicEquationLatex} from '../src/public-latex.mjs';
+import {validateLatex} from 'mathlive/ssr';
 
 const macroSource=await readFile(new URL("../desktop/editable-macros.js",import.meta.url),"utf8");
 const source=await readFile(new URL('../desktop/app.js',import.meta.url),'utf8');
@@ -12,7 +14,7 @@ function editor(){
   return elements.get(id);
  };
  const context=vm.createContext({MathfieldElement:{},document:{getElementById:element,querySelector:()=>element('editor-card')},requestWorkbenchSync(){},wordLayout:()=>({}),
-  window:{webkit:{messageHandlers:{native:{postMessage:r=>requests.push(r)}}},desktopFontPreview(){}},
+  window:{publicEquationLatex,webkit:{messageHandlers:{native:{postMessage:r=>requests.push(r)}}},desktopFontPreview(){}},
   setTimeout:fn=>{const id=++sequence;timers.set(id,fn);return id;},clearTimeout:id=>timers.delete(id)});
  const run=code=>vm.runInContext(code,context);
  run(macroSource);
@@ -38,6 +40,39 @@ test('Copy LaTeX exports standard primes from the active formula or a sidebar ro
  const sidebarView=await readFile(new URL('../macos/Views/FormulaSidebar.swift',import.meta.url),'utf8');
  assert.match(sidebarView,/nativeCopyEquationLatex", argument: item\.latex/);
  assert.equal(p.run(String.raw`window.publicEquationLatex('\\mtembD{\\mtstix{3}{0}{0}{\\ell}}+\\mtstix{3}{0}{0}{\\ell}x')`),String.raw`\ell'+\ell x`);
+});
+
+test('Copy LaTeX converts native piles and their nested fractions for a stock LaTeX parser',async()=>{
+ const p=editor();
+ const fixtures=[
+  String.raw`\left\{\mtpile{1}{1}{\begin{gathered}y=\min\nolimits_{i}Q_i\\x_i=Q_i\end{gathered}}\right.`,
+  String.raw`\left\{\mtpile{1}{1}{\begin{gathered}w_j=\mtfrac{6}{N_j}{\max\nolimits_i w_i}\\w_i=N_i\end{gathered}}\right.`,
+ ];
+ for(const internal of fixtures){
+  p.element('formula').value=internal;
+  const copied=p.element('copy-latex').onclick(),request=p.requests.at(-1);
+  const {latex}=request.payload;
+  assert.equal(request.action,'copyLatex');
+  assert.doesNotMatch(latex,/\\mt[A-Za-z]+/);
+  assert.match(latex,/\\begin\{gathered\}/);
+  assert.deepEqual(validateLatex(latex),[]);
+  await p.reply(request);
+  assert.equal(await copied,true);
+  assert.equal(p.element('formula').value,internal);
+ }
+});
+
+test('Public LaTeX expands private editor macros and retains LaTeX package commands',async()=>{
+ const {items}=JSON.parse(await readFile(new URL('../src/template-catalog.json',import.meta.url),'utf8'));
+ const privateCommands=/\\(?:mt[A-Za-z]+|sfrac|underrightharpoon)(?![A-Za-z])/;
+ const packageCommands=new Set(['\\sout','\\underbracket','\\overbracket']);
+ const samples=items.map(item=>item.sample).filter(sample=>privateCommands.test(sample??''));
+ assert.ok(samples.length>80);
+ for(const sample of samples){
+  const latex=publicEquationLatex(sample);
+  assert.doesNotMatch(latex,privateCommands);
+  assert.deepEqual(validateLatex(latex).filter(error=>error.code!=='unknown-command'||!packageCommands.has(error.arg)),[],sample);
+ }
 });
 
 test('Typography changes keep export visually available, and an immediate export waits for the latest preferences',async()=>{

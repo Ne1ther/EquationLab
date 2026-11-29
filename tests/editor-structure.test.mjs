@@ -8,6 +8,7 @@ import {promisify} from 'node:util';
 import {buildMathLiveEditor} from '../packaging/mathlive-editor.mjs';
 import {makeOle,oleLatex,inspectOle} from '../src/native.mjs';
 import {renderNative} from '../src/font-renderer.mjs';
+import {validateLatex} from 'mathlive/ssr';
 
 const execute=promisify(execFile),root=resolve(new URL('..',import.meta.url).pathname);
 test('Actual MathLive edits nested structure and integral limits with Native round trips',{skip:process.platform!=='darwin',timeout:60000},async t=>{
@@ -19,7 +20,11 @@ test('Actual MathLive edits nested structure and integral limits with Native rou
  assert.ok(panel,'the native-layout editor includes visible structure controls');
  const script=String.raw`
  const field=document.getElementById('formula');field.mathVirtualKeyboardPolicy='manual';
- field.macros={...field.macros,...prepareEquationMacros(window.equationCatalogMacros)};installEquationMacroEditing(field);
+ field.macros={...field.macros,...prepareEquationMacros({
+  ...window.equationCatalogMacros,mtpile:{args:3,def:'#3'},
+  overbracket:{args:1,def:'\\overset{\\unicode{"23B4}}{#1}'},
+  sout:{args:1,def:'\\enclose{horizontalstrike}{#1}'},
+ })};installEquationMacroEditing(field);
  const controls=installEquationStructureControls(field),picker=document.querySelector('#editor-structure select'),exit=document.querySelector('[data-structure="exit"]'),select=document.querySelector('[data-structure="select"]');
  const settle=()=>new Promise(r=>setTimeout(r,80));
  const check=(condition,message)=>{if(!condition)throw Error(message)};
@@ -30,6 +35,20 @@ test('Actual MathLive edits nested structure and integral limits with Native rou
  globalThis.ready=(async()=>{
   await document.fonts.ready;await new Promise(r=>setTimeout(r,1000));
   check(MathfieldElement.version==='0.111.1','the adapter must run against its pinned MathLive version');
+  const copyAndReimport=latex=>{
+   field.value=latex;field.select();syncEquationMacros(field);
+   const formats={},internal=field.value;
+   const copy=new Event('copy',{bubbles:true,composed:true,cancelable:true});
+   Object.defineProperty(copy,'clipboardData',{value:{setData:(type,value)=>{formats[type]=value;}}});
+   field.shadowRoot.querySelector('.ML__keyboard-sink').dispatchEvent(copy);
+   field.value='';field.insert(formats['application/x-latex']);syncEquationMacros(field);
+   return {formats,internal,pasted:field.value};
+  };
+  snapshots.publicClipboard=[
+   '\\left\\{\\mtpile{1}{1}{\\begin{gathered}y=\\min\\nolimits_i Q_i\\\\y=Q_i\\end{gathered}}\\right.',
+   '\\left\\{\\mtpile{1}{1}{\\begin{gathered}w_j=\\mtfrac{6}{N_j}{w_i}\\\\w_i=N_i\\end{gathered}}\\right.',
+  ].map(copyAndReimport);
+  snapshots.packageClipboard=copyAndReimport('x+\\overbracket{AB}^{n}+\\sout{yz}');
   field.value='\\frac{a+\\sqrt{b+c}+d}{e}';field.focus();place(at('b'));await settle();
   check(context().path.join('/').includes('分子/根号内'),'the path distinguishes a root inside a numerator');
   check(document.querySelector('.editor-structure-hint').textContent.includes('根号内'),'inside-root instruction is visible');
@@ -166,6 +185,21 @@ test('Actual MathLive edits nested structure and integral limits with Native rou
  await execute(binary,[join(directory,'fixture.html'),join(directory,'rendered'),'--readout-only'],{timeout:40000});
  const result=JSON.parse(await readFile(join(directory,'rendered.json'),'utf8'));
  assert.equal(result.error,undefined,result.error+'\n'+result.stack);
+ for(const {formats,internal,pasted} of result.publicClipboard){
+  assert.match(internal,/\\mtpile/);
+  for(const type of ['text/plain','application/x-latex']){
+   assert.match(formats[type],/\\begin\{gathered\}/);
+   assert.doesNotMatch(formats[type],/\\(?:mt[A-Za-z]+|htmlData|!)/);
+   assert.deepEqual(validateLatex(formats[type]),[]);
+  }
+  assert.match(formats['application/json+mathlive'],/mtpile/);
+  assert.match(oleLatex(makeOle(pasted)),/\\begin\{gathered\}/);
+ }
+ for(const type of ['text/plain','application/x-latex']){
+  assert.match(result.packageClipboard.formats[type],/\\overbracket.*\\sout/);
+  assert.doesNotMatch(result.packageClipboard.formats[type],/\\(?:overbrace|enclose)/);
+ }
+ assert.match(oleLatex(makeOle(result.packageClipboard.pasted)),/\\overbracket.*\\sout/);
  assert.equal(result.inside.rootScope,'inside');
  for(const key of ['root','placeholder','adjacent','stacked','fractionStacked','fractionAdjacent']){
   const ole=makeOle(result[key]),latex=oleLatex(ole);assert.deepEqual(makeOle(latex),ole,`${key}: Equation Native round trip retains edited structure and placement`);
