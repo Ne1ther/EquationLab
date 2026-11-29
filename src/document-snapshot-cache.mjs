@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {readFile,stat} from 'node:fs/promises';
 
-const OBJECT_FIELDS=['index','path','part','mainDocument','progId','ole','latex','previewError','parseError','layout','typography','typographyError','ruler','nativeSha256','characters','application','imagePath','wordPreview'];
+const OBJECT_FIELDS=['index','path','part','mainDocument','progId','ole','latex','previewLatex','previewIssue','previewError','parseError','layout','typography','typographyError','ruler','nativeSha256','characters','application','imagePath','wordPreview'];
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
 const identity=info=>[info.dev,info.ino,info.size,info.mtimeNs,info.ctimeNs].join(':');
 const fileIdentity=async path=>identity(await stat(path,{bigint:true}));
@@ -143,5 +143,15 @@ export function createDocumentSnapshotCache({inspect,readTypographyPreset=async(
   rememberPreview(key,result);
   return result;
  }
- return {get,getContent,getStoredPreviews,hasContent:key=>entries.has(key),stats:()=>({entries:entries.size,files:files.size,retainedBytes,hits,misses,pendingPaths:pendingPaths.size,pendingContent:pendingContent.size,previewEntries:previews.size,previewRetainedBytes,previewHits,previewMisses})};
+ async function getStoredPreviewsForContent(contentHash,imagePaths){
+  // The background job has a bound digest, not an arbitrary path. An
+  // expired private Word stage may be gone, or a file copy may be replaced.
+  for(const [path,entry] of [...files].reverse()){
+   if(entry.key!==contentHash)continue;
+   try{return await getStoredPreviews(path,contentHash,imagePaths);}
+   catch{/* Try another known path for this same immutable content. */}
+  }
+  return null;
+ }
+ return {get,getContent,getStoredPreviews,getStoredPreviewsForContent,hasContent:key=>entries.has(key),stats:()=>({entries:entries.size,files:files.size,retainedBytes,hits,misses,pendingPaths:pendingPaths.size,pendingContent:pendingContent.size,previewEntries:previews.size,previewRetainedBytes,previewHits,previewMisses})};
 }

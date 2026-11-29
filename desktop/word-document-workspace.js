@@ -135,7 +135,12 @@ window.createWordDocumentWorkspace = api => {
    const images=new Map(cached.objects.filter(object=>imageHash(object)&&object.image&&!object.error).map(object=>[imageHash(object),object.image]));
    for(const object of document.objects){
     const previous=cached.objects[object.index];
-    if(!object.image&&!object.error&&images.has(object.nativeSha256)){
+    if(!object.image&&object.error&&previous?.error&&document.documentSnapshot===cached.documentSnapshot&&
+       object.nativeSha256&&object.nativeSha256===previous.nativeSha256&&previous.image){
+     // A read-only preview may come from a specific Word object. Keep it
+     // bound to that occurrence even when another row has the same native data.
+     object.image=previous.image;
+    }else if(!object.image&&!object.error&&images.has(object.nativeSha256)){
      object.image=imageHash(previous)===object.nativeSha256&&previous.image||images.get(object.nativeSha256);
     }
    }
@@ -326,7 +331,7 @@ window.createWordDocumentWorkspace = api => {
       if(!fresh?.connected||!matches||fresh.retiredIdentities?.includes(request.expectedIdentity)){failure(request,'Word 当前文档已变化。草稿仍保留，请重新选择目标文档。',{allowRecovery:false});return;}
       emptyDocument=result.state==='empty'?(request.documentIdentity?documents.find(item=>item.identity===request.documentIdentity):fresh.active):null;
      }else emptyDocument=null;
-     if(request.discardApproved&&!request.clearOnEmpty){observedIdentity=identityOf(cached);failure(request,'Word 当前文档没有可编辑公式。当前草稿仍保留。',{allowRecovery:false});return;}
+     if((request.discardApproved||request.insertion)&&!request.clearOnEmpty){observedIdentity=identityOf(cached);failure(request,'Word 当前文档没有可编辑公式。当前草稿仍保留。',{allowRecovery:false});return;}
      clearAutoRecovery();cached=null;pending=null;if(!dirty(api.state()))clearUnavailable();if(request.clearOnEmpty&&!dirty(api.state()))api.empty?.();changed();api.message(result.state==='empty'?'Word 当前文档中还没有 MathType 公式。':'请先打开 Word 文档。');return;
     }
     if(['failed','cancelled','superseded','expired'].includes(result.state)){
@@ -380,6 +385,27 @@ window.createWordDocumentWorkspace = api => {
    if(fresh?.connected&&Array.isArray(fresh.retiredIdentities))knownRetired=new Set(fresh.retiredIdentities.filter(value=>typeof value==='string'));
   }catch{}
   return knownRetired.has(identity);
+ }
+ async function verifyInsertionTarget(request,document,ticket){
+  const identity=document.documentIdentity;
+  try{
+   const live=await api.native('wordSessionRead',{ticket});
+   if(live?.wordTicket!==ticket||live.insertion!==true||live.hasDocumentContext!==true||live.documentIdentity!==identity||
+      live.documentSnapshot!==document.documentSnapshot||live.activePath!==document.activePath||
+      live.wordNumberingContextSupported!==document.wordNumberingContextSupported||live.wordInsertionTargetCheckSupported!==true||
+      !['mode','numberFormat','chapter','section','equation','contextEstablished'].every(key=>live.insertionLayout?.[key]===document.insertionLayout[key]))return false;
+   // Metadata polling is paused during delivery. Ask the current Word
+   // workspace and request service directly after the confirmation.
+   const [workspace,status]=await Promise.all([
+    api.native('wordWorkspaceStatus'),
+    api.native('wordDocumentStatus',{requestId:request.requestId})
+   ]);
+   const target=workspace?.documents?.find(entry=>entry.identity===identity);
+   if(workspace?.connected!==true||workspace.retiredIdentities?.includes(identity)||target?.readOnly!==false||
+      status?.requestId!==request.requestId||status.documentIdentity!==identity||!['delivered','opened'].includes(status.state))return false;
+   if(pending!==request||request.generation!==generation)return false;
+   return (await api.native('wordSessionVerifyInsertion',{ticket}))?.verified===true;
+  }catch{return false;}
  }
  const identityOf=document=>document?.hasDocumentContext&&typeof document.documentIdentity==='string'?document.documentIdentity:null;
  function visibleSource(source){
@@ -619,16 +645,15 @@ window.createWordDocumentWorkspace = api => {
    const object=before.wordTicket&&before.source?.hasDocumentContext?before.source.objects?.[index]:null;
    const target=object?{identity,snapshot:before.source.documentSnapshot,index:before.source.documentPosition??index,nativeSha256:object.nativeSha256}:null;
    if(before.wordTicket&&!validTarget(target))throw Error('当前公式位置尚未就绪，请等待文档加载完成。');
-   let draft=null;
    if(before.wordTicket&&dirty(before)){
     const answer=await api.native('confirmWordSessionSwitch',{newFormula:true});if(!answer?.discard)return false;
-   }else if(!before.wordTicket)draft=api.captureInsertionDraft?.()??null;
+   }
    let current=api.state();
    if(generation!==beforeGeneration||current.wordTicket!==before.wordTicket||current.source!==before.source||current.busy||current.outcomeUnknown)return false;
    if(current.wordTicket&&!await api.detach({preserveDraft:true}))return false;
    current=api.state();
    if(generation!==beforeGeneration||current.wordTicket||current.busy||current.outcomeUnknown)return false;
-   return await requestOpen(target,true,identity,false,target?null:identity,{mode,draft});
+   return await requestOpen(target,!!before.wordTicket,identity,false,target?null:identity,{mode,transferDraft:!before.wordTicket});
   }catch(error){api.message('未能准备 Word 插入：'+error.message+' 草稿仍保留。',true);return false;}
   finally{selecting=false;changed();}
  }
@@ -887,7 +912,7 @@ window.createWordDocumentWorkspace = api => {
    }catch(error){api.message('未能结束 Word 编辑：'+error.message,true);return false;}
    finally{selecting=false;changed();}
   },
-  async prepareIncoming(document,requestId=null){
+  async prepareIncoming(document,requestId=null,ticket=null){
    const request=pending;
    if(requestId&&request&&!request.requestId)await request.ready;
    if(requestId&&(!request||pending!==request||request.requestId!==requestId))throw Error('这次 Word 文档打开请求已经结束。');
@@ -928,9 +953,53 @@ window.createWordDocumentWorkspace = api => {
     }
     throw Error('Word 中的公式内容或位置已经变化。草稿仍保留，请重新打开文档后再选。');
    }
+   let draft=null;
+   if(request.insertion?.transferDraft){
+    // Read the latest standalone draft only after Word verifies the target
+    // and reports which numbering settings the captured insertion supports.
+    draft=api.captureInsertionDraft?.()??null;
+    if(draft?.numbering){
+     const numbered=request.insertion.mode.startsWith('numbered-');
+     const numbering={},replaced=[];
+     for(const [key,value] of Object.entries(draft.numbering)){
+      if(numbered&&(key==='numberFormat'||document.wordNumberingContextSupported===true))numbering[key]=value;
+      else if(value!==document.insertionLayout[key])replaced.push(key);
+     }
+     if(replaced.length){
+      if(document.wordInsertionTargetCheckSupported!==true){
+       await cancelPending();
+       api.message(window.workbenchEnglish?'The draft was kept. Update the Word add-in before inserting with the Word layout.':'当前草稿已保留。请更新 Word 加载项后，再使用 Word 布局插入。',true);
+       return null;
+      }
+      const snapshot=JSON.stringify(draft);
+      let answer;
+      try{answer=await api.native('confirmWordInsertionLayout',{fields:replaced});}
+      catch(error){if(pending===request)await cancelPending();throw error;}
+      if(pending!==request||request.generation!==generation)return null;
+      if(!answer?.confirmed){
+       await cancelPending();
+       api.message(window.workbenchEnglish?'Insertion canceled. Your draft was kept.':'插入已取消，当前草稿已保留。');
+       return null;
+      }
+      const verified=await verifyInsertionTarget(request,document,ticket);
+      if(pending!==request||request.generation!==generation)return null;
+      if(!verified){
+       await cancelPending();
+       api.message(window.workbenchEnglish?'Word could not verify the insertion target. Your draft was kept. Choose Insert into Word again.':'无法核对 Word 插入位置，当前草稿已保留。请重新选择“插入到 Word”。',true);
+       return null;
+      }
+      if(JSON.stringify(api.captureInsertionDraft?.()??null)!==snapshot){
+       await cancelPending();
+       api.message(window.workbenchEnglish?'Your draft changed while Word was preparing the insertion. Choose Insert into Word again.':'准备插入时草稿已变化。请重新选择“插入到 Word”。');
+       return null;
+      }
+     }
+     draft={...draft,numbering};
+    }
+   }
    restoreSavedNumberingLayout(document);
    const approved=request.discardApproved&&(!target||same);
-   preparedInsertionDraft=request.insertion?{requestId,draft:request.insertion.draft}:null;
+   preparedInsertionDraft=draft?{requestId,draft}:null;
    pending=null;clearAutoRecovery();generation++;changed();return !!approved;
   },
   clearUnavailable,

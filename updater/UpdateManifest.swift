@@ -1,9 +1,13 @@
 import Foundation
 import CryptoKit
+import Darwin
 
-public enum UpdateError: Error, Equatable {
+public enum UpdateError: Error, Equatable, Sendable {
     case invalidVersion, invalidManifest, invalidSignature, incompatibleSystem, checksumMismatch
     case http(Int), downloadTooLarge
+    case invalidServerResponse, untrustedDownloadURL, invalidPackageFile
+    case downloadIncomplete(expected: Int64, actual: Int64)
+    case localRead(code: Int), localSave(code: Int), installerLaunch(code: Int?), installerLaunchTimedOut, quitForInstall
 }
 
 public struct ReleaseVersion: Comparable, Equatable, Sendable {
@@ -32,10 +36,11 @@ public struct UpdateManifest: Codable, Equatable, Sendable {
     public var releaseURL: URL { URL(string: "https://github.com/Ne1ther/EquationLab/releases/tag/v\(version)")! }
 
     public static func verified(_ data: Data, publicKey: String = UpdateTrust.publicKey) throws -> Self {
-        struct Envelope: Decodable { let schema: String; let payload: String; let signature: String }
+        struct Envelope: Decodable { let schema: String; let payload: String; let signature: String? }
         guard data.count <= 128 * 1024, let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
               envelope.schema == "equationlab.signed-update.v1",
-              let payload = Data(base64Encoded: envelope.payload), let signature = Data(base64Encoded: envelope.signature),
+              let payload = Data(base64Encoded: envelope.payload) else { throw UpdateError.invalidManifest }
+        guard let encodedSignature = envelope.signature, let signature = Data(base64Encoded: encodedSignature),
               let keyData = Data(base64Encoded: publicKey), let key = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData),
               key.isValidSignature(signature, for: payload) else { throw UpdateError.invalidSignature }
         guard let manifest = try? JSONDecoder().decode(Self.self, from: payload) else { throw UpdateError.invalidManifest }
@@ -44,8 +49,12 @@ public struct UpdateManifest: Codable, Equatable, Sendable {
     }
 
     public func validate() throws {
-        _ = try ReleaseVersion(version)
-        _ = try osVersion()
+        do {
+            _ = try ReleaseVersion(version)
+            _ = try osVersion()
+        } catch {
+            throw UpdateError.invalidManifest
+        }
         let expectedFilename = "Equation-Lab-\(version).pkg"
         guard schema == "equationlab.update.v1", build > 0, architecture == "arm64",
               filename == expectedFilename, size > 0, size <= 500 * 1024 * 1024,
@@ -68,14 +77,38 @@ public struct UpdateManifest: Codable, Equatable, Sendable {
         return current >= (try osVersion())
     }
     public func verifyPackage(at file: URL) throws {
-        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
-        guard attributes[.type] as? FileAttributeType == .typeRegular,
-              (attributes[.size] as? NSNumber)?.int64Value == size else { throw UpdateError.checksumMismatch }
-        let handle = try FileHandle(forReadingFrom: file)
+        let fd = Darwin.open(file.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            if errno == ELOOP { throw UpdateError.invalidPackageFile }
+            throw UpdateError.localRead(code: Int(errno))
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
-        var hash = SHA256()
-        while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty { hash.update(data: data) }
-        guard hash.finalize().map({ String(format: "%02x", $0) }).joined() == sha256 else { throw UpdateError.checksumMismatch }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw UpdateError.localRead(code: Int(errno)) }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw UpdateError.invalidPackageFile }
+        try verifyPackage(reading: handle, size: info.st_size)
+    }
+
+    package func verifyPackage(reading handle: FileHandle, size actual: Int64) throws {
+        guard actual == size else { throw UpdateError.downloadIncomplete(expected: size, actual: actual) }
+        do {
+            var hash = SHA256()
+            var remaining = size
+            while remaining > 0 {
+                guard let data = try handle.read(upToCount: Int(min(remaining, 1024 * 1024))), !data.isEmpty else {
+                    throw UpdateError.downloadIncomplete(expected: size, actual: size - remaining)
+                }
+                hash.update(data: data)
+                remaining -= Int64(data.count)
+            }
+            guard try handle.read(upToCount: 1)?.isEmpty != false else { throw UpdateError.invalidPackageFile }
+            guard hash.finalize().map({ String(format: "%02x", $0) }).joined() == sha256 else { throw UpdateError.checksumMismatch }
+        } catch let error as UpdateError {
+            throw error
+        } catch {
+            throw UpdateError.localRead(code: (error as NSError).code)
+        }
     }
 }
 

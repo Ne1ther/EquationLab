@@ -34,7 +34,7 @@ struct EditorWindowLifecycle: NSViewRepresentable {
         override func forwardingTarget(for selector: Selector!) -> Any? { previous?.responds(to: selector) == true ? previous : super.forwardingTarget(for: selector) }
         func windowShouldClose(_ sender: NSWindow) -> Bool {
             guard let bridge else { return previous?.windowShouldClose?(sender) ?? true }
-            guard !closing else { return false }
+            guard !closing, !bridge.updateInstallInputSuspended else { return false }
             closing = true
             bridge.prepareToClose { [weak self, weak sender] saved in
                 self?.closing = false

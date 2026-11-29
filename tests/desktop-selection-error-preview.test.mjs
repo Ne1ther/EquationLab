@@ -31,6 +31,8 @@ function editor(){
   app.slice(app.indexOf('async function confirmDraftReplacement('),app.indexOf('function replaceStandaloneDraft(')),
   app.slice(app.indexOf('async function previewCharacterEdit()'),app.indexOf("$('mode-characters').onclick")),
   lines.find(line=>line.startsWith("$('mode-characters').onclick")),
+  lines.find(line=>line.startsWith('window.nativeCopyEquationLatex=')),
+  lines.find(line=>line.startsWith("$('copy-latex').onclick")),
  ].join('\n'),context);
  vm.runInContext(`source={path:'synthetic.docx',objects:[
   {index:0,latex:'a+b',progId:'Equation.DSMT4',nativeSha256:'first',characters:[{offset:4,char:'a',editable:true}],image:'first-original.png'},
@@ -89,7 +91,7 @@ test('Selecting an unsupported formula clears the previous editor and preview, t
  assert.equal(e.state().validatedFormulaKey,null);
  assert.equal(e.element('original-preview').children[0].src,'unsupported-original.png','only this object\'s original preview may remain');
  assert.equal(e.element('status-title').textContent,'当前公式只读');
- assert.equal(e.element('status-detail').textContent,'Unsupported synthetic record');
+ assert.equal(e.element('status-detail').textContent,'这条公式已设为只读，保留原始 MathType 数据。');
  await e.run('validate()');
  assert.equal(e.requests.length,1,'an unsupported object must not be validated as an empty new formula');
  assert.equal(e.element('status-title').textContent,'当前公式只读');
@@ -142,9 +144,59 @@ for(const operation of ['validate()','previewCharacterEdit()']){
    assert.equal(e.requests.length,1);assert.deepEqual(e.previews,[null]);
    assert.equal(e.element('formula').value,'');assert.equal(e.element('latex').value,'');
    assert.equal(e.element('status-title').textContent,'当前公式只读');
-   assert.equal(e.element('status-detail').textContent,'Unsupported synthetic record');
+   assert.equal(e.element('status-detail').textContent,'这条公式已设为只读，保留原始 MathType 数据。');
    assert.equal(e.state().valid,false);assert.equal(e.state().validationPending,false);
    assert.equal(e.element('word-session-save').disabled,true);
   });
  }
 }
+
+test('A read-only extension keeps copyable LaTeX and shows only its own optional preview in either language',async()=>{
+ const e=editor();
+ e.run(`Object.assign(source.objects[1],{
+  latex:'z_{0}',image:null,formulaIssue:{code:'native-extension',recordType:199},
+  formulaMessages:{zh:'未知扩展记录（199）。可复制已识别部分的 LaTeX。',en:'Unknown extension record (199). Copy LaTeX for recognized content.'}
+ });window.desktopStoredPreview=url=>window.desktopFontPreview(url);`);
+ await e.select(1);
+ assert.equal(e.element('latex').value,'z_{0}');
+ assert.equal(e.element('latex').readOnly,true);
+ assert.equal(e.element('copy-latex').disabled,false);
+ assert.equal(e.element('word-session-save').disabled,true);
+ assert.equal(e.element('mode-rebuild').disabled,true);
+ assert.match(e.element('status-detail').textContent,/未知扩展记录（199）/);
+ assert.equal(e.element('word-preview-placeholder').textContent,'这条公式暂无可用预览。');
+ e.run("window.workbenchEnglish=true;window.syncFormulaPreviewLanguage();selected.image='recognized-preview';window.refreshFallbackPreview(selected);");
+ assert.match(e.element('status-detail').textContent,/Unknown extension record \(199\)/);
+ assert.equal(e.previews.at(-1),'recognized-preview');
+ const copying=e.element('copy-latex').onclick();
+ assert.equal(e.requests[0].action,'copyLatex');
+ assert.equal(e.requests[0].payload.latex,'z_{0}');
+ e.reply(e.requests[0],{ok:true,data:{copied:true}});
+ assert.equal(await copying,true);
+ assert.equal(e.requests.length,1,'copy does not request a native rewrite');
+ await e.select(2);
+ assert.equal(e.previews.at(-1),null,'the protected image does not follow the editor to another equation');
+});
+
+test('A render failure can show the current document image while preventing save or export',async()=>{
+ const e=editor();
+ e.run(`window.desktopStoredPreview=url=>{window.desktopFontPreview(url);return !!url;};source.objects[0].image=null;`);
+ await e.select(0);
+ const failed={ok:false,error:'无法生成公式预览。',formulaIssue:{code:'native-preview'},previewFailure:true};
+ const read=e.run('validate()');e.reply(e.requests[0],failed);await read;
+ assert.equal(e.previews.at(-1),null);
+ assert.equal(e.element('latex').value,'a+b');
+ assert.equal(e.element('formula').readOnly,false);
+ assert.equal(e.element('word-session-save').disabled,true);
+ await e.run(`selected.image='delayed-original';window.refreshFallbackPreview(selected);`);
+ assert.equal(e.previews.at(-1),'delayed-original');
+ assert.match(e.element('status-detail').textContent,/当前显示已有预览/);
+ assert.equal(e.element('export').disabled,true);
+
+ e.run(`mf.value='a+b+edit';changed(false);`);
+ assert.equal(e.previews.at(-1),null,'editing immediately clears the fallback from the original equation');
+ const edited=e.run('validate()');e.reply(e.requests[1],failed);await edited;
+ assert.equal(e.previews.at(-1),null,'the original image cannot stand in for modified LaTeX');
+ await e.run('window.refreshFallbackPreview(selected)');
+ assert.equal(e.previews.at(-1),null,'a late original cannot replace the modified preview');
+});

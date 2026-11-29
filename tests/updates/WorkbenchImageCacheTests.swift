@@ -100,6 +100,36 @@ final class WorkbenchImageCacheTests: XCTestCase {
         }
     }
 
+    func testReadOnlySidebarKeepsCopyTextAndLocalizedDetailWithoutDecodingDamagedImages() throws {
+        let row = try JSONDecoder().decode(SidebarFormula.self, from: Data("""
+            {"id":1,"readOnly":true,"latex":"z_{0}","detail":"未知扩展记录（199）。",
+             "detailEnglish":"Unknown extension record (199).","image":"data:image/png;base64,iVBORw0KGgo="}
+            """.utf8))
+        XCTAssertTrue(row.readOnly)
+        XCTAssertEqual(row.latex, "z_{0}")
+        XCTAssertEqual(row.detail, "未知扩展记录（199）。")
+        XCTAssertEqual(row.detailEnglish, "Unknown extension record (199).")
+        XCTAssertNil(row.thumbnail)
+    }
+
+    func testContrastUsesTransparentInkAndKeepsTinySolidMarks() throws {
+        let white = try makePNGDataURI(red: 255, green: 255, blue: 255)
+        let black = try makePNGDataURI(red: 0, green: 0, blue: 0)
+        let translucentWhite = try makePNGDataURI(red: 180, green: 180, blue: 180, alpha: 180)
+        let whiteMark = try XCTUnwrap(FormulaImageCache.shared.thumbnail(for: white))
+        let blackMark = try XCTUnwrap(FormulaImageCache.shared.thumbnail(for: black))
+        XCTAssertEqual(whiteMark.backdrop, .dark)
+        XCTAssertEqual(blackMark.backdrop, .light)
+        XCTAssertEqual(FormulaImageCache.shared.thumbnail(for: translucentWhite)?.backdrop, .dark)
+        XCTAssertEqual(whiteMark.pixelSize, CGSize(width: 2, height: 2))
+
+        let row = try JSONDecoder().decode(SidebarFormula.self, from: Data("""
+            {"id":1,"readOnly":true,"imageDeferred":true}
+            """.utf8))
+        XCTAssertTrue(row.imageDeferred)
+        XCTAssertNil(row.thumbnail)
+    }
+
     @MainActor
     func testWordWorkspacePollingStaysIdleWhenWordClosedAndReconcilesLifecycle() throws {
         let bridge = DesktopBridge()

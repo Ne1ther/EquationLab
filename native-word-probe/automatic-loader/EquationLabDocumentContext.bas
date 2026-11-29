@@ -638,10 +638,10 @@ Public Sub ELSelectRibbonNavigationTarget(ByVal target As InlineShape)
     mRibbonNavigationSelecting = False
     Exit Sub
 Failed:
-    Dim number As Long, description As String
-    number = Err.Number: description = Err.Description
+    Dim number As Long
+    number = Err.Number
     mRibbonNavigationSelecting = False
-    Err.Raise number, "Equation Lab", description
+    Err.Raise number, "Equation Lab", "Could not select the equation (" & CStr(number) & ")."
 End Sub
 
 Public Function ELSelectedEquation(ByVal selected As Selection) As InlineShape
@@ -674,11 +674,10 @@ Public Sub ELOpenEquation(ByVal target As InlineShape)
     mOpeningEquation = False
     Exit Sub
 Failed:
-    Dim number As Long, description As String
+    Dim number As Long
     number = Err.Number
-    description = Err.Description
     mOpeningEquation = False
-    Err.Raise number, "Equation Lab", description
+    Err.Raise number, "Equation Lab", "Could not open the equation (" & CStr(number) & ")."
 End Sub
 
 Private Function SavedDocumentCaptureHeader(ByVal Doc As Document, ByVal identity As Long, ByVal snapshot As Long, ByVal index As Long, ByVal count As Long, ByVal requestToken As Long) As String
@@ -835,10 +834,8 @@ BuildSnapshot:
     mSnapshotToken = EquationLabNativeCommand("MathTypeBridgeNewDocumentToken")
     If Not requireLiveXML Then contextHeader = SavedDocumentCaptureHeader(mDocument, mDocumentIdentity, mSnapshotToken, selected, mEquations.Count, captureRequestToken)
     If Len(contextHeader) > 0 Then
-        ELWriteUtf8 directory & "/.EquationLab/document-context.txt", contextHeader
         ELCaptureTimingMarker "MathTypeBridgeCaptureTimingXMLReady"
-        ELCaptureTimingMarker "MathTypeBridgeCaptureTimingFileReady"
-        result = EquationLabNativeCommand("MathTypeBridgeCaptureDocument")
+        result = ELSubmitDocumentCapture(contextHeader)
         If result = 0 Then
             If Not mDocument.Saved Then GoTo Failed
             GoTo SnapshotCaptured
@@ -878,9 +875,7 @@ BuildSnapshot:
         ELCaptureTimingMarker "MathTypeBridgeCaptureTimingXMLReady"
         If Len(xml) > 134217728 Then GoTo Failed
         contextHeader = "ELFRAG1" & vbLf & CStr(captureRequestToken) & vbLf & CStr(mDocumentIdentity) & vbLf & CStr(mSnapshotToken) & vbLf & CStr(selected) & vbLf & CStr(mEquations.Count) & vbLf & Replace(Replace(mDocument.Name, vbCr, " "), vbLf, " ") & vbLf
-        ELWriteDocumentCapture directory & "/.EquationLab/document-context.txt", contextHeader & xml
-        ELCaptureTimingMarker "MathTypeBridgeCaptureTimingFileReady"
-        result = EquationLabNativeCommand("MathTypeBridgeCaptureDocument")
+        result = ELSubmitDocumentCapture(contextHeader & xml)
         GoTo SnapshotCaptured
     End If
     xml = mDocument.Content.WordOpenXML
@@ -894,12 +889,10 @@ BuildSnapshot:
     If selectionBound Then contextHeader = "ELCTX3"
     If captureRequestToken > 0 Then contextHeader = "ELCTX4"
     If captureRequestToken > 0 Then
-        ELWriteDocumentCapture directory & "/.EquationLab/document-context.txt", contextHeader & vbLf & CStr(captureRequestToken) & vbLf & CStr(mDocumentIdentity) & vbLf & CStr(mSnapshotToken) & vbLf & CStr(selected) & vbLf & Replace(Replace(mDocument.Name, vbCr, " "), vbLf, " ") & vbLf & xml
+        result = ELSubmitDocumentCapture(contextHeader & vbLf & CStr(captureRequestToken) & vbLf & CStr(mDocumentIdentity) & vbLf & CStr(mSnapshotToken) & vbLf & CStr(selected) & vbLf & Replace(Replace(mDocument.Name, vbCr, " "), vbLf, " ") & vbLf & xml)
     Else
-        ELWriteDocumentCapture directory & "/.EquationLab/document-context.txt", contextHeader & vbLf & CStr(mDocumentIdentity) & vbLf & CStr(mSnapshotToken) & vbLf & CStr(selected) & vbLf & Replace(Replace(mDocument.Name, vbCr, " "), vbLf, " ") & vbLf & xml
+        result = ELSubmitDocumentCapture(contextHeader & vbLf & CStr(mDocumentIdentity) & vbLf & CStr(mSnapshotToken) & vbLf & CStr(selected) & vbLf & Replace(Replace(mDocument.Name, vbCr, " "), vbLf, " ") & vbLf & xml)
     End If
-    ELCaptureTimingMarker "MathTypeBridgeCaptureTimingFileReady"
-    result = EquationLabNativeCommand("MathTypeBridgeCaptureDocument")
 SnapshotCaptured:
     rememberStart = Timer
     If result = 0 Then RememberSnapshot anchors
@@ -988,10 +981,9 @@ Private Function ELTryCleanupInlineInsertion(ByVal Doc As Document, ByVal insert
     ELTryCleanupInlineInsertion = True
     Exit Function
 Failed:
-    Dim failureNumber As Long, failureDescription As String
+    Dim failureNumber As Long
     failureNumber = Err.Number
-    failureDescription = Err.Description
-    Debug.Print "Equation Lab inline paragraph cleanup failed: "; failureNumber; failureDescription
+    Debug.Print "Equation Lab inline paragraph cleanup failed: "; failureNumber
     Err.Clear
 End Function
 
@@ -1051,7 +1043,7 @@ Public Sub ELBeginEquationInsertion(ByVal kind As String, Optional ByVal leading
         Set mInsertionAfter = mRequestedInsertionAfter.Duplicate
         mInsertionAfterIndex = mRequestedInsertionIndex
     End If
-    Dim directory As String, xml As String, result As Long, shape As InlineShape, anchor As Range
+    Dim xml As String, result As Long, shape As InlineShape, anchor As Range
     Dim insertionEquations As Collection, insertionAnchors As Collection
     Set insertionEquations = New Collection
     For Each shape In mInsertionDocument.InlineShapes
@@ -1065,12 +1057,9 @@ Public Sub ELBeginEquationInsertion(ByVal kind As String, Optional ByVal leading
     RememberDocumentRanges mInsertionDocument, mInsertionToken, insertionAnchors, insertionEquations
     mInsertionCount = insertionEquations.Count
     mInsertionEnd = mInsertionDocument.Content.End
-    directory = Options.DefaultFilePath(wdStartupPath)
-    Do While Right$(directory, 1) = "/": directory = Left$(directory, Len(directory) - 1): Loop
     xml = SavedDocumentCaptureHeader(mInsertionDocument, mDocumentIdentity, mInsertionToken, 0, insertionEquations.Count, 0)
     If Len(xml) > 0 Then
-        ELWriteUtf8 directory & "/.EquationLab/ribbon-insertion-context.txt", xml
-        result = EquationLabNativeCommand("MathTypeBridgeRibbon" & kind)
+        result = ELSubmitDocumentCapture(xml, kind)
         If result = 0 Then GoTo InsertionPrepared
     End If
     If (mInsertionCount > 20 Or mInsertionEnd > 20000) And EquationLabNativeCommand("MathTypeBridgeInsertionProgressiveSupport") > 0 Then
@@ -1088,25 +1077,23 @@ Public Sub ELBeginEquationInsertion(ByVal kind As String, Optional ByVal leading
         mInsertionSaved = mInsertionDocument.Saved
         mInsertionFullName = mInsertionDocument.FullName
         mInsertionText = mInsertionDocument.Content.Text
-        If Len(xml) > 134217728 Then GoTo Failed
-        ELWriteDocumentCapture directory & "/.EquationLab/ribbon-insertion-context.txt", "ELINS1" & vbLf & CStr(mInsertionIdentity) & vbLf & CStr(mInsertionToken) & vbLf & CStr(mInsertionCount) & vbLf & CStr(partialIndex) & vbLf & Replace(Replace(mInsertionDocument.Name, vbCr, " "), vbLf, " ") & vbLf & xml
-        result = EquationLabNativeCommand("MathTypeBridgeRibbon" & kind)
-        If result <> 0 Then Err.Raise vbObjectError + 7362, "Equation Lab", "The blank equation editor could not be opened."
+        If Len(xml) > 134217728 Then Err.Raise EquationLabRibbon.ELInsertionCaptureLimitError, "Equation Lab", "This document exceeds the 128 MiB Word capture limit."
+        result = ELSubmitDocumentCapture("ELINS1" & vbLf & CStr(mInsertionIdentity) & vbLf & CStr(mInsertionToken) & vbLf & CStr(mInsertionCount) & vbLf & CStr(partialIndex) & vbLf & Replace(Replace(mInsertionDocument.Name, vbCr, " "), vbLf, " ") & vbLf & xml, kind)
+        If result <> 0 Then Err.Raise EquationLabRibbon.ELInsertionEditorError, "Equation Lab", "The blank equation editor could not be opened."
         GoTo InsertionPrepared
     End If
     xml = mInsertionDocument.Content.WordOpenXML
-    If Len(xml) > 134217728 Then Err.Raise vbObjectError + 7361, "Equation Lab", "This document exceeds the 128 MiB Word capture limit."
-    ELWriteDocumentCapture directory & "/.EquationLab/ribbon-insertion-context.txt", "ELCTX2" & vbLf & CStr(mDocumentIdentity) & vbLf & CStr(mInsertionToken) & vbLf & "0" & vbLf & Replace(Replace(mInsertionDocument.Name, vbCr, " "), vbLf, " ") & vbLf & xml
-    result = EquationLabNativeCommand("MathTypeBridgeRibbon" & kind)
-    If result <> 0 Then Err.Raise vbObjectError + 7362, "Equation Lab", "The blank equation editor could not be opened."
+    If Len(xml) > 134217728 Then Err.Raise EquationLabRibbon.ELInsertionCaptureLimitError, "Equation Lab", "This document exceeds the 128 MiB Word capture limit."
+    result = ELSubmitDocumentCapture("ELCTX2" & vbLf & CStr(mDocumentIdentity) & vbLf & CStr(mInsertionToken) & vbLf & "0" & vbLf & Replace(Replace(mInsertionDocument.Name, vbCr, " "), vbLf, " ") & vbLf & xml, kind)
+    If result <> 0 Then Err.Raise EquationLabRibbon.ELInsertionEditorError, "Equation Lab", "The blank equation editor could not be opened."
 InsertionPrepared:
     SchedulePoll
     Exit Sub
 Failed:
-    Dim failure As String
-    failure = Err.Description
+    Dim failureNumber As Long
+    failureNumber = Err.Number
     ClearInsertion
-    Err.Raise vbObjectError + 7363, "Equation Lab", failure
+    Err.Raise failureNumber, "Equation Lab", "Could not prepare the Word insertion (" & CStr(failureNumber) & ")."
 End Sub
 
 Private Function ELInsertionFileName() As String
@@ -1130,39 +1117,64 @@ Failed:
     Err.Raise vbObjectError + 7364, "Equation Lab", "The equation insertion file is unavailable. Update the Word add-in and reopen the equation."
 End Function
 
+Private Function ELValidatedInsertionTarget(ByVal token As Long) As Document
+    On Error GoTo Invalid
+    Dim Doc As Document, candidate As Document, isOpen As Boolean
+    If token <> mInsertionToken Or mInsertionToken <= 0 Then Exit Function
+    Set Doc = mInsertionDocument
+    If Doc Is Nothing Or mInsertionRange Is Nothing Then Exit Function
+    For Each candidate In Application.Documents
+        If candidate Is Doc Then isOpen = True: Exit For
+    Next
+    If Not isOpen Or Doc.ReadOnly Or Doc.ProtectionType <> wdNoProtection Then Exit Function
+    If KnownDocumentIdentity(Doc) <> mInsertionIdentity Then Exit Function
+    If Not (mInsertionRange.Document Is Doc) Then Exit Function
+    If mInsertionRange.StoryType <> wdMainTextStory Or mInsertionRange.Start <> mInsertionRange.End Or mInsertionRange.Text <> "" Then Exit Function
+    If Not mInsertionAfter Is Nothing Then
+        Dim originalAfter As InlineShape
+        Set originalAfter = ResolveBoundEquation(Doc, mInsertionAfter, mInsertionAfterIndex + 1)
+        If originalAfter Is Nothing Then Exit Function
+        ' A partial opening proved this exact formula's native hash. Recheck
+        ' its small immutable capture before authorizing the retained insertion.
+        If mInsertionAfterXml <> "" Then
+            If originalAfter.Range.WordOpenXML <> mInsertionAfterXml Then Exit Function
+        End If
+    End If
+    Set ELValidatedInsertionTarget = Doc
+Invalid:
+End Function
+
+Private Sub ELVerifyPendingInsertionTarget()
+    Dim claim As Long, token As Long, result As Long, Doc As Document
+    ' Older helpers can still service their existing insertion protocol.
+    On Error Resume Next
+    claim = EquationLabNativeCommand("MathTypeBridgeTakeInsertionTargetCheck")
+    Err.Clear
+    On Error GoTo 0
+    If claim <= 0 Then Exit Sub
+    token = EquationLabNativeCommand("MathTypeBridgeInsertionTargetCheckToken")
+    Set Doc = ELValidatedInsertionTarget(token)
+    If Doc Is Nothing Then claim = -claim
+    result = EquationLabNativeCommand("MathTypeBridgeFinishInsertionTargetCheck", claim)
+End Sub
+
 Private Sub ApplyInsertion(ByVal token As Long)
     On Error GoTo Failed
-    Dim Doc As Document, candidate As Document, isOpen As Boolean
+    Dim Doc As Document
     Dim start As Long, beforeEnd As Long, target As Range, insertedRange As Range
     Dim existingFragmentBookmark As Range, hadFragmentBookmark As Boolean
     Dim advanceCursor As Boolean
     Dim inlineMode As Long, mutationAttempted As Boolean, mutationCompleted As Boolean
     Dim cleanupFailed As Boolean, numberUpdateFailed As Boolean
-    Dim failureNumber As Long, failureDescription As String
+    Dim failureNumber As Long, stage As String
     Dim transaction As Collection, recovery As String
     Dim numberFormat As String, codeUnit As Long, insertionFileName As String
     Dim usableWidth As Single, leftIndent As Single, rightIndent As Single
     Dim inlineFormatting As ParagraphFormat, inlineStyle As Variant
-    If token <> mInsertionToken Or mInsertionToken <= 0 Then GoTo Failed
-    Set Doc = mInsertionDocument
-    If Doc Is Nothing Or mInsertionRange Is Nothing Then GoTo Failed
-    For Each candidate In Application.Documents
-        If candidate Is Doc Then isOpen = True: Exit For
-    Next
-    If Not isOpen Or Doc.ReadOnly Or Doc.ProtectionType <> wdNoProtection Then GoTo Failed
-    If KnownDocumentIdentity(Doc) <> mInsertionIdentity Then GoTo Failed
-    If Not (mInsertionRange.Document Is Doc) Then GoTo Failed
-    If mInsertionRange.StoryType <> wdMainTextStory Or mInsertionRange.Start <> mInsertionRange.End Or mInsertionRange.Text <> "" Then GoTo Failed
-    If Not mInsertionAfter Is Nothing Then
-        Dim originalAfter As InlineShape
-        Set originalAfter = ResolveBoundEquation(Doc, mInsertionAfter, mInsertionAfterIndex + 1)
-        If originalAfter Is Nothing Then GoTo Failed
-        ' A partial opening proved this exact formula's native hash. Recheck
-        ' its small immutable capture before mutating the retained insertion.
-        If mInsertionAfterXml <> "" Then
-            If originalAfter.Range.WordOpenXML <> mInsertionAfterXml Then GoTo Failed
-        End If
-    End If
+    stage = "validate-target"
+    Set Doc = ELValidatedInsertionTarget(token)
+    If Doc Is Nothing Then GoTo Failed
+    stage = "read-fragment"
     inlineMode = EquationLabNativeCommand("MathTypeBridgeInsertionInline")
     If inlineMode < 0 Then GoTo Failed
     insertionFileName = ELInsertionFileName()
@@ -1190,12 +1202,14 @@ Private Sub ApplyInsertion(ByVal token As Long)
     Dim directory As String
     directory = Options.DefaultFilePath(wdStartupPath)
     Do While Right$(directory, 1) = "/": directory = Left$(directory, Len(directory) - 1): Loop
+    stage = "prepare-undo"
     Set transaction = EquationLabRibbon.ELBeginNumberingTransaction(Doc, "Equation Lab insert equation")
     If Len(numberFormat) > 0 Then EquationLabRibbon.ELUpgradeNumberingForInterop Doc
     Set target = mInsertionRange.Duplicate
     start = target.Start: beforeEnd = Doc.Content.End
     hadFragmentBookmark = Doc.Bookmarks.Exists("EquationLabInsertBody")
     If hadFragmentBookmark Then Set existingFragmentBookmark = Doc.Bookmarks("EquationLabInsertBody").Range.Duplicate
+    stage = "insert-fragment"
     mutationAttempted = True
     If mInsertionLeadingParagraph Then
         target.InsertBefore vbCr
@@ -1205,6 +1219,7 @@ Private Sub ApplyInsertion(ByVal token As Long)
     End If
     target.InsertFile FileName:=directory & "/.EquationLab/" & insertionFileName, Range:="EquationLabInsertBody", ConfirmConversions:=False, Link:=False, Attachment:=False
     mutationCompleted = True
+    stage = "restore-layout"
     ' InsertFile can import the fragment's internal range marker. It is not
     ' a document reference. Preserve a user's pre-existing same-name marker.
     If Doc.Bookmarks.Exists("EquationLabInsertBody") Then Doc.Bookmarks("EquationLabInsertBody").Delete
@@ -1236,6 +1251,7 @@ Private Sub ApplyInsertion(ByVal token As Long)
     If inlineMode = 0 Then numberUpdateFailed = Not ELTryUpdateInsertedNumbers(Doc, start, beforeEnd, numberFormat)
     If numberUpdateFailed Then Err.Raise vbObjectError + 7360, "Equation Lab", "The inserted number could not be updated."
     If advanceCursor Then ELAdvanceInsertionCursor Doc, insertedRange
+    stage = "commit-undo"
     EquationLabRibbon.ELCommitNumberingTransaction transaction: Set transaction = Nothing
     ' Completion does not select or activate the new OLE object. Its content
     ' has already been edited; opening it again causes focus and sizing-frame races.
@@ -1243,12 +1259,11 @@ Private Sub ApplyInsertion(ByVal token As Long)
     GoTo Finished
 Failed:
     failureNumber = Err.Number
-    failureDescription = Err.Description
     If Not transaction Is Nothing Then
         recovery = EquationLabRibbon.ELTransactionRecoveryMessage(Doc, transaction)
         Set transaction = Nothing
         If recovery = "" Then mutationAttempted = False: mutationCompleted = False
-    ElseIf failureNumber = vbObjectError + 7381 Then
+    ElseIf failureNumber = EquationLabRibbon.ELNumberingRecoveryError Then
         ' Opening our undo record failed after a Word mutation may have run.
         mutationAttempted = True
     End If
@@ -1256,20 +1271,28 @@ Failed:
     If recovery <> "" Then
         ELInvalidateDocumentSnapshot
         ELQueueInsertionCompletion token, "MathTypeBridgeUncertainInsertionV2"
-        MsgBox failureDescription & " " & recovery, vbExclamation, "Equation Lab"
+        MsgBox EquationLabRibbon.ELWordErrorMessage( _
+            "Word could not restore the document after insertion. Check the document before saving.", _
+            "0057 006F 0072 0064 0020 65E0 6CD5 5728 63D2 5165 540E 6062 590D 6587 6863 3002 8BF7 5728 4FDD 5B58 524D 68C0 67E5 6587 6863 3002", failureNumber), vbExclamation, "Equation Lab"
     ElseIf mutationCompleted Then
         ELInvalidateDocumentSnapshot
         ELQueueInsertionCompletion token, "MathTypeBridgeFinishInsertionV2"
-        MsgBox "The equation was inserted, but Word's paragraph layout could not be confirmed. Check the paragraph layout in Word.", vbExclamation, "Equation Lab"
+        MsgBox EquationLabRibbon.ELWordErrorMessage( _
+            "The equation was inserted, but Word could not confirm the paragraph layout. Check the paragraph in Word.", _
+            "516C 5F0F 5DF2 63D2 5165 FF0C 4F46 0020 0057 006F 0072 0064 0020 65E0 6CD5 786E 8BA4 6BB5 843D 5E03 5C40 3002 8BF7 5728 0020 0057 006F 0072 0064 0020 4E2D 68C0 67E5 8BE5 6BB5 843D 3002", failureNumber), vbExclamation, "Equation Lab"
     ElseIf mutationAttempted Then
         ELInvalidateDocumentSnapshot
         ELQueueInsertionCompletion token, "MathTypeBridgeUncertainInsertionV2"
-        MsgBox "Word may have inserted the equation. Check the document; Equation Lab will not automatically repeat this insertion.", vbExclamation, "Equation Lab"
+        MsgBox EquationLabRibbon.ELWordErrorMessage( _
+            "Word may have inserted the equation. Check the document before trying again.", _
+            "0057 006F 0072 0064 0020 53EF 80FD 5DF2 63D2 5165 516C 5F0F 3002 8BF7 68C0 67E5 6587 6863 540E 518D 8BD5 3002", failureNumber), vbExclamation, "Equation Lab"
     Else
         ELQueueInsertionCompletion token, "MathTypeBridgeFailInsertionV2"
-        If failureDescription <> "" Then MsgBox failureDescription, vbExclamation, "Equation Lab"
+        If failureNumber <> 0 Then MsgBox EquationLabRibbon.ELWordErrorMessage( _
+            "Word could not apply the equation insertion. Check the insertion point and try again.", _
+            "0057 006F 0072 0064 0020 65E0 6CD5 63D2 5165 516C 5F0F 3002 8BF7 68C0 67E5 63D2 5165 4F4D 7F6E 540E 91CD 8BD5 3002", failureNumber), vbExclamation, "Equation Lab"
     End If
-    Debug.Print "Equation Lab insertion error: "; failureNumber; failureDescription
+    Debug.Print "Equation Lab insertion failed at "; stage; ": "; failureNumber
     Err.Clear
 Finished:
     ClearInsertion
@@ -1324,6 +1347,7 @@ Public Sub ELPollNavigation()
     mPollScheduled = False
     ELReconcileKnownDocuments
     ELRetryInsertionCompletion
+    ELVerifyPendingInsertionTarget
     Dim insertionToken As Long, insertionError As Long, workspaceRefreshResult As Long
     insertionToken = EquationLabNativeCommand("MathTypeBridgeTakeInsertionV2")
     If mWorkspaceRefreshRecheck Then
@@ -1483,13 +1507,14 @@ End Sub
 
 Private Sub ApplyWordDocumentRequest(ByVal requestToken As Long)
     On Error GoTo Failed
-    Dim failureNumber As Long, failureDescription As String, stage As String
+    Dim failureNumber As Long, stage As String
     Dim directory As String, path As String, fileNumber As Integer, content As String, fields As Variant
     Dim requestId As String, identity As String, snapshot As Long, targetIndex As Long, identityToken As Long
     Dim digest As String, separator As Long, Doc As Document, candidate As Document, anchors As Collection, anchor As Range, shape As InlineShape
     Dim isOpen As Boolean, result As Long, insertionMode As String, insertionKind As String, insertionCall As Boolean
     Dim insertionPoint As Range, paragraphRange As Range, needsParagraph As Boolean
     Dim reveal As Boolean
+    stage = "read-request"
     directory = Options.DefaultFilePath(wdStartupPath)
     Do While Right$(directory, 1) = "/": directory = Left$(directory, Len(directory) - 1): Loop
     path = directory & "/.EquationLab/native-document-request.txt"
@@ -1658,6 +1683,7 @@ PrepareInsertionRequest:
         mRequestedInsertionIndex = targetIndex
     End If
     Err.Clear
+    stage = "prepare-insertion"
     insertionCall = True
     EquationLabRibbon.ELStartEquationInsertion insertionKind, insertionPoint, needsParagraph
     insertionCall = False
@@ -1673,12 +1699,12 @@ Cancelled:
     On Error GoTo 0
     Exit Sub
 Failed:
-    failureNumber = Err.Number: failureDescription = Err.Description
+    failureNumber = Err.Number
     On Error Resume Next
     Set mRequestedInsertionAfter = Nothing
     If fileNumber <> 0 Then Close #fileNumber
-    Debug.Print "Equation Lab document request failed at "; stage; ": "; failureNumber; failureDescription
-    If insertionCall And failureNumber <> 0 And failureDescription = "Another reference bookmark overlaps the number." Then
+    Debug.Print "Equation Lab document request failed at "; stage; ": "; failureNumber
+    If insertionCall And failureNumber = EquationLabRibbon.ELBookmarkConflictError Then
         ELFinishWordDocumentRequest "MathTypeBridgeFinishWordDocumentRequestBookmarkConflict"
     Else
         ELFinishWordDocumentRequest "MathTypeBridgeFinishWordDocumentRequestFailed"
@@ -1734,7 +1760,7 @@ End Function
 
 Private Sub ELRevealEquationInWindow(ByVal Doc As Document, ByVal target As Range)
     On Error GoTo Failed
-    Dim previousWindow As Window, previousSelection As Range, number As Long, description As String
+    Dim previousWindow As Window, previousSelection As Range, number As Long
     Set previousWindow = ActiveWindow
     ELBeginRibbonNavigation
     mRibbonNavigationSelecting = True
@@ -1753,13 +1779,13 @@ Private Sub ELRevealEquationInWindow(ByVal Doc As Document, ByVal target As Rang
     Err.Clear
     Exit Sub
 Failed:
-    number = Err.Number: description = Err.Description
+    number = Err.Number
     On Error Resume Next
     If Not previousSelection Is Nothing Then previousSelection.Select
     If Not previousWindow Is Nothing Then previousWindow.Activate
     mRibbonNavigationSelecting = False
     On Error GoTo 0
-    Err.Raise number, "Equation Lab", description
+    Err.Raise number, "Equation Lab", "Could not reveal the equation (" & CStr(number) & ")."
 End Sub
 
 Private Function KnownDocumentIdentity(ByVal Doc As Document) As Long
@@ -2092,7 +2118,7 @@ End Function
 
 Private Sub ELContinueDocumentChunks()
     On Error GoTo Failed
-    Dim token As Long, result As Long, last As Long, span As Range, directory As String, xml As String, header As String, final As Long
+    Dim token As Long, result As Long, last As Long, span As Range, xml As String, header As String, final As Long
     Dim chunkText As String, chunkLen As Long, fullVerified As Boolean
     token = mChunkToken
     If token <= 0 Then Exit Sub
@@ -2158,11 +2184,7 @@ Private Sub ELContinueDocumentChunks()
     End If
     header = "ELPART1" & vbLf & CStr(token) & vbLf & CStr(mChunkIdentity) & vbLf & CStr(mChunkSnapshot) & vbLf & CStr(mChunkSelected) & vbLf & CStr(mChunkEquations.Count) & vbLf & CStr(mChunkPart) & vbLf & CStr(final) & vbLf & Replace(Replace(mChunkDocument.Name, vbCr, " "), vbLf, " ") & vbLf
     If mChunkInsertion Then header = "ELIPART1" & Mid$(header, Len("ELPART1") + 1)
-    directory = Options.DefaultFilePath(wdStartupPath)
-    Do While Right$(directory, 1) = "/": directory = Left$(directory, Len(directory) - 1): Loop
-    ELWriteDocumentCapture directory & "/.EquationLab/document-context.txt", header & xml
-    ELCaptureTimingMarker "MathTypeBridgeCaptureTimingFileReady"
-    result = EquationLabNativeCommand("MathTypeBridgeCaptureDocument")
+    result = ELSubmitDocumentCapture(header & xml)
     If final = 0 Then
         If result <> 1 Then GoTo Failed
         If Len(xml) >= 134217728 - mChunkXmlBytes Then
@@ -2271,7 +2293,7 @@ End Sub
 Private Sub ApplyBackgroundSave(ByVal token As Long)
     On Error GoTo Failed
     Dim Doc As Document, anchors As Collection, anchor As Range, shape As InlineShape, liveShape As InlineShape, preField As Field, index As Long, preShapeCount As Long, result As Long
-    Dim stage As String, failureNumber As Long, failureDescription As String, side As Long, codeUnit As Long, numberFormat As String
+    Dim stage As String, failureNumber As Long, side As Long, codeUnit As Long, numberFormat As String
     Dim chapter As Long, section As Long, expectedChapter As Long, expectedSection As Long, existingRevision As Long
     Dim displayOnly As Boolean
     stage = "bindings"
@@ -2351,11 +2373,9 @@ Private Sub ApplyBackgroundSave(ByVal token As Long)
 Failed:
     ' Preserve the original error before the bridge call can overwrite Err.
     ' Do not log document identity, content, paths or session tokens.
-    failureNumber = Err.Number: failureDescription = Err.Description
+    failureNumber = Err.Number
     result = EquationLabNativeCommand("MathTypeBridgeFailBackgroundSave")
     Debug.Print "Equation Lab background save unavailable at "; stage; ": "; failureNumber
-    ' Only our own fixed validation messages are safe to expose as diagnostics.
-    If failureNumber >= vbObjectError + 7360 And failureNumber <= vbObjectError + 7363 Then Debug.Print "Equation Lab numbering validation: "; failureDescription
 End Sub
 
 Private Sub ELRememberNumberedSave(ByVal Doc As Document, ByVal snapshot As Long, ByVal index As Long)

@@ -92,6 +92,23 @@ async function mockWorker(t,dir,preload){
  };
 }
 
+test('an oversized UTF-8 reply fails only its own request and keeps the worker usable',async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'equationlab-worker-frame-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+ const worker=await mockWorker(t,dir,`globalThis.fetch=async url=>{
+  if(!String(url).endsWith('/native-document-workspace-status'))throw Error('unexpected request');
+  return {ok:true,json:async()=>({data:'界'.repeat(16_000_001)})};
+ };`);
+ const response=await worker.send({id:'oversized',action:'wordWorkspaceStatus'});
+ assert.equal(response.ok,false);
+ assert.equal(response.formulaIssue.code,'native-response-limit');
+ assert.match(response.formulaMessages.zh,/数据过大/);
+ assert.match(response.formulaMessages.en,/too large/i);
+ assert.ok(Buffer.byteLength(JSON.stringify(response))<1024);
+ const next=await worker.send({id:'next',action:'typography-default'});
+ assert.equal(next.ok,true);
+ await worker.finish();
+});
+
 test('a delayed Word enrichment status does not hold the production preview queue',async t=>{
  const dir=await mkdtemp(join(tmpdir(),'equationlab-worker-enrich-wait-'));t.after(()=>rm(dir,{recursive:true,force:true}));
  const worker=await mockWorker(t,dir,`globalThis.fetch=async url=>{if(!String(url).endsWith('/native-enrich-request'))throw Error('unexpected request');process.stderr.write('ENRICH_WAIT\\n');await new Promise(r=>setTimeout(r,800));return {ok:true,json:async()=>({state:'pending'})};};`);

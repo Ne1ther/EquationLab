@@ -8,7 +8,8 @@ import { SVG } from 'mathjax-full/js/output/svg.js';
 import { liteAdaptor } from 'mathjax-full/js/adaptors/liteAdaptor.js';
 import { RegisterHTMLHandler } from 'mathjax-full/js/handlers/html.js';
 import { AllPackages } from 'mathjax-full/js/input/tex/AllPackages.js';
-import { inspectOle, nativeLatex, oleLatex, characters,patchRuler,nativeRuler } from './native.mjs';
+import { inspectOle, nativeLatex, nativePreviewLatex, oleLatex, characters,patchRuler,nativeRuler } from './native.mjs';
+import {assertEditableFormula,formulaIssue} from './formula-diagnostics.mjs';
 import {makeNewOle} from './new-formula.mjs';
 import {equationLayout, equationReference, chapterBreak, standaloneNumber,previewNumberFormat} from './layout.mjs';
 import {readTypography,patchTypography,editFormulaOle} from './typography-native.mjs';
@@ -16,6 +17,7 @@ import {renderNative,rasterizeNativeSvg} from './font-renderer.mjs';
 import {resolveDocxPart,scanWordNumberingPart} from './document-audit.mjs';
 import {documentGeometry} from './document-geometry.mjs';
 import {documentPageTwips,fitStoredWordObjectPreview,updateWordObjectPreview,wordObjectPreviewLimits,wordPreviewBox} from './word-preview.mjs';
+import {isStoredPreviewCandidate,storedPreviewType} from './preview-images.mjs';
 
 let genericPreviewContext;
 function previewContext(){if(!genericPreviewContext){const adaptor=liteAdaptor();RegisterHTMLHandler(adaptor);genericPreviewContext={adaptor,math:mathjax.document('',{InputJax:new TeX({packages:AllPackages}),OutputJax:new SVG({fontCache:'local'})})};}return genericPreviewContext;}
@@ -143,6 +145,11 @@ function parseXml(text) {
   if(errors.length) throw Error(errors.join('; ')); return doc;
 }
 function partPath(target, source='word/document.xml') { const p = new URL(target,'https://local/'+source).pathname.slice(1); if(p.includes('..')) throw Error('Invalid relationship'); return p; }
+function storedImagePath(relationship,part){
+ if(relationship?.getAttribute('Type')!==NS.r+'/image'||relationship.getAttribute('TargetMode')==='External')return null;
+ try{return resolveDocxPart(relationship.getAttribute('Target'),part);}
+ catch{return null;}
+}
 function relatedMetadataPart(zip,rels,owner,type,fallback){
  const links=Array.from(rels?.getElementsByTagNameNS(NS.rels,'Relationship')??[]).filter(node=>node.getAttribute('Type')===NS.r+'/'+type);
  if(!links.length)return zip.file(fallback);
@@ -287,32 +294,40 @@ async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCata
     const progId = e.getAttribute('ProgID'); if(!['Equation.DSMT4','Equation.3'].includes(progId)) continue;
     const id=e.getAttributeNS(NS.r,'id'), rel=byId.get(id); if(!rel || rel.getAttribute('TargetMode')==='External') throw Error('Missing embedded relationship');
     const path=partPath(rel.getAttribute('Target'),part); if(!zip.file(path)) throw Error('Missing embedded object part');
-    const ole=await zip.file(path).async('nodebuffer'); let inspected,parseError;
-    try {inspected=inspectOle(ole);}catch(error){parseError=error.message;}
+    const ole=await zip.file(path).async('nodebuffer'); let inspected,parseError,parseIssue;
+    try {inspected=inspectOle(ole);}catch(error){parseError=error.message;parseIssue=formulaIssue(error,'native-parse');}
     const nativeSha256=inspected?hash(inspected.native):null;
     if(nativeIndexOnly){
-      objects.push({part,mainDocument:part===mainPart,parseError,nativeSha256});
+      objects.push({part,path,mainDocument:part===mainPart,parseError,nativeSha256});
       if(checkpoint)await checkpoint();
       continue;
     }
-    let latex,previewError;
-    try{if(inspected)latex=nativeLatex(inspected.parsed);else previewError=parseError;}catch(error){previewError=error.message;}
+    let latex,previewLatex,previewError,previewIssue;
+    if(inspected){
+      try{latex=nativeLatex(inspected.parsed);}
+      catch(error){
+        previewError=error.message;previewIssue=formulaIssue(error,'native-unsupported');
+        try{previewLatex=nativePreviewLatex(inspected.parsed);}catch{/* The stored preview may still be usable. */}
+      }
+    }else{previewError=parseError;previewIssue=parseIssue;}
     let paragraph=e;while(paragraph&&!(paragraph.namespaceURI===NS.w&&paragraph.localName==='p'))paragraph=paragraph.parentNode;
     const owned=paragraph?.getElementsByTagNameNS(NS.w,'pStyle')[0]?.getAttributeNS(NS.w,'val')==='EquationLab';
     const visible=paragraph?currentNodes(paragraph):[];
     const bookmark=owned?visible.find(b=>b.namespaceURI===NS.w&&b.localName==='bookmarkStart'&&/^EL_/.test(b.getAttributeNS(NS.w,'name'))):null;
     const numberText=bookmark?numberBookmarkNodes(bookmark).filter(n=>n.namespaceURI===NS.w&&n.localName==='t').map(n=>n.textContent).join(''):null;
+    const shape=wordCatalogueOnly?null:e.parentNode.getElementsByTagNameNS(NS.v,'shape')[0];
+    const image=shape?.getElementsByTagNameNS(NS.v,'imagedata')[0];
+    const imagePath=storedImagePath(image&&byId.get(image.getAttributeNS(NS.r,'id')),part);
     if(wordCatalogueOnly||wordDirectory&&objects.length!==wordDirectoryActiveIndex){
       // Read the visible field result only. The live chunk may start after
       // chapter/section counters, and may contain incomplete or ambiguous fields.
       const unambiguous=catalogueCounts.get(catalogueLocations.get(e))===1;
       const display=unambiguous?(mathTypeNumberLayout(numberingScan,e,true)?.numberText??(bookmark&&bookmarkNumberFormat(bookmark)?numberText:null)):null;
-      objects.push({index:objects.length,part,mainDocument:true,path,progId,nativeSha256,latex,numberText:display,parseError,previewError,
+      objects.push({index:objects.length,part,mainDocument:true,path,progId,nativeSha256,latex,previewLatex,numberText:display,parseError,previewError,previewIssue,imagePath,
         layout:{numberText:display,bookmarkName:bookmark?.getAttributeNS(NS.w,'name')??null}});
       if(checkpoint)await checkpoint();
       continue;
     }
-    const shape=e.parentNode.getElementsByTagNameNS(NS.v,'shape')[0], image=shape?.getElementsByTagNameNS(NS.v,'imagedata')[0], imageRel=image ? byId.get(image.getAttributeNS(NS.r,'id')) : null;
     const fields=owned?currentFieldCodes(paragraph):[];
     const context=priorCounters(partDoc,paragraph);
     const layout={owned,bookmarkName:bookmark?.getAttributeNS(NS.w,'name')??null,numberText,chapter:context.ELChapter,section:context.ELSection};
@@ -328,7 +343,7 @@ async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCata
     const mathTypeLayout=mathTypeNumberLayout(numberingScan,e);
     if(mathTypeLayout){Object.assign(layout,mathTypeLayout);layout.referenceCount=references.get(layout.bookmarkName)??0;}
     let typography,typographyError;try{typography=readTypography(ole,inspected);}catch(error){typographyError=error.message;}
-    objects.push({index:objects.length,path,part,mainDocument:part===mainPart,progId,ole,latex,previewError,parseError,layout,typography,typographyError,ruler:inspected?nativeRuler(inspected.parsed):[],nativeSha256,characters:inspected?characters(inspected.parsed):[],application:inspected?.parsed.application,element:e,shape,image,imagePath:imageRel?partPath(imageRel.getAttribute('Target'),part):null,partDoc,rels,relPart});
+    objects.push({index:objects.length,path,part,mainDocument:part===mainPart,progId,ole,latex,previewLatex,previewError,previewIssue,parseError,layout,typography,typographyError,ruler:inspected?nativeRuler(inspected.parsed):[],nativeSha256,characters:inspected?characters(inspected.parsed):[],application:inspected?.parsed.application,element:e,shape,image,imagePath,partDoc,rels,relPart});
     if(checkpoint)await checkpoint();
   }
   }
@@ -532,7 +547,7 @@ function isFieldlessEquationLabExport(zip,mainPart,doc,objects,relationships){
 
 async function updateDocx(buffer,index,transform,ruler) {
   const {zip,objects}=await inspectDocx(buffer,{wordPreviewLimits:true}), obj=objects[index]; if(!obj) throw Error('Equation index not found');
-  return (await updateDocxObjects(buffer,zip,[{object:obj,transform,ruler}])).bytes;
+  return (await updateDocxObjects(buffer,zip,[{object:obj,transform,ruler}],{skipUnchanged:true})).bytes;
 }
 
 async function updateDocxObjects(original,zip,updates,{skipUnchanged=false}={}) {
@@ -540,15 +555,22 @@ async function updateDocxObjects(original,zip,updates,{skipUnchanged=false}={}) 
   const serializer=new XMLSerializer(),changedParts=new Map(),relStates=new Map(),results=[];
   let slot=1;
   for(const {object:obj,transform,ruler} of updates){
-    if(obj.parseError)throw Error(obj.parseError);
-    if(!obj.shape||!obj.image)throw Error('This object preview layout is not supported; source unchanged');
-    const styled=transform(obj.ole);
-    const ole=ruler===undefined?styled:patchRuler(styled,ruler);
+    if(obj.parseError)assertEditableFormula(obj);
+    let ole;
+    try{
+      const styled=transform(obj.ole);
+      ole=ruler===undefined?styled:patchRuler(styled,ruler);
+    }catch(error){
+      if(obj.previewIssue&&obj.previewIssue.code===error?.code)assertEditableFormula(obj);
+      throw error;
+    }
     const beforeNativeSha256=obj.nativeSha256;
     if(skipUnchanged&&ole.equals(obj.ole)){
       results.push({index:obj.index,status:'unchanged',beforeNativeSha256,afterNativeSha256:beforeNativeSha256});
       continue;
     }
+    assertEditableFormula(obj);
+    if(!obj.shape||!obj.image)throw Error('This object preview layout is not supported; source unchanged');
     oleLatex(ole);
     const preview=await renderNative(ole);
     // Existing OLE and preview parts can be shared by untouched rows.
@@ -609,14 +631,51 @@ export async function flatOpc(buffer) {
 }
 
 export const MAX_FLAT_OPC_BYTES=128*1024*1024;
-function flatOpcPackage(xml) {
+const SNAPSHOT_MAX_IMAGE_BYTES=256*1024,SNAPSHOT_MAX_IMAGES_BYTES=2*1024*1024;
+const imageExtension=/\.(?:png|jpe?g|gif|emf|wmf|tiff?|bmp|svg|webp|ico|heic|avif)$/i;
+
+function snapshotPicture(name,binData,remaining){
+  const format=storedPreviewType(name);
+  if(!format||!binData||!remaining)return null;
+  const limit=Math.min(remaining,SNAPSHOT_MAX_IMAGE_BYTES);
+  const encodedLimit=4*Math.ceil(limit/3),chunks=[];
+  let length=0;
+  for(let node=binData.firstChild;node;node=node.nextSibling){
+    if(node.nodeType===8)continue;
+    if(node.nodeType!==3&&node.nodeType!==4)return null;
+    for(let start=0;start<node.data.length;start+=4096){
+      const chunk=node.data.slice(start,start+4096).replace(/\s/g,'');
+      length+=chunk.length;
+      if(length>encodedLimit)return null;
+      if(chunk)chunks.push(chunk);
+    }
+  }
+  if(!length||length%4!==0)return null;
+  const encoded=chunks.join('');
+  const bytes=Buffer.from(encoded,'base64');
+  if(bytes.length>limit||bytes.toString('base64')!==encoded||!isStoredPreviewCandidate(bytes,format))return null;
+  return bytes;
+}
+
+function flatOpcPackage(xml,{wordSnapshot=false}={}) {
   if(typeof xml!=='string'||xml.length>MAX_FLAT_OPC_BYTES||Buffer.byteLength(xml,'utf8')>MAX_FLAT_OPC_BYTES || /<!DOCTYPE|<!ENTITY/i.test(xml)) throw Error('Invalid or oversized OOXML');
   const doc=parseXml(xml),zip=new JSZip(),types=[];
-  for(const part of Array.from(doc.getElementsByTagNameNS(NS.pkg,'part'))) {
+  const root=doc.documentElement;
+  if(root?.namespaceURI!==NS.pkg||root.localName!=='package')throw Error('Invalid Flat OPC package');
+  let pictureBytes=0;
+  const parts=Array.from(root.childNodes).filter(node=>node.nodeType===1&&node.namespaceURI===NS.pkg&&node.localName==='part');
+  for(const part of parts) {
     const name=part.getAttributeNS(NS.pkg,'name').replace(/^\//,''),type=part.getAttributeNS(NS.pkg,'contentType');
     if(!name||name.split('/').includes('..'))throw Error('Invalid package part name');
-    const xmlData=part.getElementsByTagNameNS(NS.pkg,'xmlData')[0],binData=part.getElementsByTagNameNS(NS.pkg,'binaryData')[0];
-    if(xmlData) zip.file(name,Array.from(xmlData.childNodes).map(n=>new XMLSerializer().serializeToString(n)).join(''));
+    const payloads=Array.from(part.childNodes).filter(node=>node.nodeType===1&&node.namespaceURI===NS.pkg);
+    const xmlData=payloads.find(node=>node.localName==='xmlData'),binData=payloads.find(node=>node.localName==='binaryData');
+    if(wordSnapshot&&(imageExtension.test(name)||/^image\//i.test(type))){
+      const bytes=snapshotPicture(name,binData,SNAPSHOT_MAX_IMAGES_BYTES-pictureBytes);
+      if(!bytes)continue;
+      pictureBytes+=bytes.length;
+      zip.file(name,bytes);
+    }
+    else if(xmlData) zip.file(name,Array.from(xmlData.childNodes).map(n=>new XMLSerializer().serializeToString(n)).join(''));
     else if(binData) zip.file(name,Buffer.from(binData.textContent.replace(/\s/g,''),'base64'));
     else throw Error('Missing part payload');
     types.push(`<Override PartName="/${esc(name)}" ContentType="${esc(type)}"/>`);
@@ -624,8 +683,8 @@ function flatOpcPackage(xml) {
   zip.file('[Content_Types].xml',`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">${types.join('')}</Types>`);
   return zip;
 }
-export async function fromFlatOpc(xml) {
-  return flatOpcPackage(xml).generateAsync({type:'nodebuffer',compression:'DEFLATE'});
+export async function fromFlatOpc(xml,options) {
+  return flatOpcPackage(xml,options).generateAsync({type:'nodebuffer',compression:'DEFLATE'});
 }
 export async function inspectFlatOpcWordCatalogue(xml) {
   return inspectWordPackage(flatOpcPackage(xml),{wordCatalogueOnly:true});

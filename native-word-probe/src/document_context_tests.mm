@@ -1,5 +1,6 @@
 // Exercise the production capture decoder without loading Word or creating UI.
 #include "ribbon_commands.mm"
+#include <ffi/ffi.h>
 #include <iostream>
 #include <stdexcept>
 namespace {std::int32_t testGeneration=0;}
@@ -11,7 +12,7 @@ void EquationLabDocumentContextDidClearSelection(){}
 void EquationLabDocumentContextWillCapture(){}
 extern "C" std::int32_t MathTypeBridgeDocumentCaptureRequestToken(){return 0;}
 void EquationLabDocumentContextDidCloseIdentity(std::int32_t){}
-std::int32_t EquationLabBeginWordInsertion(NSURL*,NSDictionary*,NSDictionary*,std::int32_t){return -1;}
+std::int32_t EquationLabBeginWordInsertion(NSURL*,NSDictionary*,NSDictionary*,std::int32_t,bool){return -1;}
 std::int32_t EquationLabQueueEditorTool(NSString*){return -1;}
 bool EquationLabWordInsertionActive(){return false;}
 std::int32_t EquationLabWordInsertionInline(){return 0;}
@@ -24,6 +25,9 @@ void EquationLabFinishWordInsertion(bool){}
 void EquationLabFinishWordInsertionUncertain(){}
 std::int32_t EquationLabFinishClaimedWordInsertion(std::int32_t,WordInsertionOutcome){return 1;}
 std::int32_t EquationLabWordInsertionError(){return 0;}
+std::int32_t EquationLabTakeInsertionTargetCheck(){return 0;}
+std::int32_t EquationLabInsertionTargetCheckToken(){return 0;}
+std::int32_t EquationLabFinishInsertionTargetCheck(std::int32_t){return 1;}
 std::int32_t EquationLabTakeInsertionDocumentRequest(){return 0;}
 std::int32_t EquationLabInsertionDocumentRequestToken(){return 0;}
 std::int32_t EquationLabFinishInsertionDocumentCapture(NSDictionary*){return -1;}
@@ -40,10 +44,59 @@ BOOL beginWordDocumentRequest(std::int32_t){return NO;}
 std::int32_t currentWordDocumentRequestToken(){return 0;}
 std::int32_t finishWordDocumentRequest(std::int32_t,NSString*,NSString*){return -1;}
 }
-namespace {void check(bool value,const char* message){if(!value)throw std::runtime_error(message);}}
+namespace {
+void check(bool value,const char* message){if(!value)throw std::runtime_error(message);}
+NSString* captureViaMemory(NSString* text){
+    NSMutableData* bytes=nil;
+    if(text.length>4096){
+        bytes=[NSMutableData dataWithBytes:"\xff\xfe" length:2];
+        [bytes appendData:[text dataUsingEncoding:NSUTF16LittleEndianStringEncoding]];
+    }else{
+        bytes=[[text dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+    }
+    NSData* captured=copyCapturePayload(bytes.bytes,static_cast<std::int32_t>(bytes.length));
+    memset(bytes.mutableBytes,0,bytes.length);
+    return documentCaptureText(captured);
+}
+std::int32_t readCaptureThroughFFI(std::int32_t action,const void* bytes,std::int32_t length){
+    return action==4&&[documentCaptureText(copyCapturePayload(bytes,length)) isEqual:@"capture"]?73:-1;
+}
+void testCaptureFFI(){
+    ffi_cif cif{};
+    ffi_type* types[]={&ffi_type_sint32,&ffi_type_pointer,&ffi_type_sint32};
+    std::int32_t action=4,length=7;
+    const void* bytes="capture";
+    void* arguments[]={&action,&bytes,&length};
+    ffi_arg returned=0;
+    check(ffi_prep_cif(&cif,FFI_DEFAULT_ABI,3,&ffi_type_sint32,types)==FFI_OK,"Word capture FFI ABI preparation failed");
+    ffi_call(&cif,FFI_FN(readCaptureThroughFFI),&returned,arguments);
+    check(static_cast<std::int32_t>(returned)==73,"Word capture FFI changed the argument layout");
+    check(!copyCapturePayload(nullptr,7)&&!copyCapturePayload(bytes,-1)&&!copyCapturePayload(bytes,MaximumCaptureBytes+1),"memory capture accepted missing or oversized bytes");
+    check(MathTypeBridgeSubmitWordCaptureV2(action,bytes,length)==-1,"memory capture bypassed Word host guard");
+}
+void testLegacyCaptureReplacement(NSURL* parent){
+    NSURL* directory=[parent URLByAppendingPathComponent:@".EquationLab" isDirectory:YES];
+    check([NSFileManager.defaultManager createDirectoryAtURL:directory withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:nil],"legacy capture fixture directory failed");
+    NSData* old=[@"old capture" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData* fresh=[@"replacement capture" dataUsingEncoding:NSUTF8StringEncoding];
+    for(const bool insertion:{false,true}){
+        NSURL* path=[directory URLByAppendingPathComponent:insertion?@"ribbon-insertion-context.txt":@"document-context.txt"];
+        check([old writeToURL:path atomically:NO],"legacy capture fixture write failed");
+        // The writer replaces the path after the reader has bound to the old
+        // inode. Reading that inode must never affect the replacement.
+        const int fd=open(path.fileSystemRepresentation,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+        check(fd>=0&&[fresh writeToURL:path atomically:YES],"legacy capture replacement failed");
+        check(!readInputFile(fd,MaximumCaptureBytes,true),"legacy reader accepted a superseded capture inode");
+        check([legacyCaptureFile(directory,insertion) isEqual:fresh],"legacy consumer did not read the replacement capture");
+        check([[NSData dataWithContentsOfURL:path] isEqual:fresh],"legacy consumer deleted or rewrote the replacement capture");
+    }
+}
+}
 int main(int argc,char** argv){@autoreleasepool{try{
     check(argc==2,"saved snapshot fixture path required");
     NSString* source=[NSString stringWithUTF8String:argv[1]];
+    testCaptureFFI();
+    testLegacyCaptureReplacement([NSURL fileURLWithPath:source].URLByDeletingLastPathComponent);
     NSData* originalSavedBytes=[NSData dataWithContentsOfFile:source];check(originalSavedBytes.length>0,"saved fixture unavailable");
     NSString* savedIdentityText=[NSString stringWithFormat:@"%@:42",documentProcessIdentity()];
     auto savedPacket=^NSString*(int nonce,int identity,int snapshot,int index){return [NSString stringWithFormat:@"ELREUSE1\n%d\n%d\n%d\n%d",nonce,identity,snapshot,index];};
@@ -51,7 +104,7 @@ int main(int argc,char** argv){@autoreleasepool{try{
         check([originalSavedBytes writeToFile:source atomically:YES],"cannot restore saved fixture");
         BOOL selected=NO;NSString* recordedPath=nil;struct stat recorded{};
         NSString* input=[NSString stringWithFormat:@"ELFILE1\n0\n42\n71\n0\n2\nfixture.docx\n%@",source];
-        NSDictionary* context=decodeDocumentContext(input,&selected,&recordedPath,&recorded);
+        NSDictionary* context=decodeDocumentContext(captureViaMemory(input),&selected,&recordedPath,&recorded);
         check(context&&[context[@"encoding"] isEqual:@"docx-base64"]&&[context[@"identity"] isEqual:savedIdentityText]&&[recordedPath isEqual:source],"saved file capture failed");
         check(!context[@"path"]&&!context[@"fileIdentity"],"private source leaked into public context");
         rememberReusableSaved(context,recordedPath,recorded);
@@ -114,7 +167,7 @@ int main(int argc,char** argv){@autoreleasepool{try{
     check([documentCaptureText(unicodeBytes) isEqual:unicodeCapture],"bulk VBA UTF-16 capture changed Unicode or retained its BOM");
     check([documentCaptureText([unicodeCapture dataUsingEncoding:NSUTF8StringEncoding]) isEqual:unicodeCapture],"legacy UTF-8 capture failed");
     NSString* largeXML=[@"<package>" stringByPaddingToLength:5*1024*1024 withString:@" " startingAtIndex:0];
-    NSDictionary* largeContext=decodeDocumentContext([@"ELCTX4\n1\n2\n3\n0\nLarge.docx\n" stringByAppendingString:largeXML]);
+    NSDictionary* largeContext=decodeDocumentContext(captureViaMemory([@"ELCTX4\n1\n2\n3\n0\nLarge.docx\n" stringByAppendingString:largeXML]));
     check([largeContext[@"encoding"] isEqual:@"deflate-base64"],"large capture was not compressed before retention/transport");
     NSData* packed=[[NSData alloc] initWithBase64EncodedString:largeContext[@"ooxml"] options:0];
     NSData* expanded=[packed decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
@@ -126,8 +179,8 @@ int main(int argc,char** argv){@autoreleasepool{try{
     check(!withoutSnapshotPictures(@"<pkg:package><pkg:part pkg:name=\"bad.png\">"),"truncated Word part accepted");
     NSString* partA=@"ELPART1\n91\n2\n7\n0\n2\n0\n0\nParts.docx\n<a>first</a>";
     NSString* partB=@"ELPART1\n91\n2\n7\n0\n2\n1\n1\nParts.docx\n<b>second</b>";
-    check([decodeDocumentContext(partA)[@"partPending"] boolValue],"first range exposed an incomplete document");
-    BOOL partsSelected=NO;NSDictionary* parts=decodeDocumentContext(partB,&partsSelected);
+    check([decodeDocumentContext(captureViaMemory(partA))[@"partPending"] boolValue],"first range exposed an incomplete document");
+    BOOL partsSelected=NO;NSDictionary* parts=decodeDocumentContext(captureViaMemory(partB),&partsSelected);
     check(partsSelected&&[parts[@"encoding"] isEqual:@"parts-deflate-base64"]&&[parts[@"captureToken"] intValue]==91&&[parts[@"count"] intValue]==2,"range document lost its token/count");
     NSData* partJSON=[[[NSData alloc] initWithBase64EncodedString:parts[@"ooxml"] options:0] decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
     NSArray* partValues=[NSJSONSerialization JSONObjectWithData:partJSON options:0 error:nil];
@@ -139,12 +192,12 @@ int main(int argc,char** argv){@autoreleasepool{try{
     check(!decodeDocumentContext([partB stringByReplacingOccurrencesOfString:@"\n2\n7\n" withString:@"\n3\n7\n"]),"different document was mixed into range capture");
     check([decodeDocumentContext(partA)[@"partPending"] boolValue],"new range failed");clearDocumentParts();
     check(!decodeDocumentContext(partB),"cleared capture accepted a late range");
-    NSDictionary* insertionContext=decodeDocumentContext(@"ELINS1\n2\n93\n30\n25\nPartial.docx\n<anchor/>");
+    NSDictionary* insertionContext=decodeDocumentContext(captureViaMemory(@"ELINS1\n2\n93\n30\n25\nPartial.docx\n<anchor/>"));
     check([insertionContext[@"scope"] isEqual:@"insertion"]&&[insertionContext[@"index"] intValue]==-1&&[insertionContext[@"anchorIndex"] intValue]==25&&[insertionContext[@"count"] intValue]==30,"partial insertion lost its exact anchor or count");
     check(decodeDocumentContext(@"ELINS1\n2\n94\n0\n-1\nEmpty.docx\n<empty/>")!=nil,"empty cursor fragment was rejected");
     check(!decodeDocumentContext(@"ELINS1\n2\n94\n0\n0\nEmpty.docx\n<empty/>"),"out-of-range insertion anchor accepted");
     check(!decodeDocumentContext(@"ELINS1\n2\n94\n30\n30\nBad.docx\n<anchor/>"),"insertion anchor past document count accepted");
-    check([decodeDocumentContext(@"ELIPART1\n94\n2\n95\n0\n0\n0\n1\nEmpty.docx\n<empty/>")[@"index"] intValue]==-1,"empty-document insertion enrichment was not decoded");
+    check([decodeDocumentContext(captureViaMemory(@"ELIPART1\n94\n2\n95\n0\n0\n0\n1\nEmpty.docx\n<empty/>"))[@"index"] intValue]==-1,"empty-document insertion enrichment was not decoded");
     NSString* insertionPartA=[partA stringByReplacingOccurrencesOfString:@"ELPART1" withString:@"ELIPART1"];
     check([decodeDocumentContext(insertionPartA)[@"partPending"] boolValue],"insertion range start failed");
     check(!decodeDocumentContext(partB),"edit range was mixed into insertion enrichment");
@@ -280,5 +333,5 @@ int main(int argc,char** argv){@autoreleasepool{try{
     std::int32_t replacementNonce=EquationLabIssuePreCapturedDocumentActivationNonce(@{@"identity":fastIdentity,@"index":@13});
     check(replacementNonce>0&&replacementNonce!=fastNonce&&!EquationLabArmPreCapturedDocumentActivation(@{@"nonce":@(fastNonce),@"identity":fastIdentity,@"snapshot":@906,@"index":@12})&&[EquationLabTakePreCapturedDocumentActivation()[@"_preCaptureRejected"] boolValue],"superseded nonce retained or consumed the earlier candidate");
     for(NSString* invalid in @[@"ELCTX2\n0\n2\n0\nfile\n<xml/>",@"ELCTX2\n1\n0\n0\nfile\n<xml/>",@"ELCTX2\n1\n2\n10001\nfile\n<xml/>",@"ELCTX2\n1\n2\n-1\nfile\n<xml/>",@"ELCTX2\n1\n2\n0",@"ELCTX2\n1bad\n2\n0\nfile\n<xml/>",@"invalid"]){check(!decodeDocumentContext(invalid),"malformed context accepted");}
-    std::cout<<"{\"saved_snapshot_reuse_fresh_nonce_and_private_identity\":true,\"saved_snapshot_peek_commit_races_rejected\":true,\"saved_snapshot_modified_replaced_symlink_unlinked_rejected\":true,\"saved_snapshot_memory_expiry_generation_clear\":true,\"legacy_context_preserved\":true,\"bound_context_header_and_xml_preserved\":true,\"elctx3_selection_marker_is_sidechannel_only\":true,\"elctx4_request_token_and_document_fields_preserved\":true,\"elact1_exact_activation_coordinates_and_validation\":true,\"elact2_nonce_and_binding_validation\":true,\"precapture_candidate_is_independent_and_one_shot\":true,\"prepared_activation_nonce_getter_is_read_only_and_one_shot\":true,\"ordinary_selection_clear_preserves_prepared_nonce\":true,\"document_clear_removes_prepared_nonce\":true,\"precapture_mismatch_expiry_clear_supersession_and_cross_document_rejected\":true,\"elctx3_consumption_requires_same_dictionary\":true,\"elsel3_index_marker_preserved\":true,\"elsel4_cached_snapshot_selection\":true,\"text_clear_requires_explicit_matching_tokens\":true,\"document_clear_and_token_mismatch_rejected\":true,\"ordinary_selection_clear_preserves_activation_hint\":true,\"fresh_activation_replaces_previous_hint\":true,\"activation_hint_expiry_and_explicit_clear\":true,\"elctx2_remains_unanchored\":true,\"same_named_documents_have_distinct_identities\":true,\"malformed_bindings_rejected\":10,\"real_word_or_gui_used\":false}\n";return 0;
+    std::cout<<"{\"saved_snapshot_reuse_fresh_nonce_and_private_identity\":true,\"saved_snapshot_peek_commit_races_rejected\":true,\"saved_snapshot_modified_replaced_symlink_unlinked_rejected\":true,\"saved_snapshot_memory_expiry_generation_clear\":true,\"legacy_context_preserved\":true,\"bound_context_header_and_xml_preserved\":true,\"elctx3_selection_marker_is_sidechannel_only\":true,\"elctx4_request_token_and_document_fields_preserved\":true,\"elact1_exact_activation_coordinates_and_validation\":true,\"elact2_nonce_and_binding_validation\":true,\"precapture_candidate_is_independent_and_one_shot\":true,\"prepared_activation_nonce_getter_is_read_only_and_one_shot\":true,\"ordinary_selection_clear_preserves_prepared_nonce\":true,\"document_clear_removes_prepared_nonce\":true,\"precapture_mismatch_expiry_clear_supersession_and_cross_document_rejected\":true,\"elctx3_consumption_requires_same_dictionary\":true,\"elsel3_index_marker_preserved\":true,\"elsel4_cached_snapshot_selection\":true,\"text_clear_requires_explicit_matching_tokens\":true,\"document_clear_and_token_mismatch_rejected\":true,\"ordinary_selection_clear_preserves_activation_hint\":true,\"fresh_activation_replaces_previous_hint\":true,\"activation_hint_expiry_and_explicit_clear\":true,\"elctx2_remains_unanchored\":true,\"same_named_documents_have_distinct_identities\":true,\"malformed_bindings_rejected\":10,\"memory_capture_ffi_and_owned_unicode_bytes\":true,\"legacy_capture_concurrent_replacement_preserved\":true,\"real_word_or_gui_used\":false}\n";return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}}

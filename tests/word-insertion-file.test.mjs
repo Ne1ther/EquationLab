@@ -9,9 +9,12 @@ test('Word insertion reads an owned unique basename rather than a reused source 
  assert.match(name,/unit < 0[\s\S]*?Len\(name\) >= 80/);
  assert.match(name,/Len\(prefix\) \+ 32 \+ 5/);
  assert.match(name,/"0123456789abcdef"/);
- const apply=source.slice(source.indexOf('Private Sub ApplyInsertion('),source.indexOf('Private Sub AdvanceInsertionCursor'));
- assert.match(apply,/If token <> mInsertionToken Or mInsertionToken <= 0 Then GoTo Failed/);
- assert.match(apply,/insertionFileName = ELInsertionFileName\(\)/);
+ const validationStart=source.indexOf('Private Function ELValidatedInsertionTarget(');
+ const validation=source.slice(validationStart,source.indexOf('End Function',validationStart));
+ assert.match(validation,/If token <> mInsertionToken Or mInsertionToken <= 0 Then Exit Function/);
+ const applyStart=source.indexOf('Private Sub ApplyInsertion(');
+ const apply=source.slice(applyStart,source.indexOf('End Sub',applyStart));
+ assert.match(apply,/Set Doc = ELValidatedInsertionTarget\(token\)\s+If Doc Is Nothing Then GoTo Failed[\s\S]*?insertionFileName = ELInsertionFileName\(\)/);
  assert.match(apply,/target\.InsertFile FileName:=directory & "\/\.EquationLab\/" & insertionFileName/);
  assert.doesNotMatch(apply,/ribbon-complete-insert\.docx/);
  assert.match(source,/insertionToken = EquationLabNativeCommand\("MathTypeBridgeTakeInsertionV2"\)/);

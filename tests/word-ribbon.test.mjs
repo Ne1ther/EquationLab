@@ -448,9 +448,9 @@ test('Word insertion postprocessing maps each phase to a safe native outcome',as
  assert.match(insertion,/mutationAttempted = True[\s\S]*?target\.InsertFile[^\r\n]*\r?\n\s*mutationCompleted = True/);
  assert.ok(insertion.indexOf('mutationAttempted = True')<insertion.indexOf('target.InsertBefore vbCr'),'the optional paragraph is inside the uncertain-mutation phase');
  const failed=insertion.slice(insertion.indexOf('Failed:'));
- assert.match(failed,/Failed:\s+failureNumber = Err\.Number\s+failureDescription = Err\.Description[\s\S]*ELTransactionRecoveryMessage/);
+ assert.match(failed,/Failed:\s+failureNumber = Err\.Number\s+If Not transaction Is Nothing Then[\s\S]*ELTransactionRecoveryMessage/);
  assert.match(failed,/If mutationCompleted Then[\s\S]*?MathTypeBridgeFinishInsertion[\s\S]*?ElseIf mutationAttempted Then[\s\S]*?MathTypeBridgeUncertainInsertion[\s\S]*?Else[\s\S]*?MathTypeBridgeFailInsertion/);
- assert.match(failed,/Word may have inserted the equation\. Check the document; Equation Lab will not automatically repeat this insertion\./);
+ assert.match(failed,/Word may have inserted the equation\. Check the document before trying again\./);
  assert.match(insertion,/ELInvalidateDocumentSnapshot/);
  assert.match(insertion,/If inlineMode = 0 Then numberUpdateFailed = Not ELTryUpdateInsertedNumbers\(Doc, start, beforeEnd, numberFormat\)/);
  assert.match(insertion,/Selection\.Document Is Doc[\s\S]*advanceCursor = \(Selection\.Range\.StoryType = wdMainTextStory And Selection\.Start = start And Selection\.End = start\)/);
@@ -466,7 +466,7 @@ test('Word insertion postprocessing maps each phase to a safe native outcome',as
  assert.equal((insertion.match(/\bClearInsertion\b/g)||[]).length,1,'insertion anchors must be cleared once on every path');
  assert.doesNotMatch(insertion,/\.Select\b|\.Activate\b|(?:Application|Doc)\.Undo/i);
  const cleanup=source.slice(source.indexOf('Private Function ELTryCleanupInlineInsertion'),source.indexOf('End Function',source.indexOf('Private Function ELTryCleanupInlineInsertion')));
- assert.match(cleanup,/On Error GoTo Failed/);assert.match(cleanup,/failureNumber = Err\.Number\s+failureDescription = Err\.Description/);
+ assert.match(cleanup,/On Error GoTo Failed/);assert.match(cleanup,/failureNumber = Err\.Number\s+Debug\.Print "Equation Lab inline paragraph cleanup failed: "; failureNumber/);
  assert.match(cleanup,/ELTryCleanupInlineInsertion = True/);
  const numbers=source.slice(source.indexOf('Private Function ELTryUpdateInsertedNumbers'),source.indexOf('End Function',source.indexOf('Private Function ELTryUpdateInsertedNumbers')));
  assert.match(numbers,/For Each field In inserted\.Fields[\s\S]*SEQ EQUATIONLAB[\s\S]*EquationLabRibbon\.ELUpdateNumbersForDocument Doc/);
@@ -518,7 +518,7 @@ test('Ribbon right/left and number route only an exact selected OLE into standal
  assert.match(source,/If IsEquationReference\(field, Doc\) And Not field\.Locked Then field\.Update/,'reference fields are refreshed through the shared document-bound updater');
 });
 
-test('Word releases an owned undo record and capture channel when insertion setup fails',async()=>{
+test('Word releases an owned undo record and closes other sidecars when setup fails',async()=>{
  const root=new URL('../native-word-probe/automatic-loader/',import.meta.url);
  const ribbon=await readFile(new URL('EquationLabRibbon.bas',root),'utf8');
  const context=await readFile(new URL('EquationLabDocumentContext.bas',root),'utf8');
@@ -529,14 +529,16 @@ test('Word releases an owned undo record and capture channel when insertion setu
  };
  const begin=procedure(ribbon,'Public Function ELBeginNumberingTransaction','End Function');
  assert.match(begin,/CustomRecordLevel <> 0[\s\S]*?Doc\.Bookmarks\.Exists\(sentinel\)[\s\S]*?On Error GoTo Failed\s+record\.StartCustomRecord title/);
- assert.match(begin,/Failed:[\s\S]*?If record\.CustomRecordLevel > 0 Then record\.EndCustomRecord[\s\S]*?ElseIf sentinelAdded Then\s+Err\.Clear: undoOK = Doc\.Undo[\s\S]*?If recovery <> "" Then Err\.Raise vbObjectError \+ 7381/);
+ assert.match(begin,/Failed:[\s\S]*?If record\.CustomRecordLevel > 0 Then record\.EndCustomRecord[\s\S]*?ElseIf sentinelAdded Then\s+Err\.Clear: undoOK = Doc\.Undo[\s\S]*?If recovery <> "" Then Err\.Raise ELNumberingRecoveryError/);
  const write=procedure(ribbon,'Private Sub ELWriteCaptureBytes');
  assert.match(write,/On Error GoTo Failed[\s\S]*?Open path For Binary Access Write As #file\s+opened = True\s+Put #file/);
  assert.match(write,/Failed:[\s\S]*?If opened Then Close #file[\s\S]*?Err\.Raise failureNumber/);
  assert.match(procedure(ribbon,'Public Sub ELWriteUtf8'),/ELWriteCaptureBytes path, bytes/);
- assert.match(procedure(ribbon,'Public Sub ELWriteDocumentCapture'),/ELWriteCaptureBytes path, bytes/);
+ const submit=procedure(ribbon,'Public Function ELSubmitDocumentCapture','End Function');
+ assert.match(submit,/EquationLabSubmitWordCapture\(bytes, action\)/);
+ assert.doesNotMatch(submit,/ELWriteCaptureBytes|Open |Kill /);
  const apply=procedure(context,'Private Sub ApplyInsertion');
- assert.match(apply,/ElseIf failureNumber = vbObjectError \+ 7381 Then[\s\S]*?mutationAttempted = True[\s\S]*?ElseIf mutationAttempted Then[\s\S]*?MathTypeBridgeUncertainInsertion/);
+ assert.match(apply,/ElseIf failureNumber = EquationLabRibbon\.ELNumberingRecoveryError Then[\s\S]*?mutationAttempted = True[\s\S]*?ElseIf mutationAttempted Then[\s\S]*?MathTypeBridgeUncertainInsertion/);
  const poll=procedure(context,'Public Sub ELPollNavigation');
  assert.match(poll,/MathTypeBridgeTakeInsertionV2[\s\S]*?On Error Resume Next[\s\S]*?MathTypeBridgeQueueWorkspaceRefresh[\s\S]*?Err\.Clear[\s\S]*?On Error GoTo Failed[\s\S]*?ApplyInsertion insertionToken/);
  assert.match(poll,/If mInsertionToken > 0 Then\s+ClearInsertion\s+insertionError = EquationLabNativeCommand\("MathTypeBridgeInsertionError"\)/);

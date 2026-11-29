@@ -1,12 +1,12 @@
 import {randomBytes,createHash} from 'node:crypto';
-import {mkdtemp,chmod,writeFile,rm,lstat} from 'node:fs/promises';
+import {mkdtemp,chmod,readFile,writeFile,rm,lstat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import JSZip from 'jszip';
 import {inflateRaw} from 'node:zlib';
 import {promisify} from 'node:util';
 import {Worker} from 'node:worker_threads';
-import {parseNative,wrapNative,inspectOle} from './native.mjs';
+import {parseNative,wrapNative,inspectOle,nativeLatex} from './native.mjs';
 import {makeNewOle} from './new-formula.mjs';
 import {fromFlatOpc,inspectDocx,MAX_FLAT_OPC_BYTES} from './document.mjs';
 import {previewNumberFormat} from './layout.mjs';
@@ -14,6 +14,7 @@ import {checkedWordSnapshotZip} from './word-snapshot.mjs';
 import {checkedWordNumbering,checkExistingWordNumberingTarget} from './word-numbering.mjs';
 import {wordCatalogProof} from './word-document-requests.mjs';
 import {MAX_CATALOGUE_PAGE_BASE64} from './word-catalogue-limits.mjs';
+import {wordSessionPlaceholder} from './preview-images.mjs';
 import {performance} from 'node:perf_hooks';
 
 const MAX_BLOB=16*1024*1024,MAX_ENCODED=4*Math.ceil(MAX_BLOB/3);
@@ -78,19 +79,14 @@ async function snapshot(value,signal){
    catch{throw Error('Invalid or oversized compressed Word document context');}
    finally{packed.fill(0);expanded?.fill(0);}
   }
-  // Private equation snapshots never export Word's cached pictures. Discard
-  // their Flat OPC parts before DOM parsing/base64 decoding/ZIP compression.
-  // Keep XML, relationships and OLE bytes; a nonstandard prefix simply uses
-  // the ordinary checked parser without this optimization.
-  if(value.encoding!=='docx-base64')xml=xml.replace(/<pkg:part\b[^>]*\bpkg:name="\/[^"]+\.(?:png|jpe?g|emf|wmf|gif|tiff?|bmp|svg)"[^>]*>[\s\S]*?<\/pkg:part\s*>/gi,'');
   const conversionStart=performance.now();
-  const bytes=value.encoding==='docx-base64'?await checkedWordSnapshotZip(value.ooxml):await fromFlatOpc(xml);
+  const bytes=value.encoding==='docx-base64'?await checkedWordSnapshotZip(value.ooxml):await fromFlatOpc(xml,{wordSnapshot:true});
   conversionMs=performance.now()-conversionStart;
   try{
    const inspectStart=performance.now();
    const {objects}=await inspectDocx(bytes,{nativeIndexOnly:true});
    inspectMs=performance.now()-inspectStart;
-   cached={bytes,objects:objects.map(o=>({part:o.part,mainDocument:o.mainDocument===true,error:o.parseError,nativeSha256:o.nativeSha256})),count:objects.filter(o=>o.mainDocument===true).length};
+   cached={bytes,objects:objects.map(o=>({part:o.part,path:o.path,mainDocument:o.mainDocument===true,error:o.parseError,nativeSha256:o.nativeSha256})),count:objects.filter(o=>o.mainDocument===true).length};
   }catch(error){bytes.fill(0);throw error;}
  }
  if(!cacheHit){
@@ -107,8 +103,9 @@ async function snapshot(value,signal){
  return {...cached,bytes:Buffer.from(cached.bytes)};
 }
 let sequence=Promise.resolve(),queued=0;
-const operations=new Set(['native-open','native-insert-open','native-poll','native-read','native-complete','native-cancel','native-ack','native-status','native-navigate','native-enrich','native-enrich-request','native-catalogue-part']);
+const operations=new Set(['native-open','native-insert-open','native-insert-verify','native-poll','native-read','native-complete','native-cancel','native-ack','native-status','native-navigate','native-enrich','native-enrich-request','native-catalogue-part']);
 const ACK_CONFIRMATION_TIMEOUT=60_000;
+const INSERTION_TARGET_CHECK_TIMEOUT=5_000;
 
 // Serialization also covers async staging/deletion. A cancel cannot overtake a
 // read and leave a newly-created file behind after the cancellation cleanup.
@@ -129,9 +126,15 @@ function request(operation,body){
  for(const key of ['document','target','layout','numbering'])if(body[key]&&typeof body[key]==='object'&&!Array.isArray(body[key]))body[key]={...body[key]};
  if(body.document?.insertionAfter&&typeof body.document.insertionAfter==='object')body.document.insertionAfter={...body.document.insertionAfter};
  if(body.numbering?.context&&typeof body.numbering.context==='object')body.numbering.context={...body.numbering.context};
- const allowed=operation==='native-open'?['session','native','acknowledgement','numberingSupport','numberingContextSupport','numberingExistingSupport','document']:operation==='native-insert-open'?['session','acknowledgement','numberingContextSupport','document','layout']:operation==='native-complete'?['ticket','session','native','pdf','width','height','target','docx','numbering']:operation==='native-enrich'?['ticket','session','document','initialSnapshot','failed']:operation==='native-catalogue-part'?['ticket','session','initialSnapshot','snapshot','ordinal','ooxml','encoding']:operation==='native-enrich-request'?['ticket','session','catalogueCount']:operation==='native-ack'?['ticket','session','ok','uncertain','numberingLocal']:operation==='native-navigate'?['ticket','index']:['ticket','session'];
- if(Object.keys(body).some(key=>!allowed.includes(key)&&!(operation==='native-poll'&&key==='insertionReplay')))throw Error('Invalid native session request fields');
+ const allowed=operation==='native-open'?['session','native','acknowledgement','numberingSupport','numberingContextSupport','numberingExistingSupport','document']:operation==='native-insert-open'?['session','acknowledgement','numberingContextSupport','insertionTargetCheckSupport','document','layout']:operation==='native-complete'?['ticket','session','native','pdf','width','height','target','docx','numbering']:operation==='native-enrich'?['ticket','session','document','initialSnapshot','failed']:operation==='native-catalogue-part'?['ticket','session','initialSnapshot','snapshot','ordinal','ooxml','encoding']:operation==='native-enrich-request'?['ticket','session','catalogueCount']:operation==='native-ack'?['ticket','session','ok','uncertain','numberingLocal']:operation==='native-navigate'?['ticket','index']:operation==='native-poll'?['ticket','session','insertionReplay','insertionTargetCheck']:['ticket','session'];
+ if(Object.keys(body).some(key=>!allowed.includes(key)))throw Error('Invalid native session request fields');
  if(Object.hasOwn(body,'insertionReplay')&&(body.insertionReplay!==true||body.session===undefined))throw Error('Invalid Word insertion delivery request');
+ if(Object.hasOwn(body,'insertionTargetCheck')){
+  const check=body.insertionTargetCheck;
+  if(!check||Object.keys(check).length!==2||!Object.hasOwn(check,'nonce')||!Object.hasOwn(check,'valid')||
+     typeof check.nonce!=='string'||!/^[a-f0-9]{64}$/.test(check.nonce)||typeof check.valid!=='boolean'||body.session===undefined)throw Error('Invalid Word insertion target check');
+  body.insertionTargetCheck={nonce:check.nonce,valid:check.valid};
+ }
  if(operation==='native-open'||operation==='native-insert-open')uint64(body.session);
  else{
   if(typeof body.ticket!=='string'||!/^[a-f0-9]{64}$/.test(body.ticket))throw Error('Invalid native session ticket');
@@ -199,6 +202,7 @@ function stopCataloguePreview(entry){
 }
 function wipe(entry){
  stopEnrichment(entry);
+ finishInsertionTargetCheck(entry,false);
  entry.document?.bytes.fill(0);entry.document=null;
  entry.native?.fill(0);entry.result?.native?.fill(0);entry.result?.pdf?.fill(0);entry.result?.docx?.fill(0);
  entry.native=null;entry.result=null;
@@ -240,6 +244,22 @@ function current(body){
  return entry;
 }
 function editing(entry){if(entry.state!=='editing')throw Error('Native session is no longer editing');}
+function finishInsertionTargetCheck(entry,valid){
+ const check=entry.insertionTargetCheck;
+ if(!check)return;
+ entry.insertionTargetCheck=null;clearTimeout(check.timer);
+ check.resolve({verified:valid&&performance.now()<check.deadline});
+}
+function startInsertionTargetCheck(entry){
+ editing(entry);
+ if(!entry.insertionTargetCheckSupport)throw Error('Word insertion target verification is unavailable');
+ if(entry.insertionTargetCheck)throw Error('Word insertion target verification is already pending');
+ const nonce=randomBytes(32).toString('hex'),deadline=performance.now()+INSERTION_TARGET_CHECK_TIMEOUT;
+ return new Promise(resolve=>{
+  const timer=setTimeout(()=>finishInsertionTargetCheck(entry,false),INSERTION_TARGET_CHECK_TIMEOUT);
+  entry.insertionTargetCheck={nonce,deadline,timer,resolve};
+ });
+}
 async function sessionSource(native){
  // This private edit source is never exported to Word. A placeholder lets the
  // normal save path replace the preview without rendering once just to stage it.
@@ -249,7 +269,7 @@ async function sessionSource(native){
  zip.file('word/document.xml',`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="${r}" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:v="urn:schemas-microsoft-com:vml"><w:body><w:p><w:r><w:object><v:shape style="width:1pt;height:1pt"><v:imagedata r:id="rPreview"/></v:shape><o:OLEObject ProgID="Equation.DSMT4" r:id="rNative"/></w:object></w:r></w:p></w:body></w:document>`);
  zip.file('word/_rels/document.xml.rels',`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rNative" Type="${r}/oleObject" Target="embeddings/equation.bin"/><Relationship Id="rPreview" Type="${r}/image" Target="media/placeholder.png"/></Relationships>`);
  zip.file('word/embeddings/equation.bin',wrapNative(native));
- zip.file('word/media/placeholder.png',Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64'));
+ zip.file('word/media/placeholder.png',Buffer.from(wordSessionPlaceholder,'base64'));
  return zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
 }
 async function stage(entry){
@@ -327,6 +347,33 @@ function saveTarget(value,document,numbering){
 }
 function saveNumbering(value,target,entry){
  return checkedWordNumbering(value,{supported:!entry.insertion&&entry.numberingSupport,contextSupported:entry.numberingContextSupport,existingSupported:entry.numberingExistingSupport&&entry.acknowledgement,target});
+}
+
+function checkEditableNative(native){
+ const {data,header,parsed}=parseNative(native);
+ try{nativeLatex(parsed);}finally{data.fill(0);header.fill(0);}
+}
+
+async function checkEditableCompletion(entry,target,native){
+ const selectedHash=target?.expectedNativeSha256;
+ const ownerHash=createHash('sha256').update(entry.native).digest('hex');
+ let source=entry.native,archive,ole;
+ try{
+  if(selectedHash&&selectedHash!==ownerHash){
+   const document=entry.document;
+   archive=document.path?await readFile(document.path):null;
+   const zip=await JSZip.loadAsync(archive??document.bytes);
+   ole=await zip.file(document.objects[target.index].path)?.async('nodebuffer');
+   if(!ole)throw Error('Word save target equation is no longer available');
+   source=inspectOle(ole).native;
+   if(createHash('sha256').update(source).digest('hex')!==selectedHash)throw Error('Word save target equation changed');
+  }
+  checkEditableNative(source);
+  if(!native.equals(source))checkEditableNative(native);
+ }finally{
+  archive?.fill(0);ole?.fill(0);
+  if(source!==entry.native)source.fill(0);
+ }
 }
 
 async function previewCataloguePart(body){
@@ -432,6 +479,11 @@ export async function nativeSessionOperation(path,body){
  const operation=typeof path==='string'?path.replace(/^\/api\//,''):path;body=request(operation,body);
  if(operation==='native-enrich')return enrichDocument(body);
  if(operation==='native-catalogue-part')return previewCataloguePart(body);
+ if(operation==='native-insert-verify'){
+  // The host must be able to poll while the caller awaits the answer.
+  const {result}=await serial(async()=>{await expire();return {result:startInsertionTargetCheck(current(body))};});
+  return result;
+ }
  const receivedAt=performance.now();
  return serial(async()=>{
   if(operation==='native-open'||operation==='native-insert-open')timing({phase:'open-queue',operation,queueMs:performance.now()-receivedAt});
@@ -466,6 +518,7 @@ export async function nativeSessionOperation(path,body){
    if(!insertion&&body.acknowledgement!==undefined&&body.acknowledgement!==true)throw Error('Invalid native acknowledgement capability');
    if(!insertion&&body.numberingSupport!==undefined&&body.numberingSupport!==true)throw Error('Invalid native numbering capability');
    if(body.numberingContextSupport!==undefined&&(body.numberingContextSupport!==true||!insertion&&!body.numberingSupport))throw Error('Invalid native numbering context capability');
+   if(body.insertionTargetCheckSupport!==undefined&&body.insertionTargetCheckSupport!==true)throw Error('Invalid Word insertion target verification capability');
    if(body.numberingExistingSupport!==undefined&&(body.numberingExistingSupport!==true||!body.numberingSupport))throw Error('Invalid native existing numbering capability');
    if(body.acknowledgement)reserveReceiptCapacity(Date.now());
    let native,document,layout;
@@ -484,7 +537,7 @@ export async function nativeSessionOperation(path,body){
    }catch(error){native?.fill(0);throw error;}
    let ticket;
    do{ticket=randomBytes(32).toString('hex');}while(sessions.has(ticket));
-   const entry={ticket,session:body.session,document,layout,insertion,numberingSupport:body.numberingSupport===true,numberingContextSupport:body.numberingContextSupport===true,numberingExistingSupport:body.numberingExistingSupport===true,acknowledgement:body.acknowledgement===true,native,result:null,state:'editing',expires:Date.now()+TTL,directory:null,path:null,timer:null};
+   const entry={ticket,session:body.session,document,layout,insertion,numberingSupport:body.numberingSupport===true,numberingContextSupport:body.numberingContextSupport===true,numberingExistingSupport:body.numberingExistingSupport===true,insertionTargetCheckSupport:body.insertionTargetCheckSupport===true,acknowledgement:body.acknowledgement===true,native,result:null,state:'editing',expires:Date.now()+TTL,directory:null,path:null,timer:null};
    sessions.set(ticket,entry);arm(entry);
    return {ticket,editorUrl:'equationlab://word-edit/'+ticket,documentContext:contextStatus(document),...insertion?{insertionReplay:true}:{}};
   }
@@ -492,7 +545,16 @@ export async function nativeSessionOperation(path,body){
   if(operation==='native-cancel'&&entry.insertion&&entry.state==='complete')throw Error('Cannot cancel a completed Word insertion before host acknowledgement');
   if(operation==='native-poll'){
    if(body.insertionReplay&&!entry.insertion)throw Error('Only Word insertions can replay delivery');
-   if(entry.state==='editing')return {state:'editing',...entry.documentRequested?{loadDocument:true,...entry.catalogueRequested?{cataloguePreview:true,catalogueEncoding:'deflate-base64'}:{}}:{}};
+   if(entry.state==='editing'){
+    if(body.session===entry.session){
+     const check=entry.insertionTargetCheck;
+     if(check&&(check.nonce===body.insertionTargetCheck?.nonce||performance.now()>=check.deadline)){
+      finishInsertionTargetCheck(entry,body.insertionTargetCheck?.valid===true);
+     }
+    }
+    const verifyInsertionTarget=body.session===entry.session?entry.insertionTargetCheck?.nonce:null;
+    return {state:'editing',...verifyInsertionTarget?{verifyInsertionTarget}:{},...entry.documentRequested?{loadDocument:true,...entry.catalogueRequested?{cataloguePreview:true,catalogueEncoding:'deflate-base64'}:{}}:{}};
+   }
    const receipt=receipts.get(body.ticket);
    if(entry.state==='complete'&&body.insertionReplay){
     if(!entry.insertionReplay){
@@ -535,13 +597,14 @@ export async function nativeSessionOperation(path,body){
    const snapshot=entry.document;
    const catalogProof=snapshot?.scope==='selection'&&snapshot.count>1&&Number.isSafeInteger(snapshot.snapshot)&&snapshot.snapshot<=0x7fffffff
     ?wordCatalogProof(snapshot.identity,snapshot.snapshot,snapshot.count,entry.expires):null;
-   return {native:entry.native.toString('base64'),session:entry.session,ticket:entry.ticket,path,documentContext:contextStatus(snapshot),...catalogProof?{catalogProof,cataloguePreviewAvailable:true}:{},...snapshot?{document:{path:snapshot.path,index:snapshot.index,name:snapshot.name,identity:snapshot.identity,snapshot:snapshot.snapshot,...snapshot.savedSha256?{savedSha256:snapshot.savedSha256}:{},...snapshot.numberingRevision!==undefined?{numberingRevision:snapshot.numberingRevision}:{},...snapshot.mainStoryOnly?{mainStoryOnly:true}:{},...snapshot.partial?{scope:snapshot.scope,position:snapshot.position,count:snapshot.count}:{}}}:{},...entry.insertion?{insertion:true,layout:{...entry.layout}}:{},...entry.numberingSupport?{numberingSupport:true}:{},...entry.numberingContextSupport?{numberingContextSupport:true}:{},...entry.numberingExistingSupport?{numberingExistingSupport:true}:{},...entry.acknowledgement?{acknowledgement:true}:{}};
+   return {native:entry.native.toString('base64'),session:entry.session,ticket:entry.ticket,path,documentContext:contextStatus(snapshot),...catalogProof?{catalogProof,cataloguePreviewAvailable:true}:{},...snapshot?{document:{path:snapshot.path,index:snapshot.index,name:snapshot.name,identity:snapshot.identity,snapshot:snapshot.snapshot,...snapshot.savedSha256?{savedSha256:snapshot.savedSha256}:{},...snapshot.numberingRevision!==undefined?{numberingRevision:snapshot.numberingRevision}:{},...snapshot.mainStoryOnly?{mainStoryOnly:true}:{},...snapshot.partial?{scope:snapshot.scope,position:snapshot.position,count:snapshot.count}:{}}}:{},...entry.insertion?{insertion:true,layout:{...entry.layout}}:{},...entry.numberingSupport?{numberingSupport:true}:{},...entry.numberingContextSupport?{numberingContextSupport:true}:{},...entry.numberingExistingSupport?{numberingExistingSupport:true}:{},...entry.insertionTargetCheckSupport?{insertionTargetCheckSupport:true}:{},...entry.acknowledgement?{acknowledgement:true}:{}};
   }
   if(operation==='native-navigate'){
    if(entry.insertion||!entry.document||entry.document.partial||!Number.isInteger(body.index)||body.index<0||body.index>=entry.document.count||body.index===entry.document.index)throw Error('Invalid Word navigation target');
    entry.navigateIndex=body.index;await removeStage(entry);wipe(entry);entry.state='navigate';return {ok:true};
   }
   if(operation==='native-cancel'){
+   finishInsertionTargetCheck(entry,false);
    await removeStage(entry);stopEnrichment(entry);entry.native.fill(0);entry.native=null;entry.state='cancelled';
    return {ok:true,state:'cancelled'};
   }
@@ -557,6 +620,7 @@ export async function nativeSessionOperation(path,body){
    const existingNumberOnly=numbering?.existingRevision!==undefined;
    native=nativeBlob(body.native);
    if(existingNumberOnly&&!native.equals(entry.native))throw Error('Existing Word numbering cannot change the native equation');
+   if(!entry.insertion&&!existingNumberOnly)await checkEditableCompletion(entry,target,native);
    pdf=pdfBlob(body.pdf);
    if(entry.insertion){
     docx=blob(body.docx);
@@ -584,6 +648,7 @@ export async function nativeSessionOperation(path,body){
     ...entry.selectionSnapshot!=null&&!target?{selectionSnapshot:entry.selectionSnapshot}:{}
    }:null;
    stopEnrichment(entry);entry.native.fill(0);entry.native=null;entry.result={native,pdf,width,height,target,numbering,docx,insertionMode,insertionNumberFormat};entry.state='complete';
+   finishInsertionTargetCheck(entry,false);
    // Keep an unresolved acknowledgement until Word reports a terminal result.
    if(entry.acknowledgement)receipts.set(entry.ticket,{session:entry.session,state:'queued',deliveredAt:null,expires:null,change,localNumberingAllowed:!!change&&!!numbering&&!numbering.context});
    native=null;pdf=null;docx=null;return {ok:true,checked:true,state:'complete'};

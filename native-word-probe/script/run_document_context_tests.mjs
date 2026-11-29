@@ -12,6 +12,6 @@ try{
  const zip=new JSZip();
  for(const [name,value] of [['_rels/.rels','<Relationships/>'],['[Content_Types].xml','<Types/>'],['word/document.xml','<document/>'],['word/embeddings/equation.bin','OLE fixture']])zip.file(name,value,{createFolders:false});
  const fixture=path.join(scratch,'source.docx');await fs.writeFile(fixture,await zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'}));
- await exec('xcrun',['clang++','-std=c++20','-Wall','-Wextra','-Werror','-fobjc-arc','-I',path.join(root,'include'),path.join(root,'src/document_context_tests.mm'),'-framework','AppKit',path.join(root,'src/word_host_pump.mm'),'-framework','Foundation','-o',binary],{maxBuffer:2_000_000});
+ await exec('xcrun',['clang++','-std=c++20','-Wall','-Wextra','-Werror','-fobjc-arc','-I',path.join(root,'include'),path.join(root,'src/document_context_tests.mm'),'-framework','AppKit',path.join(root,'src/word_host_pump.mm'),'-framework','Foundation','-lffi','-o',binary],{maxBuffer:2_000_000});
  const {stdout}=await exec(binary,[fixture],{timeout:10000,maxBuffer:100000});process.stdout.write(stdout);
 }finally{await fs.rm(scratch,{recursive:true,force:true});}

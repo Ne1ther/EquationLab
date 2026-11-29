@@ -31,7 +31,7 @@ NSDictionary* callFor(NSString* operation,NSUInteger index){for(NSDictionary* ca
 BOOL waitUntil(BOOL(^predicate)(void),NSTimeInterval timeout){NSDate* deadline=[NSDate dateWithTimeIntervalSinceNow:timeout];while(!predicate()&&deadline.timeIntervalSinceNow>0)[[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];return predicate();}
 void replyDelayedAck(NSUInteger index,NSDictionary* result,NSError* error){NSDictionary* item=delayedAckReplies[index];[delayedAckReplies removeObjectAtIndex:index];void(^reply)(NSDictionary*,NSError*)=item[@"reply"];reply(result,error);}
 void reset(){if(insertion)EquationLabCancelWordInsertion();calls=[NSMutableArray array];delayedAckReplies=[NSMutableArray array];delayOpen=NO;delayPoll=NO;failLaunch=NO;delayLaunch=NO;malformed=NO;delayAcks=NO;failEveryAck=NO;editingPoll=NO;loadDocument=NO;delayEnrich=NO;replayDelivery=NO;failedAcksRemaining=0;refusedOpensRemaining=0;failedPollsRemaining=0;openReply=nil;pollReply=nil;enrichReply=nil;launchReply=nil;statusState=nil;completedNumberFormat=nil;insertionError=0;acknowledgementError=0;}
-std::int32_t begin(std::int32_t token=7){return EquationLabBeginWordInsertion([NSURL fileURLWithPath:@"/tmp"],@{@"identity":@"doc:1",@"snapshot":@(token),@"index":@(-1),@"name":@"Test",@"ooxml":@"<live/>"},@{@"mode":@"inline"},token);}
+std::int32_t begin(std::int32_t token=7,bool targetCheck=false){return EquationLabBeginWordInsertion([NSURL fileURLWithPath:@"/tmp"],@{@"identity":@"doc:1",@"snapshot":@(token),@"index":@(-1),@"name":@"Test",@"ooxml":@"<live/>"},@{@"mode":@"inline"},token,targetCheck);}
 std::int32_t beginPartial(){return EquationLabBeginWordInsertion([NSURL fileURLWithPath:@"/tmp"],@{@"identity":@"doc:1",@"snapshot":@7,@"index":@(-1),@"name":@"Test",@"ooxml":@"<anchor/>",@"scope":@"insertion",@"count":@30,@"insertionAfter":@{@"index":@25,@"nativeSha256":@"anchor-digest"}},@{@"mode":@"inline"},7);}
 NSDictionary* enriched(){return @{@"captureToken":@7,@"identity":@"doc:1",@"snapshot":@8,@"index":@(-1),@"count":@30,@"name":@"Test",@"ooxml":@"<full/>"};}
 NSError* ackFailure(){return [NSError errorWithDomain:@"test" code:28 userInfo:nil];}
@@ -119,6 +119,135 @@ static void testUnclaimedInsertionTimeout(NSURL* directory){
     check(count(@"/api/native-ack")==1&&![last(@"/api/native-ack")[@"ok"] boolValue]&&!last(@"/api/native-ack")[@"uncertain"],"an expired claim changed the definite failure outcome");
 }
 
+static void testTemporaryFileSweep(NSURL* directory,NSURL* fixture){
+    namespace temp=bridge_probe::word_temporary_files;
+    NSFileManager* files=NSFileManager.defaultManager;
+    const auto now=std::time(nullptr);
+    const timespec times[]={{now-temp::RetentionSeconds-1,0},{now-temp::RetentionSeconds-1,0}};
+    auto write=[](NSURL* file){
+        check([[NSData dataWithBytes:"test" length:4] writeToURL:file atomically:NO],"temporary cleanup fixture write failed");
+    };
+    auto age=[&](NSURL* file){
+        check(utimensat(AT_FDCWD,file.fileSystemRepresentation,times,0)==0,"temporary cleanup fixture age failed");
+    };
+    NSURL* old=[directory URLByAppendingPathComponent:@"word-insert-0123456789abcdef0123456789abcdef.docx"];
+    NSURL* fresh=[directory URLByAppendingPathComponent:@"word-insert-1123456789abcdef0123456789abcdef.docx"];
+    NSURL* link=[directory URLByAppendingPathComponent:@"word-insert-2123456789abcdef0123456789abcdef.docx"];
+    NSURL* folder=[directory URLByAppendingPathComponent:@"word-insert-3123456789abcdef0123456789abcdef.docx" isDirectory:YES];
+    NSURL* hardlink=[directory URLByAppendingPathComponent:@"word-insert-4123456789abcdef0123456789abcdef.docx"];
+    NSURL* unrelated=[directory URLByAppendingPathComponent:@"word-insert-other.docx"];
+    NSURL* upperPrefix=[directory URLByAppendingPathComponent:@"Word-insert-5123456789abcdef0123456789abcdef.docx"];
+    NSURL* upperHex=[directory URLByAppendingPathComponent:@"word-insert-6123456789Abcdef0123456789abcdef.docx"];
+    NSURL* upperExtension=[directory URLByAppendingPathComponent:@"word-insert-7123456789abcdef0123456789abcdef.DOCX"];
+    NSURL* outside=[fixture URLByAppendingPathComponent:old.lastPathComponent];
+    NSURL* capture=[directory URLByAppendingPathComponent:@"document-context.txt"];
+    NSURL* insertionCapture=[directory URLByAppendingPathComponent:@"Ribbon-Insertion-Context.txt"];
+    NSURL* workspace=[directory URLByAppendingPathComponent:@"active-document.txt"];
+    for(NSURL* file in @[old,unrelated,upperPrefix,upperHex,upperExtension,outside,capture,insertionCapture,workspace]){write(file);age(file);}
+    write(fresh);
+    check(symlink(outside.fileSystemRepresentation,link.fileSystemRepresentation)==0,"temporary cleanup symlink fixture failed");
+    check(linkat(AT_FDCWD,outside.fileSystemRepresentation,AT_FDCWD,hardlink.fileSystemRepresentation,0)==0,"temporary cleanup hardlink fixture failed");
+    check([files createDirectoryAtURL:folder withIntermediateDirectories:NO attributes:nil error:nil],"temporary cleanup directory fixture failed");
+    age(folder);
+    NSURL* redirected=[fixture URLByAppendingPathComponent:@"redirected/.EquationLab" isDirectory:YES];
+    check([files createDirectoryAtURL:redirected.URLByDeletingLastPathComponent withIntermediateDirectories:NO attributes:nil error:nil],"temporary cleanup redirected fixture failed");
+    check(symlink(fixture.fileSystemRepresentation,redirected.fileSystemRepresentation)==0,"temporary cleanup directory symlink fixture failed");
+    temp::sweep(redirected,now);
+    temp::sweep(fixture,now);
+    check([files fileExistsAtPath:outside.path],"temporary cleanup escaped the dedicated directory");
+
+    reset();
+    check(EquationLabBeginWordInsertion(directory,@{@"identity":@"doc:1",@"snapshot":@31},@{@"mode":@"inline"},31)==0,"temporary cleanup insertion fixture failed");
+    check(![files fileExistsAtPath:old.path]&&[files fileExistsAtPath:capture.path],"new insertion did not clear only expired fragments");
+    check(EquationLabTakeWordInsertionFile()==31,"temporary cleanup did not retain an active fragment");
+    NSURL* active=insertion.fragmentFile;
+    age(active);
+    temp::sweep(directory,now);
+    check([files fileExistsAtPath:active.path],"temporary cleanup removed a locked fragment");
+    for(NSURL* file in @[capture,insertionCapture,upperPrefix,upperHex,upperExtension]){
+        check([files fileExistsAtPath:file.path],"temporary cleanup deleted a reusable capture name or noncanonical case variant");
+    }
+    check([files fileExistsAtPath:fresh.path]&&[files fileExistsAtPath:unrelated.path]&&[files fileExistsAtPath:workspace.path]&&[files fileExistsAtPath:outside.path],"temporary cleanup removed a fresh, unrelated, workspace or outside file");
+    struct stat st{};
+    check(lstat(link.fileSystemRepresentation,&st)==0&&S_ISLNK(st.st_mode),"temporary cleanup deleted a symlink");
+    check(lstat(folder.fileSystemRepresentation,&st)==0&&S_ISDIR(st.st_mode),"temporary cleanup deleted a directory");
+    check(lstat(hardlink.fileSystemRepresentation,&st)==0&&st.st_nlink==2,"temporary cleanup deleted a hard link");
+    EquationLabFinishWordInsertion(true);
+    check(![files fileExistsAtPath:active.path],"completed insertion did not retire its fragment after the sweep");
+}
+
+static void testInsertionTargetCheck(){
+    NSString* nonce=[@"a" stringByPaddingToLength:64 withString:@"a" startingAtIndex:0];
+    NSString* replacement=[@"b" stringByPaddingToLength:64 withString:@"b" startingAtIndex:0];
+    NSDictionary* delivered=@{@"state":@"complete",@"insertionMode":@"inline",@"docx":[[NSData dataWithBytes:"PK\x03\x04test" length:8] base64EncodedStringWithOptions:0]};
+    auto reply=[](NSDictionary* result,NSError* error=nil){
+        check(waitUntil(^{return pollReply!=nil;},1.0),"target check poll did not occur");
+        auto callback=pollReply;pollReply=nil;
+        callback(result,error);
+    };
+    auto beginChecked=[](std::int32_t token){
+        reset();delayPoll=YES;
+        check(begin(token,true)==0,"checked insertion did not begin");
+        check([last(@"/api/native-insert-open")[@"insertionTargetCheckSupport"] isEqual:@YES],"native open omitted its target check capability");
+        check(!last(@"/api/native-poll")[@"insertionTargetCheck"],"new insertion sent an old check");
+    };
+    auto claimCheck=[](std::int32_t expectedToken){
+        auto claim=EquationLabTakeInsertionTargetCheck();
+        check(claim>0&&EquationLabInsertionTargetCheckToken()==expectedToken,"target check lost the held insertion token");
+        check(EquationLabTakeInsertionTargetCheck()==0,"target check was claimable twice");
+        return claim;
+    };
+    beginChecked(41);
+    reply(@{@"state":@"editing",@"verifyInsertionTarget":nonce});
+    auto claim=claimCheck(41);
+    check(!EquationLabClaimWordInsertion(nullptr)&&EquationLabFinishInsertionTargetCheck(claim+1)==1,"unverified insertion exposed a fragment or accepted a mismatched claim");
+    check(EquationLabFinishInsertionTargetCheck(claim)==0&&EquationLabFinishInsertionTargetCheck(claim)==1,"native target response was not one-shot");
+    reply(nil,ackFailure());
+    NSDictionary* verified=last(@"/api/native-poll")[@"insertionTargetCheck"];
+    check([verified isEqual:@{@"nonce":nonce,@"valid":@YES}],"positive target result lost its nonce or Boolean");
+    reply(@{@"state":@"editing"});
+    check([last(@"/api/native-poll")[@"insertionTargetCheck"] isEqual:verified],"transport failure discarded the pending verification response");
+    reply(delivered);
+    check(!last(@"/api/native-poll")[@"insertionTargetCheck"]&&EquationLabClaimWordInsertion(nullptr).length==8,"accepted check replayed or prevented fragment delivery");
+    EquationLabFinishWordInsertion(true);
+
+    beginChecked(42);
+    reply(@{@"state":@"editing",@"verifyInsertionTarget":nonce});
+    claim=claimCheck(42);
+    reply(@{@"state":@"editing",@"verifyInsertionTarget":replacement});
+    check(EquationLabFinishInsertionTargetCheck(claim)==1,"superseded check accepted a stale result");
+    claim=claimCheck(42);
+    check(EquationLabFinishInsertionTargetCheck(-claim)==0,"negative result was not accepted");
+    reply(delivered);
+    check([last(@"/api/native-poll")[@"insertionTargetCheck"] isEqual:@{@"nonce":replacement,@"valid":@NO}],"negative result lost its nonce or Boolean");
+    check(!EquationLabWordInsertionActive()&&!EquationLabClaimWordInsertion(nullptr),"failed target check allowed fragment delivery");
+
+    beginChecked(43);
+    reply(@{@"state":@"editing",@"verifyInsertionTarget":nonce});
+    claim=claimCheck(43);
+    EquationLabCancelWordInsertion();
+    beginChecked(44);
+    reply(@{@"state":@"editing",@"verifyInsertionTarget":replacement});
+    const auto current=claimCheck(44);
+    check(current!=claim&&EquationLabFinishInsertionTargetCheck(claim)==1,"cancelled check was accepted for a later insertion");
+    check(EquationLabFinishInsertionTargetCheck(current)==0,"the later insertion lost its check");
+    reply(delivered);
+    check(EquationLabClaimWordInsertion(nullptr).length==8,"current positive response was rejected on the delivery poll");
+    EquationLabFinishWordInsertion(true);
+
+    beginChecked(45);
+    reply(@{@"state":@"editing",@"verifyInsertionTarget":nonce.uppercaseString});
+    check(!EquationLabWordInsertionActive()&&EquationLabTakeInsertionTargetCheck()==0,"malformed nonce opened a target check");
+    beginChecked(46);
+    reply(delivered);
+    check(EquationLabClaimWordInsertion(nullptr).length==8,"straight-through insertion incorrectly required a challenge");
+    EquationLabFinishWordInsertion(true);
+    beginChecked(47);
+    reply(@{@"state":@"editing",@"verifyInsertionTarget":nonce});
+    reply(delivered);
+    check(!EquationLabWordInsertionActive()&&!EquationLabClaimWordInsertion(nullptr),"fragment slipped through while an outstanding verification was unanswered");
+}
+
 int main(){@autoreleasepool{try{
     calls=[NSMutableArray array];delayedAckReplies=[NSMutableArray array];
     reset();openingRequestId=@"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";delayOpen=YES;
@@ -130,6 +259,7 @@ int main(){@autoreleasepool{try{
     reset();openingRequestId=@"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
     check(begin()==0&&EquationLabWordInsertionActive(),"new insertion did not stay pending");
     NSDictionary* opened=last(@"/api/native-insert-open");check([opened[@"document"][@"index"] intValue]==-1&&[opened[@"layout"][@"mode"] isEqual:@"inline"],"lost insertion context");
+    check(!opened[@"insertionTargetCheckSupport"],"legacy insertion falsely advertised the new target check");
     check([last(@"launch")[@"url"] containsString:@"?request=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"],"insertion URL lost its App document request ownership");
     check(count(@"/api/native-document-status")==1,"App insertion did not watch its cancelable request");openingRequestId=nil;
     check(!opened[@"native"]&&!opened[@"docx"],"opening created a Word placeholder");
@@ -285,8 +415,9 @@ int main(){@autoreleasepool{try{
     check(EquationLabFinishInsertionDocumentCapture(enriched())==0&&enrichReply!=nil,"late enrichment fixture failed");
     EquationLabCancelWordInsertion();const auto enrichCount=count(@"/api/native-enrich");enrichReply(nil,ackFailure());
     check(!EquationLabWordInsertionActive()&&EquationLabInsertionDocumentRequestToken()==0&&count(@"/api/native-enrich")==enrichCount,"late list callback resurrected cancelled insertion");
-    NSURL* fileDirectory=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString] isDirectory:YES];
-    check([NSFileManager.defaultManager createDirectoryAtURL:fileDirectory withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:nil],"file fixture directory missing");
+    NSURL* fixture=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString] isDirectory:YES];
+    NSURL* fileDirectory=[fixture URLByAppendingPathComponent:@".EquationLab" isDirectory:YES];
+    check([NSFileManager.defaultManager createDirectoryAtURL:fileDirectory withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:nil],"file fixture directory missing");
     NSURL* legacyFile=[fileDirectory URLByAppendingPathComponent:@"ribbon-complete-insert.docx"];
     NSData* oldBytes=[@"old fraction" dataUsingEncoding:NSUTF8StringEncoding];
     check([oldBytes writeToURL:legacyFile atomically:YES],"legacy cached-source fixture failed");
@@ -335,6 +466,8 @@ int main(){@autoreleasepool{try{
     check(EquationLabFinishClaimedWordInsertion(19,WordInsertionOutcome::Committed)==1&&EquationLabWordInsertionActive(),"late completion contacted the newer insertion");
     check(EquationLabFinishClaimedWordInsertion(20,WordInsertionOutcome::Committed)==0&&count(@"/api/native-ack")==2,"new claim did not complete independently");
     testUnclaimedInsertionTimeout(fileDirectory);
-    [NSFileManager.defaultManager removeItemAtURL:fileDirectory error:nil];
-    std::cout<<"{\"blank_open_without_placeholder\":true,\"token_bound_one_shot_fragment\":true,\"second_insertion_rejected\":true,\"late_open_retired_after_cancel\":true,\"launch_failure_cleanup\":true,\"malformed_fragment_rejected\":true,\"close_before_apply_fails_ack\":true,\"lost_ack_retry_success\":true,\"duplicate_finish_cancel_idempotent\":true,\"saved_ack_not_downgraded\":true,\"late_callback_new_insertion_isolated\":true,\"cancel_race_delivered_receipt_rejected\":true,\"all_five_ACKs_lost_reported\":true,\"uncertain_outcome_is_immutable\":true,\"uncertain_ACK_retries_preserve_body\":true,\"cold_service_recovered\":true,\"opening_and_staging_failures_allow_next_insertion\":true,\"lost_completion_delivery_retried\":true,\"successful_poll_resets_failure_budget\":true,\"background_launches_use_main_queue\":true,\"late_launches_respect_cancel_and_timeouts\":true,\"completion_retry_targets_only_its_claim\":true,\"lost_completion_notice_releases_claim\":true,\"real_word_or_gui_used\":false}\n";return 0;
+    testTemporaryFileSweep(fileDirectory,fixture);
+    testInsertionTargetCheck();
+    [NSFileManager.defaultManager removeItemAtURL:fixture error:nil];
+    std::cout<<"{\"blank_open_without_placeholder\":true,\"token_bound_one_shot_fragment\":true,\"second_insertion_rejected\":true,\"late_open_retired_after_cancel\":true,\"launch_failure_cleanup\":true,\"malformed_fragment_rejected\":true,\"close_before_apply_fails_ack\":true,\"lost_ack_retry_success\":true,\"duplicate_finish_cancel_idempotent\":true,\"saved_ack_not_downgraded\":true,\"late_callback_new_insertion_isolated\":true,\"cancel_race_delivered_receipt_rejected\":true,\"all_five_ACKs_lost_reported\":true,\"uncertain_outcome_is_immutable\":true,\"uncertain_ACK_retries_preserve_body\":true,\"cold_service_recovered\":true,\"opening_and_staging_failures_allow_next_insertion\":true,\"lost_completion_delivery_retried\":true,\"successful_poll_resets_failure_budget\":true,\"background_launches_use_main_queue\":true,\"late_launches_respect_cancel_and_timeouts\":true,\"completion_retry_targets_only_its_claim\":true,\"lost_completion_notice_releases_claim\":true,\"bounded_stale_temp_sweep_preserves_active_and_unrelated_files\":true,\"real_word_or_gui_used\":false}\n";return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}}

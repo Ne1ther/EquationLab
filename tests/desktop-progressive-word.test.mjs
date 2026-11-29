@@ -67,6 +67,17 @@ test('A 112-row Word list fills offscreen thumbnails on its own from one cached 
  assert.ok(e.source.objects.every(row=>row.image));
 });
 
+test('A deferred original remains eligible for idle loading when its equation has no native digest',async()=>{
+ const editor=cachedThumbnailEditor({backgroundReply:payload=>{
+  if(payload.index===4)assert.equal(payload.nativeSha256,null);
+ }});
+ const deferred=editor.source.objects[4];
+ Object.assign(deferred,{error:'unreadable',nativeSha256:null,imageDeferred:true});
+ await editor.context.loadWordThumbnails(editor.ticket,editor.source);
+ assert.equal(deferred.image,'idle-4');
+ assert.equal(deferred.imageDeferred,undefined);
+});
+
 test('A detached revision change retires the old preload and prioritizes still-visible cached rows',async()=>{
  let started,respond;
  const began=new Promise(resolve=>{started=resolve;});

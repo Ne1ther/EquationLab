@@ -8,6 +8,8 @@ import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {createDocx,editDocxBatch,hash,inspectDocx} from '../src/document.mjs';
 import {auditDocx} from '../src/document-audit.mjs';
+import {applyTypography,preflightTypography} from '../src/document-typography.mjs';
+import {inspectOle,wrapNative} from '../src/native.mjs';
 
 const source=await createDocx([
   {latex:'x^3',layout:{mode:'numbered-right',chapter:2,numberFormat:'(#C1-#E1)'}},
@@ -63,4 +65,39 @@ test('The public batch CLI produces only a new copy and never publishes a failed
     assert.deepEqual(await readFile(output),written);
     assert.deepEqual(await readFile(input),source);
   }finally{await rm(root,{recursive:true,force:true});}
+});
+
+test('Explicit SIZE and invalid attached rulers cannot be replaced through CLI or batch typography',async t=>{
+  const scratch=await mkdtemp(join(tmpdir(),'equationlab-protected-batch-'));
+  t.after(()=>rm(scratch,{recursive:true,force:true}));
+  const cli=fileURLToPath(new URL('../src/cli.mjs',import.meta.url)),run=promisify(execFile);
+  const {zip,objects:rows}=await inspectDocx(source);
+  for(const [index,record] of [[1,9],[2,7]]){
+    const row=rows[index],{header,data,parsed}=inspectOle(row.ole);
+    const line=parsed.records.find(node=>node.type===1);
+    if(record===7)data[line.start+1]|=2;
+    const position=record===7?line.start+2:line.children[0].start;
+    const added=Buffer.from(record===7?[7,1,5,0,1]:[9,101,64,2]);
+    const modified=Buffer.concat([data.subarray(0,position),added,data.subarray(position)]);
+    header.writeUInt32LE(modified.length,8);
+    zip.file(row.path,wrapNative(Buffer.concat([header,modified]),row.ole));
+  }
+  const bytes=await zip.generateAsync({type:'nodebuffer'}),input=join(scratch,'protected.docx');
+  const inspected=(await inspectDocx(bytes)).objects;
+  await writeFile(input,bytes);
+  for(const [index,record,patch] of [[1,9,{latex:'w'}],[2,7,{ruler:[{position:640,type:0}]}]]){
+    const manifest=join(scratch,`edit-${index}.json`),output=join(scratch,`output-${index}.docx`);
+    assert.equal(inspected[index].previewIssue.recordType,record);
+    await writeFile(manifest,JSON.stringify([edit(0,{latex:'w'}),{index,expectedNativeSha256:inspected[index].nativeSha256,...patch}]));
+    await assert.rejects(run(process.execPath,[cli,'edit-batch',input,manifest,output]));
+    await assert.rejects(access(output),error=>error.code==='ENOENT');
+  }
+  assert.deepEqual(await readFile(input),bytes);
+  const plan=await preflightTypography(bytes,{typography:{fullSize:18}});
+  assert.deepEqual(plan.targets.map(row=>row.status),['ready','skipped','skipped']);
+  assert.match(plan.targets[1].reasonMessages.en,/record 9/);
+  assert.match(plan.targets[2].reasonMessages.zh,/记录 7/);
+  const changed=(await inspectDocx((await applyTypography(bytes,plan)).buffer)).objects;
+  assert.notEqual(changed[0].nativeSha256,inspected[0].nativeSha256);
+  assert.deepEqual(changed.slice(1).map(row=>row.nativeSha256),inspected.slice(1).map(row=>row.nativeSha256));
 });

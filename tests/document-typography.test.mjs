@@ -28,7 +28,10 @@ test('typography leaves prose sharing an equation run and its baseline untouched
  });
  const plan=await preflightTypography(input,{indices:[0],typography:{fullSize:22}});
  assert.equal(plan.targets[0].status,'skipped');assert.match(plan.targets[0].reason,/shares a text run/);
- assert.deepEqual((await applyTypography(input,plan)).buffer,input);
+ assert.match(plan.targets[0].reasonMessages.zh,/共用一个文本片段/);
+ const result=await applyTypography(input,plan);
+ assert.deepEqual(result.report.targets[0].reasonMessages,plan.targets[0].reasonMessages);
+ assert.deepEqual(result.buffer,input);
 });
 function suffix(ole){const s=inspectOle(ole),pref=s.parsed.records.find(n=>n.type===18);return s.data.subarray(pref.end);}
 function companions(ole){const s=inspectOle(ole);return s.cfb.FileIndex.flatMap((entry,i)=>entry.type===2&&entry.name!=='Equation Native'?[[s.cfb.FullPaths[i],Buffer.from(entry.content)]]:[]);}

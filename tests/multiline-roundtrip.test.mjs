@@ -22,7 +22,11 @@ for(const latex of samples)test(`Multiline native data, DOCX and vector preview 
 });
 test('The video Laplace formula renders and survives reopening with its script L and Chinese annotation',async()=>{
  const ole=makeNewOle(String.raw`\mathcal{L}\{f(t)\}(s)=\int_0^{\infty}e^{-st}f(t)\,dt\quad\text{（拉普拉斯变换）}`),canonical=oleLatex(ole);
- assert.match(canonical,/\\mathcal\{L\}/);assert.ok(inspectOle(ole).parsed.records.some(r=>r.type===17&&r.name==='Arial Unicode MS'));
+ assert.match(canonical,/\\mathcal\{L\}/);
+ const definitions=inspectOle(ole).parsed.records.filter(r=>r.type===17);
+ assert.ok(definitions.some(r=>r.name==='Cambria Math'));
+ assert.ok(definitions.some(r=>r.name==='SimSun'));
+ assert.ok(!definitions.some(r=>r.name==='Arial Unicode MS'));
  const p=await renderNative(ole,{raster:false});assert.ok(p.width>200);assert.doesNotMatch(p.svg,/<text\b/);
  const restored=(await inspectDocx(await createDocx([{ole}]))).objects[0];assert.equal(restored.latex,canonical);assert.deepEqual(inspectOle(restored.ole).native,inspectOle(ole).native);
 });

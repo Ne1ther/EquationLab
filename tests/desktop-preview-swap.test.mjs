@@ -31,6 +31,14 @@ test('A failed replacement cannot leave the previous formula labelled as the cur
  const second=p.swap('invalid');p.pending[1].reject(Error('decode failed'));await second;
  assert.equal(p.target.src,'');assert.equal(p.visibility.at(-1),false);
 });
+test('A decoded image with an empty intrinsic dimension leaves a clean preview placeholder',async()=>{
+ const p=preview(),pending=p.swap('zero-height');
+ Object.assign(p.pending[0].image,{naturalWidth:100,naturalHeight:0});
+ p.pending[0].resolve();
+ assert.equal(await pending,false);
+ assert.equal(p.target.src,'');
+ assert.deepEqual(p.visibility,[false]);
+});
 test('The current decoded image is reused and invalidates an obsolete replacement',async()=>{
  const p=preview(),first=p.swap('first');p.pending[0].resolve();await first;
  const loading=p.swap('second');await p.swap('first');p.pending[1].resolve();await loading;

@@ -9,10 +9,7 @@
   const standaloneSelection=!wordTicket&&selected&&!selected.error;
   const detached=!wordTicket&&!selected?window.wordDetachedCleanBaseline:null;
   const layout=wordLayout(),knownLayout=['inline','display','numbered-left','numbered-right'].includes(layout.mode)&&[layout.chapter,layout.section].every(n=>Number.isSafeInteger(n)&&n>0&&n<=32767);
-  const baseline=standaloneSelection?{
-   mode:selected.layout?.mode||'inline',numberFormat:selected.editorNumberFormatBaseline??selected.layout?.numberFormat??'(#E1)',
-   chapter:Number(selected.editorCounterBaseline?.chapter??selected.layout?.chapter??1),section:Number(selected.editorCounterBaseline?.section??selected.layout?.section??1)
-  }:detached?.layout??{mode:'inline',numberFormat:'(#E1)',chapter:1,section:1};
+  const baseline=standaloneLayoutBaseline();
   const layoutChanged=knownLayout&&Object.keys(baseline).some(key=>layout[key]!==baseline[key]);
   if(boundEditor&&!wordSessionChanged()&&!(standaloneSelection&&layoutChanged)&&!outcomeUnknown)return null;
   const patch=window.desktopTypographyPatch?.();

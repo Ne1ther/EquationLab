@@ -2,8 +2,10 @@
 #import <AppKit/AppKit.h>
 #include "word_insertion.hpp"
 #include "word_document_requests.hpp"
+#include "word_temporary_files.hpp"
 #include <cstring>
 #include <cerrno>
+#include <climits>
 #include <fcntl.h>
 #include <os/log.h>
 #include <sys/stat.h>
@@ -33,6 +35,7 @@ void EquationLabDiscardDocumentParts();
 @property(nonatomic,strong) NSDate* serviceWakeDeadline;
 @property(nonatomic,strong) NSData* fragment;
 @property(nonatomic,strong) NSURL* fragmentFile;
+@property(nonatomic) int fragmentDescriptor;
 @property(nonatomic,strong) dispatch_source_t deliveryCleanup;
 @property(nonatomic) NSTimeInterval deliveryCleanupAt;
 @property(nonatomic) NSUInteger fileNameCursor;
@@ -53,6 +56,10 @@ void EquationLabDiscardDocumentParts();
 @property(nonatomic) BOOL enrichmentClaimed;
 @property(nonatomic) BOOL enrichmentFinished;
 @property(nonatomic,strong) NSDate* editorLaunchDeadline;
+@property(nonatomic) BOOL targetCheckSupport;
+@property(nonatomic,copy) NSString* targetCheckNonce;
+@property(nonatomic) std::int32_t targetCheckClaim;
+@property(nonatomic,strong) NSNumber* targetCheckResult;
 - (void)poll;
 - (void)openWithBody:(NSDictionary*)body;
 - (void)checkServiceWakeDeadline;
@@ -78,6 +85,7 @@ ELWordInsertion* insertion;
 std::int32_t insertionError=0;
 std::int32_t acknowledgementError=0;
 std::uint64_t insertionGeneration=0;
+std::int32_t insertionTargetCheckSerial=0;
 NSMutableDictionary<NSString*,ELWordAcknowledgement*>* pendingAcknowledgements;
 NSMutableArray<ELWordAcknowledgement*>* terminalAcknowledgements;
 }
@@ -111,6 +119,21 @@ static void logInsertionFailure(const char* phase,NSInteger code,NSError* error=
 
 static NSDictionary* insertionPollBody(NSString* ticket,NSString* session,BOOL replay) {
     return replay?@{@"ticket":ticket,@"session":session,@"insertionReplay":@YES}:@{@"ticket":ticket,@"session":session};
+}
+
+static bool updateInsertionTargetCheck(ELWordInsertion* state,id suppliedNonce){
+    if(!state.targetCheckSupport)return true;
+    if(!suppliedNonce){
+        state.targetCheckNonce=nil;state.targetCheckClaim=0;state.targetCheckResult=nil;
+        return true;
+    }
+    NSCharacterSet* invalid=[[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet];
+    if(![suppliedNonce isKindOfClass:NSString.class]||[suppliedNonce length]!=64||[suppliedNonce rangeOfCharacterFromSet:invalid].location!=NSNotFound)return false;
+    if([state.targetCheckNonce isEqual:suppliedNonce])return true;
+    state.targetCheckNonce=suppliedNonce;
+    state.targetCheckClaim=0;state.targetCheckResult=nil;
+    EquationLabWakeWordHost();
+    return true;
 }
 
 static NSMutableDictionary<NSString*,ELWordAcknowledgement*>* acknowledgementQueue() {
@@ -164,7 +187,14 @@ static void endInsertion(ELWordInsertion* state,std::int32_t error,bool cancel) 
     state.ended=YES;state.fragment=nil;state.request=nil;state.enrichmentFinished=YES;
     cancelDeliveryCleanup(state);
     if(state.fragmentFile){
-        if(unlink(state.fragmentFile.fileSystemRepresentation)&&errno!=ENOENT)logInsertionFailure("unlink-fragment",errno);
+        namespace temp=bridge_probe::word_temporary_files;
+        const int directory=temp::openDirectory(state.directory);
+        if(directory>=0){
+            struct stat st{};
+            if(!fstat(state.fragmentDescriptor,&st))temp::remove(directory,state.fragmentFile.lastPathComponent.fileSystemRepresentation,st);
+            close(directory);
+        }else logInsertionFailure("unlink-fragment",errno);
+        close(state.fragmentDescriptor);
         state.fragmentFile=nil;
     }
     if(state.enrichmentClaimed)EquationLabDiscardDocumentParts();
@@ -378,10 +408,18 @@ static void queueAcknowledgement(NSString* ticket,NSString* session,ELWordInsert
         return;
     }
     __weak ELWordInsertion* weak=self;
-    self.request=EquationLabTransportRequest(@"/api/native-poll",insertionPollBody(self.ticket,self.session,self.replayDelivery),^(NSDictionary* result,NSError* error){
+    NSMutableDictionary* body=[insertionPollBody(self.ticket,self.session,self.replayDelivery) mutableCopy];
+    NSDictionary* targetCheck=self.targetCheckNonce&&self.targetCheckResult?@{@"nonce":self.targetCheckNonce,@"valid":self.targetCheckResult}:nil;
+    if(targetCheck)body[@"insertionTargetCheck"]=targetCheck;
+    self.request=EquationLabTransportRequest(@"/api/native-poll",body,^(NSDictionary* result,NSError* error){
         ELWordInsertion* state=weak;if(!state||state.ended||state!=insertion)return;state.request=nil;
         if(error){if(++state.attempts>3){logInsertionFailure("poll",4,error);endInsertion(state,4,true);return;}}
         else if([result[@"state"] isEqual:@"complete"]){
+            // A check only applies to a flow that received a challenge.
+            // Ordinary inserts can still complete on their first poll.
+            if(state.targetCheckNonce&&![targetCheck[@"valid"] boolValue]){
+                logInsertionFailure("target-check-missing",6);EquationLabFinishWordInsertion(false);return;
+            }
             NSString* mode=[result[@"insertionMode"] isKindOfClass:NSString.class]?result[@"insertionMode"]:nil;
             if(!mode||![@[@"inline",@"display",@"numbered-left",@"numbered-right"] containsObject:mode]){EquationLabFinishWordInsertion(false);return;}
             id value=result[@"insertionNumberFormat"];
@@ -396,7 +434,9 @@ static void queueAcknowledgement(NSString* ticket,NSString* session,ELWordInsert
             scheduleDeliveryCleanup(state);EquationLabWakeWordHost();return;
         }else if([result[@"state"] isEqual:@"cancelled"]){endInsertion(state,0,false);return;}
         else if(![result[@"state"] isEqual:@"editing"]){endInsertion(state,5,true);return;}
-        else if([result[@"loadDocument"] boolValue]&&[state.initialDocument[@"scope"] isEqual:@"insertion"]&&!state.enrichmentFinished){
+        else if(!updateInsertionTargetCheck(state,result[@"verifyInsertionTarget"])){
+            logInsertionFailure("target-check-nonce",5);endInsertion(state,5,true);return;
+        }else if([result[@"loadDocument"] boolValue]&&[state.initialDocument[@"scope"] isEqual:@"insertion"]&&!state.enrichmentFinished){
             if(!state.enrichmentDeadline){
                 state.enrichmentDeadline=[NSDate dateWithTimeIntervalSinceNow:60];EquationLabWakeWordHost();
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_SEC),dispatch_get_main_queue(),^{
@@ -411,16 +451,19 @@ static void queueAcknowledgement(NSString* ticket,NSString* session,ELWordInsert
 }
 @end
 
-std::int32_t EquationLabBeginWordInsertion(NSURL* directory,NSDictionary* document,NSDictionary* layout,std::int32_t token) {
+std::int32_t EquationLabBeginWordInsertion(NSURL* directory,NSDictionary* document,NSDictionary* layout,std::int32_t token,bool targetCheckSupport) {
     if(!NSThread.isMainThread||!directory||!document||token<=0||insertion)return -1;
+    bridge_probe::word_temporary_files::sweep(directory);
     ELWordInsertion* state=[ELWordInsertion new];state.directory=directory;state.token=token;state.initialDocument=[document copy];
+    state.targetCheckSupport=targetCheckSupport;
     // Reserve a disjoint, random uint64 session namespace from live OLE IDs.
     std::uint64_t identity=0;arc4random_buf(&identity,sizeof(identity));identity|=1ull<<63;
     state.session=[NSString stringWithFormat:@"%llu",static_cast<unsigned long long>(identity)];
     state.documentRequestId=[bridge_probe::openingWordDocumentRequestId() copy];
     state.documentRequestWatchUntil=[NSDate dateWithTimeIntervalSinceNow:65];
     state.generation=++insertionGeneration;state.deadline=[NSDate dateWithTimeIntervalSinceNow:20*60];insertion=state;insertionError=0;acknowledgementError=0;
-    NSDictionary* body=@{@"session":state.session,@"acknowledgement":@YES,@"numberingContextSupport":@YES,@"document":document,@"layout":layout};
+    NSMutableDictionary* body=[@{@"session":state.session,@"acknowledgement":@YES,@"numberingContextSupport":@YES,@"document":document,@"layout":layout} mutableCopy];
+    if(targetCheckSupport)body[@"insertionTargetCheckSupport"]=@YES;
     [state openWithBody:body];
     return 0;
 }
@@ -448,17 +491,21 @@ std::int32_t EquationLabTakeWordInsertionFile(){
     NSString* nonce=[NSUUID.UUID.UUIDString.lowercaseString stringByReplacingOccurrencesOfString:@"-" withString:@""];
     NSURL* file=[state.directory URLByAppendingPathComponent:[NSString stringWithFormat:@"word-insert-%@.docx",nonce]];
     // Never replace an earlier path, even if its file is still open in Word.
-    int fd=open(file.fileSystemRepresentation,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
-    if(fd<0){logInsertionFailure("open-fragment",errno);EquationLabFinishWordInsertion(false);return -2;}
+    const int directory=bridge_probe::word_temporary_files::openDirectory(state.directory);
+    if(directory<0){logInsertionFailure("open-fragment-directory",errno);EquationLabFinishWordInsertion(false);return -2;}
+    const int fd=openat(directory,file.lastPathComponent.fileSystemRepresentation,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+    const int openError=fd<0?errno:0;
+    close(directory);
+    if(fd<0){logInsertionFailure("open-fragment",openError);EquationLabFinishWordInsertion(false);return -2;}
     state.fragmentFile=file;
-    struct stat stat{};bool ok=!fstat(fd,&stat)&&S_ISREG(stat.st_mode)&&stat.st_uid==geteuid()&&!fchmod(fd,0600);
+    state.fragmentDescriptor=fd;
+    struct stat stat{};bool ok=!flock(fd,LOCK_SH|LOCK_NB)&&!fstat(fd,&stat)&&bridge_probe::word_temporary_files::ownedRegular(stat)&&!fchmod(fd,0600);
     const auto* bytes=static_cast<const unsigned char*>(data.bytes);std::size_t used=0;
     while(ok&&used<data.length){
         const auto count=write(fd,bytes+used,data.length-used);
         if(count<0&&errno==EINTR)continue;
         if(count<=0)ok=false;else used+=static_cast<std::size_t>(count);
     }
-    if(close(fd))ok=false;
     if(!ok){logInsertionFailure("write-fragment",errno);EquationLabFinishWordInsertion(false);return -2;}
     state.fileNameCursor=0;return token;
 }
@@ -492,6 +539,26 @@ std::int32_t EquationLabFinishClaimedWordInsertion(std::int32_t token,WordInsert
     return 0;
 }
 std::int32_t EquationLabWordInsertionError(){return insertionError?insertionError:acknowledgementError;}
+
+std::int32_t EquationLabTakeInsertionTargetCheck(){
+    if(!NSThread.isMainThread||!isCurrentInsertion(insertion)||!insertion.targetCheckNonce||insertion.targetCheckClaim||insertion.targetCheckResult)return 0;
+    if(insertionTargetCheckSerial==INT32_MAX)insertionTargetCheckSerial=0;
+    insertion.targetCheckClaim=++insertionTargetCheckSerial;
+    return insertion.targetCheckClaim;
+}
+
+std::int32_t EquationLabInsertionTargetCheckToken(){
+    return NSThread.isMainThread&&isCurrentInsertion(insertion)&&insertion.targetCheckClaim?insertion.token:0;
+}
+
+std::int32_t EquationLabFinishInsertionTargetCheck(std::int32_t signedClaim){
+    if(!NSThread.isMainThread||signedClaim==0||signedClaim==INT32_MIN)return -1;
+    const auto claim=signedClaim<0?-signedClaim:signedClaim;
+    if(!isCurrentInsertion(insertion)||insertion.targetCheckClaim!=claim)return 1;
+    insertion.targetCheckClaim=0;
+    insertion.targetCheckResult=@(signedClaim>0);
+    return 0;
+}
 
 std::int32_t EquationLabInsertionDocumentRequestToken(){
     if(!NSThread.isMainThread||!insertion||insertion.ended||insertion.fragment||!insertion.enrichmentDeadline||insertion.enrichmentFinished||insertion.enrichmentRequest)return 0;

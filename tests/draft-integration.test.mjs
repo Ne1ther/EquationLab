@@ -17,7 +17,8 @@ function editor({recovered,restoreResult=recovered}={}){
   changed(){},validate:async()=>{},perform:async fn=>fn()
  });
  c.window.editorIsComposing=()=>composing;c.window.desktopTypographyPatch=()=>null;c.window.desktopTypographySnapshot=()=>null;c.window.desktopTypographyRestorePatch=()=>{};c.window.desktopTypographyReady=Promise.resolve();
- vm.runInContext(controller+'\n'+integration,c);
+ const baseline=app.slice(app.indexOf('function standaloneLayoutBaseline('),app.indexOf('window.nativeResumeWordDocument='));
+ vm.runInContext([controller,baseline,integration].join('\n'),c);
  return {c,calls,element,compose:value=>{composing=value;}};
 }
 test('a blank draft retains layout-only changes and layout input is connected to persistence',async()=>{

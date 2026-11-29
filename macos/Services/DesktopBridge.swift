@@ -8,6 +8,7 @@ import CoreFoundation
 final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate {
     weak var webView: WKWebView?
     weak var editorWindow: NSWindow?
+    var updateInstallInputSuspended = false
     @Published var state = WorkbenchState() {
         didSet {
             if oldValue.categories != state.categories { scheduleMenuLocalization() }
@@ -17,6 +18,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         }
     }
     private let engine = EquationEngine()
+    private let wordQuitPreparation = WordQuitPreparation()
     var wordPluginDiagnosticInput: [String: Any] = [:]
     @Published var copyingWordDiagnostics = false
     @Published var showDocumentTools = false
@@ -96,7 +98,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     private var wordSessionDelivered = false
     private var wordOpenStarted: CFAbsoluteTime?
     private var pendingWordTickets: [String] = []
-    private var filePanelPending = false
+    @Published private(set) var filePanelPending = false
     private var wordToolIntents: [String: String] = [:]
     private var wordDocumentRequestIDs: [String: String] = [:]
     private var deliveringWordTicket: String?
@@ -454,14 +456,30 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         syncInterfaceLanguage(); deliverWordSession()
         if refreshWordDocumentAfterLoad { refreshVisibleWordDocumentIfNeeded() }
     }
-    func invoke(_ function: String, argument: Int? = nil) { webView?.evaluateJavaScript("window.\(function)?.(\(argument.map(String.init) ?? ""))", completionHandler: nil) }
+    func invoke(_ function: String, argument: Int? = nil) {
+        guard !updateInstallInputSuspended else { return }
+        webView?.evaluateJavaScript("window.\(function)?.(\(argument.map(String.init) ?? ""))", completionHandler: nil)
+    }
     func invoke(_ function: String, argument: String) {
-        guard let data = try? JSONSerialization.data(withJSONObject: [argument], options: [.fragmentsAllowed]),
+        guard !updateInstallInputSuspended,
+              let data = try? JSONSerialization.data(withJSONObject: [argument], options: [.fragmentsAllowed]),
               let encoded = String(data: data, encoding: .utf8),
               let webView else { return }
         webView.evaluateJavaScript("window.\(function)?.(\(encoded.dropFirst().dropLast()))", completionHandler: nil)
     }
-    func prepareToClose(_ completion: @escaping (Bool) -> Void) {
+    func prepareWordSessionToQuit(_ completion: @escaping (Bool) -> Void) {
+        let closingWebView = webView
+        wordQuitPreparation.run(
+            prepareToClose: { attempt, finish in self.prepareToClose(quitAttempt: attempt, finish) },
+            invalidate: { [weak closingWebView] token in
+                closingWebView?.evaluateJavaScript("window.nativeInvalidateQuitPreparation?.(\(token))", completionHandler: nil)
+            },
+            prepareDraft: prepareDraftToQuit,
+            timedOut: wordQuitPreparationTimedOut,
+            reply: completion
+        )
+    }
+    func prepareToClose(quitAttempt: WordQuitPreparation.Attempt? = nil, _ completion: @escaping @MainActor (Bool) -> Void) {
         recordWindowEvent("close_requested", reason: wordSessionActive ? "word-session" : "standalone")
         guard hasWordSessionOrRequest else {
             webView?.evaluateJavaScript("window.nativeStopWordThumbnails?.()", completionHandler: nil)
@@ -480,7 +498,20 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             }
             state.message = "公式仍在载入，请稍后关闭窗口。"; state.messageError = true; completion(false); return
         }
-        webView.callAsyncJavaScript("return await window.nativePrepareToClose()", arguments: [:], in: nil, in: .page) { [weak self] result in
+        let script: String
+        let arguments: [String: Any]
+        if let attempt = quitAttempt {
+            script = "return await window.nativePrepareToClose(quitToken, deadlineMilliseconds)"
+            arguments = ["quitToken": attempt.token, "deadlineMilliseconds": attempt.deadlineMilliseconds]
+        } else {
+            script = "return await window.nativePrepareToClose()"
+            arguments = [:]
+        }
+        webView.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .page) { [weak self, weak webView] result in
+            if let attempt = quitAttempt {
+                guard let self, let webView, self.webView === webView,
+                      self.wordQuitPreparation.accepts(attempt.token) else { return }
+            }
             switch result {
             case .success(let value):
                 // A completed close belongs to the session that requested it.
@@ -494,25 +525,22 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             }
         }
     }
+    private func wordQuitPreparationTimedOut() {
+        webView?.evaluateJavaScript("window.nativeResumeWordThumbnails?.()", completionHandler: nil)
+        state.message = language.usesEnglish ? "Timed out waiting for the Word session. Save the equation before trying to quit again." : "等待 Word 会话响应超时，已取消退出。请保存公式后重试。"
+        state.messageError = true
+    }
     func prepareDraftToQuit(_ completion: @escaping (Bool) -> Void) {
         guard let webView, editorReady else { completion(true); return }
-        var replied = false
-        let watchdog = DispatchWorkItem { [weak self] in
-            guard !replied else { return }
-            replied = true
-            if let self {
+        let deadline = MainRunLoopDeadline<Result<Any, Error>?>(seconds: 6, onTimeout: { nil }) { [weak self] result in
+            guard let self else { completion(false); return }
+            guard let result else {
                 self.state.message = self.language.usesEnglish ? "Draft backup timed out. Save the equation before quitting." : "草稿备份超时，已取消退出。请保存公式后重试。"
                 self.state.messageError = true
+                completion(false)
+                return
             }
-            completion(false)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: watchdog)
-        webView.callAsyncJavaScript("return await window.nativeFlushDraft?.() ?? true", arguments: [:], in: nil, in: .page) { [weak self] result in
-            guard !replied else { return }
-            replied = true
-            watchdog.cancel()
-            if case .success(let value) = result, value as? Bool == true { completion(self?.hasWordSessionOrRequest != true); return }
-            guard let self else { completion(false); return }
+            if case .success(let value) = result, value as? Bool == true { completion(true); return }
             if self.editorWindow?.attachedSheet != nil {
                 self.state.message = self.language.usesEnglish ? "Draft backup is incomplete. Close the current panel and try again." : "草稿备份尚未完成，请关闭当前面板后重试。"
                 self.state.messageError = true
@@ -524,11 +552,14 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             alert.informativeText = self.language.usesEnglish ? "Finish composing text or save the equation before quitting. You can also quit without this backup." : "可以完成输入、保存或导出公式后再退出，也可以放弃本次备份并退出。"
             alert.addButton(withTitle: self.language.usesEnglish ? "Keep editing" : "继续编辑")
             alert.addButton(withTitle: self.language.usesEnglish ? "Quit without backup" : "放弃备份并退出")
-            let discard = alert.runModal() == .alertSecondButtonReturn
-            completion(discard && !self.hasWordSessionOrRequest)
+            completion(alert.runModal() == .alertSecondButtonReturn)
+        }
+        webView.callAsyncJavaScript("return await window.nativeFlushDraft?.() ?? true", arguments: [:], in: nil, in: .page) { [weak deadline] result in
+            deadline?.resolve(result)
         }
     }
     func action(_ action: String, _ payload: [String: Any] = [:]) {
+        guard !updateInstallInputSuspended else { return }
         if action == "category", let name = payload["name"] as? String, state.categories.contains(name) { state.activeCategory = name }
         let start = DispatchTime.now().uptimeNanoseconds
         webView?.callAsyncJavaScript("return await window.workbenchAction(action, payload)", arguments: ["action": action, "payload": payload], in: nil, in: .page) { [weak self] result in
@@ -619,7 +650,20 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             return
         }
         guard let id = body["id"] as? String else { return }
-        let payload = body["payload"] as? [String: Any] ?? [:]
+        var payload = body["payload"] as? [String: Any] ?? [:]
+        if let token = payload.removeValue(forKey: "quitToken") {
+            // A message sent before expiry may reach this process after it.
+            guard let origin = message.webView, origin === webView, message.frameInfo.isMainFrame,
+                  wordQuitPreparation.acceptsBridgeToken(token) else {
+                if action == "wordSessionInsert" || action == "wordSessionSave" {
+                    reply(id, ["ok": false, "error": "The Word quit preparation expired.",
+                               "submissionState": "not-submitted"], to: message)
+                } else {
+                    reply(id, ["ok": false, "cancelled": true], to: message)
+                }
+                return
+            }
+        }
         if action == "confirmDraftDiscard" {
             let alert = NSAlert()
             alert.messageText = language.usesEnglish ? "Discard the recovery draft?" : "丢弃这份恢复草稿？"
@@ -650,6 +694,25 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             alert.informativeText = t("要写入本次编号修改，Word 会先将本文档的旧 Equation Lab 编号转换为共享 MathType 编号。现有引用仍指向原公式。")
             alert.addButton(withTitle: t("保留编号草稿"))
             alert.addButton(withTitle: t("转换并更新"))
+            reply(id, ["ok": true, "data": ["confirmed": alert.runModal() == .alertSecondButtonReturn]]); return
+        }
+        if action == "confirmWordInsertionLayout" {
+            let labels = ["numberFormat": t("编号格式"), "chapter": t("章"), "section": t("节")]
+            let fields = (payload["fields"] as? [String] ?? []).compactMap { labels[$0] }
+            guard !fields.isEmpty else {
+                reply(id, ["ok": true, "data": ["confirmed": false]]); return
+            }
+            showEditorWindow()
+            let alert = NSAlert()
+            let english = language.usesEnglish
+            alert.messageText = english ? "Use the Word layout for insertion?" : "使用 Word 布局继续插入？"
+            let explanation = english
+                ? "The target Word layout will replace these settings you edited in your draft."
+                : "目标 Word 布局将替换你在草稿中修改过的以下设置。"
+            alert.informativeText = explanation + "\n\n" + fields.joined(separator: english ? ", " : "、")
+            let cancel = alert.addButton(withTitle: english ? "Cancel (keep draft)" : "取消（保留当前草稿）")
+            cancel.keyEquivalent = "\u{1b}"
+            alert.addButton(withTitle: english ? "Continue (use Word layout)" : "继续插入（使用 Word 布局）")
             reply(id, ["ok": true, "data": ["confirmed": alert.runModal() == .alertSecondButtonReturn]]); return
         }
         if action == "confirmWordSessionSwitch" {

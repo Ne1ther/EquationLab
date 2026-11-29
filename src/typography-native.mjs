@@ -1,5 +1,6 @@
-import {editCharacters,inspectOle,replaceOleLatex,symbolOperatorPosition,wrapNative} from './native.mjs';
+import {editCharacters,inspectOle,nativeLatex,replaceOleLatex,symbolOperatorPosition,wrapNative} from './native.mjs';
 import {EQP_SPACING_KEYS,EQP_SIZE_KEYS} from './eqp.mjs';
+import {defaultTextEncoding,portableTextFonts} from './native-text-fonts.mjs';
 
 const UNIT_NAMES=Object.freeze(['in','cm','pt','pc','%']);
 const STYLE_LABELS=['Text','Function','Variable','L.C. Greek','U.C. Greek','Symbol','Vector-Matrix','Number','User 1','User 2','MT Extra','East Asian Text'];
@@ -9,11 +10,9 @@ const SPACE_LABELS=['行距','矩阵行距','矩阵列距','上标高度','下�
 // not published; no guessed factory min/max is attached to these descriptors.
 export const TYPOGRAPHY_SPACES=Object.freeze(EQP_SPACING_KEYS.map((key,id)=>Object.freeze({id,key,label:SPACE_LABELS[id],units:Object.freeze([16,17,22].includes(id)?['%']:[...UNIT_NAMES]),range:null,rendering:'preserved-native-preference; exact layout not implemented'})));
 export const TYPOGRAPHY_EXTRA_SIZES=Object.freeze(EQP_SIZE_KEYS.slice(5).map((key,id)=>Object.freeze({id,key,label:['用户字号 1','用户字号 2','缩小/放大增量'][id],units:UNIT_NAMES,range:id<2?'absolute: 2–127 pt; relative: positive':'positive increment; vendor maximum unknown'})));
-// These ordinary Latin families use the Windows basic-codepage encoding that
-// must ALREADY be declared in the source MTEF. Symbol/MT Extra use the officially
-// predefined encodings 3/4. An unknown family never gets a guessed encoding.
-export const TYPOGRAPHY_FONTS=Object.freeze(['Times New Roman','Arial','Calibri','Courier New','Cambria','Cambria Math','Symbol','MT Extra']);
-const LATIN=new Set(TYPOGRAPHY_FONTS.filter(f=>!['Symbol','MT Extra'].includes(f)).map(f=>f.toLowerCase()));
+// Symbol/MT Extra use predefined encodings 3/4. Font changes are limited to
+// known mappings or a known encoding already declared by the source.
+export const TYPOGRAPHY_FONTS=Object.freeze(['Times New Roman','Arial','Calibri','Courier New','Cambria','Cambria Math','Symbol','MT Extra',...portableTextFonts]);
 const MAX_OLE_BYTES=16*1024*1024;
 const cat=(...parts)=>Buffer.concat(parts.map(p=>Buffer.isBuffer(p)?p:Buffer.from(p)));
 const uint=n=>{if(!Number.isInteger(n)||n<0||n>65535)throw Error('Invalid native font index');if(n<255)return Buffer.from([n]);const b=Buffer.alloc(3);b[0]=255;b.writeUInt16LE(n,1);return b;};
@@ -46,7 +45,7 @@ function encodeDimensions(values,source){
  return cat([values.length],nibble.reduce((out,n,i)=>{if(!(i%2))out.push(n<<4|nibble[i+1]);return out;},[]));
 }
 function encodingName(index,encodings){return index===1?'MTCode':index===2?'Unknown':index===3?'Symbol':index===4?'MTExtra':encodings[index-5]?.name;}
-function knownEncoding(index,encodings){return ['MTCode','Symbol','MTExtra','WinAllBasicCodePages','WinANSI'].includes(encodingName(index,encodings));}
+function knownEncoding(index,encodings){return ['MTCode','Symbol','MTExtra','WinAllBasicCodePages','WinAllCodePages','WinANSI'].includes(encodingName(index,encodings));}
 function collect(nodes,predicate){const out=[];function walk(ns){for(const n of ns){if(predicate(n))out.push(n);if(n.children)walk(n.children);}}walk(nodes);return out;}
 function state(ole,inspected){
  if(!Buffer.isBuffer(ole)&&!(ole instanceof Uint8Array))throw Error('Typography requires an OLE byte buffer');
@@ -122,19 +121,34 @@ function applyDimensions(edits,values,{offset=0,count,kind}){
  }
  return changed;
 }
-function chooseFont(s,name,newFonts){
+function chooseFont(s,name,newFonts,styleId,currentIndex){
  if(typeof name!=='string'||name.length<1||name.length>128||/[\x00-\x1f]/.test(name))throw Error('Invalid font name');
- let index=s.fonts.findIndex(f=>f.name.toLowerCase()===name.toLowerCase())+1;
+ const family=name.toLowerCase();
+ // Segoe UI Symbol also carries local text glyphs with WinAllCodePages.
+ // The Symbol preference needs the Unicode operator mapping regardless of
+ // which same-name FONT_DEF was encountered first in the equation.
+ const requiredEncoding=styleId===6&&family==='segoe ui symbol'?'WinAllBasicCodePages':null;
+ // A same-family edit keeps the definition already bound to the slot.
+ const current=s.fonts[currentIndex-1];
+ const index=current?.name.toLowerCase()===family?currentIndex:
+  s.fonts.findIndex(f=>f.name.toLowerCase()===family&&(!requiredEncoding||encodingName(f.encoding,s.encodings)===requiredEncoding))+1;
  if(index){if(!knownEncoding(s.fonts[index-1].encoding,s.encodings))throw Error('This font uses an unknown native encoding');return {index,encoding:s.fonts[index-1].encoding,name:s.fonts[index-1].name};}
  let encoding,canonical;
- if(name.toLowerCase()==='symbol'){encoding=3;canonical='Symbol';}
- else if(name.toLowerCase()==='mt extra'){encoding=4;canonical='MT Extra';}
- else if(LATIN.has(name.toLowerCase())){
-  const at=s.encodings.findIndex(e=>e.name==='WinAllBasicCodePages');
-  const ansi=s.encodings.findIndex(e=>e.name==='WinANSI');
-  if(at<0&&ansi<0)throw Error('A declared Windows basic-codepage encoding is required for this new font');
-  encoding=(at>=0?at:ansi)+5;canonical=TYPOGRAPHY_FONTS.find(f=>f.toLowerCase()===name.toLowerCase());
- }else throw Error(`Font ${name} has no verified native encoding mapping; source unchanged`);
+ if(family==='symbol'){encoding=3;canonical='Symbol';}
+ else if(family==='mt extra'){encoding=4;canonical='MT Extra';}
+ else {
+  canonical=TYPOGRAPHY_FONTS.find(f=>f.toLowerCase()===family);
+  if(!canonical)throw Error(`Font ${name} has no verified native encoding mapping; source unchanged`);
+  const encodingLabel=requiredEncoding??defaultTextEncoding(canonical);
+  let at=s.encodings.findIndex(e=>e.name===encodingLabel);
+  if(at<0&&(requiredEncoding||encodingLabel==='WinAllCodePages')){
+   at=s.encodings.length;
+   s.encodings.push({name:encodingLabel});
+  }
+  if(at<0)at=s.encodings.findIndex(e=>e.name==='WinANSI');
+  if(at<0)throw Error('A declared Windows basic-codepage encoding is required for this new font');
+  encoding=at+5;
+ }
  const existing=newFonts.findIndex(f=>f.name===canonical&&f.encoding===encoding);
  if(existing>=0)return {index:s.fonts.length+existing+1,encoding,name:canonical};
  newFonts.push({name:canonical,encoding});return {index:s.fonts.length+newFonts.length,encoding,name:canonical};
@@ -183,13 +197,14 @@ function migrateFontDefinitions(s,styles,newFonts,edits){
  if(!lateFonts.length&&!newFonts.length)return Buffer.alloc(0);
  const requiredEncodings=new Set([...lateFonts.map(({node})=>node.encoding),...newFonts.map(({encoding})=>encoding)]);
  const lateEncodings=encodingEntries.filter(({node,index})=>node.start>prefStart&&requiredEncodings.has(index));
+ const newEncodings=encodingEntries.filter(({node,index})=>node.start===undefined&&requiredEncodings.has(index));
  const {data}=s;
  const order=(entries,moved,inserted=[])=>[
   ...entries.filter(({node})=>node.start<prefStart),...moved,...inserted,
   ...entries.filter(entry=>entry.node.start>prefStart&&!moved.includes(entry))
  ];
  const reindex=(entries,base)=>new Map(entries.map(({index},at)=>[index,at+base]));
- const encodings=reindex(order(encodingEntries,lateEncodings),5);
+ const encodings=reindex(order(encodingEntries,lateEncodings,newEncodings),5);
  const addedFonts=newFonts.map(({encoding,name},i)=>({index:fontCount+i+1,node:{encoding,name}}));
  const fonts=reindex(order(fontEntries,lateFonts,addedFonts),1);
  const remapFont=index=>index===0?0:fonts.get(index);
@@ -214,7 +229,9 @@ function migrateFontDefinitions(s,styles,newFonts,edits){
   if(next!==undefined&&next!==style.font)replaceIndex(style,next);
  }
  for(const style of styles)style.font=remapFont(style.font);
- return cat(...lateEncodings.map(({node})=>data.subarray(node.start,node.end)),...[...lateFonts,...addedFonts].map(({node})=>fontRecord(node)));
+ return cat(...lateEncodings.map(({node})=>data.subarray(node.start,node.end)),
+  ...newEncodings.map(({node})=>cat([19],Buffer.from(node.name+'\0','utf8'))),
+  ...[...lateFonts,...addedFonts].map(({node})=>fontRecord(node)));
 }
 
 /** Patch top-level EQN_PREFS and append only necessary FONT_DEF records before
@@ -250,7 +267,7 @@ function patchPreferences(ole,patch,{inspected,rebuildFrom}={}){
    const id=Number(key);object(edit,'style patch');for(const k of Object.keys(edit))if(!['font','style'].includes(k))throw Error(`Unknown style option ${k}`);
    if(!Object.keys(edit).length)throw Error('Style patch is empty');
    const old=styles[id-1]||{font:0,style:0};let next={...old};
-   if(edit.font!==undefined){const font=chooseFont(s,edit.font,newFonts);if(rebuildFrom===undefined)fontChangeEdits(s,id,old,font,fontEdits);next.font=font.index;}
+   if(edit.font!==undefined){const font=chooseFont(s,edit.font,newFonts,id,old.font);if(rebuildFrom===undefined)fontChangeEdits(s,id,old,font,fontEdits);next.font=font.index;}
    if(edit.style!==undefined){if(!Number.isInteger(edit.style)||edit.style<0||edit.style>3)throw Error('Character style must be 0, 1, 2 or 3');if(!next.font)throw Error('Assign a font before formatting an unused style');next.style=edit.style;}
    if(next.font!==old.font||next.style!==old.style){while(styles.length<id)styles.push({font:0,style:0});styles[id-1]=next;styleChanged=true;}
   }
@@ -266,6 +283,7 @@ function patchPreferences(ole,patch,{inspected,rebuildFrom}={}){
  if(patch.extraSizes!==undefined)sizeChanged=applyDimensions(patch.extraSizes,sizes,{offset:5,count:3,kind:'extra'})||sizeChanged;
  if(patch.spaces!==undefined)spaceChanged=applyDimensions(patch.spaces,spaces,{count:30,kind:'space'});
  if(!styleChanged&&!sizeChanged&&!spaceChanged)return Buffer.from(ole);
+ nativeLatex(s.parsed);
  const fonts=migrateFontDefinitions(s,styles,newFonts,fontEdits);
  const sizeBytes=sizeChanged?encodeDimensions(sizes,s.sizes):s.raw.subarray(s.sizes.start,s.sizes.end);
  const spaceBytes=spaceChanged?encodeDimensions(spaces,s.spaces):s.raw.subarray(s.spaces.start,s.spaces.end);

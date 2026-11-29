@@ -59,5 +59,7 @@ Private Sub Host_WindowBeforeDoubleClick(ByVal Sel As Selection, Cancel As Boole
     EquationLabDocumentContext.ELQueueNativeSessionWatch
     Exit Sub
 Failed:
-    MsgBox "Equation Lab: " & Err.Description, vbExclamation, "Equation Lab"
+    MsgBox EquationLabRibbon.ELWordErrorMessage( _
+        "Equation Lab could not open the selected equation.", _
+        "0045 0071 0075 0061 0074 0069 006F 006E 0020 004C 0061 0062 0020 65E0 6CD5 6253 5F00 6240 9009 516C 5F0F 3002", Err.Number), vbExclamation, "Equation Lab"
 End Sub

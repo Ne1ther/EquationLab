@@ -2,6 +2,10 @@ import Foundation
 import AppKit
 import CryptoKit
 
+enum FormulaThumbnailBackdrop: Equatable {
+    case light, dark, neutral
+}
+
 enum InspectorTab: String, CaseIterable, Identifiable {
     case style = "样式", spacing = "排版", document = "文档"
     var id: String { rawValue }
@@ -23,11 +27,13 @@ struct SidebarFormula: Identifiable, Decodable {
     let id: Int
     var label: String = ""
     var detail: String = ""
+    var detailEnglish: String? = nil
     var latex: String = ""
     var image: String? = nil {
         didSet { imageCacheKey = image.map(FormulaImageCache.cacheKey(for:)) }
     }
     var readOnly: Bool = false
+    var imageDeferred: Bool = false
     var position: Int? = nil
     var numberText: String? = nil
     var numberStatus: String? = nil
@@ -35,7 +41,7 @@ struct SidebarFormula: Identifiable, Decodable {
     private var imageCacheKey: NSString? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case id, label, detail, latex, image, readOnly, position, numberText, numberStatus, revealToken
+        case id, label, detail, detailEnglish, latex, image, imageDeferred, readOnly, position, numberText, numberStatus, revealToken
     }
 
     init(from decoder: Decoder) throws {
@@ -43,10 +49,12 @@ struct SidebarFormula: Identifiable, Decodable {
         id = try values.decode(Int.self, forKey: .id)
         label = try values.decodeIfPresent(String.self, forKey: .label) ?? ""
         detail = try values.decodeIfPresent(String.self, forKey: .detail) ?? ""
+        detailEnglish = try values.decodeIfPresent(String.self, forKey: .detailEnglish)
         latex = try values.decodeIfPresent(String.self, forKey: .latex) ?? ""
         let decodedImage = try values.decodeIfPresent(String.self, forKey: .image)
         image = decodedImage
         imageCacheKey = decodedImage.map(FormulaImageCache.cacheKey(for:))
+        imageDeferred = try values.decodeIfPresent(Bool.self, forKey: .imageDeferred) ?? false
         readOnly = try values.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
         position = try values.decodeIfPresent(Int.self, forKey: .position)
         numberText = try values.decodeIfPresent(String.self, forKey: .numberText)
@@ -67,8 +75,11 @@ struct SidebarFormula: Identifiable, Decodable {
         return terms.allSatisfy { content.localizedCaseInsensitiveContains($0) }
     }
     var thumbnail: NSImage? {
+        thumbnailPresentation?.image
+    }
+    var thumbnailPresentation: FormulaThumbnail? {
         guard let image else { return nil }
-        return FormulaImageCache.shared.image(for: image, cacheKey: imageCacheKey)
+        return FormulaImageCache.shared.thumbnail(for: image, cacheKey: imageCacheKey)
     }
     fileprivate var prewarmEntry: (dataURI: String, cacheKey: NSString)? {
         guard let image else { return nil }
@@ -97,11 +108,52 @@ private struct SidebarDelta: Decodable {
     let numberFreshness: SidebarNumberFreshness?
 }
 
+final class FormulaThumbnail {
+    let image: NSImage
+    let pixelSize: CGSize
+    let backdrop: FormulaThumbnailBackdrop
+
+    init(image: NSImage) {
+        self.image = image
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            pixelSize = image.size
+            backdrop = .light
+            return
+        }
+        pixelSize = CGSize(width: cg.width, height: cg.height)
+        backdrop = Self.contrastingBackdrop(for: cg)
+    }
+
+    private static func contrastingBackdrop(for image: CGImage) -> FormulaThumbnailBackdrop {
+        let width = min(96, image.width), height = min(48, image.height)
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                     bytesPerRow: width * 4, space: space,
+                                     bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = bitmap.data else { return .light }
+        bitmap.setBlendMode(.copy)
+        bitmap.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let pixels = data.assumingMemoryBound(to: UInt8.self)
+        var covered = 0, light = 0, dark = 0, transparent = false
+        for offset in stride(from: 0, to: width * height * 4, by: 4) {
+            let alpha = Int(pixels[offset + 3])
+            if alpha < 249 { transparent = true }
+            if alpha < 8 { continue }
+            let value = (2126 * Int(pixels[offset]) + 7152 * Int(pixels[offset + 1]) + 722 * Int(pixels[offset + 2])) / 10_000
+            covered += alpha
+            if value * 255 >= alpha * 170 { light += alpha }
+            if value * 255 <= alpha * 80 { dark += alpha }
+        }
+        guard (transparent || image.width * image.height <= 16), light * 8 > covered else { return .light }
+        return dark * 8 > covered ? .neutral : .dark
+    }
+}
+
 final class FormulaImageCache {
     static let shared = FormulaImageCache()
     static let maxPrewarmBatch = 12
     static let maxPendingPrewarms = 24
-    private let cache: NSCache<NSString, NSImage> = { let result = NSCache<NSString, NSImage>(); result.totalCostLimit = 48 * 1024 * 1024; result.countLimit = 128; return result }()
+    private let cache: NSCache<NSString, FormulaThumbnail> = { let result = NSCache<NSString, FormulaThumbnail>(); result.totalCostLimit = 48 * 1024 * 1024; result.countLimit = 128; return result }()
     private let decodeQueue = DispatchQueue(label: "app.equationlab.formula-image-cache", qos: .utility)
     private let lock = NSLock()
     private var pendingKeys = Set<String>()
@@ -113,12 +165,16 @@ final class FormulaImageCache {
         return Data(digest).base64EncodedString() as NSString
     }
 
-    private static func decodeImage(from dataURI: String) -> (image: NSImage, bytes: Int)? {
+    private static func decodeImage(from dataURI: String) -> (thumbnail: FormulaThumbnail, bytes: Int)? {
         guard let comma = dataURI.firstIndex(of: ",") else { return nil }
         let payload = dataURI[dataURI.index(after: comma)...]
         guard let data = Data(base64Encoded: Data(payload.utf8)),
-              let image = NSImage(data: data) else { return nil }
-        return (image, data.count)
+              let image = NSImage(data: data), image.isValid,
+              image.representations.contains(where: {
+                  $0.pixelsWide > 0 && $0.pixelsHigh > 0 && $0.pixelsWide <= 32_000_000 / $0.pixelsHigh
+              }) else { return nil }
+        let thumbnail = FormulaThumbnail(image: image)
+        return (thumbnail, data.count + (Int(thumbnail.pixelSize.width) * Int(thumbnail.pixelSize.height) * 4))
     }
 
     func image(key: String) -> NSImage? {
@@ -126,15 +182,19 @@ final class FormulaImageCache {
     }
 
     func image(for dataURI: String, cacheKey: NSString? = nil) -> NSImage? {
+        thumbnail(for: dataURI, cacheKey: cacheKey)?.image
+    }
+
+    func thumbnail(for dataURI: String, cacheKey: NSString? = nil) -> FormulaThumbnail? {
         let resolvedKey = cacheKey ?? Self.cacheKey(for: dataURI)
         if let found = cache.object(forKey: resolvedKey) { return found }
         guard let decoded = Self.decodeImage(from: dataURI) else { return nil }
-        cache.setObject(decoded.image, forKey: resolvedKey, cost: decoded.bytes)
-        return decoded.image
+        cache.setObject(decoded.thumbnail, forKey: resolvedKey, cost: decoded.bytes)
+        return decoded.thumbnail
     }
 
     func cachedImage(for dataURI: String, cacheKey: NSString? = nil) -> NSImage? {
-        cache.object(forKey: cacheKey ?? Self.cacheKey(for: dataURI))
+        cache.object(forKey: cacheKey ?? Self.cacheKey(for: dataURI))?.image
     }
 
     func prewarm(_ items: [(dataURI: String, cacheKey: NSString)], limit: Int = maxPrewarmBatch, completion: (() -> Void)? = nil) {
@@ -156,7 +216,7 @@ final class FormulaImageCache {
             for item in scheduled {
                 if self.cache.object(forKey: item.cacheKey) == nil,
                    let decoded = Self.decodeImage(from: item.dataURI) {
-                    self.cache.setObject(decoded.image, forKey: item.cacheKey, cost: decoded.bytes)
+                    self.cache.setObject(decoded.thumbnail, forKey: item.cacheKey, cost: decoded.bytes)
                 }
                 self.lock.lock()
                 self.pendingKeys.remove(item.keyString)

@@ -319,13 +319,14 @@ struct FormulaSidebar: View {
                         .disabled(selectionUnavailable)
                         .accessibilityLabel(rowAccessibilityLabel(item, selected: selectedID == item.id))
                         .accessibilityValue(item.latex)
+                        .accessibilityHint(item.readOnly ? rowDetail(item) : "")
                         .accessibilityAddTraits(selectedID == item.id ? .isSelected : [])
                         .background {
                             let thumbnailDocument = bridge.state.documentPath
                             let fileCopyGeneration = bridge.state.fileCopyGeneration
                             let documentIdentity = fileCopyGeneration == nil ? bridge.state.wordDocumentIdentity : nil
                             let canRequest = fileCopyGeneration != nil || bridge.wordSessionActive || documentIdentity != nil
-                            FormulaThumbnailVisibility(key: "\(thumbnailDocument):\(documentIdentity ?? ""):\(fileCopyGeneration ?? 0):\(item.id)", enabled: canRequest && !showingFavorites && !bridge.state.wordCatalogAvailable && item.image == nil && !item.readOnly) {
+                            FormulaThumbnailVisibility(key: "\(thumbnailDocument):\(documentIdentity ?? ""):\(fileCopyGeneration ?? 0):\(item.id)", enabled: canRequest && !showingFavorites && !bridge.state.wordCatalogAvailable && item.image == nil && (item.imageDeferred || !item.readOnly || !item.latex.isEmpty)) {
                                 thumbnailVisibility(item.id, document: thumbnailDocument, documentIdentity: documentIdentity, fileCopyGeneration: fileCopyGeneration, visible: true)
                             } onHidden: {
                                 thumbnailVisibility(item.id, document: thumbnailDocument, documentIdentity: documentIdentity, fileCopyGeneration: fileCopyGeneration, visible: false)
@@ -333,7 +334,7 @@ struct FormulaSidebar: View {
                         }
                         .listRowBackground(rowSelectionBackground(for: item.id))
                         .contextMenu {
-                            Button(bridge.t(showingFavorites ? "使用此收藏" : "编辑公式")) {
+                            Button(bridge.t(showingFavorites ? "使用此收藏" : item.readOnly ? "查看公式" : "编辑公式")) {
                                 bridge.invoke(showingFavorites ? "nativeFavorite" : "nativeSelectObject", argument: item.id)
                             }.disabled(selectionUnavailable)
                             Button(bridge.t("复制 LaTeX")) {
@@ -349,7 +350,7 @@ struct FormulaSidebar: View {
                                 Button(bridge.t("查看原生设置")) { bridge.invoke("nativeSelectObject", argument: item.id); bridge.inspectorTab = .style; bridge.showInspector = true }.disabled(selectionUnavailable)
                             }
                         }
-                        .help(bridge.t(item.detail))
+                        .help(rowDetail(item))
                         .id(item.id)
                     }
                 }
@@ -469,6 +470,11 @@ struct FormulaSidebar: View {
         return item.numberText ?? bridge.t(waiting ? "编号待载入" : "无已读编号")
     }
 
+    private func rowDetail(_ item: SidebarFormula) -> String {
+        if bridge.language.usesEnglish, let detailEnglish = item.detailEnglish { return detailEnglish }
+        return bridge.t(item.detail)
+    }
+
     private func rowAccessibilityLabel(_ item: SidebarFormula, selected: Bool) -> String {
         let position = item.position ?? item.id + 1
         if showingFavorites { return label("收藏公式 \(position)", "Favorite equation \(position)") }
@@ -535,12 +541,17 @@ struct FormulaSidebar: View {
                             }
                         }
                     }
-                    if let thumbnail = item.thumbnail {
-                        let paper = colorScheme == .dark ? Color(red: 0.94, green: 0.94, blue: 0.93) : Color.white
-                        Image(nsImage: thumbnail)
+                    if let thumbnail = item.thumbnailPresentation {
+                        let paper: Color = switch thumbnail.backdrop {
+                        case .light: colorScheme == .dark ? Color(red: 0.94, green: 0.94, blue: 0.93) : .white
+                        case .dark: Color(red: 0.145, green: 0.153, blue: 0.165)
+                        case .neutral: Color(white: 0.467)
+                        }
+                        Image(nsImage: thumbnail.image)
                             .resizable()
                             .interpolation(.high)
                             .scaledToFit()
+                            .frame(maxWidth: thumbnail.pixelSize.width * 2, maxHeight: min(39, thumbnail.pixelSize.height * 2))
                             .frame(maxWidth: .infinity)
                             .frame(height: 39)
                             .padding(.horizontal, 8)

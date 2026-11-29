@@ -73,8 +73,10 @@ final class EquationEngine: @unchecked Sendable {
     private func receive(_ data: Data, generation token: UUID) {
         guard token == generation else { return }
         buffer.append(data)
-        guard buffer.count <= 48_000_000 else { failAll("公式引擎返回的数据过大"); return }
         while let end = buffer.firstIndex(of: 10) {
+            guard buffer.distance(from: buffer.startIndex, to: end) <= 48_000_000 else {
+                failAll("公式引擎返回的数据过大"); return
+            }
             let line = Data(buffer[..<end]); buffer.removeSubrange(...end)
             guard let result = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                   let id = result["id"] as? String, let request = pending.removeValue(forKey: id) else { continue }
@@ -83,6 +85,7 @@ final class EquationEngine: @unchecked Sendable {
             logger.info("request action=\(request.action, privacy: .public) wall_ms=\(elapsed, format: .fixed(precision: 2)) worker_ms=\(result["elapsedMs"] as? Double ?? 0, format: .fixed(precision: 2))")
             request.completion(result)
         }
+        if buffer.count > 48_000_000 { failAll("公式引擎返回的数据过大") }
     }
 
     private func failure(_ text: String) -> NSError { NSError(domain: "EquationEngine", code: 1, userInfo: [NSLocalizedDescriptionKey: text]) }

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "word_temporary_files.hpp"
 
 extern "C" std::int32_t MathTypeBridgeMathTypeRegistrationState();
 extern "C" std::int32_t MathTypeBridgeWriteStartupReceipt();
@@ -99,7 +100,15 @@ static std::int32_t writeCurrentReceipt(bool automatic){@autoreleasepool{
     const auto state=MathTypeBridgeMathTypeRegistrationState();if(state!=1)return startup_receipt::NotRegistered;
     Dl_info image{};if(!dladdr(reinterpret_cast<void*>(&MathTypeBridgeWriteStartupReceipt),&image)||!image.dli_fname)return startup_receipt::InvalidEnvironment;
     NSString* path=[NSString stringWithUTF8String:image.dli_fname];
-    return startup_receipt::writeForEnvironment({true,true,state,path,static_cast<std::int32_t>(getpid()),[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"],NSDate.date},automatic);
+    const auto result=startup_receipt::writeForEnvironment({true,true,state,path,static_cast<std::int32_t>(getpid()),[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"],NSDate.date},automatic);
+    static bool swept=false;
+    if(result==0&&!swept){
+        swept=true;
+        NSURL* executable=[[NSURL fileURLWithPath:path] URLByResolvingSymlinksInPath];
+        NSURL* startup=executable.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent;
+        bridge_probe::word_temporary_files::sweep([startup URLByAppendingPathComponent:@".EquationLab"]);
+    }
+    return result;
 }}
 
 extern "C" __attribute__((visibility("default")))

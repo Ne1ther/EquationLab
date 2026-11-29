@@ -39,6 +39,7 @@ struct WorkbenchView: View {
                     Button { updater.showPanel = true } label: {
                         Label(bridge.t("有可用更新"), systemImage: "arrow.down.circle.fill").foregroundStyle(.blue)
                     }.help(bridge.t("查看更新与下载进度"))
+                        .disabled(updater.phase == .installing)
                 }
                 Button { bridge.showCommands = true } label: {
                     HStack(spacing: 4) {

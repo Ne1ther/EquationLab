@@ -123,6 +123,7 @@ struct WorkbenchCommands: Commands {
 
     @MainActor
     private func performUndoRedo(redo: Bool) {
+        guard !bridge.updateInstallInputSuspended else { return }
         let responder = NSApp?.keyWindow?.firstResponder
         let canPerform = redo ? bridge.state.canRedo : bridge.state.canUndo
         switch NativeTextInputMonitor.routeUndoRedo(
@@ -338,7 +339,8 @@ struct CommandSearch: View {
         return switch id {
         case "new", "open": !bridge.wordSessionActive
         case "save", "copyPNG": bridge.state.canExport && !bridge.state.busy
-        case "favorite", "copyLatex": !bridge.state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case "favorite": !(bridge.state.readOnly && bridge.state.statusError) && !bridge.state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case "copyLatex": !bridge.state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case "install": !bridge.installationRunning
         default: true
         }

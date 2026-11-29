@@ -3,11 +3,13 @@ import {constants} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {isMainModule} from './cli-entry.mjs';
 import {createInterface} from 'node:readline';
+import {Readable} from 'node:stream';
 import {inspectOle,oleLatex,characters,patchRuler,readRuler} from './native.mjs';
 import {makeNewOle,factoryTypography,MATHTYPE_FACTORY_SOURCE} from './new-formula.mjs';
 import {createDocx,inspectDocx,editDocx,replaceDocxEquation,arrangeDocx,hash} from './document.mjs';
 import {editFormulaOle,readTypography,TYPOGRAPHY_SPACES,TYPOGRAPHY_EXTRA_SIZES} from './typography-native.mjs';
-import {renderNative,nativePdf,warmNativeRenderer} from './font-renderer.mjs';
+import {renderNative,nativePdf,warmNativeRenderer,storedPreviewDataUrl} from './font-renderer.mjs';
+import {maxStoredPreviewBytes,previewDataUrl,storedPreviewType} from './preview-images.mjs';
 import {readEqp,writeEqp} from './eqp.mjs';
 import {previewNumberFormat} from './layout.mjs';
 import {checkedWordNumbering,checkExistingWordNumberingTarget} from './word-numbering.mjs';
@@ -17,10 +19,14 @@ import {preflightTypography,applyTypography,readTypographyPreset,readTypographyP
 import {preflightNumbering,applyNumbering} from './document-numbering-plan.mjs';
 import {createDraftStore} from './draft-store.mjs';
 import {createDocumentSnapshotCache} from './document-snapshot-cache.mjs';
+import {assertEditableFormula,formulaIssue,formulaMessages,formulaRPCError} from './formula-diagnostics.mjs';
 import JSZip from 'jszip';
 
 const drafts=createDraftStore(),draftBases=new Map();
 const thumbnailSize={maxWidth:640,maxHeight:240};
+// The desktop worker's frame limit is 48 MB including catalogue metadata.
+// Count final data URLs per row, including repeated package parts.
+const maxResponseImageBytes=8_000_000;
 // The existing completion wire requires a single-page PDF and positive extents.
 // For existingRevision, the helper validates that envelope but preserves the
 // live preview and its size. Use a fixed 1 pt placeholder to keep older helpers
@@ -55,6 +61,10 @@ startxref
 `,'ascii').toString('base64')};
 
 function applyRuler(ole,payload){return payload.ruler===undefined?ole:patchRuler(ole,payload.ruler);}
+async function renderFormulaPreview(operation){
+ try{return await operation();}
+ catch(error){throw Object.assign(Error('Equation preview could not be generated',{cause:error}),formulaIssue(error,'native-preview'),{previewFailure:true});}
+}
 function editExistingFormula(ole,{mode,latex,replacements,typography}){
  if(mode==='characters'){
   if(replacements==null)throw Error('Invalid character replacement');
@@ -101,6 +111,19 @@ async function writeDocumentCopy(input,output,bytes){
  }finally{await rm(directory,{recursive:true,force:true}).catch(()=>{});}
 }
 
+async function storedImage(entry,type){
+ try{
+  const chunks=[];
+  let length=0;
+  for await(const chunk of Readable.wrap(entry.nodeStream('nodebuffer'))){
+   length+=chunk.length;
+   if(length>maxStoredPreviewBytes)return null;
+   chunks.push(chunk);
+  }
+  return storedPreviewDataUrl(Buffer.concat(chunks,length),type);
+ }catch{return null;}
+}
+
 // Word stages immutable snapshots. Parse each snapshot once, including while
 // individual sidebar thumbnails are arriving, and reuse identical snapshots
 // across OLE activations. Recheck file identity before every reuse.
@@ -108,9 +131,14 @@ const documentCache=createDocumentSnapshotCache({
  inspect:(buffer,options)=>inspectDocx(buffer,{...options,wordPreviewLimits:true}),readTypographyPreset:readTypographyPresetFromPackage,
  extractPreviews:async(bytes,paths)=>{
   const zip=await JSZip.loadAsync(bytes),images=Object.create(null);
-  for(const imagePath of paths)if(/\.(png|jpe?g|gif)$/i.test(imagePath)&&zip.file(imagePath)){
-   const type=imagePath.toLowerCase().endsWith('.png')?'png':imagePath.toLowerCase().endsWith('.gif')?'gif':'jpeg';
-   images[imagePath]=`data:image/${type};base64,${await zip.file(imagePath).async('base64')}`;
+  let remaining=maxResponseImageBytes;
+  for(const imagePath of paths){
+   if(remaining<=0)break;
+   const type=storedPreviewType(imagePath),entry=type&&zip.file(imagePath);
+   const image=entry?await storedImage(entry,type):null;
+   if(image&&image.length>remaining)continue;
+   images[imagePath]=image;
+   if(image)remaining-=image.length;
   }
   return images;
  }
@@ -162,6 +190,18 @@ function cacheThumbnail(key,image){
  while(thumbnailCache.size>256||thumbnailBytes>8_000_000){const first=thumbnailCache.keys().next().value;thumbnailBytes-=thumbnailCache.get(first).length;thumbnailCache.delete(first);}
  return image;
 }
+function canRenderProtectedThumbnail(object){
+ return !!object.previewLatex&&['native-extension','native-layout'].includes(object.previewIssue?.code);
+}
+async function renderNativeThumbnail(object){
+ const {png}=await renderNative(object.ole,{...thumbnailSize,allowUnknownExtensions:object.previewIssue?.code==='native-extension'});
+ return cacheThumbnail(object.nativeSha256,previewDataUrl(png));
+}
+async function checkedStoredThumbnail(object,sourceSha256){
+ if(!storedPreviewType(object.imagePath))return null;
+ const images=await documentCache.getStoredPreviewsForContent(sourceSha256,[object.imagePath]);
+ return images?.[object.imagePath]??null;
+}
 
 async function nativeWordRequest(path,payload){
  // A lost reply to complete cannot tell us whether Word already received the
@@ -210,7 +250,7 @@ async function readWordSession(ticket,execution={},initial=false){
  const documentIdentity=session.document?.identity??null;
  const documentContext=session.documentContext??{state:session.document?'available':'missing',reason:session.document?'legacy-capture':'not-captured',identity:documentIdentity,snapshot:null,count:session.document?result.objects.filter(object=>object.mainDocument===true).length:0,index:session.document?activeIndex:null};
  if(savedCatalogue&&result.objects.length!==documentContext.count)throw Error('Word directory count changed while reading');
- return {...result,documentNumberingRevision:session.document?.numberingRevision??result.documentNumberingRevision,...insertion&&session.document?.scope==='insertion'?{objects:[]}: {},activePath:session.path,activeIndex,documentName:session.document?.name??null,documentIdentity,documentSnapshot:session.document?.snapshot??null,...['selection','insertion'].includes(session.document?.scope)?{documentLoading:true,documentPosition:session.document.position,documentTotal:session.document.count}:{},...savedCatalogue?{savedCatalogue:true,documentLoading:true,documentPosition:activeIndex,documentTotal:documentContext.count}:{},...session.document?.scope==='selection'&&typeof session.catalogProof==='string'?{catalogProof:session.catalogProof,cataloguePreviewAvailable:session.cataloguePreviewAvailable===true}:{},documentContext,hasDocumentContext:!!session.document,wordNumberingSupported:session.numberingSupport===true,wordNumberingContextSupported:session.numberingContextSupport===true,wordNumberingExistingSupported:session.numberingExistingSupport===true&&session.acknowledgement===true,...insertion?{insertion:true,insertionLayout:session.layout}:{},wordTicket:ticket};
+ return {...result,documentNumberingRevision:session.document?.numberingRevision??result.documentNumberingRevision,...insertion&&session.document?.scope==='insertion'?{objects:[]}: {},activePath:session.path,activeIndex,documentName:session.document?.name??null,documentIdentity,documentSnapshot:session.document?.snapshot??null,...['selection','insertion'].includes(session.document?.scope)?{documentLoading:true,documentPosition:session.document.position,documentTotal:session.document.count}:{},...savedCatalogue?{savedCatalogue:true,documentLoading:true,documentPosition:activeIndex,documentTotal:documentContext.count}:{},...session.document?.scope==='selection'&&typeof session.catalogProof==='string'?{catalogProof:session.catalogProof,cataloguePreviewAvailable:session.cataloguePreviewAvailable===true}:{},documentContext,hasDocumentContext:!!session.document,wordNumberingSupported:session.numberingSupport===true,wordNumberingContextSupported:session.numberingContextSupport===true,wordNumberingExistingSupported:session.numberingExistingSupport===true&&session.acknowledgement===true,...insertion?{insertion:true,insertionLayout:session.layout,wordInsertionTargetCheckSupported:session.insertionTargetCheckSupport===true}:{},wordTicket:ticket};
 }
 
 function insertionLayout(value,retained){
@@ -328,18 +368,19 @@ export async function desktopRequest(request,execution={}) {
  if(action==='exportGraphic'){
   const output=payload.source?await documentCopyPath(payload.source.path,payload.output):payload.output;
   let ole;
-  if(payload.source){const {objects}=await readDocument(payload.source.path,payload.source.sourceSha256),o=objects[payload.source.index];if(!o||o.parseError)throw Error(o?.parseError||'原公式不存在');ole=editExistingFormula(o.ole,{...payload.source,latex:payload.latex,typography:payload.typography});}
+  if(payload.source){const {objects}=await readDocument(payload.source.path,payload.source.sourceSha256),o=objects[payload.source.index];if(!o)throw Error('原公式不存在');assertEditableFormula(o);ole=editExistingFormula(o.ole,{...payload.source,latex:payload.latex,typography:payload.typography});}
   else ole=makeNewOle(payload.latex,payload.typography);
   ole=applyRuler(ole,payload);let bytes;
-  if(payload.format==='pdf')bytes=Buffer.from((await nativePdf(ole)).pdf,'base64');
-  else if(payload.format==='svg')bytes=Buffer.from((await renderNative(ole,{raster:false})).svg);
-  else if(payload.format==='png')bytes=(await renderNative(ole)).png;
+  if(payload.format==='pdf')bytes=Buffer.from((await renderFormulaPreview(()=>nativePdf(ole))).pdf,'base64');
+  else if(payload.format==='svg')bytes=Buffer.from((await renderFormulaPreview(()=>renderNative(ole,{raster:false}))).svg);
+  else if(payload.format==='png')bytes=(await renderFormulaPreview(()=>renderNative(ole))).png;
   else throw Error('未知图像格式');
   if(payload.source)await writeDocumentCopy(payload.source.path,output,bytes);
   else await writeFile(output,bytes);
   return {path:payload.output,bytes:bytes.length};
  }
  if(action==='wordSessionRead')return readWordSession(payload.ticket,{},true);
+ if(action==='wordSessionVerifyInsertion')return wordSession('native-insert-verify',{ticket:payload.ticket});
  if(action==='wordSessionDocument'){
   const status=await wordSession('native-enrich-request',{ticket:payload.ticket,...payload.catalogueCount!==undefined?{catalogueCount:payload.catalogueCount}:{}});
   return status.state==='available'?{state:'available',document:await readWordSession(payload.ticket,execution)}:status;
@@ -372,8 +413,7 @@ export async function desktopRequest(request,execution={}) {
    const run=async()=>{
     if(endedWordTickets.has(payload.ticket))throw abortedThumbnailError();
     if(thumbnailCache.has(o.nativeSha256))return thumbnailCache.get(o.nativeSha256);
-    const rendered=await renderNative(o.ole,thumbnailSize);
-    return cacheThumbnail(o.nativeSha256,'data:image/png;base64,'+rendered.png.toString('base64'));
+    return renderNativeThumbnail(o);
    };
    return execution.scheduleThumbnail?execution.scheduleThumbnail(run):run();
   };
@@ -389,21 +429,22 @@ export async function desktopRequest(request,execution={}) {
  }
  if(action==='wordDocumentThumbnail'){
   const {sourceSha256,index,nativeSha256,requestId}=payload;
-  if(!/^[a-f0-9]{64}$/.test(sourceSha256)||!/^[a-f0-9]{64}$/.test(nativeSha256)||
+  if(!/^[a-f0-9]{64}$/.test(sourceSha256)||nativeSha256!==null&&!/^[a-f0-9]{64}$/.test(nativeSha256)||
      !Number.isSafeInteger(index)||index<0||!Number.isSafeInteger(requestId)||requestId<1||
      backgroundThumbnailJobs.has(requestId))throw Error('Invalid cached thumbnail target');
   const snapshot=documentCache.getContent(sourceSha256);
   if(!snapshot)return {unavailable:true};
   const object=snapshot.objects[index];
-  if(!object?.mainDocument||object.parseError||object.previewError||object.nativeSha256!==nativeSha256)return {image:null};
+  if(!object?.mainDocument||object.nativeSha256!==nativeSha256)return {image:null};
   const job={cancelled:false};backgroundThumbnailJobs.set(requestId,job);
   try{
    const run=async()=>{
     if(job.cancelled)return {cancelled:true};
-    let image=thumbnailCache.get(nativeSha256);
-    if(!image){
-     const rendered=await renderNative(object.ole,thumbnailSize);
-     image=cacheThumbnail(nativeSha256,'data:image/png;base64,'+rendered.png.toString('base64'));
+    const protectedFormula=!!(object.parseError||object.previewError);
+    let image=protectedFormula?await checkedStoredThumbnail(object,sourceSha256):null;
+    if(!image&&!job.cancelled&&(!protectedFormula||canRenderProtectedThumbnail(object))){
+     try{image=thumbnailCache.get(nativeSha256)??await renderNativeThumbnail(object);}
+     catch{if(!protectedFormula)image=await checkedStoredThumbnail(object,sourceSha256);}
     }
     return job.cancelled?{cancelled:true}:{image};
    };
@@ -425,7 +466,8 @@ export async function desktopRequest(request,execution={}) {
   if(!['characters','rebuild'].includes(payload.mode))throw Error('未知的 Word 原生编辑模式');
   const {objects}=await inspectDocx(await readFile(sourcePath));
   if(objects.length!==1||payload.index!==undefined&&payload.index!==0)throw Error('Word 编辑会话必须只包含一个原生公式');
-  const owner=objects[0];if(owner.parseError)throw Error(owner.parseError);
+  const owner=objects[0];
+  if(owner.parseError)throw Error('Word 会话源公式已变化，已阻止写回');
   const original=inspectOle(owner.ole).native,expected=Buffer.from(session.native,'base64');
   let same;try{same=expected.length>0&&expected.toString('base64')===session.native&&original.equals(expected);}finally{original.fill(0);expected.fill(0);}
   if(!same)throw Error('Word 会话源公式已变化，已阻止写回');
@@ -457,6 +499,7 @@ export async function desktopRequest(request,execution={}) {
    if(bound?.mainDocument&&bound.nativeSha256===owner.nativeSha256)wordLayout=bound.wordPreview;
   }
   if(session.document?.scope==='selection'&&!existingNumberOnly)wordLayout={...wordLayout,pendingOwnerCapture:true};
+  assertEditableFormula(o);
   const ole=applyRuler(editExistingFormula(o.ole,payload),payload);
   const editedNative=inspectOle(ole).native;
   let submittedNative,nativeSha256;
@@ -470,14 +513,14 @@ export async function desktopRequest(request,execution={}) {
   }else{
    ({png,...preview}=await nativePdf(ole,{forWord:true,wordLayout,thumbnail:needsThumbnail?thumbnailSize:undefined}));
   }
-  if(png)cacheThumbnail(nativeSha256,'data:image/png;base64,'+png.toString('base64'));
+  if(png)cacheThumbnail(nativeSha256,previewDataUrl(png));
   const result=await wordSession('native-complete',{ticket:payload.ticket,session:session.session,native:submittedNative,...preview,...target?{target}:{},...numbering?{numbering}:{}});
   markWordTicketEnded(payload.ticket);
   return {...result,...session.acknowledgement?{acknowledgement:true}:{}};
  }
  if(action==='validate') {
   const ole=applyRuler(makeNewOle(payload.latex,payload.typography),payload),o=inspectOle(ole),latex=oleLatex(ole);
-  const p=await renderNative(ole,{raster:false});
+  const p=await renderFormulaPreview(()=>renderNative(ole,{raster:false}));
   return {latex,nativeSha256:hash(o.native),nativeBytes:o.native.length,characters:characters(o.parsed).length,svg:p.svg,warnings:p.warnings};
  }
  if(action==='fileCopyThumbnails'){
@@ -502,10 +545,7 @@ export async function desktopRequest(request,execution={}) {
   // Serialize CoreText work and reuse identical formula thumbnails per scan.
   const failedThumbnails=new Set();
   const render=execution.renderThumbnail??(o=>{
-   const work=async()=>{
-    const rendered=await renderNative(o.ole,thumbnailSize);
-    return cacheThumbnail(o.nativeSha256,'data:image/png;base64,'+rendered.png.toString('base64'));
-   };
+   const work=()=>renderNativeThumbnail(o);
    return execution.scheduleThumbnail?execution.scheduleThumbnail(work):work();
   });
   const thumbnail=async o=>{
@@ -520,7 +560,14 @@ export async function desktopRequest(request,execution={}) {
    if(!Array.isArray(payload.onlyIndices)||payload.onlyIndices.length>4||payload.onlyIndices.some(i=>!Number.isInteger(i)||i<0||!objects[i]||mainStoryOnly&&!objects[i].mainDocument))throw Error('Invalid thumbnail indices');
    chosen=[...new Set(payload.onlyIndices)].map(index=>objects[index]);
   }
-  const storedPaths=new Map(),entries=[];
+  const storedPaths=new Map(),protectedPreviews=new Map(),entries=[];
+  let remainingImageBytes=maxResponseImageBytes;
+  function deliverImage(entry,image){
+   if(!image)return;
+   if(image.length>remainingImageBytes){entry.imageDeferred=true;return;}
+   remainingImageBytes-=image.length;
+   entry.image=image;
+  }
   for(const o of chosen){
    let image=null,preserveStored=true;
    // Word's cached OLE image can be tiny or retain an old layout. Supported
@@ -528,17 +575,37 @@ export async function desktopRequest(request,execution={}) {
    if(!o.parseError&&!o.previewError&&o.nativeSha256){
     if(payload.thumbnails===false){image=thumbnailCache.get(o.nativeSha256)??null;preserveStored=false;}
     else if(!payload.thumbnailIndices||payload.thumbnailIndices.includes(o.index)){
-     try{image=await thumbnail(o);preserveStored=false;}
+     try{image=await thumbnail(o);preserveStored=!image;}
      catch(error){if(error?.thumbnailAborted)throw error;/* Lazily preserve the stored preview when rendering fails. */}
     }
    }
-   if(preserveStored&&o.imagePath&&/\.(png|jpe?g|gif)$/i.test(o.imagePath))storedPaths.set(o.index,o.imagePath);
+   if(preserveStored&&storedPreviewType(o.imagePath))storedPaths.set(o.index,o.imagePath);
+   if(o.ole&&o.nativeSha256&&canRenderProtectedThumbnail(o))protectedPreviews.set(o.index,o);
    const detailsLoaded=execution.wordActiveIndex===undefined||o.index===execution.wordActiveIndex;
-   entries.push({index:o.index,part:o.part,mainDocument:o.mainDocument===true,path:o.path,progId:o.progId,latex:o.latex??null,error:o.parseError||o.previewError||null,nativeSha256:o.nativeSha256,application:o.application,layout:o.layout,image,...detailsLoaded?{characters:o.characters,typography:o.typography,ruler:o.ruler??[]}:{editorDetailsLoaded:false}});
+   const issue=o.previewIssue,messages=issue?formulaMessages(issue,{readOnly:true,copyable:!!o.previewLatex}):null;
+   const entry={index:o.index,part:o.part,mainDocument:o.mainDocument===true,path:o.path,progId:o.progId,latex:o.latex??o.previewLatex??null,error:messages?.zh??null,...issue?{formulaIssue:issue,formulaMessages:messages}:{},nativeSha256:o.nativeSha256,application:o.application,layout:o.layout,image:null,...detailsLoaded?{characters:o.characters,typography:o.typography,ruler:o.ruler??[]}:{editorDetailsLoaded:false}};
+   deliverImage(entry,image);
+   entries.push(entry);
   }
   if(storedPaths.size){
    const paths=[...new Set(storedPaths.values())].sort(),images=await documentCache.getStoredPreviews(payload.path,contentHash,paths);
-   for(const entry of entries)if(storedPaths.has(entry.index))entry.image=images[storedPaths.get(entry.index)]??null;
+   for(const entry of entries)if(storedPaths.has(entry.index)){
+    const path=storedPaths.get(entry.index);
+    if(Object.hasOwn(images,path))deliverImage(entry,images[path]);
+    else entry.imageDeferred=true;
+   }
+  }
+  // Display rendering can use native geometry that editable LaTeX cannot
+  // preserve, or show the known body of an unknown extension. Prefer the
+  // host's real picture whenever the snapshot includes one.
+  for(const entry of entries){
+   const object=protectedPreviews.get(entry.index);
+   if(entry.image||entry.imageDeferred||!object)continue;
+   if(payload.thumbnails===false)deliverImage(entry,thumbnailCache.get(object.nativeSha256));
+   else if(!payload.thumbnailIndices||payload.thumbnailIndices.includes(entry.index)){
+    try{deliverImage(entry,await thumbnail(object));}
+    catch(error){if(error?.thumbnailAborted)throw error;}
+   }
   }
   const documentToolObjects=mainStoryOnly&&payload.onlyIndices===undefined&&objects.length!==entries.length?objects.map(({index,nativeSha256})=>({index,nativeSha256})):null;
   return {path:payload.path,sourceSha256:contentHash,objects:entries,...documentToolObjects?{documentToolObjects}:{},...mainStoryOnly?{wordHasLegacyNumbering:hasLegacyNumbering}:{},documentNumberFormat:numberFormat,documentNumberingRevision:numberingRevision,documentTypographyPreset:typographyPreset};
@@ -549,7 +616,8 @@ export async function desktopRequest(request,execution={}) {
   const equations=payload.equations.map(e=>({latex:e.latex,label:e.label||'',typography:e.typography,layout:e.layout,ruler:e.ruler}));
   if(payload.source){
    const {objects}=await readDocument(payload.source.path,payload.source.sourceSha256),o=objects[payload.source.index];
-   if(!o||o.parseError)throw Error(o?.parseError||'原公式不存在');
+   if(!o)throw Error('原公式不存在');
+   assertEditableFormula(o);
    const {typography,...first}=equations[0];
    equations[0]={...first,ole:editExistingFormula(o.ole,{...payload.source,latex:first.latex,typography})};
   }
@@ -560,8 +628,9 @@ export async function desktopRequest(request,execution={}) {
  }
  if(action==='editPreview') {
   const {objects}=await readDocument(payload.input,payload.sourceSha256),o=objects[payload.index];
-  if(!o||o.parseError)throw Error(o?.parseError||'公式不存在');
-  const updated=applyRuler(editExistingFormula(o.ole,{...payload,mode:payload.mode==='rebuild'?'rebuild':'characters'}),payload),latex=oleLatex(updated),p=await renderNative(updated,{raster:false});
+  if(!o)throw Error('公式不存在');
+  assertEditableFormula(o);
+  const updated=applyRuler(editExistingFormula(o.ole,{...payload,mode:payload.mode==='rebuild'?'rebuild':'characters'}),payload),latex=oleLatex(updated),p=await renderFormulaPreview(()=>renderNative(updated,{raster:false}));
   return {latex,nativeSha256:hash(inspectOle(updated).native),svg:p.svg,warnings:p.warnings};
  }
  if(action==='edit') {
@@ -583,19 +652,28 @@ export async function desktopRequest(request,execution={}) {
  }
  if(action==='preview') {
   let ole;
-  if(payload.source){const {objects}=await readDocument(payload.source.path,payload.source.sourceSha256),o=objects[payload.source.index];if(!o||o.parseError)throw Error(o?.parseError||'原公式不存在');ole=editExistingFormula(o.ole,{...payload.source,latex:payload.latex,typography:payload.typography});}
+  if(payload.source){const {objects}=await readDocument(payload.source.path,payload.source.sourceSha256),o=objects[payload.source.index];if(!o)throw Error('原公式不存在');assertEditableFormula(o);ole=editExistingFormula(o.ole,{...payload.source,latex:payload.latex,typography:payload.typography});}
   else ole=makeNewOle(payload.latex,payload.typography);
   ole=applyRuler(ole,payload);
-  if(payload.favoriteThumbnail===true){const p=await renderNative(ole,thumbnailSize);return {png:p.png.toString('base64')};}
-  const p=await renderNative(ole);return {svg:p.svg,png:p.png.toString('base64'),nativeSha256:hash(inspectOle(ole).native)};
+  const p=await renderFormulaPreview(()=>renderNative(ole,payload.favoriteThumbnail===true?thumbnailSize:undefined));
+  if(payload.favoriteThumbnail===true)return {png:p.png.toString('base64')};
+  return {svg:p.svg,png:p.png.toString('base64'),nativeSha256:hash(inspectOle(ole).native)};
  }
  throw Error('未知操作：'+action);
 }
 
+// Leave headroom below the Swift bridge's 48 MB frame limit. An oversized
+// result must fail its own request instead of resetting the shared worker.
+function writeWorkerReply(reply){
+ const json=JSON.stringify(reply);
+ const line=Buffer.byteLength(json)<46_000_000?json:JSON.stringify({id:reply.id,ok:false,...formulaRPCError({code:'native-response-limit'}),elapsedMs:reply.elapsedMs});
+ process.stdout.write(line+'\n');
+}
+
 if(await isMainModule(import.meta.url)){
  if(process.argv.includes('--stdio-worker')){
-  const rendering=createRenderScheduler(warmNativeRenderer().catch(error=>process.stderr.write('Renderer warmup: '+error.message+'\n')));
-  const control=new Set(['wordSessionRead','wordSessionDocument','wordSessionObject','wordSessionCancel','wordSessionStatus','wordSessionNavigate','wordDocumentOpen','wordDocumentStatus','wordDocumentCancel','wordDocumentThumbnailCancel','wordWorkspaceStatus','typography-default','numberingPreview','draftStatus','draftSave','draftClear']),inflight=new Set();
+  const rendering=createRenderScheduler(warmNativeRenderer().catch(()=>process.stderr.write('Renderer warmup failed\n')));
+  const control=new Set(['wordSessionRead','wordSessionVerifyInsertion','wordSessionDocument','wordSessionObject','wordSessionCancel','wordSessionStatus','wordSessionNavigate','wordDocumentOpen','wordDocumentStatus','wordDocumentCancel','wordDocumentThumbnailCancel','wordWorkspaceStatus','typography-default','numberingPreview','draftStatus','draftSave','draftClear']),inflight=new Set();
   // One app-owned process, no socket/listener. Preserve the existing one-shot
   // protocol for installers and tooling. A rejected request never poisons the
   // next request, and all writes/exports retain the same validation path.
@@ -604,7 +682,7 @@ if(await isMainModule(import.meta.url)){
    let id,request;const start=performance.now();
    try{if(Buffer.byteLength(line)>5_000_000)throw Error('请求过大');request=JSON.parse(line);id=request.id;if(typeof id!=='string'||id.length>100)throw Error('无效的请求标识');}
    catch(error){process.stdout.write(JSON.stringify({id,ok:false,error:error.message,elapsedMs:performance.now()-start})+'\n');continue;}
-   const run=async context=>{try{return {ok:true,data:await desktopRequest(request,context)};}catch(error){return {ok:false,error:error.message,...['wordSessionInsert','wordSessionSave'].includes(request.action)?{submissionState:error.submissionState??'not-submitted'}:{}};}};
+   const run=async context=>{try{return {ok:true,data:await desktopRequest(request,context)};}catch(error){return {ok:false,...formulaRPCError(error,request.action),...['wordSessionInsert','wordSessionSave'].includes(request.action)?{submissionState:error.submissionState??'not-submitted'}:{}};}};
    // Status/cancel/open must not wait behind font warmup or thumbnail drawing.
    // Rendering and filesystem mutations retain their original serial order.
    const isPreview=['validate','editPreview'].includes(request.action);
@@ -623,10 +701,13 @@ if(await isMainModule(import.meta.url)){
     timing={queuedMs,executionMs:Math.max(0,totalMs-queuedMs),elapsedMs:performance.now()-start,outcome:result.ok?'fulfilled':'rejected'};
     return result;
    })():rendering.enqueue(run,{priority:isFavoriteThumbnail?2:isPreview?1:0,key,checkpointPreview:isPreview,onTiming:value=>{timing=value;}});
-   const task=execution.then(result=>{if(result.superseded)result={ok:false,cancelled:true,superseded:true};process.stdout.write(JSON.stringify({id,...result,elapsedMs:performance.now()-start,timing})+'\n');});
+   const task=execution.then(result=>{if(result.superseded)result={ok:false,cancelled:true,superseded:true};writeWorkerReply({id,...result,elapsedMs:performance.now()-start,timing});});
    inflight.add(task);task.finally(()=>inflight.delete(task));
   }
   await Promise.all(inflight);
- }else try{let s='';for await(const c of process.stdin){s+=c;if(s.length>5_000_000)throw Error('请求过大');}const data=await desktopRequest(JSON.parse(s));process.stdout.write(JSON.stringify({ok:true,data}));}
- catch(error){process.stdout.write(JSON.stringify({ok:false,error:error.message}));process.exitCode=1;}
+ }else {
+  let request;
+  try{let s='';for await(const c of process.stdin){s+=c;if(s.length>5_000_000)throw Error('请求过大');}request=JSON.parse(s);const data=await desktopRequest(request);process.stdout.write(JSON.stringify({ok:true,data}));}
+  catch(error){process.stdout.write(JSON.stringify({ok:false,...formulaRPCError(error,request?.action)}));process.exitCode=1;}
+ }
 }

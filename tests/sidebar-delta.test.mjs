@@ -48,6 +48,20 @@ test('Early Word catalogue numbers and text replace placeholders without disabli
  p.invalidateCatalogue(document,0,3);
  assert.equal(p.snapshot(next).delta,null);
 });
+test('A progressive read-only row carries its bilingual reason and copyable LaTeX without changing its ID',()=>{
+ const document={catalogProof:'proof',documentTotal:2,documentPosition:0,activeIndex:0,documentLoading:true,objects:[{index:0,latex:'x'}]};
+ const p=publisher(),initial=p.snapshot(document);
+ const formulaMessages={zh:'未知扩展记录（199）。',en:'Unknown extension record (199).'};
+ document.catalogueRows=[{latex:'x',numberText:null},{latex:'z_{0}',numberText:null,formulaMessages}];
+ p.invalidateCatalogue(document,0,2);
+ const {delta,objects}=p.snapshot(document),item=objects[1];
+ assert.equal(delta.generation,initial.delta.generation);
+ assert.equal(item.id,initial.objects[1].id);
+ assert.equal(item.readOnly,true);
+ assert.equal(item.latex,'z_{0}');
+ assert.equal(item.detail,formulaMessages.zh);
+ assert.equal(item.detailEnglish,formulaMessages.en);
+});
 test('500-row sidebar does no row work while only editor state changes; a thumbnail updates one row',()=>{
  let reads=0;const doc={objects:Array.from({length:500},(_,index)=>({index,get latex(){reads++;return 'x_'+index;},application:'MathType',image:null}))};
  const p=publisher(),first=p.snapshot(doc);assert.equal(first.delta.reset.length,500);assert.equal(reads,500);

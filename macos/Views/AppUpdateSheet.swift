@@ -18,6 +18,7 @@ struct AppUpdateSheet: View {
         case .downloading: "正在下载更新…"
         case .verifying: "正在校验安装包…"
         case .ready: "更新已准备好"
+        case .installing: "正在准备安装…"
         case .failed: "更新暂未完成"
         case .idle: "Equation Lab 更新"
         }
@@ -44,23 +45,31 @@ struct AppUpdateSheet: View {
                     Text(bridge.language.usesEnglish ? update.notesEN : update.notesZH)
                         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }.frame(maxHeight: 140)
-                if updater.phase == .downloading {
+                if updater.phase == .downloading, let progress = updater.downloadProgress {
+                    let byteFormat = ByteCountFormatStyle(style: .file, spellsOutZero: false).locale(bridge.language.locale)
+                    let percent = Int(progress.fraction * 100)
+                    let sizes = "\(progress.receivedBytes.formatted(byteFormat)) / \(progress.totalBytes.formatted(byteFormat))"
                     VStack(alignment: .leading, spacing: 6) {
-                        ProgressView(value: updater.progress)
-                        Text("\(Int(updater.progress * 100))% · \(ByteCountFormatter.string(fromByteCount: update.size, countStyle: .file))")
+                        ProgressView(value: progress.fraction)
+                            .accessibilityLabel(bridge.t("下载进度"))
+                        Text("\(percent)% · \(sizes)")
                             .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     }
-                } else if updater.phase == .checking || updater.phase == .verifying { ProgressView().controlSize(.small) }
-                if let installBlocker {
-                    Label(bridge.t(installBlocker.rawValue), systemImage: "exclamationmark.circle")
+                } else if updater.working { ProgressView().controlSize(.small) }
+                if let blocker = installBlocker ?? updater.blockedInstallation {
+                    Label(bridge.t(blocker.rawValue), systemImage: "exclamationmark.circle")
                         .font(.callout).foregroundStyle(.orange)
                 } else {
-                    Text(bridge.t("安装前请保存公式并完全退出 Word。更新会同时维护 Word 插件，已有文档和收藏会保留。"))
-                        .font(.callout).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(bridge.t("安装前请保存公式并完全退出 Word。更新会同时维护 Word 插件，已有文档和收藏会保留。"))
+                        if updater.phase == .ready {
+                            Text(bridge.t("安装时可能需要管理员验证。"))
+                        }
+                    }.font(.callout).foregroundStyle(.secondary)
                 }
             } else if updater.phase == .checking { ProgressView().controlSize(.small) }
-            if !updater.errorMessage.isEmpty, AppUpdater.InstallBlocker(rawValue: updater.errorMessage) == nil {
-                Label(bridge.t(updater.errorMessage), systemImage: "exclamationmark.circle")
+            if let failure = updater.failure {
+                Label(failure.message(in: bridge.language), systemImage: "exclamationmark.circle")
                     .font(.callout).foregroundStyle(.orange).textSelection(.enabled)
             }
             Divider()
@@ -77,16 +86,22 @@ struct AppUpdateSheet: View {
                 }
             }.toggleStyle(.checkbox)
             HStack {
-                Link(bridge.t("GitHub 发布说明"), destination: updater.releaseURL)
+                Link(bridge.t(updater.phase == .failed ? "在 GitHub 手动下载" : "GitHub 发布说明"), destination: updater.releaseURL)
                 Spacer()
                 Button(bridge.t("关闭")) { dismiss() }.keyboardShortcut(.cancelAction)
+                    .disabled(updater.phase == .installing)
                 if updater.working {
-                    Button(bridge.t("取消")) { updater.cancel() }
+                    if updater.phase != .installing {
+                        Button(bridge.t("取消")) { updater.cancel() }
+                    }
                 } else if updater.phase == .ready {
-                    Button(bridge.t("安装更新…")) { updater.install(bridge: bridge) }
+                    Button(bridge.t("关闭 App 并更新")) { updater.install(bridge: bridge) }
                         .buttonStyle(.borderedProminent)
                         .disabled(installBlocker != nil)
-                } else if updater.manifest != nil && updater.phase != .failed {
+                } else if updater.phase == .failed {
+                    Button(bridge.t("重试")) { updater.retry(bridge: bridge) }
+                        .buttonStyle(.borderedProminent)
+                } else if updater.manifest != nil {
                     Button(bridge.t("下载更新")) { updater.download() }.buttonStyle(.borderedProminent)
                 } else {
                     Button(bridge.t("检查更新")) { updater.check() }.buttonStyle(.borderedProminent)
@@ -94,6 +109,9 @@ struct AppUpdateSheet: View {
             }
         }
         .padding(26).frame(width: 510)
+        .onChange(of: installBlocker) { _, blocker in
+            if blocker == nil { updater.clearInstallationBlocker() }
+        }
         .onAppear { wordRunning = AppUpdater.isWordRunning }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
             wordRunning = AppUpdater.isWordRunning

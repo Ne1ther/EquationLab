@@ -100,6 +100,14 @@ globalThis.ready = (async () => {
     };
   }
   readout.previewFocusable = paper.tabIndex === 0 && !!paper.getAttribute('aria-label');
+  const contrast = ink => 'data:image/svg+xml,' + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="30">' + ink + '</svg>');
+  readout.contrast = [];
+  for (const color of ['#fff', '#000', '#fff']) {
+    const additional = readout.contrast.length === 2 ? '<rect x="40" y="5" width="30" height="20" fill="#000"/>' : '';
+    await swap(contrast('<rect x="5" y="5" width="30" height="20" fill="' + color + '"/>' + additional));
+    readout.contrast.push(getComputedStyle(paper).backgroundColor);
+  }
 })();
 globalThis.readout = () => readout;
 </script>`;
@@ -118,6 +126,7 @@ globalThis.readout = () => readout;
   assert.ok(result.zooms.every(sample => sample.startsVisible && sample.endVisible));
   assert.deepEqual(restored, normal);
   assert.deepEqual(result.small,[80,160]);
+  assert.deepEqual(result.contrast,['rgb(37, 39, 42)','rgb(255, 255, 255)','rgb(119, 119, 119)']);
   assert.deepEqual(result.appearances, {
     light:{paper:'rgb(255, 255, 255)', editSurface:'rgb(255, 255, 255)', editInk:'rgb(32, 33, 36)'},
     dark:{paper:'rgb(255, 255, 255)', editSurface:'rgb(36, 36, 37)', editInk:'rgb(243, 243, 244)'}

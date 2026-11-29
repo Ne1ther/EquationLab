@@ -206,8 +206,8 @@ struct NumberingFormatEditor: View {
     private var scopeConsequenceNote: some View {
         if bridge.wordSessionIsInsertion {
             Text(label(
-                "仅用于本次插入的新公式，不会改写文档中已有编号；章、节和序号由 Word 提供。",
-                "Applies to this newly inserted equation only. Existing numbers in Word stay unchanged; Word supplies the counters."
+                "带编号的公式使用此格式，并将其设为本文档后续新增编号的默认格式。",
+                "A numbered insertion uses this format and sets it as the default for future numbered equations in this document."
             ))
             .font(.caption2).foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)

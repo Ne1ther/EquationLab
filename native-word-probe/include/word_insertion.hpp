@@ -4,7 +4,7 @@
 
 // A new equation has no OLE owner yet. Word keeps the live insertion Range;
 // this transport only owns its ticket and the eventual one-equation fragment.
-std::int32_t EquationLabBeginWordInsertion(NSURL* directory,NSDictionary* document,NSDictionary* layout,std::int32_t token);
+std::int32_t EquationLabBeginWordInsertion(NSURL* directory,NSDictionary* document,NSDictionary* layout,std::int32_t token,bool targetCheckSupport=false);
 bool EquationLabWordInsertionActive();
 void EquationLabCancelWordInsertion();
 NSData* EquationLabClaimWordInsertion(std::int32_t* token);
@@ -26,6 +26,11 @@ enum class WordInsertionOutcome { Failed, Committed, Unconfirmed };
 std::int32_t EquationLabFinishClaimedWordInsertion(std::int32_t token,WordInsertionOutcome outcome);
 // Returns the insertion error, or 7 when the outcome/acknowledgement is unconfirmed.
 std::int32_t EquationLabWordInsertionError();
+// Claim the pending check once, read its insertion token and return the
+// signed claim token (positive for a valid live range, negative otherwise).
+std::int32_t EquationLabTakeInsertionTargetCheck();
+std::int32_t EquationLabInsertionTargetCheckToken();
+std::int32_t EquationLabFinishInsertionTargetCheck(std::int32_t signedClaim);
 // Read-only list enrichment for a partial insertion context. Claim once, then
 // validate the same token before every host chunk; cancellation retires it.
 std::int32_t EquationLabTakeInsertionDocumentRequest();

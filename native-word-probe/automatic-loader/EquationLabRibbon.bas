@@ -1,11 +1,18 @@
 Attribute VB_Name = "EquationLabRibbon"
 Option Explicit
 Private mTransactionDocument As Document
+Public Const ELBookmarkConflictError As Long = vbObjectError + 7382
+Public Const ELInsertionCaptureLimitError As Long = vbObjectError + 7383
+Public Const ELInsertionEditorError As Long = vbObjectError + 7384
+Public Const ELNumberingRecoveryError As Long = vbObjectError + 7385
+Private Const ELUndoRecordBusyError As Long = vbObjectError + 7386
 
 ' Compiled by the developer. Installed as a global Startup template by PKG.
 Public Sub ELRibbonAction(ByVal control As IRibbonControl)
+    Dim action As String, failureNumber As Long
     On Error GoTo Failed
-    Select Case control.Tag
+    action = control.Tag
+    Select Case action
         Case "open-pane": OpenDocumentEditor
         Case "insert-inline": InsertEquation "Inline"
         Case "insert-display": InsertEquation "Display"
@@ -30,8 +37,108 @@ Public Sub ELRibbonAction(ByVal control As IRibbonControl)
     End Select
     Exit Sub
 Failed:
-    MsgBox "Equation Lab: " & Err.Description, vbExclamation, "Equation Lab"
+    failureNumber = Err.Number
+    MsgBox ELRibbonErrorMessage(action, failureNumber), vbExclamation, "Equation Lab"
 End Sub
+
+Private Function ELRibbonErrorMessage(ByVal action As String, ByVal number As Long) As String
+    Select Case number
+        Case vbObjectError + 7310, vbObjectError + 7341
+            ELRibbonErrorMessage = ELWordErrorMessage( _
+                "The Equation Lab Word component is not ready.", _
+                "0045 0071 0075 0061 0074 0069 006F 006E 0020 004C 0061 0062 0020 7684 0020 0057 006F 0072 0064 0020 7EC4 4EF6 5C1A 672A 5C31 7EEA 3002", number)
+        Case vbObjectError + 7342
+            ELRibbonErrorMessage = ELWordErrorMessage( _
+                "Open a Word document and try again.", _
+                "8BF7 6253 5F00 0020 0057 006F 0072 0064 0020 6587 6863 540E 91CD 8BD5 3002", number)
+        Case vbObjectError + 7343
+            ELRibbonErrorMessage = ELWordErrorMessage( _
+                "This document is read only.", _
+                "6B64 6587 6863 4E3A 53EA 8BFB 3002", number)
+        Case vbObjectError + 7344
+            ELRibbonErrorMessage = ELWordErrorMessage( _
+                "Place the cursor in the document body and try again.", _
+                "8BF7 5C06 5149 6807 653E 5728 6587 6863 6B63 6587 4E2D 540E 91CD 8BD5 3002", number)
+        Case vbObjectError + 7358
+            ELRibbonErrorMessage = ELWordErrorMessage( _
+                "Finish or cancel the current edit and try again.", _
+                "8BF7 5B8C 6210 6216 53D6 6D88 5F53 524D 7F16 8F91 540E 91CD 8BD5 3002", number)
+        Case ELUndoRecordBusyError
+            ELRibbonErrorMessage = ELWordErrorMessage( _
+                "Finish the current Word edit and try again.", _
+                "8BF7 5B8C 6210 5F53 524D 0020 0057 006F 0072 0064 0020 7F16 8F91 540E 91CD 8BD5 3002", number)
+        Case vbObjectError + 7359
+            ELRibbonErrorMessage = ELWordErrorMessage( _
+                "Place an empty cursor in the document body and try again.", _
+                "8BF7 5C06 5149 6807 653E 5728 6587 6863 6B63 6587 4E2D FF0C 53D6 6D88 9009 533A 540E 91CD 8BD5 3002", number)
+        Case ELInsertionCaptureLimitError
+            ELRibbonErrorMessage = ELWordErrorMessage( _
+                "This document exceeds the 128 MiB Word capture limit.", _
+                "6B64 6587 6863 8D85 8FC7 0020 0057 006F 0072 0064 0020 6355 83B7 4E0A 9650 FF08 0031 0032 0038 0020 004D 0069 0042 FF09 3002", number)
+        Case ELInsertionEditorError
+            ELRibbonErrorMessage = ELWordErrorMessage( _
+                "Equation Lab could not open the insertion editor.", _
+                "0045 0071 0075 0061 0074 0069 006F 006E 0020 004C 0061 0062 0020 65E0 6CD5 6253 5F00 63D2 5165 516C 5F0F 7684 7F16 8F91 5668 3002", number)
+        Case vbObjectError + 7361
+            ELRibbonErrorMessage = ELWordErrorMessage( _
+                "The equation number format is invalid. Use one equation counter, with optional chapter and section counters in that order.", _
+                "516C 5F0F 7F16 53F7 683C 5F0F 65E0 6548 3002 8BF7 6309 7AE0 53F7 3001 8282 53F7 3001 516C 5F0F 53F7 7684 987A 5E8F 586B 5199 FF0C 516C 5F0F 53F7 5FC5 987B 4E14 53EA 80FD 51FA 73B0 4E00 6B21 3002", number)
+        Case vbObjectError + 7362
+            ELRibbonErrorMessage = ELWordErrorMessage( _
+                "Equation Lab could not read the format of the existing equation number.", _
+                "0045 0071 0075 0061 0074 0069 006F 006E 0020 004C 0061 0062 0020 65E0 6CD5 8BFB 53D6 73B0 6709 516C 5F0F 7F16 53F7 7684 683C 5F0F 3002", number)
+        Case vbObjectError + 7363
+            ELRibbonErrorMessage = ELWordErrorMessage( _
+                "Check the chapter and section settings in Word, then reopen the equation before trying again.", _
+                "8BF7 68C0 67E5 0020 0057 006F 0072 0064 0020 4E2D 7684 7AE0 548C 8282 8BBE 7F6E FF0C 7136 540E 91CD 65B0 6253 5F00 516C 5F0F 518D 8BD5 3002", number)
+        Case vbObjectError + 7364
+            ELRibbonErrorMessage = ELWordErrorMessage( _
+                "Update the Equation Lab Word add-in before inserting an equation.", _
+                "8BF7 66F4 65B0 0020 0045 0071 0075 0061 0074 0069 006F 006E 0020 004C 0061 0062 0020 7684 0020 0057 006F 0072 0064 0020 52A0 8F7D 9879 540E 518D 63D2 5165 516C 5F0F 3002", number)
+        Case ELBookmarkConflictError
+            ELRibbonErrorMessage = ELWordErrorMessage( _
+                "Another reference bookmark overlaps the equation number.", _
+                "53E6 4E00 4E2A 5F15 7528 4E66 7B7E 4E0E 516C 5F0F 7F16 53F7 91CD 53E0 3002", number)
+        Case ELNumberingRecoveryError
+            ELRibbonErrorMessage = ELWordErrorMessage( _
+                "Check the document before saving. Word could not verify the operation or its recovery.", _
+                "0057 006F 0072 0064 0020 65E0 6CD5 786E 8BA4 64CD 4F5C 6216 6062 590D 7ED3 679C 3002 8BF7 5728 4FDD 5B58 524D 68C0 67E5 6587 6863 3002", number)
+        Case Else
+            Select Case action
+                Case "insert-inline", "insert-display", "insert-right", "insert-left"
+                    ELRibbonErrorMessage = ELWordErrorMessage( _
+                        "Equation Lab could not prepare the equation insertion.", _
+                        "0045 0071 0075 0061 0074 0069 006F 006E 0020 004C 0061 0062 0020 65E0 6CD5 51C6 5907 63D2 5165 516C 5F0F 3002", number)
+                Case "edit-selected", "typography", "spacing", "conversion-export"
+                    ELRibbonErrorMessage = ELWordErrorMessage( _
+                        "Equation Lab could not open the selected equation.", _
+                        "0045 0071 0075 0061 0074 0069 006F 006E 0020 004C 0061 0062 0020 65E0 6CD5 6253 5F00 6240 9009 516C 5F0F 3002", number)
+                Case "insert-number", "update-fields", "number-format", "chapter-section"
+                    ELRibbonErrorMessage = ELWordErrorMessage( _
+                        "Equation Lab could not complete the numbering command.", _
+                        "0045 0071 0075 0061 0074 0069 006F 006E 0020 004C 0061 0062 0020 65E0 6CD5 5B8C 6210 7F16 53F7 547D 4EE4 3002", number)
+                Case "insert-reference"
+                    ELRibbonErrorMessage = ELWordErrorMessage( _
+                        "Equation Lab could not insert the equation reference.", _
+                        "0045 0071 0075 0061 0074 0069 006F 006E 0020 004C 0061 0062 0020 65E0 6CD5 63D2 5165 516C 5F0F 5F15 7528 3002", number)
+                Case Else
+                    ELRibbonErrorMessage = ELWordErrorMessage( _
+                        "Equation Lab could not complete this Word command.", _
+                        "0045 0071 0075 0061 0074 0069 006F 006E 0020 004C 0061 0062 0020 65E0 6CD5 5B8C 6210 6B64 0020 0057 006F 0072 0064 0020 547D 4EE4 3002", number)
+            End Select
+    End Select
+End Function
+
+' UTF-16 units keep the source importable with the Mac VBE code page.
+Public Function ELWordErrorMessage(ByVal english As String, ByVal chineseUnits As String, ByVal number As Long) As String
+    Dim unit As Variant, chinese As String, code As String
+    For Each unit In Split(chineseUnits, " ")
+        chinese = chinese & ChrW$(Val("&H" & CStr(unit)))
+    Next
+    code = CStr(number)
+    ELWordErrorMessage = english & vbCrLf & "Error code " & code & vbCrLf & vbCrLf & _
+        chinese & vbCrLf & ChrW$(&H9519) & ChrW$(&H8BEF) & ChrW$(&H4EE3) & ChrW$(&H7801) & " " & code
+End Function
 
 Private Sub NativeTool(ByVal suffix As String)
     Dim result As Long
@@ -80,7 +187,7 @@ Public Function ELBeginNumberingTransaction(ByVal Doc As Document, ByVal title A
     Dim propertyState As Variant, prop As Object, key As Variant, found As Boolean
     Dim record As UndoRecord, sentinel As String, serial As Long, sentinelAttempted As Boolean, sentinelAdded As Boolean, undoOK As Boolean, recovery As String
     Set record = Application.UndoRecord
-    If record.CustomRecordLevel <> 0 Then Err.Raise vbObjectError + 7380, "Equation Lab", "Another Word edit is in progress."
+    If record.CustomRecordLevel <> 0 Then Err.Raise ELUndoRecordBusyError, "Equation Lab", "Another Word edit is in progress."
     Set transaction = New Collection: Set variables = New Collection
     For Each key In Array("EquationLabNumberFormat", "EquationLabChapter", "EquationLabSection", "EquationLabNumberingRevision")
         found = False
@@ -120,24 +227,24 @@ Public Function ELBeginNumberingTransaction(ByVal Doc As Document, ByVal title A
     Set ELBeginNumberingTransaction = transaction
     Exit Function
 Failed:
-    Dim failureNumber As Long, failureDescription As String
-    failureNumber = Err.Number: failureDescription = Err.Description
+    Dim failureNumber As Long
+    failureNumber = Err.Number
     On Error Resume Next
     If Doc.Bookmarks.Exists(sentinel) Then sentinelAdded = True
     Err.Clear
     If record.CustomRecordLevel > 0 Then record.EndCustomRecord
     If Err.Number <> 0 Then
-        recovery = " Could not close the undo record."
+        recovery = " Could not close the undo record (" & CStr(Err.Number) & ")."
     ElseIf sentinelAdded Then
         Err.Clear: undoOK = Doc.Undo
-        If Err.Number <> 0 Or Not undoOK Or Doc.Bookmarks.Exists(sentinel) Then recovery = " Undo of the temporary bookmark failed."
+        If Err.Number <> 0 Or Not undoOK Or Doc.Bookmarks.Exists(sentinel) Then recovery = " Undo of the temporary bookmark failed (" & CStr(Err.Number) & ")."
     ElseIf sentinelAttempted Then
         recovery = " The attempted bookmark change could not be verified."
     End If
     Set mTransactionDocument = Nothing
     On Error GoTo 0
-    If recovery <> "" Then Err.Raise vbObjectError + 7381, "Equation Lab", "Recovery failed; inspect the document before saving." & recovery
-    Err.Raise failureNumber, "Equation Lab", "Could not establish the undo record: " & failureDescription
+    If recovery <> "" Then Err.Raise ELNumberingRecoveryError, "Equation Lab", "Recovery after undo setup failed (" & CStr(failureNumber) & ")." & recovery
+    Err.Raise failureNumber, "Equation Lab", "Could not establish the undo record (" & CStr(failureNumber) & ")."
 End Function
 
 Public Sub ELCommitNumberingTransaction(ByVal transaction As Collection)
@@ -156,10 +263,10 @@ Public Sub ELRollbackNumberingTransaction(ByVal Doc As Document, ByVal transacti
     If CBool(transaction("started")) Then
         Err.Clear
         If record.CustomRecordLevel > 0 Then record.EndCustomRecord
-        If Err.Number <> 0 Then failure = failure & " Cannot close undo record: " & Err.Description
+        If Err.Number <> 0 Then failure = failure & " Cannot close undo record (" & CStr(Err.Number) & ")."
         If Err.Number = 0 Then
             Err.Clear: undoOK = Doc.Undo
-            If Err.Number <> 0 Or Not undoOK Then failure = failure & " Word undo failed."
+            If Err.Number <> 0 Or Not undoOK Then failure = failure & " Word undo failed (" & CStr(Err.Number) & ")."
         End If
     End If
     For Each state In variables
@@ -172,13 +279,13 @@ Public Sub ELRollbackNumberingTransaction(ByVal Doc As Document, ByVal transacti
                 Else
                     item.Delete
                 End If
-                If Err.Number <> 0 Then failure = failure & " Cannot restore variable " & key & "."
+                If Err.Number <> 0 Then failure = failure & " Cannot restore numbering variable (" & CStr(Err.Number) & ")."
                 Exit For
             End If
         Next
         If CBool(state(1)) And Not exists Then
             Err.Clear: Doc.Variables.Add Name:=key, Value:=CStr(state(2))
-            If Err.Number <> 0 Then failure = failure & " Cannot restore variable " & key & "."
+            If Err.Number <> 0 Then failure = failure & " Cannot restore numbering variable (" & CStr(Err.Number) & ")."
         End If
     Next
     state = transaction("property"): Set existing = Nothing
@@ -197,7 +304,7 @@ Public Sub ELRollbackNumberingTransaction(ByVal Doc As Document, ByVal transacti
             existing.Value = state(4)
         End If
     End If
-    If Err.Number <> 0 Then failure = failure & " Cannot restore custom property."
+    If Err.Number <> 0 Then failure = failure & " Cannot restore numbering property (" & CStr(Err.Number) & ")."
     If CBool(state(1)) And existing Is Nothing Then
         Err.Clear
         If CBool(state(3)) Then
@@ -205,12 +312,12 @@ Public Sub ELRollbackNumberingTransaction(ByVal Doc As Document, ByVal transacti
         Else
             Doc.CustomDocumentProperties.Add Name:=CStr(state(0)), LinkToContent:=False, Type:=CLng(state(2)), Value:=state(4)
         End If
-        If Err.Number <> 0 Then failure = failure & " Cannot recreate custom property."
+        If Err.Number <> 0 Then failure = failure & " Cannot recreate numbering property (" & CStr(Err.Number) & ")."
     End If
     On Error GoTo 0
     Set mTransactionDocument = Nothing
     If Not ELNumberingMetadataMatches(Doc, transaction) Then failure = failure & " Metadata verification failed."
-    If failure <> "" Then Err.Raise vbObjectError + 7381, "Equation Lab", "Recovery failed; inspect the document before saving." & failure
+    If failure <> "" Then Err.Raise ELNumberingRecoveryError, "Equation Lab", "Recovery failed; inspect the document before saving." & failure
 End Sub
 
 Private Function ELNumberingMetadataMatches(ByVal Doc As Document, ByVal transaction As Collection) As Boolean
@@ -251,7 +358,7 @@ Public Function ELTransactionRecoveryMessage(ByVal Doc As Document, ByVal transa
     ELRollbackNumberingTransaction Doc, transaction
     Exit Function
 Failed:
-    ELTransactionRecoveryMessage = Err.Description
+    ELTransactionRecoveryMessage = "Could not restore the numbering transaction (" & CStr(Err.Number) & ")."
 End Function
 
 ' Compute preview counters from fields before the insertion point. A chapter
@@ -334,18 +441,26 @@ Public Sub ELWriteUtf8(ByVal path As String, ByVal value As String)
     ELWriteCaptureBytes path, bytes
 End Sub
 
-Public Sub ELWriteDocumentCapture(ByVal path As String, ByVal value As String)
+Public Function ELSubmitDocumentCapture(ByVal value As String, Optional ByVal insertionKind As String = "") As Long
+    Dim bytes() As Byte, action As Long
+    Select Case insertionKind
+        Case "": action = 0
+        Case "Inline": action = 1
+        Case "Display": action = 2
+        Case "Right": action = 3
+        Case "Left": action = 4
+        Case Else: Err.Raise vbObjectError + 7340, "Equation Lab", "Unknown Word capture operation."
+    End Select
+    If Len(value) = 0 Then Err.Raise vbObjectError + 7340, "Equation Lab", "Empty Word capture."
     If Len(value) <= 4096 Then
-        ELWriteUtf8 path, value
-        Exit Sub
+        EncodeTextUtf8 value, bytes
+    Else
+        ' Copy formula-sized VBA UTF-16 buffers in bulk. The native reader
+        ' accepts the BOM-marked bytes before converting the HTTP payload.
+        bytes = ChrW$(&HFEFF) & value
     End If
-    ' Copy formula-sized VBA UTF-16 buffers in bulk instead of interpreting
-    ' every character in EncodeTextUtf8. Only the native capture reader accepts
-    ' this BOM-marked sidecar; HTTP still uses bounded compressed UTF-8.
-    Dim bytes() As Byte
-    bytes = ChrW$(&HFEFF) & value
-    ELWriteCaptureBytes path, bytes
-End Sub
+    ELSubmitDocumentCapture = EquationLabSubmitWordCapture(bytes, action)
+End Function
 
 Private Sub ELWriteCaptureBytes(ByVal path As String, ByRef bytes() As Byte)
     On Error GoTo Failed
@@ -361,12 +476,12 @@ Private Sub ELWriteCaptureBytes(ByVal path As String, ByRef bytes() As Byte)
     Close #file
     Exit Sub
 Failed:
-    Dim failureNumber As Long, failureDescription As String
-    failureNumber = Err.Number: failureDescription = Err.Description
+    Dim failureNumber As Long
+    failureNumber = Err.Number
     On Error Resume Next
     If opened Then Close #file
     On Error GoTo 0
-    Err.Raise failureNumber, "Equation Lab", failureDescription
+    Err.Raise failureNumber, "Equation Lab", "Could not write the Word capture (" & CStr(failureNumber) & ")."
 End Sub
 
 Private Sub InsertEquation(ByVal kind As String)
@@ -491,14 +606,14 @@ Private Sub NavigateEquation(ByVal forward As Boolean)
     If Not chosen Is Nothing Then ELSelectRibbonNavigationTarget chosen
     Exit Sub
 Failed:
-    Dim number As Long, description As String
-    number = Err.Number: description = Err.Description
+    Dim number As Long
+    number = Err.Number
     If screenGuard Then
         On Error Resume Next
         If oldScreenUpdating Then Application.ScreenUpdating = True
         On Error GoTo 0
     End If
-    Err.Raise number, "Equation Lab", description
+    Err.Raise number, "Equation Lab", "Could not navigate to the equation (" & CStr(number) & ")."
 End Sub
 
 Private Sub BrowseEquations()
@@ -533,7 +648,7 @@ End Sub
 ' equation paragraph. It never inserts/replaces the OLE or imports a DOCX.
 Public Sub NumberSelectedEquation(ByVal Doc As Document, ByVal equation As InlineShape, ByVal rightSide As Boolean, Optional ByVal patternOverride As String = "", Optional ByVal verifiedBackgroundTarget As Boolean = False, Optional ByVal chapter As Long = 0, Optional ByVal section As Long = 0, Optional ByVal expectedChapter As Long = -1, Optional ByVal expectedSection As Long = -1, Optional ByVal requireExisting As Boolean = False, Optional ByRef displayOnlyReceipt As Boolean = False)
     Dim transaction As Collection, changed As Boolean
-    Dim failureNumber As Long, failureDescription As String, futureFormat As String, recovery As String
+    Dim failureNumber As Long, futureFormat As String, recovery As String
     Dim restoreScreenUpdating As Boolean, refreshedDisplayOnly As Boolean
     On Error GoTo Failed
     If Doc Is Nothing Or equation Is Nothing Then Err.Raise vbObjectError + 7360, "Equation Lab", "The selected equation is unavailable."
@@ -561,13 +676,13 @@ Public Sub NumberSelectedEquation(ByVal Doc As Document, ByVal equation As Inlin
     If restoreScreenUpdating Then Application.ScreenUpdating = True
     Exit Sub
 Failed:
-    failureNumber = Err.Number: failureDescription = Err.Description
+    failureNumber = Err.Number
     If Not transaction Is Nothing Then recovery = ELTransactionRecoveryMessage(Doc, transaction)
     On Error Resume Next
     If restoreScreenUpdating Then Application.ScreenUpdating = True
     On Error GoTo 0
-    If recovery <> "" Then Err.Raise vbObjectError + 7381, "Equation Lab", failureDescription & " " & recovery
-    Err.Raise failureNumber, "Equation Lab", failureDescription
+    If recovery <> "" Then Err.Raise ELNumberingRecoveryError, "Equation Lab", "Could not number the selected equation (" & CStr(failureNumber) & "). " & recovery
+    Err.Raise failureNumber, "Equation Lab", "Could not number the selected equation (" & CStr(failureNumber) & ")."
 End Sub
 
 Private Sub NumberSelectedEquationCore(ByVal Doc As Document, ByVal equation As InlineShape, ByVal rightSide As Boolean, ByRef changed As Boolean, Optional ByVal patternOverride As String = "", Optional ByVal verifiedBackgroundTarget As Boolean = False, Optional ByVal chapter As Long = 0, Optional ByVal section As Long = 0, Optional ByVal expectedChapter As Long = -1, Optional ByVal expectedSection As Long = -1)
@@ -744,8 +859,8 @@ Private Sub NumberSelectedEquationCore(ByVal Doc As Document, ByVal equation As 
     smartCutPasteChanged = False
     Exit Sub
 Failed:
-    Dim failureNumber As Long, failureDescription As String
-    failureNumber = Err.Number: failureDescription = Err.Description
+    Dim failureNumber As Long
+    failureNumber = Err.Number
     On Error Resume Next
     If bookmarkVisibilityChanged Then Doc.Bookmarks.ShowHidden = oldShowHidden
     If customUndo Then
@@ -754,7 +869,7 @@ Failed:
     End If
     If smartCutPasteChanged Then Options.SmartCutPaste = oldSmartCutPaste
     On Error GoTo 0
-    Err.Raise failureNumber, "Equation Lab", failureDescription
+    Err.Raise failureNumber, "Equation Lab", "Could not apply the equation numbering (" & CStr(failureNumber) & ")."
 End Sub
 
 Private Function NumberingEquationParagraph(ByVal Doc As Document, ByVal equation As InlineShape) As Range
@@ -1423,7 +1538,7 @@ Private Sub NormalizeContextParagraphMarks(ByVal Doc As Document)
     Dim field As Field, marker As Range, markers As Collection, lastStart As Long, i As Long
     Dim repaired As String, oldTracking As Boolean, trackingChanged As Boolean
     Dim undoRecord As Object, ownUndo As Boolean, changed As Boolean, beforeFields As Long, beforeObjects As Long, beforeLength As Long
-    Dim failureNumber As Long, failureDescription As String, phase As String
+    Dim failureNumber As Long, phase As String
     If Doc.ProtectionType <> wdNoProtection Then Exit Sub
     On Error GoTo Failed
     Set markers = New Collection: lastStart = -1
@@ -1465,7 +1580,7 @@ NextField:
     If ownUndo Then undoRecord.EndCustomRecord
     Exit Sub
 Failed:
-    failureNumber = Err.Number: failureDescription = Err.Description
+    failureNumber = Err.Number
     On Error Resume Next
     ELWriteUtf8 WorkDirectory() & "numbering-context-error.txt", phase & ":" & CStr(failureNumber)
     If trackingChanged Then Doc.TrackRevisions = oldTracking
@@ -1474,12 +1589,12 @@ Failed:
         If changed Or Doc.Content.End <> beforeLength Or Doc.Fields.Count <> beforeFields Or Doc.InlineShapes.Count <> beforeObjects Then Doc.Undo
     End If
     On Error GoTo 0
-    Err.Raise failureNumber, "Equation Lab", failureDescription
+    Err.Raise failureNumber, "Equation Lab", "Could not normalize numbering paragraphs (" & CStr(failureNumber) & ")."
 End Sub
 
 Private Sub UpdateNumbersForDocument(ByVal Doc As Document)
     Dim field As Field, fields As Collection, seen As Collection, showHidden As Boolean
-    Dim failureNumber As Long, failureDescription As String
+    Dim failureNumber As Long
     showHidden = Doc.Bookmarks.ShowHidden
     On Error GoTo Failed
     Doc.Bookmarks.ShowHidden = True
@@ -1499,11 +1614,10 @@ Private Sub UpdateNumbersForDocument(ByVal Doc As Document)
     Exit Sub
 Failed:
     failureNumber = Err.Number
-    failureDescription = Err.Description
     On Error Resume Next
     Doc.Bookmarks.ShowHidden = showHidden
     On Error GoTo 0
-    Err.Raise failureNumber, "Equation Lab", failureDescription
+    Err.Raise failureNumber, "Equation Lab", "Could not update equation number fields (" & CStr(failureNumber) & ")."
 End Sub
 
 ' Reuse the same ordered SEQ and REF update after an insertion. The caller
@@ -1516,7 +1630,7 @@ End Sub
 
 Private Sub InsertPreparedFragment(ByVal tool As String, Optional ByVal chapter As String = "", Optional ByVal section As String = "")
     Dim start As Long, beforeLength As Long, target As Range, Doc As Document, transaction As Collection
-    Dim failureNumber As Long, failureDescription As String, recovery As String
+    Dim failureNumber As Long, recovery As String
     Set Doc = ActiveDocument
     start = Selection.Start
     Set target = Selection.Range.Duplicate
@@ -1537,12 +1651,12 @@ Private Sub InsertPreparedFragment(ByVal tool As String, Optional ByVal chapter 
     ELCommitNumberingTransaction transaction: Set transaction = Nothing
     Exit Sub
 Failed:
-    failureNumber = Err.Number: failureDescription = Err.Description
+    failureNumber = Err.Number
     If Not transaction Is Nothing Then
         recovery = ELTransactionRecoveryMessage(Doc, transaction)
-        If recovery <> "" Then Err.Raise vbObjectError + 7381, "Equation Lab", failureDescription & " " & recovery
+        If recovery <> "" Then Err.Raise ELNumberingRecoveryError, "Equation Lab", "Could not insert the numbering field (" & CStr(failureNumber) & "). " & recovery
     End If
-    Err.Raise failureNumber, "Equation Lab", failureDescription
+    Err.Raise failureNumber, "Equation Lab", "Could not insert the numbering field (" & CStr(failureNumber) & ")."
 End Sub
 
 Private Function ReferenceDisplayText(ByVal value As String) As String
@@ -1697,22 +1811,22 @@ Done:
     showing = False
     Exit Sub
 Failed:
-    Dim failureNumber As Long, failureDescription As String, recovery As String
-    failureNumber = Err.Number: failureDescription = Err.Description
+    Dim failureNumber As Long, recovery As String
+    failureNumber = Err.Number
     If Not transaction Is Nothing Then recovery = ELTransactionRecoveryMessage(Doc, transaction)
     On Error Resume Next
     If visibilityChanged Then Doc.Bookmarks.ShowHidden = oldShowHidden
     Kill WorkDirectory() & "ribbon-reference-picker.txt"
     showing = False
     On Error GoTo 0
-    If recovery <> "" Then Err.Raise vbObjectError + 7381, "Equation Lab", failureDescription & " " & recovery
-    Err.Raise failureNumber, "Equation Lab", failureDescription
+    If recovery <> "" Then Err.Raise ELNumberingRecoveryError, "Equation Lab", "Could not insert the equation reference (" & CStr(failureNumber) & "). " & recovery
+    Err.Raise failureNumber, "Equation Lab", "Could not insert the equation reference (" & CStr(failureNumber) & ")."
 End Sub
 
 ' Shared by the Ribbon and Word's assignable macro commands.
 Public Sub UpdateNumbers()
     RequireDocument
-    Dim Doc As Document, transaction As Collection, failureNumber As Long, failureDescription As String, recovery As String
+    Dim Doc As Document, transaction As Collection, failureNumber As Long, recovery As String
     Set Doc = ActiveDocument
     On Error GoTo Failed
     Set transaction = ELBeginNumberingTransaction(Doc, "Equation Lab update numbers")
@@ -1723,12 +1837,12 @@ Public Sub UpdateNumbers()
     ELCommitNumberingTransaction transaction: Set transaction = Nothing
     Exit Sub
 Failed:
-    failureNumber = Err.Number: failureDescription = Err.Description
+    failureNumber = Err.Number
     If Not transaction Is Nothing Then
         recovery = ELTransactionRecoveryMessage(Doc, transaction)
-        If recovery <> "" Then Err.Raise vbObjectError + 7381, "Equation Lab", failureDescription & " " & recovery
+        If recovery <> "" Then Err.Raise ELNumberingRecoveryError, "Equation Lab", "Could not update equation numbering (" & CStr(failureNumber) & "). " & recovery
     End If
-    Err.Raise failureNumber, "Equation Lab", failureDescription
+    Err.Raise failureNumber, "Equation Lab", "Could not update equation numbering (" & CStr(failureNumber) & ")."
 End Sub
 
 Private Sub OpenNumberingSettings(ByVal chapterSettings As Boolean)
@@ -1769,7 +1883,7 @@ End Function
 Private Sub SetNumberFormat()
     RequireDocument
     Dim value As String, Doc As Document, transaction As Collection
-    Dim failureNumber As Long, failureDescription As String, recovery As String
+    Dim failureNumber As Long, recovery As String
     Set Doc = ActiveDocument
     value = PromptNumberingSettings("format", ELDocumentNumberFormat(Doc, Selection.Start))
     If value = "" Then Exit Sub
@@ -1783,12 +1897,12 @@ Private Sub SetNumberFormat()
     EquationLabDocumentContext.ELQueueWorkspaceRefresh
     Exit Sub
 Failed:
-    failureNumber = Err.Number: failureDescription = Err.Description
+    failureNumber = Err.Number
     If Not transaction Is Nothing Then
         recovery = ELTransactionRecoveryMessage(Doc, transaction)
-        If recovery <> "" Then Err.Raise vbObjectError + 7381, "Equation Lab", failureDescription & " " & recovery
+        If recovery <> "" Then Err.Raise ELNumberingRecoveryError, "Equation Lab", "Could not save the equation number format (" & CStr(failureNumber) & "). " & recovery
     End If
-    Err.Raise failureNumber, "Equation Lab", failureDescription
+    Err.Raise failureNumber, "Equation Lab", "Could not save the equation number format (" & CStr(failureNumber) & ")."
 End Sub
 
 Private Sub SetChapter()
@@ -1946,7 +2060,7 @@ Private Sub ReplaceNumberXML(ByVal Doc As Document, ByVal target As Range, ByVal
     Dim paragraph As Range, formatting As ParagraphFormat, font As Font, style As Variant, inserted As Range
     Dim beforeObjects As Long, beforeParagraphs As Long, xml As String
     Dim other As Bookmark, showHidden As Boolean, atParagraphStart As Boolean, oldSmartCutPaste As Boolean
-    Dim failureNumber As Long, failureDescription As String
+    Dim failureNumber As Long
     Dim aliases As Collection, enclosingNames As Collection, enclosingStarts As Collection, enclosingEnds As Collection
     Dim references As Collection, field As Field
     Dim originalNumber As Range, beforeEnd As Long, delta As Long, i As Long
@@ -1966,7 +2080,7 @@ Private Sub ReplaceNumberXML(ByVal Doc As Document, ByVal target As Range, ByVal
                 ElseIf other.Range.Start < target.Start And other.Range.End > target.End Then
                     enclosingNames.Add other.Name: enclosingStarts.Add other.Range.Start: enclosingEnds.Add other.Range.End
                 Else
-                    Err.Raise vbObjectError + 7374, "Equation Lab", "Another reference bookmark overlaps the number."
+                    Err.Raise ELBookmarkConflictError, "Equation Lab", "Another reference bookmark overlaps the number."
                 End If
             End If
         End If
@@ -2029,12 +2143,12 @@ Private Sub ReplaceNumberXML(ByVal Doc As Document, ByVal target As Range, ByVal
     Options.SmartCutPaste = oldSmartCutPaste
     Exit Sub
 Failed:
-    failureNumber = Err.Number: failureDescription = Err.Description
+    failureNumber = Err.Number
     On Error Resume Next
     Doc.Bookmarks.ShowHidden = showHidden
     Options.SmartCutPaste = oldSmartCutPaste
     On Error GoTo 0
-    Err.Raise failureNumber, "Equation Lab", failureDescription
+    Err.Raise failureNumber, "Equation Lab", "Could not replace the equation number range (" & CStr(failureNumber) & ")."
 End Sub
 
 Private Function ReferenceNamesNumber(ByVal field As Field, ByVal Doc As Document, ByVal name As String, ByVal aliases As Collection, ByVal enclosingNames As Collection) As Boolean
@@ -2202,12 +2316,12 @@ Private Sub UpgradeLegacyNumbering(ByVal Doc As Document, ByRef changed As Boole
     Doc.Bookmarks.ShowHidden = showHidden
     Exit Sub
 Failed:
-    Dim failureNumber As Long, failureDescription As String
-    failureNumber = Err.Number: failureDescription = Err.Description
+    Dim failureNumber As Long
+    failureNumber = Err.Number
     On Error Resume Next
     Doc.Bookmarks.ShowHidden = showHidden
     On Error GoTo 0
-    Err.Raise failureNumber, "Equation Lab", failureDescription
+    Err.Raise failureNumber, "Equation Lab", "Could not synchronize legacy equation numbering (" & CStr(failureNumber) & ")."
 End Sub
 
 Private Function UpdateOrUnwrapSelectedSharedNumber(ByVal Doc As Document, ByVal equation As InlineShape, ByVal rightSide As Boolean, ByVal patternOverride As String, ByVal contextChanged As Boolean, ByRef changed As Boolean, ByRef refreshedDisplayOnly As Boolean, ByVal requireExisting As Boolean) As Boolean
@@ -2326,7 +2440,7 @@ Private Sub EnsureSharedNumberBookmark(ByVal Doc As Document, ByVal equation As 
     Dim paragraph As Range, field As Field, outer As Field, increment As Field, span As Range
     Dim bookmark As Bookmark, name As String, hidden As Long, pattern As String, showHidden As Boolean
     Dim enclosingNames As Collection, enclosingStarts As Collection, enclosingEnds As Collection, i As Long
-    Dim failureNumber As Long, failureDescription As String
+    Dim failureNumber As Long
     Set paragraph = NumberingEquationParagraph(Doc, equation)
     For Each field In paragraph.Fields
         If UCase$(FieldWord(field.Code.Text, 0)) = "MACROBUTTON" And UCase$(FieldWord(field.Code.Text, 1)) = "MTPLACEREF" Then
@@ -2360,7 +2474,7 @@ Private Sub EnsureSharedNumberBookmark(ByVal Doc As Document, ByVal equation As 
                 ' Adding a nested anchor does not replace the existing range.
                 ' Keep exact aliases and enclosing references, but reject an
                 ' intersection where either endpoint lies inside the number.
-                If bookmark.Range.Start > span.Start Or bookmark.Range.End < span.End Then Err.Raise vbObjectError + 7374, "Equation Lab", "Another reference bookmark overlaps the number."
+                If bookmark.Range.Start > span.Start Or bookmark.Range.End < span.End Then Err.Raise ELBookmarkConflictError, "Equation Lab", "Another reference bookmark overlaps the number."
                 enclosingNames.Add bookmark.Name: enclosingStarts.Add bookmark.Range.Start: enclosingEnds.Add bookmark.Range.End
             End If
         End If
@@ -2378,11 +2492,11 @@ Private Sub EnsureSharedNumberBookmark(ByVal Doc As Document, ByVal equation As 
     Doc.Bookmarks.ShowHidden = showHidden
     Exit Sub
 Failed:
-    failureNumber = Err.Number: failureDescription = Err.Description
+    failureNumber = Err.Number
     On Error Resume Next
     Doc.Bookmarks.ShowHidden = showHidden
     On Error GoTo 0
-    Err.Raise failureNumber, "Equation Lab", failureDescription
+    Err.Raise failureNumber, "Equation Lab", "Could not update the equation number bookmark (" & CStr(failureNumber) & ")."
 End Sub
 
 Public Sub ELUpgradeNumberingForInterop(ByVal Doc As Document)
@@ -2413,13 +2527,13 @@ Public Sub ELUpgradeNumberingForInterop(ByVal Doc As Document)
     If Not transaction Is Nothing Then ELCommitNumberingTransaction transaction: Set transaction = Nothing
     Exit Sub
 Failed:
-    Dim failureNumber As Long, failureDescription As String, recovery As String
-    failureNumber = Err.Number: failureDescription = Err.Description
+    Dim failureNumber As Long, recovery As String
+    failureNumber = Err.Number
     If Not transaction Is Nothing Then
         recovery = ELTransactionRecoveryMessage(Doc, transaction)
-        If recovery <> "" Then Err.Raise vbObjectError + 7381, "Equation Lab", failureDescription & " " & recovery
+        If recovery <> "" Then Err.Raise ELNumberingRecoveryError, "Equation Lab", "Could not prepare interoperable equation numbering (" & CStr(failureNumber) & "). " & recovery
     End If
-    Err.Raise failureNumber, "Equation Lab", failureDescription
+    Err.Raise failureNumber, "Equation Lab", "Could not prepare interoperable equation numbering (" & CStr(failureNumber) & ")."
 End Sub
 
 Private Function ValidDisplaySequence(ByVal field As Field, Optional ByVal hiddenIncrement As Boolean = False) As Boolean

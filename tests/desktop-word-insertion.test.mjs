@@ -32,11 +32,12 @@ function workspaceBootstrap(){
  const start=appSource.indexOf('window.wordDocumentWorkspace=');
  const end=appSource.indexOf('\nfunction message(',start);
  assert.ok(start>=0&&end>start,'the production Word workspace bootstrap should be present');
- return appSource.slice(start,end)+'\n'+slice('function wordSessionChanged(','window.nativePrepareToClose=async()=>{');
+ return appSource.slice(start,end)+'\n'+slice('function wordSessionChanged(','let latestWordQuitPreparation=');
 }
 const drafts=await readFile(new URL('../desktop/draft-integration.js',import.meta.url),'utf8');
+const draftController=await readFile(new URL('../desktop/draft-recovery.js',import.meta.url),'utf8');
 
-function createEditor(){
+function createEditor({recoverDrafts=false}={}){
  const calls=[],messages=[],layoutLoads=[],changedCalls=[],modeRenders=[],historyResets=[];let clock=0;
  const renderedLists=[],elements=new Map(),timers=new Map();let context,typographyPatch=null,typographyBaseline=null,defaultTypography=null,validationFailure=null,timerId=0,discardDraftOnSwitch=false;
  let behavior=async(action)=>action==='wordSessionInsert'?{acknowledgement:false}:{};
@@ -101,6 +102,7 @@ function createEditor(){
  context.window.createWordDocumentWorkspace=undefined;
  vm.runInContext(workspaceSource,context);
  vm.runInContext(workspaceBootstrap(),context);
+ if(recoverDrafts)vm.runInContext(draftController,context);
  vm.runInContext([perform,idle,sidebarSync,select,open,commit,drafts].join('\n'),context);
  return {
   context,calls,messages,layoutLoads,changedCalls,modeRenders,historyResets,renderedLists,elements,now:()=>clock,
@@ -204,6 +206,255 @@ test('App draft enters a document-bound insertion with text, typography and rule
  assert.equal(c.mf.value,'q^2+7');assert.deepEqual(JSON.parse(JSON.stringify(c.editingRuler)),[{position:32,type:0}]);
  assert.equal(c.window.desktopTypographyPatch().size,15);assert.equal(editor.element('layout-mode').value,'numbered-right');
  assert.equal(editor.calls.some(call=>call.action==='confirmWordSessionSwitch'),false);
+});
+
+const appInsertRequest='9'.repeat(64);
+function appInsertion(editor,layout,{contextSupported=false,targetCheckSupported=true,answer=()=>({confirmed:false}),partial=false,wordFormat=()=>layout.numberFormat,override=()=>undefined}={}){
+ const c=editor.context;
+ c.window.wordDocumentWorkspace.accepted({...insertionDocument,insertion:false});
+ editor.setNativeBehavior(async(action,payload)=>{
+  const result=override(action,payload);if(result!==undefined)return result;
+  if(action==='wordWorkspaceStatus')return {connected:true,insertionRequestSupport:true,revision:1,active:{identity:documentIdentity,name:'target.docx'},documents:[{identity:documentIdentity,name:'target.docx',readOnly:false,numberFormat:wordFormat()}]};
+  if(action==='wordDocumentOpen')return {requestId:appInsertRequest};
+  if(action==='wordDocumentStatus')return {requestId:appInsertRequest,documentIdentity,state:'opened'};
+  if(action==='wordSessionRead')return {...insertionDocument,wordTicket:payload.ticket,insertionLayout:layout,wordNumberingContextSupported:contextSupported,wordInsertionTargetCheckSupported:targetCheckSupported,documentNumberFormat:layout.numberFormat,...partial?{documentLoading:true,documentTotal:3,documentPosition:-1}:{}};
+  if(action==='wordSessionVerifyInsertion')return {verified:true};
+  if(action==='draftStatus')return {available:false};
+  if(action==='confirmWordInsertionLayout')return answer();
+  if(action==='wordSessionInsert')return {acknowledgement:false};
+  return {};
+ });
+ return c.window.wordDocumentWorkspace;
+}
+const readLayout=editor=>JSON.parse(JSON.stringify(editor.context.wordLayout()));
+const layoutPrompts=editor=>editor.calls.filter(call=>call.action==='confirmWordInsertionLayout');
+
+test('App insertion inherits the target numbering when the standalone layout is at its baseline',async()=>{
+ for(const loaded of [false,true]){
+  const editor=createEditor(),c=editor.context;
+  const layout={mode:'inline',numberFormat:'[#E1]',chapter:8,section:3,equation:9};
+  const workspace=appInsertion(editor,layout);
+  c.mf.value='x^2';
+  if(loaded){
+   const prior={mode:'numbered-left',numberFormat:'(#C1.#E1)',chapter:4,section:6};
+   c.selected={index:0,layout:prior,editorBaseline:'x^2'};
+   c.source={path:'file-copy.docx',objects:[c.selected]};
+   c.loadObjectLayout(c.selected);
+  }
+  assert.equal(await workspace.insert(layout.mode),true);
+  assert.equal(await c.window.nativeOpenWordSession(ticket,appInsertRequest),true);
+  assert.equal(c.mf.value,'x^2');
+  assert.deepEqual(readLayout(editor),{mode:'inline',numberFormat:'[#E1]',chapter:8,section:3});
+  assert.equal(editor.calls.some(call=>call.action.startsWith('confirmWord')),false);
+  assert.equal(await c.window.nativeCommitWordSession(),true);
+  assert.deepEqual({...editor.calls.find(call=>call.action==='wordSessionInsert').payload.layout},layout);
+ }
+});
+
+test('Context-capable numbered App insertion preserves edited format, chapter and section',async()=>{
+ const editor=createEditor(),c=editor.context;
+ editor.element('layout-mode').options=[{value:'numbered-left',textContent:'左侧编号'}];
+ vm.runInContext(slice('function loadObjectLayout(', 'function wordLayout()'),c);
+ const layout={mode:'numbered-left',numberFormat:'[#E1]',chapter:8,section:3,equation:9,contextEstablished:true};
+ const workspace=appInsertion(editor,layout,{contextSupported:true,partial:true});
+ c.mf.value='x^2';
+ editor.element('layout-format').value='(#C1.#S1.#E1)';
+ editor.element('layout-chapter').value='5';
+ editor.element('layout-section').value='6';
+ assert.equal(await workspace.insert(layout.mode),true);
+ assert.equal(await c.window.nativeOpenWordSession(ticket,appInsertRequest),true);
+ assert.equal(layoutPrompts(editor).length,0);
+ assert.equal(editor.element('layout-chapter').disabled,false);
+ assert.equal(editor.element('layout-section').disabled,false);
+ assert.deepEqual(readLayout(editor),{mode:'numbered-left',numberFormat:'(#C1.#S1.#E1)',chapter:5,section:6});
+ assert.deepEqual(c.source.insertionLayout,layout);
+ assert.equal(await c.window.nativeCommitWordSession(),true);
+ assert.deepEqual({...editor.calls.find(call=>call.action==='wordSessionInsert').payload.layout},{...layout,numberFormat:'(#C1.#S1.#E1)',chapter:5,section:6});
+});
+
+test('Numbered App insertion without context support confirms only changed counters and retains the custom format',async()=>{
+ const editor=createEditor(),c=editor.context;
+ const layout={mode:'numbered-right',numberFormat:'[#E1]',chapter:8,section:3,equation:9};
+ const workspace=appInsertion(editor,layout,{answer:()=>({confirmed:true})});
+ c.mf.value='x^2';
+ editor.element('layout-format').value='(#C1.#E1)';
+ editor.element('layout-chapter').value='4';
+ editor.element('layout-section').value='3'; // The edited section already matches the Word layout.
+ assert.equal(await workspace.insert(layout.mode),true);
+ assert.equal(await c.window.nativeOpenWordSession(ticket,appInsertRequest),true);
+ assert.deepEqual([...layoutPrompts(editor)[0].payload.fields],['chapter']);
+ assert.equal(editor.calls.some(call=>call.action==='confirmWordSessionSwitch'),false);
+ assert.deepEqual(readLayout(editor),{mode:'numbered-right',numberFormat:'(#C1.#E1)',chapter:8,section:3});
+ assert.equal(await c.window.nativeCommitWordSession(),true);
+ assert.deepEqual({...editor.calls.find(call=>call.action==='wordSessionInsert').payload.layout},{...layout,numberFormat:'(#C1.#E1)'});
+});
+
+test('Unnumbered App insertion names every replacement, and cancel preserves all draft edits',async()=>{
+ const editor=createEditor(),c=editor.context;
+ let confirmed=false;
+ const layout={mode:'display',numberFormat:'[#E1]',chapter:8,section:3,equation:9};
+ const workspace=appInsertion(editor,layout,{contextSupported:true,answer:()=>({confirmed})});
+ const typography={size:15},ruler=[{position:32,type:0}],latex='q^2+7';
+ c.mf.value=latex;c.editingRuler=ruler;editor.setTypographyPatch(typography);
+ editor.element('layout-mode').value='numbered-left';
+ editor.element('layout-format').value='(#C1.#S1.#E1)';
+ editor.element('layout-chapter').value='5';
+ editor.element('layout-section').value='6';
+ const original=readLayout(editor);
+ assert.equal(await workspace.insert(layout.mode),true);
+ assert.equal(await c.window.nativeOpenWordSession(ticket,appInsertRequest),false);
+ assert.deepEqual([...layoutPrompts(editor)[0].payload.fields],['numberFormat','chapter','section']);
+ assert.equal(c.wordTicket,null);assert.equal(workspace.pending,false);
+ assert.equal(c.mf.value,latex);assert.equal(c.editingRuler,ruler);
+ assert.equal(c.window.desktopTypographyPatch(),typography);assert.deepEqual(readLayout(editor),original);
+ assert.equal(editor.calls.filter(call=>call.action==='wordDocumentCancel').length,1);
+ assert.deepEqual({...editor.calls.find(call=>call.action==='wordSessionCancel').payload},{ticket});
+ assert.equal(editor.calls.some(call=>['wordSessionInsert','confirmWordSessionSwitch'].includes(call.action)),false);
+ assert.equal(editor.historyResets.length,0);
+ confirmed=true;
+ assert.equal(await workspace.insert(layout.mode),true);
+ assert.equal(await c.window.nativeOpenWordSession(freshTicket,appInsertRequest),true);
+ assert.equal(layoutPrompts(editor).length,2);
+ assert.equal(c.mf.value,latex);assert.equal(c.editingRuler,ruler);
+ assert.equal(c.window.desktopTypographyPatch(),typography);
+ assert.equal(await c.window.nativeCommitWordSession(),true);
+ assert.deepEqual({...editor.calls.find(call=>call.action==='wordSessionInsert').payload.layout},layout);
+});
+
+test('Settings-only Word insertion uses the draft as it stands when the captured target arrives',async()=>{
+ const editor=createEditor(),c=editor.context;
+ const layout={mode:'numbered-right',numberFormat:'[#E1]',chapter:8,section:3,equation:9};
+ const workspace=appInsertion(editor,layout);
+ assert.equal(await workspace.insert(layout.mode),true);
+ editor.element('layout-format').value='(#EI)';
+ assert.equal(c.mf.value,'');
+ assert.equal(await c.window.nativeOpenWordSession(ticket,appInsertRequest),true);
+ assert.equal(editor.element('layout-format').value,'(#EI)');
+ assert.equal(c.wordSessionChanged(),true);
+ assert.equal(editor.calls.some(call=>call.action.startsWith('confirmWord')),false);
+});
+
+test('Confirmation of a stale standalone draft cannot replace newer edits',async()=>{
+ const editor=createEditor(),c=editor.context,started=deferred(),answer=deferred();
+ c.window.workbenchEnglish=true;
+ const layout={mode:'display',numberFormat:'[#E1]',chapter:8,section:3,equation:9};
+ const workspace=appInsertion(editor,layout,{answer:()=>{started.resolve();return answer.promise;}});
+ editor.element('layout-format').value='(#EI)';
+ assert.equal(await workspace.insert(layout.mode),true);
+ const opened=c.window.nativeOpenWordSession(ticket,appInsertRequest);
+ await started.promise;
+ c.mf.value='new draft';editor.element('layout-chapter').value='4';
+ answer.resolve({confirmed:true});
+ assert.equal(await opened,false);
+ assert.equal(c.wordTicket,null);assert.equal(workspace.pending,false);
+ assert.equal(c.mf.value,'new draft');assert.equal(editor.element('layout-chapter').value,'4');
+ assert.equal(editor.element('layout-format').value,'(#EI)');
+ assert.equal(editor.calls.some(call=>call.action==='wordSessionInsert'),false);
+ assert.ok(editor.messages.some(message=>message.text.includes('Your draft changed')));
+});
+
+test('Confirmed replacement rechecks the fresh Word target, request and insertion ticket',async()=>{
+ for(const invalid of ['closed','retired','read only','new snapshot','revoked ticket','revoked request','temporary failure','host rejects despite unchanged metadata']){
+  const editor=createEditor(),c=editor.context,started=deferred(),answer=deferred();
+  c.window.workbenchEnglish=true;
+  const layout={mode:'display',numberFormat:'[#E1]',chapter:8,section:3,equation:9};
+  let changed=false;
+  const workspace=appInsertion(editor,layout,{answer:()=>{started.resolve();return answer.promise;},override:(action,payload)=>{
+   if(!changed)return;
+   if(action==='wordWorkspaceStatus'){
+    if(invalid==='host rejects despite unchanged metadata')return;
+    if(invalid==='temporary failure')throw Error('temporary lookup failure');
+    const documents=invalid==='closed'?[]:[{identity:documentIdentity,name:'target.docx',readOnly:invalid==='read only'}];
+    return {connected:true,documents,retiredIdentities:invalid==='retired'?[documentIdentity]:[]};
+   }
+   if(action==='wordSessionRead'){
+    if(invalid==='revoked ticket')throw Error('Unknown or expired native session');
+    if(invalid==='new snapshot')return {...insertionDocument,wordTicket:payload.ticket,documentSnapshot:'replacement',insertionLayout:layout,wordNumberingContextSupported:false,wordInsertionTargetCheckSupported:true};
+   }
+   if(action==='wordDocumentStatus'&&invalid==='revoked request')return {requestId:appInsertRequest,documentIdentity,state:'cancelled'};
+   if(action==='wordSessionVerifyInsertion'&&invalid==='host rejects despite unchanged metadata')return {verified:false};
+  }});
+  c.mf.value='x^2';editor.element('layout-format').value='(#EI)';editor.element('layout-chapter').value='4';
+  const original=readLayout(editor);
+  assert.equal(await workspace.insert(layout.mode),true);
+  const opened=c.window.nativeOpenWordSession(ticket,appInsertRequest);
+  await started.promise;
+  changed=true;answer.resolve({confirmed:true});
+  assert.equal(await opened,false,invalid);
+  assert.equal(c.wordTicket,null);assert.equal(workspace.pending,false);
+  assert.equal(c.mf.value,'x^2');assert.deepEqual(readLayout(editor),original);
+  assert.equal(editor.calls.filter(call=>call.action==='wordSessionRead').length,2);
+  const probe=editor.calls.find(call=>call.action==='wordSessionVerifyInsertion');
+  if(invalid==='host rejects despite unchanged metadata')assert.deepEqual({...probe.payload},{ticket});
+  else assert.equal(probe,undefined);
+  assert.equal(editor.calls.some(call=>call.action==='wordSessionCancel'&&call.payload.ticket===ticket),true);
+  assert.equal(editor.calls.some(call=>call.action==='wordSessionInsert'),false);
+  assert.ok(editor.messages.some(message=>/Your draft was kept|草稿仍保留/.test(message.text)),invalid);
+ }
+});
+
+test('A valid insertion can continue while the native request opening receipt is in flight',async()=>{
+ const editor=createEditor(),c=editor.context;
+ const layout={mode:'display',numberFormat:'[#E1]',chapter:8,section:3,equation:9};
+ const workspace=appInsertion(editor,layout,{answer:()=>({confirmed:true}),override:action=>
+  action==='wordDocumentStatus'?{requestId:appInsertRequest,documentIdentity,state:'delivered'}:undefined});
+ c.mf.value='x^2';editor.element('layout-format').value='(#EI)';
+ assert.equal(await workspace.insert(layout.mode),true);
+ assert.equal(await c.window.nativeOpenWordSession(ticket,appInsertRequest),true);
+ assert.equal(editor.calls.filter(call=>call.action==='wordSessionRead').length,2);
+ assert.deepEqual({...editor.calls.find(call=>call.action==='wordSessionVerifyInsertion').payload},{ticket});
+ assert.equal(c.mf.value,'x^2');assert.equal(editor.element('layout-format').value,layout.numberFormat);
+});
+
+test('Legacy helper permits supported edits and retains a draft that would require replacement',async()=>{
+ for(const chapterEdited of [false,true]){
+  const editor=createEditor(),c=editor.context;
+  c.window.workbenchEnglish=true;
+  const layout={mode:'numbered-right',numberFormat:'[#E1]',chapter:8,section:3,equation:9};
+  const workspace=appInsertion(editor,layout,{targetCheckSupported:false});
+  c.mf.value='x^2';
+  editor.element('layout-format').value='(#EI)';
+  if(chapterEdited)editor.element('layout-chapter').value='4';
+  assert.equal(await workspace.insert(layout.mode),true);
+  assert.equal(await c.window.nativeOpenWordSession(ticket,appInsertRequest),!chapterEdited);
+  assert.equal(layoutPrompts(editor).length,0);
+  assert.equal(editor.calls.some(call=>call.action==='wordSessionVerifyInsertion'),false);
+  assert.equal(c.mf.value,'x^2');
+  assert.equal(editor.element('layout-format').value,'(#EI)');
+  if(chapterEdited){
+   assert.equal(editor.element('layout-chapter').value,'4');
+   assert.equal(c.wordTicket,null);
+   assert.ok(editor.messages.some(message=>message.text.includes('Update the Word add-in')));
+  }else assert.equal(c.wordTicket,ticket);
+ }
+});
+
+test('A marked format-only draft is dirty and recoverable when it initially matches the Word default',async()=>{
+ const editor=createEditor({recoverDrafts:true}),c=editor.context;
+ const layout={mode:'numbered-right',numberFormat:'[#E1]',chapter:8,section:3,equation:9};
+ let format='[#E1]';
+ const workspace=appInsertion(editor,layout,{wordFormat:()=>format});
+ editor.element('layout-format').value=format;
+ assert.equal(await workspace.insert(layout.mode),true);
+ assert.equal(await c.window.nativeOpenWordSession(ticket,appInsertRequest),true);
+ assert.equal(c.mf.value,'');
+ assert.equal(c.wordSessionChanged(),true);
+ assert.equal(c.window.hasRecoverableDraft(),true);
+ format='(#E1)';
+ await c.window.nativeRefreshWordDocumentList();
+ assert.equal(c.source.documentNumberFormat,format);
+ assert.equal(editor.element('layout-format').value,'[#E1]');
+ assert.equal(await c.window.nativeFlushDraft(),true);
+ const backup=editor.calls.findLast(call=>call.action==='draftSave').payload.draft;
+ assert.equal(backup.latex,'');
+ assert.deepEqual({...backup.layout},{mode:'numbered-right',numberFormat:'[#E1]',chapter:8,section:3});
+ assert.equal(editor.calls.some(call=>call.action==='draftClear'),false);
+ editor.failNextValidation(new Error('Cannot insert an empty formula'));
+ assert.equal(await c.window.nativePrepareToClose(),false);
+ assert.ok(editor.calls.some(call=>call.action==='confirmWordSessionSwitch'&&call.payload.closing));
+ assert.equal(editor.calls.some(call=>['wordSessionCancel','wordSessionInsert'].includes(call.action)),false);
+ assert.equal(c.wordTicket,ticket);
+ assert.equal(editor.element('layout-format').value,'[#E1]');
 });
 
 test('A blank App insertion inherits the Word preset without transferring standalone defaults as a draft',async()=>{
@@ -583,6 +834,20 @@ test('Canceling a drafted insertion closes the session without inserting or savi
  const actions=editor.calls.map(call=>call.action);
  assert.equal(actions.filter(action=>action==='wordSessionCancel').length,1);
  assert.equal(actions.filter(action=>action==='wordSessionInsert'||action==='wordSessionSave').length,0);
+});
+
+test('A Word insertion draft from an expired quit is never submitted by a late backup',async()=>{
+ const editor=createEditor(),c=editor.context,backupStarted=deferred(),backup=deferred();
+ await c.window.nativeOpenWordSession(ticket);c.mf.value='a+b';c.changed();
+ c.window.nativeFlushDraft=()=>{backupStarted.resolve();return backup.promise;};
+ const quit=c.window.nativePrepareToClose(1,6000);
+ await backupStarted.promise;
+ await editor.advance(6000);
+ c.window.nativeInvalidateQuitPreparation(1);
+ backup.resolve(true);
+ assert.equal(await quit,false);
+ assert.equal(editor.calls.some(({action})=>['wordSessionInsert','wordSessionSave','confirmWordSessionSwitch'].includes(action)),false);
+ assert.equal(c.wordTicket,ticket);assert.equal(c.mf.value,'a+b');assert.equal(c.busy,false);
 });
 
 test('Insertion submits the formula and layout, waits for Word acknowledgement, then clears the session',async()=>{

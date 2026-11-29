@@ -5,6 +5,7 @@ import {performance} from 'node:perf_hooks';
 import {inspectDocx,inspectFlatOpcWordCatalogue,MAX_FLAT_OPC_BYTES} from './document.mjs';
 import {combineWordSnapshotParts} from './word-snapshot-parts.mjs';
 import {MAX_COMPRESSED_CATALOGUE_PAGE_BYTES} from './word-catalogue-limits.mjs';
+import {formulaMessages} from './formula-diagnostics.mjs';
 
 const inflate=promisify(inflateRaw);
 
@@ -37,10 +38,12 @@ async function readParts(encoded){
 async function build(){
  if(typeof workerData==='object'){
   const {objects}=await inspectFlatOpcWordCatalogue(await readCatalogueXml(workerData));
-  parentPort.postMessage({rows:objects.map(({nativeSha256,latex,numberText})=>({
-   nativeSha256,latex:latex?.length<=4096?latex:null,
-   numberText:numberText?.trim().length<=128?numberText.trim()||null:null,
-  }))});
+  parentPort.postMessage({rows:objects.map(({nativeSha256,latex,previewLatex,previewIssue,numberText})=>{
+   const source=latex??previewLatex,copyable=source?.length<=4096;
+   return {nativeSha256,latex:copyable?source:null,
+    numberText:numberText?.trim().length<=128?numberText.trim()||null:null,
+    ...previewIssue?{formulaMessages:formulaMessages(previewIssue,{readOnly:true,copyable})}:{}};
+  })});
   return;
  }
  const parts=await readParts(workerData);
@@ -49,7 +52,7 @@ async function build(){
  const inspectStarted=performance.now();
  try{
   const {objects}=await inspectDocx(bytes,{nativeIndexOnly:true});
-  const index=objects.map(({part,mainDocument,parseError,nativeSha256})=>({part,mainDocument:mainDocument===true,error:parseError,nativeSha256}));
+  const index=objects.map(({part,path,mainDocument,parseError,nativeSha256})=>({part,path,mainDocument:mainDocument===true,error:parseError,nativeSha256}));
   const buffer=Buffer.allocUnsafeSlow(bytes.length);
   bytes.copy(buffer);
   parentPort.postMessage({bytes:buffer,objects:index,count:index.filter(row=>row.mainDocument).length,conversionMs:inspectStarted-started,inspectMs:performance.now()-inspectStarted},[buffer.buffer]);

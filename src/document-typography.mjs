@@ -9,6 +9,7 @@ import {renderNative} from './font-renderer.mjs';
 import {makeNewOle} from './new-formula.mjs';
 import {openDocxPackage,parseDocxXml,readDocxInput,resolveDocxPart} from './document-audit.mjs';
 import {updateWordObjectPreview,wordPreviewBox} from './word-preview.mjs';
+import {assertEditableFormula,formulaIssue,formulaMessages} from './formula-diagnostics.mjs';
 
 const PRESET='EquationLabTypographyPreset';
 const PRESET_SCHEMA='equationlab.document-typography-preset.v1';
@@ -93,6 +94,21 @@ function safetyReason(object){
  for(let n=container;n;n=n.parentNode)if(n.namespaceURI===NS.w&&['ins','del','moveFrom','moveTo','sdt'].includes(n.localName))return 'Tracked or content-controlled equations require a Word host operation';
  return null;
 }
+const safeTargetReasons=new Map([
+ ['The object has no supported internal preview layout','此公式没有可用于批量排版的内嵌预览。'],
+ ['The object has an ambiguous or unsupported wrapper','此公式的 Word 对象结构不支持批量排版。'],
+ ['The equation shares a text run with other content; its baseline requires a Word host operation','公式与其他内容共用一个文本片段，请在 Word 中调整基线。'],
+ ['Tracked or content-controlled equations require a Word host operation','公式受修订或内容控件影响，请在 Word 中处理。'],
+ ['Requested preferences already match','此公式已使用所选样式。'],
+ ['Unknown EQN_PREFS options; source unchanged','公式含暂不支持的 MathType 偏好选项（EQN_PREFS），原始数据已保留。'],
+ ['Preview has unresolved glyphs','公式预览缺少字形，已保留原始公式数据。'],
+]);
+function targetReason(error,object,rendering){
+ const issue=object.parseError?(object.previewIssue??{code:'native-parse'}):formulaIssue(error);
+ if(issue)return formulaMessages(issue,{readOnly:!!object.parseError||error.readOnly===true||issue.code==='native-extension',copyable:!!object.previewLatex});
+ const zh=safeTargetReasons.get(error.message);
+ return zh?{zh,en:error.message}:formulaMessages({code:rendering?'native-preview':'native-typography'});
+}
 function projection(plan){const {planSha256,...body}=plan;return body;}
 async function makePlan(bytes,options,{checkpoint}={}){
  keys(options,['indices','typography','preset'],'batch typography options');
@@ -112,21 +128,30 @@ async function makePlan(bytes,options,{checkpoint}={}){
  if(checkpoint)await checkpoint();
  for(const index of [...indices].sort((a,b)=>a-b)){
   const object=document.objects[index],target={index,part:object.part,olePart:object.path,beforeNativeSha256:object.nativeSha256??null,afterNativeSha256:null,status:'skipped',reason:null};
+  let rendering=false;
   try{
    const reason=safetyReason(object);if(reason)throw Error(reason);
    const before=readTypography(object.ole),ole=patchTypography(object.ole,patch),afterNativeSha256=hash(inspectOle(ole).native);
    target.afterNativeSha256=afterNativeSha256;target.preservedLocalFormatting={explicitStyles:before.explicitStyleCount,localSizes:before.localSizeCount};
    target.warnings=before.warnings??[];
-   if(ole.equals(object.ole)){target.status='unchanged';target.reason='Requested preferences already match';}
+   if(ole.equals(object.ole)){
+    target.status='unchanged';target.reason='Requested preferences already match';
+    target.reasonMessages={en:target.reason,zh:safeTargetReasons.get(target.reason)};
+   }
    else {
+    assertEditableFormula(object);
+    rendering=true;
     const rendered=await renderNative(ole);
-    if(rendered.warnings?.length)throw Error('Preview has unresolved glyphs: '+rendered.warnings.join(' '));
+    if(rendered.warnings?.length)throw Error('Preview has unresolved glyphs');
     const {widthTwips,heightTwips}=object.wordPreview??{};
     const preview={png:rendered.png,...wordPreviewBox(rendered,{widthTwips,heightTwips})};
     if(!preview.png?.length||![preview.width,preview.height,preview.depth].every(Number.isFinite)||preview.width<=0||preview.height<=0)throw Error('Invalid regenerated equation preview');
     target.status='ready';target.preview={pngSha256:hash(preview.png),width:preview.width,height:preview.height,depth:preview.depth};prepared.set(index,{ole,preview});
    }
-  }catch(error){target.status='skipped';target.reason=error.message;target.afterNativeSha256=null;}
+  }catch(error){
+   target.status='skipped';target.afterNativeSha256=null;
+   target.reasonMessages=targetReason(error,object,rendering);target.reason=target.reasonMessages.en;
+  }
   targets.push(target);
   if(checkpoint)await checkpoint();
  }
@@ -210,7 +235,7 @@ export async function applyTypography(input,plan,{output}={}){
   try{await file.writeFile(buffer);await file.sync();}catch(error){await file.close();await unlink(path).catch(()=>{});throw error;}
   await file.close();
  }
- return {buffer,report:{schema:'equationlab.document-typography-result.v1',sourceSha256:plan.sourceSha256,outputSha256:hash(buffer),planSha256:plan.planSha256,...plan.summary,targets:plan.targets.map(({index,status,reason,beforeNativeSha256,afterNativeSha256})=>({index,status,reason,beforeNativeSha256,afterNativeSha256})),presetChanged:plan.presetChanged,changed:!buffer.equals(bytes),path,hostVerified:false}};
+ return {buffer,report:{schema:'equationlab.document-typography-result.v1',sourceSha256:plan.sourceSha256,outputSha256:hash(buffer),planSha256:plan.planSha256,...plan.summary,targets:plan.targets.map(({index,status,reason,reasonMessages,beforeNativeSha256,afterNativeSha256})=>({index,status,reason,...reasonMessages?{reasonMessages}:{},beforeNativeSha256,afterNativeSha256})),presetChanged:plan.presetChanged,changed:!buffer.equals(bytes),path,hostVerified:false}};
 }
 
 export const batchTypography={preflight:preflightTypography,apply:applyTypography};

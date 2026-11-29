@@ -100,6 +100,18 @@ test('A fresh capture of the same Word document reuses only previews with matchi
  assert.equal(other.objects[0].image,undefined);
 });
 
+test('Read-only original images stay with their own row in the same Word snapshot',()=>{
+ const {workspace}=setup(),original=document(),protectedRow={nativeSha256:digest,error:'Read-only'};
+ original.objects=[{...protectedRow,index:0,image:'first original'},{...protectedRow,index:1,image:'second original'}];
+ workspace.remember(original);
+ const same={...original,objects:[{...protectedRow,index:0},{...protectedRow,index:1}]};
+ workspace.remember(same);
+ assert.deepEqual(same.objects.map(row=>row.image),['first original','second original']);
+ const newer={...original,documentSnapshot:original.documentSnapshot+1,objects:[{...protectedRow,index:0}]};
+ workspace.remember(newer);
+ assert.equal(newer.objects[0].image,undefined);
+});
+
 test('Dock reuses a confirmed content-only save and reopens the changed row by exact target',async()=>{
  const e=setup(),source={...document(),insertion:false,documentNumberingRevision:3};
  source.objects[0].image='stale thumbnail';
@@ -494,7 +506,7 @@ test('App insert binds the selected document and carries a standalone draft with
   assert.equal(await e.workspace.insert(mode),true);
   assert.equal(e.calls.some(call=>call.action==='detach'||call.action==='confirmWordSessionSwitch'),false);
   const opening=e.calls.find(call=>call.action==='wordDocumentOpen');assert.equal(opening.payload.documentIdentity,'word:1:2');assert.equal(opening.payload.insertionMode,mode);
-  assert.equal(await e.workspace.prepareIncoming({...document(),insertionLayout:{mode}},requestId),true);
+  assert.equal(await e.workspace.prepareIncoming({...document(),insertionLayout:{mode}},requestId),false,'carrying a standalone draft does not preapprove discarding it');
   assert.equal(e.workspace.takeInsertionDraft(requestId),draft);assert.equal(e.workspace.takeInsertionDraft(requestId),null);
  }
 });

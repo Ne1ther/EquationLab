@@ -14,6 +14,7 @@
 #include "word_insertion.hpp"
 #include "word_document_requests.hpp"
 #include "word_snapshot_zip.hpp"
+#include "word_temporary_files.hpp"
 #include "numbering_prompt.hpp"
 #include "reference_picker.hpp"
 
@@ -71,13 +72,44 @@ NSURL* startupDirectory(){
 }
 bool validHost(){return NSThread.isMainThread&&[[NSBundle mainBundle].bundleIdentifier isEqual:@"com.microsoft.Word"]&&MathTypeBridgeMathTypeRegistrationState()==1;}
 NSString* documentProcessIdentity(){static NSString* identity=NSUUID.UUID.UUIDString;return identity;}
-NSData* inputFile(NSURL* directory,NSString* name){
-    NSURL* file=[directory URLByAppendingPathComponent:name];int fd=open(file.fileSystemRepresentation,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
-    if(fd<0)return nil;struct stat st{};
-    const off_t limit=([name isEqual:@"document-context.txt"]||[name isEqual:@"ribbon-insertion-context.txt"])?256*1024*1024+8192:30*1024*1024;
+constexpr std::int32_t MaximumCaptureBytes=256*1024*1024+8192;
+NSData* readInputFile(int fd,off_t limit,bool stableSnapshot=false){
+    if(fd<0)return nil;
+    struct stat st{};
     if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=geteuid()||st.st_size<0||st.st_size>limit){close(fd);return nil;}
-    NSMutableData* data=[NSMutableData dataWithLength:static_cast<NSUInteger>(st.st_size)];auto* bytes=static_cast<unsigned char*>(data.mutableBytes);std::size_t used=0;
-    while(used<data.length){auto n=read(fd,bytes+used,data.length-used);if(n<=0){close(fd);return nil;}used+=static_cast<std::size_t>(n);}close(fd);return data;
+    NSMutableData* data=[NSMutableData dataWithLength:static_cast<NSUInteger>(st.st_size)];
+    auto* bytes=static_cast<unsigned char*>(data.mutableBytes);
+    std::size_t used=0;
+    while(used<data.length){
+        const auto n=read(fd,bytes+used,data.length-used);
+        if(n<0&&errno==EINTR)continue;
+        if(n<=0){close(fd);return nil;}
+        used+=static_cast<std::size_t>(n);
+    }
+    struct stat after{};
+    const bool stable=!stableSnapshot||(!fstat(fd,&after)&&bridge_probe::word_temporary_files::sameFile(after,st));
+    close(fd);
+    return stable?data:nil;
+}
+NSData* inputFile(NSURL* directory,NSString* name){
+    NSURL* file=[directory URLByAppendingPathComponent:name];
+    return readInputFile(open(file.fileSystemRepresentation,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK),30*1024*1024);
+}
+NSData* legacyCaptureFile(NSURL* directory,bool insertion){
+    // Older templates can replace these reusable names without coordinating
+    // with this helper. Their captures are read-only, including on failure.
+    const int parent=bridge_probe::word_temporary_files::openDirectory(directory);
+    if(parent<0)return nil;
+    const char* name=insertion?"ribbon-insertion-context.txt":"document-context.txt";
+    const int fd=openat(parent,name,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+    close(parent);
+    return readInputFile(fd,MaximumCaptureBytes,true);
+}
+NSData* copyCapturePayload(const void* bytes,std::int32_t length){
+    if(!bytes||length<=0||length>MaximumCaptureBytes)return nil;
+    // VBA owns its byte array. Nothing in the retained snapshot or the
+    // asynchronous App transport may borrow it after the FFI call returns.
+    return [NSData dataWithBytes:bytes length:static_cast<NSUInteger>(length)];
 }
 bool outputFile(NSURL* directory,NSString* name,NSData* data){
     if(!data||data.length>46*1024*1024)return false;
@@ -212,7 +244,6 @@ std::int32_t prepare(NSString* layout,NSString* operation=@"ribbon-create"){
     if(docx.length<4||memcmp(docx.bytes,"PK\x03\x04",4)||!outputFile(directory,@"ribbon-insert.docx",docx)||!outputFile(directory,@"ribbon-insert.xml",xml))return -4;
     return 0;
 }
-std::int32_t prepareInsertion(NSString* layout);
 NSString* documentCaptureText(NSData* data){
     if(!data)return nil;
     const auto* bytes=static_cast<const unsigned char*>(data.bytes);
@@ -362,12 +393,10 @@ NSDictionary* attachSnapshotNumberingRevision(NSDictionary* context){
     if(!revision)return context;
     NSMutableDictionary* updated=[context mutableCopy];updated[@"numberingRevision"]=revision;return updated;
 }
-std::int32_t prepareInsertion(NSString* layout){
+std::int32_t prepareInsertion(NSString* layout,NSData* payload=nil){
     if(!validHost())return -1;NSURL* startup=startupDirectory();if(!startup)return -2;
     NSURL* directory=[startup URLByAppendingPathComponent:@".EquationLab"];
-    NSString* captureName=@"ribbon-insertion-context.txt";
-    NSData* capture=inputFile(directory,captureName);
-    if(capture)unlink([directory URLByAppendingPathComponent:captureName].fileSystemRepresentation);
+    NSData* capture=payload?:legacyCaptureFile(directory,true);
     NSString* text=documentCaptureText(capture);
     NSDictionary* context=decodeDocumentContext(text);if(!context[@"identity"]||!context[@"snapshot"])return -3;
     NSMutableDictionary* document=[attachSnapshotNumberingRevision(context) mutableCopy];document[@"index"]=@(-1);
@@ -382,7 +411,7 @@ std::int32_t prepareInsertion(NSString* layout){
     NSString* settings=[[NSString alloc] initWithData:inputFile(directory,@"ribbon-settings.txt") encoding:NSUTF8StringEncoding];
     NSArray<NSString*>* lines=[settings componentsSeparatedByString:@"\n"];
     NSDictionary* options=@{@"mode":layout,@"numberFormat":lines.count>0?lines[0]:@"(#E1)",@"chapter":@(lines.count>1?[lines[1] integerValue]:1),@"section":@(lines.count>2?[lines[2] integerValue]:1),@"equation":@(lines.count>3?[lines[3] integerValue]:1),@"contextEstablished":@(lines.count<=5||[lines[4] isEqual:@"1"])};
-    return EquationLabBeginWordInsertion(directory,document,options,[context[@"snapshot"] intValue]);
+    return EquationLabBeginWordInsertion(directory,document,options,[context[@"snapshot"] intValue],payload!=nil);
 }
 BOOL decodeSelectionEquation(NSString* text,NSInteger* index,BOOL* selectionBound,NSInteger* documentIdentity=nullptr,NSInteger* snapshotToken=nullptr,BOOL* explicitCached=nullptr){
     if(!text||!index)return NO;
@@ -428,14 +457,12 @@ std::int32_t applySelectionEquation(NSString* text){
     NSMutableDictionary* next=[source mutableCopy];next[@"index"]=@(index);pendingDocument=next;pendingDocumentSelection=selectionBound;EquationLabDocumentContextDidCapture();return 0;
 }
 extern "C" std::int32_t MathTypeBridgeDocumentCaptureRequestToken();
-std::int32_t captureDocument(){
+std::int32_t captureDocument(NSData* payload=nil,CFAbsoluteTime readStarted=0){
     if(!validHost())return -1;clearDocumentSelectionState();explicitSelectionBase=nil;EquationLabDocumentContextWillCapture();
-    const CFAbsoluteTime readStarted=CFAbsoluteTimeGetCurrent();
-    NSURL* directory=[startupDirectory() URLByAppendingPathComponent:@".EquationLab"];
-    NSData* data=inputFile(directory,@"document-context.txt");
+    if(readStarted==0)readStarted=CFAbsoluteTimeGetCurrent();
+    NSData* data=payload?:legacyCaptureFile([startupDirectory() URLByAppendingPathComponent:@".EquationLab"],false);
     if(!data)return -2;
     const CFAbsoluteTime decodeStarted=CFAbsoluteTimeGetCurrent();
-    unlink([directory URLByAppendingPathComponent:@"document-context.txt"].fileSystemRepresentation);
     NSString* text=documentCaptureText(data);
     const BOOL insertionPart=[text hasPrefix:@"ELIPART1\n"];
     if(insertionPart||[text hasPrefix:@"ELPART1\n"]){
@@ -472,7 +499,7 @@ std::int32_t captureDocument(){
         const double decode=(decoded-decodeStarted)*1000.0;
         const double read=(decodeStarted-readStarted)*1000.0;
         const double finalize=(finished-decoded)*1000.0;
-        os_log_info(OS_LOG_DEFAULT,"WordHostPerformance xml_ms=%.3f vba_utf8_write_ms=%.3f file_read_ms=%.3f native_decode_ms=%.3f capture_finalize_ms=%.3f total_ms=%.3f",xml,write,read,decode,finalize,total);
+        os_log_info(OS_LOG_DEFAULT,"WordHostPerformance xml_ms=%.3f capture_serialize_ms=%.3f capture_input_ms=%.3f native_decode_ms=%.3f capture_finalize_ms=%.3f total_ms=%.3f",xml,write,read,decode,finalize,total);
     }
     captureTiming={};
     return 0;
@@ -688,6 +715,11 @@ extern "C" __attribute__((visibility("default"))) std::int32_t MathTypeBridgeUnc
     return EquationLabFinishClaimedWordInsertion(token,WordInsertionOutcome::Unconfirmed);
 }}
 RIBBON_EXPORT(MathTypeBridgeInsertionError,EquationLabWordInsertionError())
+RIBBON_EXPORT(MathTypeBridgeTakeInsertionTargetCheck,validHost()?EquationLabTakeInsertionTargetCheck():-1)
+RIBBON_EXPORT(MathTypeBridgeInsertionTargetCheckToken,validHost()?EquationLabInsertionTargetCheckToken():-1)
+extern "C" __attribute__((visibility("default"))) std::int32_t MathTypeBridgeFinishInsertionTargetCheck(std::int32_t signedClaim){@autoreleasepool{
+    return validHost()?EquationLabFinishInsertionTargetCheck(signedClaim):-1;
+}}
 RIBBON_EXPORT(MathTypeBridgeInsertionProgressiveSupport,1)
 RIBBON_EXPORT(MathTypeBridgeTakeInsertionDocumentRequest,EquationLabTakeInsertionDocumentRequest())
 RIBBON_EXPORT(MathTypeBridgeInsertionDocumentRequestToken,EquationLabInsertionDocumentRequestToken())
@@ -708,6 +740,22 @@ RIBBON_EXPORT(MathTypeBridgeInsertionFileNameNext,EquationLabWordInsertionFileNa
 RIBBON_EXPORT(MathTypeBridgeRibbonNumber,prepare(@"inline",@"ribbon-number"))
 RIBBON_EXPORT(MathTypeBridgeRibbonChapter,prepare(@"inline",@"ribbon-chapter"))
 RIBBON_EXPORT(MathTypeBridgeCaptureDocument,captureDocument())
+extern "C" __attribute__((visibility("default")))
+std::int32_t MathTypeBridgeSubmitWordCaptureV2(std::int32_t action,const void* bytes,std::int32_t length){@autoreleasepool{
+    if(!validHost()||action<0||action>4)return -1;
+    const CFAbsoluteTime inputStarted=CFAbsoluteTimeGetCurrent();
+    if(action==0&&captureTiming.started>0&&captureTiming.xmlReady>=captureTiming.started)captureTiming.fileReady=inputStarted;
+    NSData* payload=copyCapturePayload(bytes,length);
+    if(!payload)return -2;
+    switch(action){
+        case 0:return captureDocument(payload,inputStarted);
+        case 1:return prepareInsertion(@"inline",payload);
+        case 2:return prepareInsertion(@"display",payload);
+        case 3:return prepareInsertion(@"numbered-right",payload);
+        case 4:return prepareInsertion(@"numbered-left",payload);
+        default:return -1;
+    }
+}}
 RIBBON_EXPORT(MathTypeBridgeSavedDocumentCaptureReusable,reuseSavedDocumentCapture(NO))
 RIBBON_EXPORT(MathTypeBridgeReuseSavedDocumentCapture,reuseSavedDocumentCapture(YES))
 RIBBON_EXPORT(MathTypeBridgeIssueDocumentActivationNonce,issueDocumentActivationNonce())

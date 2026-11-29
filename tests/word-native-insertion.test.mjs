@@ -27,8 +27,8 @@ test.afterEach(async()=>{
 });
 test.after(()=>{globalThis.fetch=originalFetch;});
 
-async function openInsertion(equations=[],layout=defaultLayout,{session=String(next++),name='Untitled.docx',identity=`word-document-${session}`,snapshot=Number(session.slice(-5))||1}={}){
- const original=await createDocx(equations),opened=await operation('native-insert-open',{session,acknowledgement:true,document:{ooxml:await flatOpc(original),index:-1,name,identity,snapshot},layout});
+async function openInsertion(equations=[],layout=defaultLayout,{session=String(next++),name='Untitled.docx',identity=`word-document-${session}`,snapshot=Number(session.slice(-5))||1,targetCheckSupport=false}={}){
+ const original=await createDocx(equations),opened=await operation('native-insert-open',{session,acknowledgement:true,...targetCheckSupport?{insertionTargetCheckSupport:true}:{},document:{ooxml:await flatOpc(original),index:-1,name,identity,snapshot},layout});
  live.add(opened.ticket);return {...opened,session,original};
 }
 async function openEdit(latex='x^3'){
@@ -95,6 +95,54 @@ test('Insertion sessions read zero or many document equations with no active for
  assert.deepEqual(read.insertionLayout,{mode:'numbered-right',numberFormat:'(#C1.#S1.#E1)',chapter:4,section:2,equation:17});
  const source=await inspectDocx(await readFile(read.activePath));assert.equal(source.objects.length,1,'the private editor seed stays separate from the original multi-equation document');
  assert.equal(source.objects[0].latex,'x');
+});
+
+test('The desktop verification awaits the exact Word session and one fresh nonce',async()=>{
+ const opened=await openInsertion([],defaultLayout,{targetCheckSupport:true});
+ const {ticket,session}=opened,host={ticket,session,insertionReplay:true};
+ const snapshot=await desktopRequest({action:'wordSessionRead',payload:{ticket}});
+ assert.equal(snapshot.wordInsertionTargetCheckSupported,true);
+ const verification=desktopRequest({action:'wordSessionVerifyInsertion',payload:{ticket}});
+ await new Promise(resolve=>setImmediate(resolve));
+ const pending=await operation('native-poll',host),nonce=pending.verifyInsertionTarget;
+ assert.match(nonce,/^[a-f0-9]{64}$/);
+ await assert.rejects(operation('native-insert-verify',{ticket}),/already pending/);
+ assert.deepEqual(await operation('native-poll',{ticket}),{state:'editing'},'the app-side ticket alone cannot collect a host challenge');
+ await assert.rejects(operation('native-poll',{ticket,insertionTargetCheck:{nonce,valid:true}}),/Invalid Word insertion target check/);
+ await assert.rejects(operation('native-poll',{...host,session:String(next++),insertionTargetCheck:{nonce,valid:true}}),/Unknown or expired native session/);
+ const wrongNonce=(nonce[0]==='a'?'b':'a')+nonce.slice(1);
+ assert.deepEqual(await operation('native-poll',{...host,insertionTargetCheck:{nonce:wrongNonce,valid:true}}),pending);
+ const positive={...host,insertionTargetCheck:{nonce,valid:true}};
+ assert.deepEqual(await operation('native-poll',positive),{state:'editing'});
+ assert.deepEqual(await verification,{verified:true});
+ assert.deepEqual(await operation('native-poll',positive),{state:'editing'},'a retry of the same result is harmless');
+});
+
+test('A host verification expiry and cancellation both reject later positive results',async()=>{
+ const {ticket,session}=await openInsertion([],defaultLayout,{targetCheckSupport:true}),host={ticket,session};
+ const first=operation('native-insert-verify',{ticket});
+ const {verifyInsertionTarget:expiredNonce}=await operation('native-poll',host);
+ assert.match(expiredNonce,/^[a-f0-9]{64}$/);
+ assert.deepEqual(await first,{verified:false});
+ const second=operation('native-insert-verify',{ticket});
+ const {verifyInsertionTarget:nonce}=await operation('native-poll',{...host,insertionTargetCheck:{nonce:expiredNonce,valid:true}});
+ assert.match(nonce,/^[a-f0-9]{64}$/);assert.notEqual(nonce,expiredNonce);
+ assert.deepEqual(await operation('native-cancel',host),{ok:true,state:'cancelled'});
+ assert.deepEqual(await second,{verified:false});
+ assert.deepEqual(await operation('native-poll',{...host,insertionTargetCheck:{nonce,valid:true}}),{state:'cancelled'});
+ live.delete(ticket);
+});
+
+test('An insertion target check rejects a negative host result and requires explicit capability',async()=>{
+ const legacy=await openInsertion(),legacyRead=await desktopRequest({action:'wordSessionRead',payload:{ticket:legacy.ticket}});
+ assert.equal(legacyRead.wordInsertionTargetCheckSupported,false);
+ await assert.rejects(operation('native-insert-verify',{ticket:legacy.ticket}),/verification is unavailable/);
+ const {ticket,session}=await openInsertion([],defaultLayout,{targetCheckSupport:true}),host={ticket,session};
+ const verification=operation('native-insert-verify',{ticket});
+ const {verifyInsertionTarget:nonce}=await operation('native-poll',host);
+ assert.match(nonce,/^[a-f0-9]{64}$/);
+ assert.deepEqual(await operation('native-poll',{...host,insertionTargetCheck:{nonce,valid:false}}),{state:'editing'});
+ assert.deepEqual(await verification,{verified:false});
 });
 
 test('Cancelling a blank insertion removes only private staging and leaves other sessions usable',async()=>{
@@ -200,10 +248,13 @@ test('Delivered insertion becomes unconfirmed after 60 seconds and accepts a lat
  }finally{Date.now=realNow;}
 });
 
-test('The local server recognizes the new insertion-open endpoint',async()=>{
+test('The local server recognizes the insertion open and verification endpoints',async()=>{
  const server=localServer({port:0});await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
  try{
-  const base=`http://127.0.0.1:${server.address().port}`,response=await originalFetch(base+'/api/native-insert-open',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});
-  assert.equal(response.status,400);assert.match((await response.json()).error,/37952/,'route recognition reaches the native-port guard');
+  const base=`http://127.0.0.1:${server.address().port}`;
+  for(const operation of ['native-insert-open','native-insert-verify']){
+   const response=await originalFetch(base+'/api/'+operation,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});
+   assert.equal(response.status,400);assert.match((await response.json()).error,/37952/,'route recognition reaches the native-port guard');
+  }
  }finally{await new Promise(resolve=>server.close(resolve));}
 });

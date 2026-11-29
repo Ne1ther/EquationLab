@@ -4,11 +4,20 @@ import { readFileSync } from 'node:fs';
 import {integralMacroName,integralMacroVariation,integralGlyphs} from './integral-templates.mjs';
 import {legacyGlyph} from './legacy-glyphs.mjs';
 import {writeCompoundStorage} from './compound-storage.mjs';
+import {defaultTextEncoding,eastAsianRunFont,eastAsianTextFont,extendedTextFont,isLegacyTextFont,textFontFallbacks} from './native-text-fonts.mjs';
 
 export const template = JSON.parse(readFileSync(new URL('./resources/ole-template.json', import.meta.url)));
 const b64 = s => Buffer.from(s, 'base64');
 const u16 = n => { const b = Buffer.alloc(2); b.writeUInt16LE(n); return b; };
 const cat = (...parts) => Buffer.concat(parts.map(p => Buffer.isBuffer(p) ? p : Buffer.from(p)));
+// The v5 spec defines length framing for all future records. MathType's
+// record 102 is an equation comment (type and data), with no layout role.
+const COMMENT_RECORD = 102;
+const isDefinition = type => [8,15,16,17,18,19].includes(type);
+const isSizeRecord = type => type >= 9 && type <= 14;
+function nativeError(message, code='native-unsupported', details={}) {
+  return Object.assign(Error(`${message}; original native data remains unchanged`), {code,...details});
+}
 // MathType for Windows can put a local ANSI family name in FONT_DEF without
 // declaring the host code page. Recognize the observed GBK name for SimSun.
 const windowsSimSunName = Buffer.from('cbcecce5', 'hex');
@@ -24,12 +33,20 @@ export class MtefReader {
   constructor(data) { this.b = Buffer.from(data); this.p = 0; this.nodes = 0; }
   byte() { if (this.p >= this.b.length) throw Error('Truncated MTEF'); return this.b[this.p++]; }
   word() { return this.byte() | this.byte() << 8; }
+  signedWord() { const n=this.word(); return n>=32768?n-65536:n; }
   uint() { const n = this.byte(); return n === 255 ? this.word() : n; }
   sint() { const n = this.byte(); return n === 255 ? this.word() - 32768 : n - 128; }
   zstrBytes() { const p = this.p; while (this.byte()) {} return this.b.subarray(p, this.p - 1); }
   zstr() { return this.zstrBytes().toString('utf8'); }
   skip(n) { if (n < 0 || this.p + n > this.b.length) throw Error('Invalid MTEF length'); this.p += n; }
-  nudge(o) { if (o & 8) { const x = this.byte(), y = this.byte(); if (x === 128 && y === 128) this.skip(4); } }
+  nudge() {
+    const x=this.byte(),y=this.byte();
+    return x===128&&y===128?[this.signedWord(),this.signedWord()]:[x-128,y-128];
+  }
+  ruler(depth) {
+    if(this.b[this.p]!==7)throw nativeError('Expected a RULER record','native-record',{recordType:7});
+    return this.record(depth);
+  }
   dimensions() {
     const count = this.byte(), values = []; let current = [];
     while (values.length < count) {
@@ -77,11 +94,11 @@ export class MtefReader {
       // Original CHAR writer 0x66d520 also emits 0x40 unparsed input and
       // 0x80 bad input. Preserve these status bits even when preview rejects.
       const mask = type === 1 ? 15 : type === 2 ? 255 : type === 4 ? 10 : 8;
-      if (n.options & ~mask) throw Error(`Unknown MTEF options ${n.options} for record ${type}`);
-      this.nudge(n.options);
+      if (n.options & ~mask) throw nativeError(`Unknown MTEF options ${n.options} for record ${type}`,'native-record',{recordType:type});
+      if (n.options & 8) n.nudge=this.nudge();
       if (type === 1) {
-        if (n.options & 4) { n.lineSpacing = this.word(); if (n.lineSpacing >= 32768) n.lineSpacing -= 65536; }
-        if (n.options & 2) n.ruler = this.record(depth + 1);
+        if (n.options & 4) n.lineSpacing=this.signedWord();
+        if (n.options & 2) n.ruler=this.ruler(depth + 1);
         n.children = n.options & 1 ? [] : this.list(depth + 1);
       } else if (type === 2) {
         n.typeface = this.sint();
@@ -93,7 +110,7 @@ export class MtefReader {
         n.selector = this.byte(); const v = this.byte(); n.variation = v & 128 ? (v & 127) | this.byte() << 8 : v;
         n.templateOptions = this.byte(); n.children = this.list(depth + 1);
       } else if (type === 4) {
-        n.halign = this.byte(); n.valign = this.byte(); if (n.options & 2) n.ruler = this.record(depth + 1);
+        n.halign = this.byte(); n.valign = this.byte(); if (n.options & 2) n.ruler=this.ruler(depth + 1);
         n.children = this.list(depth + 1);
       } else if (type === 5) {
         n.valign = this.byte(); n.hjust = this.byte(); n.vjust = this.byte(); n.rows = this.byte(); n.cols = this.byte();
@@ -101,7 +118,7 @@ export class MtefReader {
         n.colPartitions = Array.from({length:Math.ceil((n.cols + 1) / 4)},()=>this.byte());
         n.children = this.list(depth + 1);
       } else n.embellishment = this.byte();
-    } else throw Error(`Unsupported MTEF record ${type} at ${start}; original data remains unchanged`);
+    } else throw nativeError(`Unsupported MTEF record ${type} at ${start}`,'native-record',{recordType:type});
     n.end = this.p; return n;
   }
   read({allowTrailing = false} = {}) {
@@ -172,7 +189,10 @@ for(const code of [0x2213,0x2243,0x226a,0x226b,0x2113,0x210f,0x2204,0x220b,0x221
 // glyphs, which the Windows Segoe UI Symbol cmap provides.
 const segoeMathGlyphs=new Set([0x2035,0x25b2,0x25b7,0x25bc,0x25bd,0x25c1,0x25c6,0x2662,0x2663,0x2713]);
 function windowsMathFont(code){return segoeMathGlyphs.has(code)?'Segoe UI Symbol':'Cambria Math';}
-export function usesBundledMathOutline(code,font){
+export function usesBundledMathOutline(code,font,encoding){
+  // A Unicode text symbol can share its family and code point with a math
+  // symbol. WinAllCodePages distinguishes the text font definition.
+  if(font.toLowerCase()==='segoe ui symbol'&&encoding==='WinAllCodePages')return false;
   const value=String.fromCharCode(code);
   return (nativeMathGlyphs.has(value)||nativeGreekGlyphs.has(value))&&font.toLowerCase()===windowsMathFont(code).toLowerCase();
 }
@@ -507,10 +527,18 @@ function sourceContext(parsed,implicitStixBindings){
   return {fonts,styles,preferenceStyles,extras,fullPointSize,implicitStixBindings,color(color){
     const components=[1,3,5].map(i=>Math.round(parseInt(color.slice(i,i+2),16)*1000/255));let index=colors.findIndex(c=>JSON.stringify(c)===JSON.stringify(components));
     if(index<0){index=colors.length;colors.push(components);extras.push(cat([16,0],...components.map(u16)));}return index+1;
+  },textTypeface(value,eastAsianFont=eastAsianTextFont(value)){
+    if(eastAsianFont&&preferenceStyles[11]?.font)return 12;
+    if(isLegacyTextFont(fonts[preferenceStyles[0]?.font-1]?.name))return 1;
+    const font=eastAsianFont??extendedTextFont(value);
+    if(!font)return 1;
+    const encoding=font==='Segoe UI Symbol'&&usesBundledMathOutline(value.codePointAt(0),font)
+      ?'WinAllCodePages':defaultTextEncoding(font);
+    return this.explicit({font,encoding,bits:0},value);
   },explicit(style,value){
     if(typeof style==='string')style=combineStyle(null,style);
     const symbolic=!/^[\x20-\x7e]$/.test(value)&&!reverseSpaces[value];
-    const family=style.font??(style.family==='math'?windowsMathFont(value.codePointAt(0)):style.family==='textUnicode'?'Arial Unicode MS':style.family==='sans'?'Arial':style.family==='mono'?'Courier New':symbolic?'Symbol':'Times New Roman');
+    const family=style.font??(style.family==='math'?windowsMathFont(value.codePointAt(0)):style.family==='sans'?'Arial':style.family==='mono'?'Courier New':symbolic?'Symbol':'Times New Roman');
     const defineEncoding=name=>{let i=encodings.indexOf(name);if(i<0){i=encodings.length;encodings.push(name);extras.push(cat([19],Buffer.from(name+'\0','utf8')));}return i+5;};
     let encoding;
     if(style.nativeEncoding){
@@ -519,10 +547,12 @@ function sourceContext(parsed,implicitStixBindings){
       if(name?.includes('\0'))throw Error('Invalid preserved font encoding');
       encoding=kind==='b'?Number(value):defineEncoding(name);
     }
+    const encodingName=style.encoding??(style.family==='math'&&family==='Segoe UI Symbol'?'WinAllBasicCodePages':undefined);
+    if(encoding===undefined&&encodingName&&encodingName!=='MTExtra')encoding=defineEncoding(encodingName);
     let font=fonts.findIndex(f=>f.name.toLowerCase()===family.toLowerCase()&&(encoding===undefined||f.encoding===encoding))+1;
     if(!font){
       const windowsEncoding=encodings.indexOf('WinAllBasicCodePages');
-      if(encoding===undefined)encoding=style.encoding&&style.encoding!=='MTExtra'?defineEncoding(style.encoding):family==='Symbol'?3:family==='MT Extra'?4:windowsEncoding>=0?windowsEncoding+5:1;
+      if(encoding===undefined)encoding=family==='Symbol'?3:family==='MT Extra'?4:windowsEncoding>=0?windowsEncoding+5:1;
       fonts.push({name:family,encoding});font=fonts.length;extras.push(cat([17],uintRecord(encoding),Buffer.from(family+'\0','utf8')));
     }
     const bits=style.bits;
@@ -540,10 +570,9 @@ function combineStyle(parent,command){
 }
 function authoredTypeface(ctx,value,style){
  const mathematical=nativeGreekGlyphs.has(value)||nativeMathGlyphs.has(value);
- // MathLive commits Chinese IME text as plain Unicode in math mode. Use the
- // same explicit Unicode face as \text instead of encoding it as Symbol,
- // which cannot render these characters after a successful composition.
- if(!style&&!mathematical&&/[\u3000-\u303f\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/u.test(value))return ctx.explicit({family:'textUnicode',bits:0},value);
+ // MathLive can commit an IME character in math mode.
+ const eastAsianFont=!style&&!mathematical&&eastAsianTextFont(value);
+ if(eastAsianFont)return ctx.textTypeface(value,eastAsianFont);
  if(style)return ctx.explicit(mathematical?{...style,family:'math'}:style,value);
  if(mathematical)return ctx.explicit({family:'math',bits:nativeGreekGlyphs.has(value)?2:0},value);
  return undefined;
@@ -599,10 +628,28 @@ function fenceChars(selector,left,right){
 }
 function emit(n,ctx,style){
   if(n.displayStyle&&!ctx.displayStyle){const {displayStyle,...body}=n;return cat([10],emit(body,{...ctx,logicalSize:0,displayStyle:true},style),[inheritedSize(ctx)]);}
-  if(n.kind==='seq')return cat(...n.items.map(x=>cat(emit(x,ctx,style),['bigop','custombigop','expandedintegral','limit','limitbox','hbrace','arrow'].includes(x.kind)||x.kind==='sqrt'&&x.index||x.kind==='fraction'&&x.small?[inheritedSize(ctx)]:[])));
+  if(n.kind==='seq'){
+    const parts=[];
+    for(let i=0;i<n.items.length;i++){
+      const item=n.items[i];
+      if(!style&&item.kind==='char'&&eastAsianTextFont(item.value)){
+        let end=i+1;
+        while(n.items[end]?.kind==='char'&&eastAsianTextFont(n.items[end].value))end++;
+        parts.push(emit({kind:'text',value:n.items.slice(i,end).map(node=>node.value).join('')},ctx));
+        i=end-1;
+      }else{
+        parts.push(emit(item,ctx,style));
+        if(['bigop','custombigop','expandedintegral','limit','limitbox','hbrace','arrow'].includes(item.kind)||item.kind==='sqrt'&&item.index||item.kind==='fraction'&&item.small)parts.push([inheritedSize(ctx)]);
+      }
+    }
+    return cat(...parts);
+  }
   if(n.kind==='char')return authoredCharRecord(n.value,ctx,style);
   if(n.kind==='missingGlyph')return charRecord('\uf700',{typeface:ctx.explicit({font:n.font,encoding:n.encoding,bits:n.bits},'\uf700'),fontPosition:n.position});
-  if(n.kind==='text')return cat(...[...n.value].map(c=>charRecord(c,{typeface:/[^\x00-\u024f]/.test(n.value)?ctx.explicit({family:'textUnicode',bits:0},c):1})));
+  if(n.kind==='text'){
+    const runFont=eastAsianRunFont(n.value);
+    return cat(...[...n.value].map(c=>charRecord(c,{typeface:ctx.textTypeface(c,eastAsianTextFont(c,runFont))})));
+  }
   if(n.kind==='style')return emit(n.body,ctx,combineStyle(style,n.style));
   if(n.kind==='color'){const color=ctx.color(n.color);return cat([15],uintRecord(color),emit(n.body,{...ctx,currentColor:color},style),[15],uintRecord(ctx.currentColor??0));}
   if(n.kind==='tabbedRow')throw Error('Native ruler rows must be inside a gathered pile');
@@ -711,7 +758,7 @@ function emit(n,ctx,style){
     }
     if(c.binding)return stixCharRecord(c.node.value,ctx,c.binding,c.embellishments);
     if(c.node.kind==='text'){
-      const value=c.node.value,typeface=/[^\x00-\u024f]/.test(value)?ctx.explicit({family:'textUnicode',bits:0},value):1;
+      const value=c.node.value,typeface=ctx.textTypeface(value);
       return charRecord(value,{typeface,embellishments:c.embellishments});
     }
     return authoredCharRecord(c.node.value,ctx,c.style,c.embellishments);
@@ -720,10 +767,12 @@ function emit(n,ctx,style){
 }
 
 function formulaOffset({records}){
-  const isSize=n=>n?.type>=9&&n.type<=14;
   const first=records.findIndex(n=>n.type===1||n.type===4);
-  if(first>=0)return (isSize(records[first-1])?records[first-1]:records[first]).start;
-  const size=records.find(isSize);
+  if(first>=0){
+    const preceding=records.slice(0,first).findLast(n=>n.type!==COMMENT_RECORD);
+    return isSizeRecord(preceding?.type)?preceding.start:records[first].start;
+  }
+  const size=records.find(n=>isSizeRecord(n.type));
   if(!size)throw Error('Cannot identify the source formula container; original data remains unchanged');
   return size.start;
 }
@@ -735,7 +784,7 @@ function rebuildPrefix(data,records,start,legacyAutomaticStix){
   // after EQN_PREFS, for the very body being replaced. Fonts selected in
   // EQN_PREFS or used by an opaque prefix remain source data.
   const removable=font=>legacyAutomaticStix&&prefs&&font.start>=prefs.end&&font.name==='STIX Two Math';
-  if(!fonts.some(removable)||prefix.some(n=>![8,15,16,17,18,19].includes(n.type)))return {prefix,bytes:data.subarray(0,start)};
+  if(!fonts.some(removable)||prefix.some(n=>!isDefinition(n.type)&&n.type!==COMMENT_RECORD))return {prefix,bytes:data.subarray(0,start)};
   const newFontIndices=new Map();let fontIndex=0;
   for(const [i,font] of fonts.entries())if(!removable(font))newFontIndices.set(i+1,++fontIndex);
   if(prefs.styles.some(s=>s.font&&newFontIndices.get(s.font)!==s.font)||prefix.some(n=>n.type===8&&!fonts[n.font-1]))return {prefix,bytes:data.subarray(0,start)};
@@ -754,11 +803,21 @@ function rebuildPrefix(data,records,start,legacyAutomaticStix){
 
 function rebuildNative(sourceNative,latex,provenLegacy){
   const {data,parsed,header}=parseNative(sourceNative),ast=latexAst(latex),start=formulaOffset(parsed);
+  nativeLatex(parsed);
   const legacyAutomaticStix=provenLegacy||parsed.legacyAutomaticStix;
   const {prefix,bytes}=rebuildPrefix(data,parsed.records,start,legacyAutomaticStix);
   const implicitStixBindings=!legacyAutomaticStix&&!latex.includes('\\mtstix')?sourceStixBindings(parsed):undefined;
   const ctx=sourceContext({records:prefix},implicitStixBindings),body=slot(ast,ctx);
-  const mtef=cat(bytes,...ctx.extras,body,[0]);
+  // Whole-equation comments can appear before or after the root. Keep their
+  // bytes and relative order. Comments nested inside the replaced expression
+  // may describe its old contents, so only exact edits retain those comments.
+  const rootStart=parsed.records.find(n=>n.type===1||n.type===4)?.start??Infinity;
+  const comments=parsed.records.filter(n=>n.type===COMMENT_RECORD&&n.start>=start);
+  const preceding=comments.filter(n=>n.start<rootStart);
+  const following=comments.filter(n=>n.start>=rootStart);
+  const rawComments=nodes=>nodes.map(n=>data.subarray(n.start,n.end));
+  const sizeLength=isSizeRecord(body[0])?1:0;
+  const mtef=cat(bytes,...ctx.extras,body.subarray(0,sizeLength),...rawComments(preceding),body.subarray(sizeLength),...rawComments(following),[0]);
   const h=Buffer.from(header);h.writeUInt32LE(mtef.length,8);const native=cat(h,mtef);parseNative(native);return native;
 }
 /** RULER record7 uses count then (type:uint8,position:uint16) entries.
@@ -772,9 +831,10 @@ export function patchRuler(ole,tabs){
  if(!Array.isArray(tabs)||tabs.length>255)throw Error('Invalid ruler tab list');
  const values=tabs.map(t=>{if(!Number.isInteger(t.position)||t.position<0||t.position>32767||!Number.isInteger(t.type)||t.type<0||t.type>4)throw Error('Invalid ruler tab position or type');return {position:t.position,type:t.type};}).sort((a,b)=>a.position-b.position);
  if(values.some((t,i)=>i&&t.position===values[i-1].position))throw Error('Ruler tab positions must be unique');
- const {data,header,native,parsed}=inspectOle(ole),owner=parsed.records.find(n=>n.type===1||n.type===4);
+ const {data,header,parsed}=inspectOle(ole),owner=parsed.records.find(n=>n.type===1||n.type===4);
  if(!owner)throw Error('Formula has no root line or pile for a ruler');
- if(JSON.stringify(readRuler(ole))===JSON.stringify(values))return Buffer.from(ole);
+ if(JSON.stringify(nativeRuler(parsed))===JSON.stringify(values))return Buffer.from(ole);
+ nativeLatex(parsed);
  const ruler=values.length?cat([7,values.length],...values.map(t=>cat([t.type],u16(t.position)))):Buffer.alloc(0);
  // Keep every unrelated native byte, including SIZE, local font, color,
  // nudge and all companion streams. Locate the ruler after those options.
@@ -816,7 +876,17 @@ export function makeEmbellishmentOle(id,latex){
 export function replaceOleLatex(sourceOle,latex,prepareSource){
   // Opening and closing the structure editor must not normalize original MTEF
   // records, local styles, nudges or opaque extensions when nothing changed.
-  const original=inspectOle(sourceOle),rebuilding=latex!==nativeLatex(original.parsed);
+  const original=inspectOle(sourceOle);let current;
+  try {current=nativeLatex(original.parsed);}
+  catch(error){
+    // The recognized text of a protected formula can be submitted unchanged.
+    // Any requested typography adjustment still validates its own write.
+    let recognized;try{recognized=nativePreviewLatex(original.parsed);}catch{}
+    if(!recognized||latex!==recognized)throw error;
+    if(prepareSource&&!Buffer.from(prepareSource(Buffer.from(sourceOle),{inspected:original})).equals(sourceOle))throw error;
+    return Buffer.from(sourceOle);
+  }
+  const rebuilding=latex!==current;
   if(prepareSource)sourceOle=prepareSource(sourceOle,{inspected:original,rebuildFrom:rebuilding?formulaOffset(original.parsed):undefined});
   if(!rebuilding)return Buffer.from(sourceOle);
   const {native}=prepareSource?inspectOle(sourceOle):original,result=wrapNative(rebuildNative(native,latex,original.parsed.legacyAutomaticStix),sourceOle);
@@ -824,7 +894,9 @@ export function replaceOleLatex(sourceOle,latex,prepareSource){
 }
 
 export function characters(parsed){
-  const result=[],ctx=decoderContext(parsed);function walk(nodes){for(const n of nodes){if(n.type===2&&n.codeOffset!==undefined)result.push({offset:n.codeOffset,code:n.code,char:String.fromCharCode(n.code),typeface:n.typeface,fontPosition:n.fontPosition,fontPositionOffset:n.fontPositionOffset,fontPositionSize:n.fontPositionSize,...characterEditing(n,ctx)});if(n.children)walk(n.children);}}
+  // File inspection can report character offsets even when an unrelated
+  // color or layout record makes that equation's preview unavailable.
+  const result=[],ctx=decodedFonts(parsed);function walk(nodes){for(const n of nodes){if(n.type===2&&n.codeOffset!==undefined)result.push({offset:n.codeOffset,code:n.code,char:String.fromCharCode(n.code),typeface:n.typeface,fontPosition:n.fontPosition,fontPositionOffset:n.fontPositionOffset,fontPositionSize:n.fontPositionSize,...characterEditing(n,ctx)});if(n.children)walk(n.children);}}
   walk(parsed.records);return result;
 }
 
@@ -871,7 +943,56 @@ function characterEditing(n,ctx){
  return {editable:!editReason,editCategory,encoding,editReason};
 }
 
-function previewError(message){throw Error(`${message}; original native data remains unchanged`);}
+function previewError(message,details){throw nativeError(message,'native-unsupported',details);}
+function layoutError(message,recordType){throw nativeError(message,'native-layout',{recordType});}
+const unknownExtension = type => type>=100&&type!==COMMENT_RECORD;
+export function assertKnownNativeExtensions({records}){
+  function check(nodes){for(const n of nodes){
+    if(unknownExtension(n.type))throw nativeError(`Unsupported MTEF extension record ${n.type}`,'native-extension',{recordType:n.type});
+    if(n.children)check(n.children);
+  }}
+  check(records);
+}
+
+// Keep the full parse tree for the byte-preserving edit paths. Project out
+// length-delimited comments (and, only for display/copy, unknown extensions)
+// before checking slot counts, grouping text or interpreting embellishments.
+function displayRecords(parsed,mode,{allowUnknownExtensions=false}={}){
+  if(mode==='edit'||mode==='render'&&!allowUnknownExtensions)assertKnownNativeExtensions(parsed);
+  if(parsed.options&~1)throw nativeError('Unknown MTEF equation header options','native-record');
+  let sawPreferences=false;
+  function visit(nodes,owner){
+    const visible=[];
+    for(const n of nodes){
+      if(n.type>=100)continue;
+      if(mode!=='copy'&&n.nudge?.some(Boolean))layoutError('Nudged positions cannot be faithfully represented',n.type);
+      if(n.type===2){
+        if((n.options&0x14)===0x14)previewError('Character has conflicting 8-bit and 16-bit font positions',{recordType:2});
+        if(n.options&0xc0)previewError('Unparsed/bad input character styling is unsupported',{recordType:2});
+      }
+      if(n.type===7&&n.tabs.length){
+        if(mode!=='copy')layoutError('Standalone ruler placement is unsupported',7);
+        continue;
+      }
+      if(n.ruler?.tabs.some((t,i,tabs)=>t.type>4||t.position>32767||i>0&&t.position<=tabs[i-1].position))layoutError('Unsupported ruler tab positions or types',7);
+      if(mode==='edit'&&n.type===1&&owner&&n.ruler?.tabs.length)layoutError('Local line rulers cannot be faithfully rewritten',7);
+      if(n.type===1&&mode!=='copy'&&n.lineSpacing&&owner?.type!==4)layoutError('Custom line spacing outside an equation pile is unsupported',1);
+      if(n.type===9){
+        const validSize=n.pointSize===undefined?n.logicalSize<=6:n.pointSize>0&&n.pointSize<=32768;
+        if(!validSize)layoutError('Invalid native SIZE',9);
+        if(mode==='edit'&&(n.pointSize!==undefined||n.delta||n.logicalSize>4))layoutError('Explicit character-size overrides cannot be faithfully represented',9);
+      }
+      if(n.type===18){
+        if(n.options)previewError('Unknown equation preference options',{recordType:18});
+        if(owner||sawPreferences)previewError('Repeated or nested equation preferences are unsupported',{recordType:18});
+        sawPreferences=true;
+      }
+      visible.push(n.children?{...n,children:visit(n.children,n)}:n);
+    }
+    return visible;
+  }
+  return visit(parsed.records);
+}
 function glyphLatex(n){
   if(n.code===undefined)previewError('Character has no MTCode mapping');const c=String.fromCharCode(n.code);
   const legacy=legacyGlyph(n.code);if(legacy)return legacy.latex;
@@ -899,9 +1020,25 @@ function decodedFonts(parsed){
   function walk(nodes){for(const n of nodes){if(n.type===17)fonts.push(n);else if(n.type===8)styles.push(n);else if(n.type===18)preferences.splice(0,preferences.length,...n.styles);else if(n.type===19)encodings.push(n);if(n.children)walk(n.children);}}
   walk(parsed.records);return {fonts,styles,preferences,encodings};
 }
+export function nativeRgbColor(n){
+  if(n.options&~6)return nativeError('Unsupported native COLOR_DEF flags or CMYK color','native-unsupported',{recordType:16});
+  if(n.components.some(v=>v>1000))return nativeError('Invalid native RGB color component','native-unsupported',{recordType:16});
+  return '#'+n.components.map(v=>Math.round(v*255/1000).toString(16).padStart(2,'0')).join('');
+}
 function decoderContext(parsed){
   const fonts=decodedFonts(parsed),colors=['#000000'],charColors=new Map(),recordColors=new Map();let color=colors[0];
-  function colorWalk(nodes){for(const n of nodes){if(n.type===16){if(n.options&~7||n.options&1||n.components.some(v=>v>1000))previewError('Unsupported native color definition');colors.push('#'+n.components.map(v=>Math.round(v*255/1000).toString(16).padStart(2,'0')).join(''));}else if(n.type===15){color=colors[n.color];if(!color)previewError('Missing native color definition');}else {recordColors.set(n.start,color);if(n.type===2)charColors.set(n.start,color);}if(n.children)colorWalk(n.children);}}colorWalk(parsed.records);
+  function colorWalk(nodes){for(const n of nodes){
+    if(n.type===16)colors.push(nativeRgbColor(n));
+    else if(n.type===15){
+      color=colors[n.color];
+      if(color instanceof Error)throw color;
+      if(color===undefined)previewError('Missing native color definition',{recordType:15});
+    }else {
+      recordColors.set(n.start,color);
+      if(n.type===2)charColors.set(n.start,color);
+    }
+    if(n.children)colorWalk(n.children);
+  }}colorWalk(parsed.records);
   const fullPointSize=nativePointSize(parsed.records.find(n=>n.type===18)?.sizes?.[0])??12;
   return {...fonts,fullPointSize,charColors,recordColors,inheritedColor:colors[0],legacyAutomaticStix:parsed.legacyAutomaticStix};
 }
@@ -940,11 +1077,10 @@ function characterStyle(n,ctx){
   let style,font,defaultBits=0;
   if(n.typeface<0){const s=ctx.styles[-n.typeface-1];if(!s)previewError(`Unknown explicit font style ${n.typeface}`);({style,font}=s);}
   else {
-    if(![1,2,3,4,5,6,7,8,11,12].includes(n.typeface))previewError(`Preview of typeface ${n.typeface} is unsupported`);
     const s=ctx.preferences[n.typeface-1];if(s){style=s.style;font=s.font;}
+    if(![1,2,3,4,5,6,7,8,11,12].includes(n.typeface)&&!(ctx.copying&&[9,10].includes(n.typeface)&&font))previewError(`Preview of typeface ${n.typeface} is unsupported`,{recordType:2});
     defaultBits=[3,4].includes(n.typeface)?2:n.typeface===7?1:0;
     if(style===undefined)style=defaultBits;
-    if(n.typeface===12){if(nativeMathGlyphs.has(String.fromCharCode(n.code)))return null;previewError('East Asian text font preview is unsupported');}
   }
   if(style&~3)previewError('Unknown character style bits');
   const family=font?ctx.fonts[font-1]?.name:undefined;
@@ -952,8 +1088,9 @@ function characterStyle(n,ctx){
   if(legacyGlyph(n.code)&&style===0)return null;
   const variantGreek=nativeGreekGlyphs.has(String.fromCharCode(n.code));
   if(family==='STIX Two Math'&&(style===0&&(n.code>=128||n.code===0x5b||n.code===0x5d)||style===2&&variantGreek))return null;
-  if(n.typeface<0&&family&&usesBundledMathOutline(n.code,family)&&style===(variantGreek?2:0))return null;
-  if(family==='Arial Unicode MS'&&style===0)return 'text';
+  if(n.typeface===12)return nativeMathGlyphs.has(String.fromCharCode(n.code))?null:'text';
+  if(n.typeface<0&&family&&usesBundledMathOutline(n.code,family,characterEncoding(n,ctx))&&style===(variantGreek?2:0))return null;
+  if(n.typeface<0&&style===0&&family&&textFontFallbacks(family))return 'text';
   // Editable LaTeX describes content and broad styles; exact family names stay
   // in MTEF and are rendered separately through CoreText, never inferred from
   // the MathLive input field's default math font.
@@ -966,9 +1103,13 @@ function characterStyle(n,ctx){
 }
 function escapedText(c){return /[{}%$#&_\\]/.test(c)?'\\'+c:c;}
 function renderChar(n,ctx){
+  // The prime renderer supplies a separate colored glyph. Other marks use
+  // a wrapper around the whole accent and cannot represent independent ink.
+  const baseColor=ctx.charColors.get(n.start);
+  if(!ctx.copying&&n.children?.some(e=>e.type===6&&ctx.recordColors.get(e.start)!==baseColor&&!(primeCounts[e.embellishment]&&ctx.fontToken&&ctx.prime))){
+    layoutError('An independently colored native embellishment cannot be faithfully represented',6);
+  }
   if(n.typeface===23&&n.code===9&&n.fontPosition===9)return ctx.fontToken?'\\elTab{}':'\\eltab ';
-  if(n.options&0xc0)previewError('Unparsed/bad input character styling is unsupported');
-  if(n.options&8)previewError('Nudged characters cannot be faithfully represented');
   if(n.code===undefined)previewError('Character has no MTCode mapping');
   if(n.code===0xf700&&!ctx.fontToken){
     const definition=n.typeface<0?ctx.styles[-n.typeface-1]:ctx.preferences[n.typeface-1],font=ctx.fonts[definition?.font-1]?.name,encoding=characterEncoding(n,ctx);
@@ -983,7 +1124,8 @@ function renderChar(n,ctx){
   const stix=!ctx.fontToken&&stixBinding(n,ctx);
   if(stix)text=preservedMacro('mtstix',stix.encoding,stix.bits,stix.wire,glyphLatex(n));
   if(n.children){for(const e of n.children){
-    if(e.type!==6||e.options)previewError('Unknown character embellishment styling');
+    if(isDefinition(e.type)||isSizeRecord(e.type)||e.type===7)continue;
+    if(e.type!==6)previewError('Unknown character embellishment styling',{recordType:e.type});
     const primes=primeCounts[e.embellishment];
     if(primes){
       // MathLive normalizes apostrophes into superscript atoms. The preserved
@@ -1003,12 +1145,10 @@ function renderChar(n,ctx){
     else previewError(`Unknown embellishment ${e.embellishment}`);
     if(ctx.embellishment)text=ctx.embellishment(e,text,ctx);
   }}
-  const color=ctx.charColors?.get(n.start);
-  return editableColor(text,color,ctx);
+  return editableColor(text,baseColor,ctx);
 }
 function contentChildren(n){
-  const defs=new Set([8,15,16,17,18,19]);
-  for(const c of n.children||[])if(![1,2,4,5,9,10,11,12,13,14].includes(c.type)&&!defs.has(c.type))previewError(`Unsupported template child record ${c.type}`);
+  for(const c of n.children||[])if(![1,2,4,5,7].includes(c.type)&&!isSizeRecord(c.type)&&!isDefinition(c.type))previewError(`Unsupported template child record ${c.type}`,{recordType:c.type});
   return (n.children||[]).filter(c=>[1,2,4,5].includes(c.type));
 }
 function slotsFor(n,count,{chars=0,oldRoot=false}={}){
@@ -1016,12 +1156,22 @@ function slotsFor(n,count,{chars=0,oldRoot=false}={}){
   if(slots.length!==count&&!(oldRoot&&slots.length===1)||decor.length!==chars)previewError(`Unexpected slot/decoration count in template ${n.selector}`);
   return {slots,decor};
 }
+function matchesExpandingGlyphs(decor,codes){
+  return decor.every((glyph,index)=>glyph.typeface===22&&glyph.code===codes[index]&&!glyph.children?.length);
+}
 function renderTemplate(n,ctx){
-  if(n.options)previewError('Nudged templates cannot be faithfully represented');
+  try{return renderTemplateContents(n,ctx);}
+  catch(error){
+    if(error.code==='native-unsupported'&&error.recordType===undefined)Object.assign(error,{recordType:3,templateSelector:n.selector,templateVariation:n.variation});
+    throw error;
+  }
+}
+function renderTemplateContents(n,ctx){
   const selector=n.selector,variation=n.variation;
   if(n.templateOptions&&!([0,1,2,3,4,5,6,7,8,9].includes(selector)&&[1,2].includes(n.templateOptions))&&!(selector===15&&n.templateOptions===1))previewError('Unknown template options');
-  const value=(s,context=ctx)=>s?renderNodes(s.type===1?s.children:[s],context):'';
+  const value=(s,context=ctx)=>s?.type===1?renderLine(s,context):s?renderNodes([s],context):'';
   if(selector<=9){
+    if(n.templateOptions&&!ctx.fontToken&&!ctx.copying)throw nativeError('Native fence alignment cannot be faithfully represented','native-layout',{recordType:3,templateSelector:selector,templateVariation:variation});
     let left,right;
     if(selector===9){if(variation&~0x33)previewError('Unknown interval variation');const d=['(',')','[',']'];left=d[variation&3];right=d[variation>>4&3];}
     else {if(variation&~3||!variation)previewError('Unknown fence variation');const pair=fencePairs[selector];if(!pair)previewError('White/open bracket template is unsupported');left=variation&1?pair[0]:'.';right=variation&2?pair[1]:'.';}
@@ -1043,12 +1193,16 @@ function renderTemplate(n,ctx){
     if([5,9,13,21,25,29,37,41,45,6,10,14,22,26,30,38,42,46].includes(variation)){
       const {slots,decor}=slotsFor(n,2,{chars:2}),expected=(variation&3)===2?[0x21c0,0x21bd]:[0x2192,0x2190];
       if(decor.some((c,i)=>c.code!==expected[i]||c.typeface!==22))previewError('Unknown double-arrow decoration');
-      return ctx.fontToken?`\\elDoubleArrow{${variation}}{${value(slots[0])}}{${value(slots[1])}}`:preservedMacro('mtdoublearrow',variation,value(slots[0]),value(slots[1]));
+      const above=value(slots[0]),below=value(slots[1]);
+      if(!(variation&4)&&above||!(variation&8)&&below)previewError('Hidden arrow annotation contains content');
+      return ctx.fontToken?`\\elDoubleArrow{${variation}}{${above}}{${below}}`:preservedMacro('mtdoublearrow',variation,above,below);
     }
     if(![0x14,0x18,0x1c,0x24,0x28,0x2c,0x34,0x38,0x3c].includes(variation))previewError('Double/asymmetric arrows require exact native rendering');
     const {slots,decor}=slotsFor(n,2,{chars:1}),direction=variation&0x30,command=direction===0x10?'xleftarrow':direction===0x30?'xleftrightarrow':'xrightarrow';
     if(decor[0].code!==({0x10:0x2190,0x20:0x2192,0x30:0x2194}[direction]))previewError('Unknown arrow decoration');
-    return `\\${command}${variation&8?`[${value(slots[1])}]`:''}{${variation&4?value(slots[0]):''}}`;
+    const above=value(slots[0]),below=value(slots[1]);
+    if(!(variation&4)&&above||!(variation&8)&&below)previewError('Hidden arrow annotation contains content');
+    return `\\${command}${variation&8?`[${below}]`:''}{${above}}`;
   }
   if(selector>=15&&selector<=20){
     if(variation&~0x17f||selector!==15&&variation&0x100)previewError('Unknown expanded/custom integral variation');
@@ -1088,8 +1242,20 @@ function renderTemplate(n,ctx){
     if(!(variation&16)&&sub||!(variation&32)&&sup)previewError('Hidden custom-operator limit contains data');
     return ctx.fontToken?`\\mathop{${operator}}${selector===22?'\\limits':'\\nolimits'}${variation&16?`_{${sub}}`:''}${variation&32?`^{${sup}}`:''}{${body}}`:preservedMacro('mtbigop',selector,variation,operator,body,sub,sup);
   }
-  if(selector===24||selector===25){const {slots}=slotsFor(n,2,{chars:1});if(variation&~1)previewError('Unknown horizontal fence variation');const command=(variation?'over':'under')+(selector===24?'brace':'bracket');return `\\${command}{${value(slots[0])}}${value(slots[1])?`${variation?'^':'_'}{${value(slots[1])}}`:''}`;}
-  if(selector===26){if(variation&~1)previewError('Unknown long-division variation');const {slots}=slotsFor(n,2),body=`\\enclose{longdiv}{${value(slots[0])}}`;return variation?`\\overset{${value(slots[1])}}{${body}}`:body;}
+  if(selector===24||selector===25){
+    if(variation&~1)previewError('Unknown horizontal fence variation');
+    const {slots,decor}=slotsFor(n,2,{chars:1});
+    const code=selector===24?(variation?0xfe37:0xfe38):(variation?0xec0d:0xec0c);
+    if(!matchesExpandingGlyphs(decor,[code]))previewError('Custom horizontal fence decoration is unsupported');
+    const command=(variation?'over':'under')+(selector===24?'brace':'bracket');
+    return `\\${command}{${value(slots[0])}}${value(slots[1])?`${variation?'^':'_'}{${value(slots[1])}}`:''}`;
+  }
+  if(selector===26){
+    if(variation&~1)previewError('Unknown long-division variation');
+    const {slots}=slotsFor(n,2),body=`\\enclose{longdiv}{${value(slots[0])}}`,quotient=value(slots[1]);
+    if(!variation&&quotient)previewError('Hidden long-division quotient contains content');
+    return variation?`\\overset{${quotient}}{${body}}`:body;
+  }
   if([27,28,29].includes(selector)){
     if(variation&~1)previewError('Unknown script variation');const {slots}=slotsFor(n,2);
     if(selector===28&&value(slots[0])||selector===27&&value(slots[1]))previewError('Hidden script slot contains content');
@@ -1097,13 +1263,27 @@ function renderTemplate(n,ctx){
   }
   if(selector===31){
     if(![1,2,3,5,6,7,10,14].includes(variation))previewError('Unknown vector variation');const {slots,decor}=slotsFor(n,1,{chars:1});
-    const marks={1:0x20d6,2:0x20d7,3:0x20e1,5:0x20d6,6:0x20d7,7:0x20e1,10:0x20d1,14:0xeb19};if(decor[0].code!==marks[variation])previewError('Unknown vector decoration');
+    const marks={1:0x20d6,2:0x20d7,3:0x20e1,5:0x20d6,6:0x20d7,7:0x20e1,10:0x20d1,14:0xeb19};
+    if(!matchesExpandingGlyphs(decor,[marks[variation]]))previewError('Custom vector decoration is unsupported');
     const command=(variation&4?'under':'over')+(variation&8?'rightharpoon':(variation&3)===1?'leftarrow':(variation&3)===3?'leftrightarrow':'rightarrow');
     return `\\${command}{${value(slots[0])}}`;
   }
-  if(selector===30){if(![1,2,3].includes(variation))previewError('Unknown Dirac-bracket variation');const {slots}=slotsFor(n,2,{chars:variation===3?3:2});return variation===1?`\\bra{${value(slots[0])}}`:variation===2?`\\ket{${value(slots[1])}}`:`\\braket{${value(slots[0])}|${value(slots[1])}}`;}
+  if(selector===30){
+    if(![1,2,3].includes(variation))previewError('Unknown Dirac-bracket variation');
+    const {slots,decor}=slotsFor(n,2,{chars:variation===3?3:2});
+    const codes=[...(variation&1?[0x2329]:[]),0xec07,...(variation&2?[0x232a]:[])];
+    if(!matchesExpandingGlyphs(decor,codes))previewError('Custom Dirac-bracket decoration is unsupported');
+    const left=value(slots[0]),right=value(slots[1]);
+    if(!(variation&1)&&left||!(variation&2)&&right)previewError('Hidden Dirac-bracket slot contains content');
+    return variation===1?`\\bra{${left}}`:variation===2?`\\ket{${right}}`:`\\braket{${left}|${right}}`;
+  }
   if(selector===32||selector===33){if(variation)previewError('Unknown wide-accent variation');const {slots,decor}=slotsFor(n,1,{chars:1});if(decor[0].code!==(selector===33?0x302:0x303))previewError('Unknown accent decoration');return `\\${selector===33?'widehat':'widetilde'}{${value(slots[0])}}`;}
-  if(selector===34){if(variation)previewError('Unknown arc variation');const {slots}=slotsFor(n,1,{chars:1});return `\\overparen{${value(slots[0])}}`;}
+  if(selector===34){
+    if(variation)previewError('Unknown arc variation');
+    const {slots,decor}=slotsFor(n,1,{chars:1});
+    if(!matchesExpandingGlyphs(decor,[0x2322]))previewError('Custom arc decoration is unsupported');
+    return `\\overparen{${value(slots[0])}}`;
+  }
   if(selector===35){if(variation)previewError('Unknown joint-status variation');const {slots,decor}=slotsFor(n,1,{chars:1});if(decor[0].code!==0xee0d||decor[0].typeface!==22)previewError('Unknown joint-status decoration');return preservedMacro(ctx.fontToken?'elJstat':'mtjstat',value(slots[0]));}
   if(selector===36){if(![1,2,4,6].includes(variation))previewError('Unknown strike variation');const {slots}=slotsFor(n,1);return variation===1&&ctx.fontToken?`\\enclose{horizontalstrike}{${value(slots[0])}}`:`\\${{1:'sout',2:'cancel',4:'bcancel',6:'xcancel'}[variation]}{${value(slots[0])}}`;}
   if(selector===37){if(![0xa,0xc,0x12,0x14,0x1e,0x1f].includes(variation))previewError('Unknown box variation');const {slots}=slotsFor(n,1),notation=variation===0x1e?'box':variation===0x1f?'roundedbox':[[2,'left'],[4,'right'],[8,'top'],[16,'bottom']].filter(([bit])=>variation&bit).map(([,name])=>name).join(' ');return variation===0x1e?`\\boxed{${value(slots[0])}}`:`\\enclose{${notation}}{${value(slots[0])}}`;}
@@ -1116,12 +1296,16 @@ function nativeRowGap(value){
   return `[${value<0?'-':''}${decimal}bp]`;
 }
 function nativeRowBreak(lineRecords,index){return `\\\\${nativeRowGap(lineRecords[index+1]?.lineSpacing??0)}`;}
-function findPile(nodes){for(const n of nodes){if(n.type===4)return n;if(n.children){const found=findPile(n.children);if(found)return found;}}return null;}
 function renderCasePile(slotNodes,ctx){
-  const pile=findPile(slotNodes);if(!pile||pile.halign!==2||![1,4].includes(pile.valign)||!pile.ruler?.tabs||pile.ruler.tabs.length!==1)return null;
+  const content=slotNodes.filter(n=>!isSizeRecord(n.type)&&!isDefinition(n.type)&&n.type!==7);
+  const pile=content.length===1&&content[0].type===4?content[0]:null;
+  if(!pile||pile.halign!==2||pile.valign!==1||pile.ruler?.tabs.length!==1)return null;
   const expected=Math.min(32767,Math.max(1,Math.round((ctx.fullPointSize??12)*2*32))),tab=pile.ruler.tabs[0];
   if(tab.position!==expected||tab.type!==0)return null;
-  const lines=pile.children.filter(child=>child.type===1);if(lines.length<1)return null;
+  const lines=pile.children.filter(child=>child.type===1);
+  // The cases encoder emits a native pile with this ruler only when explicit
+  // row spacing is present. Otherwise it emits a matrix.
+  if(!lines.slice(1).some(line=>line.lineSpacing))return null;
   const rows=[];for(const line of lines){const local={...ctx,currentRuler:line.ruler||pile.ruler},latex=renderNodes(line.children,local),parts=rulerParts(latex,ctx);if(parts.length!==2)return null;rows.push(parts.join('&'));}
   return `\\begin{cases}${rows.map((row,index)=>row+(index<rows.length-1?nativeRowBreak(lines,index):'')).join('')}\\end{cases}`;
 }
@@ -1130,24 +1314,53 @@ function rulerLatex(latex,ctx){
   if(!ctx.fontToken)return latex;
   const tabs=ctx.currentRuler?.tabs??[];return `\\elruler{${tabs.map(t=>t.position).join(',')}}{${tabs.map(t=>t.type).join(',')}}{${parts.length}}${parts.map(part=>`{${part}}`).join('')}`;
 }
+function renderLine(n,ctx){
+  const local={...ctx,currentRuler:n.ruler??ctx.currentRuler};
+  const latex=renderNodes(n.children,local);
+  return ctx.line?ctx.line(n,latex,local):rulerLatex(latex,local);
+}
 function renderNodes(nodes,ctx,{top=false}={}){
   // Our encoder brackets explicit \displaystyle with native Full-size records.
   // Decode only a paired scope, so ordinary MathType size changes stay native
   // metadata and do not leak into user-authored LaTeX.
-  if(!ctx.fontToken&&nodes.length>=3&&nodes[0].type===10&&nodes.at(-1).type===10){
+  if(!ctx.fontToken&&nodes.length>=3&&nodes[0].type===10&&isSizeRecord(nodes.at(-1).type)){
     const body=renderNodes(nodes.slice(1,-1),ctx);return `{\\displaystyle ${body}}`;
   }
+  // A local text face can represent literal Unicode spacing inside \text.
+  // The corresponding positive style records can be TeX math spacing.
+  const textCharacter=c=>c?.type===2&&c.code!==undefined&&c.code!==0xf700&&!(c.options&0xc1)&&
+    (c.typeface<0||c.code===0x20||!reverseSpaces[String.fromCharCode(c.code)])&&characterStyle(c,ctx)==='text';
+  const eastAsianTypeface=c=>eastAsianTextFont(String.fromCharCode(c.code))?c.typeface:null;
   const out=[];let lastScriptCombined=false;
   for(let i=0;i<nodes.length;i++){
     const n=nodes[i];
-    if(n.type===1){if(n.options&8)previewError('Nudged line position is unsupported');if(n.lineSpacing&&!ctx.line)previewError('Custom line spacing requires native renderer');const local={...ctx,currentRuler:n.ruler||ctx.currentRuler},latex=renderNodes(n.children,local);out.push(ctx.line?ctx.line(n,latex,local):rulerLatex(latex,local));}
+    if(n.type===1)out.push(renderLine(n,ctx));
     else if(n.type===2){
-      if(n.typeface===2&&!(n.children?.length)&&!(n.options&8)&&ctx.fontToken){
-        const group=[n];let j=i+1;for(;j<nodes.length;j++){const c=nodes[j];if(c.type!==2||c.typeface!==2||c.children?.length||c.options&10||!/[A-Za-z]/.test(String.fromCharCode(c.code)))break;group.push(c);}out.push(`\\mathop{${group.map(c=>renderChar(c,ctx)).join('')}}\\nolimits`);i=j-1;
-      }else if(n.typeface===2&&!(n.children?.length)&&!(n.options&8)&&!ctx.fontToken){
+      if(!ctx.fontToken&&textCharacter(n)){
+        const color=ctx.charColors.get(n.start);
+        let typeface=eastAsianTypeface(n),end=i+1;
+        while(textCharacter(nodes[end])&&ctx.charColors.get(nodes[end].start)===color){
+          const nextTypeface=eastAsianTypeface(nodes[end]);
+          // Adjacent local CJK runs can carry different scripts across Han.
+          // Preserve that boundary while allowing intervening Latin or space.
+          if(typeface!==null&&nextTypeface!==null&&nextTypeface!==typeface)break;
+          typeface??=nextTypeface;
+          end++;
+        }
+        const run=nodes.slice(i,end);
+        if(typeface!==null){
+          const text=run.map(c=>escapedText(String.fromCharCode(c.code))).join('');
+          out.push(editableColor(`\\text{${text}}`,color,ctx));
+        }else{
+          for(const c of run)out.push(renderChar(c,ctx));
+        }
+        i=end-1;
+      }else if(n.typeface===2&&!(n.children?.length)&&ctx.fontToken){
+        const group=[n];let j=i+1;for(;j<nodes.length;j++){const c=nodes[j];if(c.type!==2||c.typeface!==2||c.children?.length||c.options&2||!/[A-Za-z]/.test(String.fromCharCode(c.code)))break;group.push(c);}out.push(`\\mathop{${group.map(c=>renderChar(c,ctx)).join('')}}\\nolimits`);i=j-1;
+      }else if(n.typeface===2&&!(n.children?.length)&&!ctx.fontToken){
         if(characterStyle(n,ctx)!=='function'){out.push(renderChar(n,ctx));continue;}
         let name=String.fromCharCode(n.code),j=i+1;
-        for(;j<nodes.length;j++){const c=nodes[j];if(c.type!==2||c.typeface!==2||c.children?.length||c.options&10||!/[A-Za-z]/.test(String.fromCharCode(c.code))||characterStyle(c,ctx)!=='function'||ctx.charColors.get(c.start)!==ctx.charColors.get(n.start))break;name+=String.fromCharCode(c.code);}
+        for(;j<nodes.length;j++){const c=nodes[j];if(c.type!==2||c.typeface!==2||c.children?.length||c.options&0xc2||!/[A-Za-z]/.test(String.fromCharCode(c.code))||characterStyle(c,ctx)!=='function'||ctx.charColors.get(c.start)!==ctx.charColors.get(n.start))break;name+=String.fromCharCode(c.code);}
         characterStyle(n,ctx);
         if(/^[A-Za-z]+$/.test(name)){const expression=functions.has(name)||['lim','limsup','liminf','sup','inf','max','min'].includes(name)?`\\${name} `:`\\operatorname{${name}}`,color=ctx.charColors?.get(n.start);out.push(editableColor(expression,color,ctx));i=j-1;}else out.push(renderChar(n,ctx));
       }else out.push(renderChar(n,ctx));
@@ -1157,48 +1370,99 @@ function renderNodes(nodes,ctx,{top=false}={}){
       else {out.push(rendered);lastScriptCombined=false;}
     }
     else if(n.type===5){
-      if(n.options)previewError('Nudged matrices are unsupported');
       const hjust=n.hjust&0x7f,vjust=n.vjust&0x7f;
-      if(!n.rows||!n.cols||n.rows>31||n.cols>31||!([0,1,2].includes(hjust))||vjust!==1||![0,1,2,3,4].includes(n.valign))previewError('Custom matrix alignment is unsupported');
-      const cells=n.children.filter(c=>c.type===1);if(cells.length!==n.rows*n.cols||n.children.some(c=>![1,10,11,12,13,14].includes(c.type)))previewError('Matrix cell count/structure is invalid');
+      if(!n.rows||!n.cols||n.rows>31||n.cols>31||!([0,1,2].includes(hjust))||vjust!==1||![0,1,2,3,4].includes(n.valign))previewError('Custom matrix alignment is unsupported',{recordType:5});
+      const cells=n.children.filter(c=>c.type===1);if(cells.length!==n.rows*n.cols||n.children.some(c=>c.type!==1&&c.type!==7&&!isSizeRecord(c.type)&&!isDefinition(c.type)))previewError('Matrix cell count/structure is invalid',{recordType:5});
       const unpack=(bytes,count)=>Array.from({length:count+1},(_,i)=>(bytes[i>>2]>>((i&3)*2))&3),rowRules=unpack(n.rowPartitions,n.rows),colRules=unpack(n.colPartitions,n.cols);
-      if([...rowRules,...colRules].some(x=>x>1))previewError('Dashed/dotted matrix partition styles require native renderer');
-      const local=structureColorContext(n,ctx),partitioned=rowRules.some(Boolean)||colRules.some(Boolean),rows=[];for(let r=0;r<n.rows;r++)rows.push((rowRules[r]?'\\hline ':'')+cells.slice(r*n.cols,(r+1)*n.cols).map(c=>renderNodes(c.children,local)).join('&'));
+      if([...rowRules,...colRules].some(x=>x>1))previewError('Dashed/dotted matrix partition styles require native renderer',{recordType:5});
+      const local=structureColorContext(n,ctx),partitioned=rowRules.some(Boolean)||colRules.some(Boolean),rows=[];for(let r=0;r<n.rows;r++)rows.push((rowRules[r]?'\\hline ':'')+cells.slice(r*n.cols,(r+1)*n.cols).map(c=>renderLine(c,local)).join('&'));
       const env=hjust===1&&!partitioned?'matrix':'array',align=hjust===0?'l':hjust===2?'r':'c',columns=env==='matrix'?'':`{${Array.from({length:n.cols},(_,c)=>(colRules[c]?'|':'')+align).join('')+(colRules[n.cols]?'|':'')}}`;
       const latex=`\\begin{${env}}${columns}${rows.join('\\\\')}${rowRules[n.rows]?'\\\\\\hline ':''}\\end{${env}}`,rendered=(n.hjust|n.vjust)&0x80||n.valign!==1?`\\mtmatrix{${n.hjust}}{${n.vjust}}{${n.valign}}{${latex}}`:latex;out.push(ctx.matrix?ctx.matrix(n,latex,local):editableColor(rendered,local.inheritedColor,ctx));
     }
     else if(n.type===4){
-      if(n.options&8||![1,2,3,4].includes(n.halign)||![0,1,2,3,4].includes(n.valign)||n.children.some(c=>![1,10,11,12,13,14,15,16].includes(c.type)))previewError('Custom equation pile is unsupported');
+      if(![1,2,3,4].includes(n.halign)||![0,1,2,3,4].includes(n.valign)||n.children.some(c=>c.type!==1&&c.type!==7&&!isSizeRecord(c.type)&&!isDefinition(c.type)))previewError('Custom equation pile is unsupported',{recordType:4});
       const local={...structureColorContext(n,ctx),currentRuler:n.ruler||ctx.currentRuler};
-      let hasAlignment=false;const lineRecords=n.children.filter(c=>c.type===1),rows=lineRecords.map(c=>{
-        if(n.halign!==4){const latex=renderNodes(c.children,local);if(ctx.line)return ctx.line(c,latex,local);if(ctx.fontToken)return rulerLatex(latex,local);const parts=rulerParts(latex,local);hasAlignment||=parts.length>1;return parts.join('&');}
+      const lineRecords=n.children.filter(c=>c.type===1);
+      const editing=!ctx.fontToken&&!ctx.copying;
+      if(editing&&n.ruler?.tabs.length)layoutError('A local pile ruler cannot be faithfully represented',7);
+      if(editing&&n.halign===4&&lineRecords.some(line=>line.lineSpacing))layoutError('Explicit row spacing in a relationally aligned pile cannot be faithfully represented',1);
+      if(!lineRecords.length)continue;
+      let hasAlignment=false;const rows=lineRecords.map(c=>{
+        if(n.halign!==4){const latex=renderLine(c,local);if(ctx.fontToken)return latex;const parts=rulerParts(latex,local);if(editing&&parts.length>1)layoutError('Tab alignment in a local pile cannot be faithfully represented',7);hasAlignment||=parts.length>1;return parts.join('&');}
         const at=c.children.findIndex(x=>x.type===2&&['=','<','>','≤','≥','≠','≈','≡','∼'].includes(String.fromCharCode(x.code)));
         if(at<0)previewError('Relationally aligned pile has no supported relation');
         return renderNodes(c.children.slice(0,at),local)+'&'+renderNodes(c.children.slice(at),local);
       });const env=n.halign===4||hasAlignment?'aligned':'gathered',spaced=lineRecords.slice(1).some(line=>line.lineSpacing??0),body=ctx.fontToken?`\\begin{${env}}${rows.join('\\\\')}\\end{${env}}`:`\\begin{${env}}${rows.map((row,index)=>row+(index<rows.length-1?nativeRowBreak(lineRecords,index):'')).join('')}\\end{${env}}`,latex=ctx.fontToken&&spaced?`\\elrows{${lineRecords.slice(1).map(line=>line.lineSpacing??0).join(',')}}{${body}}`:body,rendered=n.halign===1||n.halign===3||n.valign!==1?`\\mtpile{${n.halign}}{${n.valign}}{${latex}}`:latex;out.push(ctx.pile?ctx.pile(n,latex,local):editableColor(rendered,local.inheritedColor,ctx));
     }
-    else if(n.type===9){if(!ctx.fontToken)previewError('Explicit character-size overrides cannot be faithfully represented');}
-    else if([15,16].includes(n.type)){}
-    else if([10,11,12,13,14].includes(n.type)){}
-    else if([8,17,18,19].includes(n.type)){if(n.type===18&&n.options)previewError('Unknown equation preference options');}
-    else previewError(`Preview of record ${n.type} is not supported`);
+    else if(isSizeRecord(n.type)||isDefinition(n.type)||n.type===7){}
+    else previewError(`Preview of record ${n.type} is not supported`,{recordType:n.type});
   }
   return out.join('');
 }
-export function nativeLatex(parsed){return renderNodes(parsed.records,decoderContext(parsed),{top:true});}
+function sizeEffects(nodes){
+  let logical=0,recordType=10,hasLocalSizes=false;
+  const visible=[];
+  function walk(records,owner){
+    let previousIntegralGlyph=false;
+    for(const n of records){
+      if(isSizeRecord(n.type)){
+        logical=n.type===9?n.logicalSize:n.type-10;
+        recordType=n.type;
+        hasLocalSizes||=!!owner||n.type!==10;
+      }else if([3,4,5].includes(n.type)||n.type===2&&!(n.typeface===23&&n.code===9&&n.fontPosition===9)){
+        // Verified ordinary integral aliases may spell a compound operator
+        // with one CHAR or multiple pieces. Coalesce their identical logical
+        // sizes only. A distinct size on any piece remains visible.
+        const integralGlyph=n.type===2&&owner?.type===3&&owner.selector===15&&!(owner.variation&0x100);
+        if(!integralGlyph||!previousIntegralGlyph||visible.at(-1).logical!==logical)visible.push({type:n.type,logical,recordType});
+        previousIntegralGlyph=integralGlyph;
+      }
+      if(n.children)walk(n.children,n);
+    }
+  }
+  walk(nodes);
+  return {visible,hasLocalSizes};
+}
+function validateStructuralSizes(parsed,nodes,latex){
+  const before=sizeEffects(nodes);
+  if(!before.hasLocalSizes||!before.visible.length)return;
+  // Compare effective size settings at visible content. The existing writer
+  // already knows which slots naturally inherit SUB, SUB2, SYM and SUBSYM.
+  // Unused size markers and alternate encodings of the same size are safe.
+  let after;
+  try{
+    const ctx=sourceContext(parsed,sourceStixBindings(parsed)),body=slot(latexAst(latex),ctx);
+    after=sizeEffects(new MtefReader(cat(body,[0])).list()).visible;
+  }catch{
+    layoutError('Local logical sizes cannot be faithfully represented',9);
+  }
+  const changed=before.visible.find((item,i)=>item.type!==after[i]?.type||item.logical!==after[i].logical);
+  if(changed||before.visible.length!==after.length)layoutError('Local logical sizes cannot be faithfully represented',changed?.recordType??9);
+}
+export function nativeLatex(parsed){
+  const nodes=displayRecords(parsed,'edit'),latex=renderNodes(nodes,decoderContext(parsed),{top:true});
+  validateStructuralSizes(parsed,nodes,latex);
+  return latex;
+}
+/** Text for copying only. Unknown records and native positioning may be absent. */
+export function nativePreviewLatex(parsed){return renderNodes(displayRecords(parsed,'copy'),{...decoderContext(parsed),copying:true},{top:true});}
 export function oleLatex(ole){return nativeLatex(inspectOle(ole).parsed);}
 /** Render-only glyph callback, separate from editable LaTeX. Font and size
  * metadata is consumed by the native-font renderer rather than discarded. */
-export function oleRenderLatex(ole,fontToken,options={}){const {parsed}=inspectOle(ole),ctx={...decoderContext(parsed),...options,fontToken};return renderNodes(parsed.records,ctx,{top:true});}
+export function oleRenderLatex(ole,fontToken,options={}){
+  const {parsed}=inspectOle(ole),nodes=displayRecords(parsed,'render',options),ctx={...decoderContext(parsed),...options,fontToken};
+  return renderNodes(nodes,ctx,{top:true});
+}
 
 export function editCharacters(ole,replacements){
-  const {native,parsed}=inspectOle(ole),ctx=decoderContext(parsed),allowed=new Map();
+  const {native,parsed}=inspectOle(ole),ctx=decodedFonts(parsed),allowed=new Map();
   function walk(nodes){for(const n of nodes){if(n.type===2&&n.codeOffset!==undefined)allowed.set(n.codeOffset,n);if(n.children)walk(n.children);}}walk(parsed.records);
   const edited=Buffer.from(native);let changed=false;
   for(const [offsetText,value]of Object.entries(replacements)){
     const offset=Number(offsetText),old=allowed.get(offset);
     if(!old||typeof value!=='string'||[...value].length!==1||value.codePointAt(0)>65535)throw Error('Invalid character replacement');
     if(value.charCodeAt(0)===old.code)continue;
+    if(!changed)nativeLatex(parsed);
     const category=characterCategory(value);
     if(!category||category!==characterCategory(String.fromCharCode(old.code)))throw Error('Preserve font styles: replace a digit with a digit, a Latin letter with a Latin letter, or a Greek letter with a Greek letter');
     if(category==='greek'&&(!supportedGreekCode(old.code,characterEncoding(old,ctx))||!supportedGreekCode(value.charCodeAt(0),characterEncoding(old,ctx))))throw Error('Greek editing requires a verified native font encoding');

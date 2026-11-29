@@ -23,11 +23,11 @@ let shippedMathDescriptor = bundledMathDescriptor()
 
 // Process-local CoreText glyph extraction. No font installation, system writes,
 // or browser font substitution. Geometry is returned in a 1000-unit em square.
-struct Face: Decodable { let font: String; let style: Int; let characters: [Int] }
+struct Face: Decodable { let font: String; let style: Int; let characters: [Int]; let fallbackFonts: [String]? }
 struct OutlineCommand: Decodable { let op: String; let values: [Double] }
 struct VectorClip: Decodable { let matrix: [Double]; let rect: [Double] }
 struct VectorOutline: Decodable { let matrix: [Double]; let commands: [OutlineCommand]; let fill: String; let stroke: String; let strokeWidth: Double; let clips: [VectorClip]?; let lineCap: String?; let lineJoin: String? }
-struct Request: Decodable { let faces: [Face]?; let vector: [VectorOutline]?; let viewBox: [Double]?; let png: String?; let width: Double?; let height: Double?; let format: String?; let scale: Double? }
+struct Request: Decodable { let faces: [Face]?; let vector: [VectorOutline]?; let viewBox: [Double]?; let png: String?; let width: Double?; let height: Double?; let format: String?; let scale: Double?; let storedPreview: String?; let compactStoredPreview: Bool? }
 func vectorPDF(_ request: Request) throws -> Data {
     func invalid() -> NSError { NSError(domain: "EquationFont", code: 9, userInfo: [NSLocalizedDescriptionKey: "Invalid vector PDF geometry"]) }
     guard request.faces == nil, request.png == nil, let vector = request.vector, !vector.isEmpty, vector.count <= 50000,
@@ -97,11 +97,122 @@ func vectorPNG(_ request: Request) throws -> Data {
     context.translateBy(x: 0, y: Double(h)); context.scaleBy(x: width * scale / v[2], y: -height * scale / v[3]); context.translateBy(x: -v[0], y: -v[1])
     try drawVectors(vector, context)
     guard let image = context.makeImage() else { throw NSError(domain: "EquationFont", code: 12) }
+    return try encodePNG(image)
+}
+func encodePNG(_ image: CGImage) throws -> Data {
     let data = NSMutableData()
     guard let destination = CGImageDestinationCreateWithData(data as CFMutableData, "public.png" as CFString, 1, nil) else { throw NSError(domain: "EquationFont", code: 13) }
     CGImageDestinationAddImage(destination, image, nil)
     guard CGImageDestinationFinalize(destination) else { throw NSError(domain: "EquationFont", code: 14) }
     return data as Data
+}
+private func previewBitmap(width: Int, height: Int) -> CGContext? {
+    guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+    return CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                     bytesPerRow: width * 4, space: colorSpace,
+                     bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue)
+}
+private func orientedPixel(x: Int, y: Int, width: Int, height: Int, orientation: Int) -> (Int, Int) {
+    switch orientation {
+    case 2: (width - 1 - x, y)
+    case 3: (width - 1 - x, height - 1 - y)
+    case 4: (x, height - 1 - y)
+    case 5: (y, x)
+    case 6: (height - 1 - y, x)
+    case 7: (height - 1 - y, width - 1 - x)
+    case 8: (y, width - 1 - x)
+    default: (x, y)
+    }
+}
+private func sparseStoredThumbnail(_ original: CGImage, width: Int, height: Int, orientation: Int) -> CGImage? {
+    // ImageIO owns one bounded original decode. Read its original pixels in
+    // tiles with at most 1 MiB of RGBA scratch, even for a very wide image.
+    let tileWidth = min(4096, original.width), tileHeight = min(64, original.height)
+    guard let tile = previewBitmap(width: tileWidth, height: tileHeight), let tileData = tile.data,
+          let compact = previewBitmap(width: width, height: height), let compactData = compact.data else { return nil }
+    let pixels = tileData.bindMemory(to: UInt32.self, capacity: tileWidth * tileHeight)
+    let output = compactData.bindMemory(to: UInt32.self, capacity: width * height)
+    compact.clear(CGRect(x: 0, y: 0, width: width, height: height))
+    tile.setBlendMode(.copy)
+    tile.interpolationQuality = .none
+    let alphaMask = UInt32(bigEndian: 0x000000ff)
+    let rotated = (5...8).contains(orientation)
+    let sourceWidth = rotated ? original.height : original.width
+    let sourceHeight = rotated ? original.width : original.height
+    var hasInk = false
+    for y in stride(from: 0, to: original.height, by: tileHeight) {
+        let rows = min(tileHeight, original.height - y)
+        for x in stride(from: 0, to: original.width, by: tileWidth) {
+            let columns = min(tileWidth, original.width - x)
+            guard let crop = original.cropping(to: CGRect(x: x, y: y, width: columns, height: rows)) else { return nil }
+            tile.draw(crop, in: CGRect(x: 0, y: tileHeight - rows, width: columns, height: rows))
+            for row in 0..<rows {
+                for column in 0..<columns {
+                    let pixel = pixels[row * tileWidth + column], alpha = pixel & alphaMask
+                    if alpha == 0 { continue }
+                    hasInk = true
+                    let (sx, sy) = orientedPixel(x: x + column, y: y + row, width: original.width, height: original.height, orientation: orientation)
+                    let offset = (sy * height / sourceHeight) * width + sx * width / sourceWidth
+                    // When averaging erases all the ink, keep the strongest
+                    // original pixel in each proportional destination cell.
+                    if alpha > (output[offset] & alphaMask) { output[offset] = pixel }
+                }
+            }
+        }
+    }
+    return hasInk ? compact.makeImage() : nil
+}
+func readStoredPreview(_ encoded: String, compact: Bool) throws -> [String: Any] {
+    let options = [kCGImageSourceShouldCache: false] as CFDictionary
+    guard let data = Data(base64Encoded: encoded), data.count <= 16_777_216,
+          let source = CGImageSourceCreateWithData(data as CFData, options),
+          CGImageSourceGetStatus(source) == .statusComplete,
+          let type = CGImageSourceGetType(source) as String?,
+          ["public.png", "public.jpeg", "com.compuserve.gif"].contains(type),
+          let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let width = properties[kCGImagePropertyPixelWidth] as? Int,
+          let height = properties[kCGImagePropertyPixelHeight] as? Int,
+          width > 0, height > 0, width <= 32_000_000 / height,
+          CGImageSourceGetCount(source) > 0,
+          CGImageSourceGetCount(source) <= 32_000_000 / (width * height) else { return ["displayable": false] }
+    let shouldCompact = compact || width * height > 2_000_000
+    let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+    let image: CGImage?
+    if shouldCompact {
+        // Use the same bounds as a live equation thumbnail. Preserve the
+        // original bytes in the DOCX and keep its aspect ratio on screen.
+        let rotated = (5...8).contains(orientation)
+        let scale = min(1, 640 / Double(rotated ? height : width), 240 / Double(rotated ? width : height))
+        let options = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1, Int((Double(max(width, height)) * scale).rounded(.down)))
+        ] as CFDictionary
+        image = CGImageSourceCreateThumbnailAtIndex(source, 0, options)
+    } else {
+        image = CGImageSourceCreateImageAtIndex(source, 0, options)
+    }
+    guard let image, CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
+          image.width > 0, image.height > 0, image.width <= 32_000_000 / image.height,
+          let bitmap = previewBitmap(width: image.width, height: image.height),
+          let memory = bitmap.data else { return ["displayable": false] }
+    bitmap.setBlendMode(.copy)
+    bitmap.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    let count = image.width * image.height
+    let pixels = memory.bindMemory(to: UInt32.self, capacity: count)
+    // Any nonzero alpha can be genuine ink, including a one-pixel point
+    // or a tightly cropped bar. Premultiplied transparent pixels are zero.
+    if !(0..<count).contains(where: { pixels[$0] != 0 }) {
+        let decode = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+        guard shouldCompact, let original = CGImageSourceCreateImageAtIndex(source, 0, decode),
+              original.width == width, original.height == height,
+              let sparse = sparseStoredThumbnail(original, width: image.width, height: image.height, orientation: orientation) else {
+            return ["displayable": false]
+        }
+        return ["displayable": true, "png": try encodePNG(sparse).base64EncodedString()]
+    }
+    if shouldCompact { return ["displayable": true, "png": try encodePNG(image).base64EncodedString()] }
+    return ["displayable": true]
 }
 func number(_ x: CGFloat) -> String { String(format: "%.3f", Double(x)) }
 func pathData(_ path: CGPath) -> String {
@@ -123,6 +234,9 @@ func pathData(_ path: CGPath) -> String {
 func process(_ bytes: Data) throws -> [String: Any] {
     guard bytes.count <= 24_000_000 else { throw NSError(domain: "EquationFont", code: 1, userInfo: [NSLocalizedDescriptionKey: "Font request too large"]) }
     let request = try JSONDecoder().decode(Request.self, from: bytes)
+    if let storedPreview = request.storedPreview {
+        return try readStoredPreview(storedPreview, compact: request.compactStoredPreview == true)
+    }
     if request.vector != nil {
         if request.format == "png" { return ["png": try vectorPNG(request).base64EncodedString()] }
         return ["pdf": try vectorPDF(request).base64EncodedString()]
@@ -140,27 +254,46 @@ func process(_ bytes: Data) throws -> [String: Any] {
     guard let faces = request.faces, faces.count <= 64, bytes.count <= 500_000 else { throw NSError(domain: "EquationFont", code: 2) }
     var result: [[String: Any]] = []
     for face in faces {
-        let base: CTFont
-        if face.font.caseInsensitiveCompare("STIX Two Math") == .orderedSame, let descriptor = shippedMathDescriptor { base = CTFontCreateWithFontDescriptor(descriptor, 1000, nil) }
-        else { base = CTFontCreateWithName(face.font as CFString, 1000, nil) }
+        let base = namedFont(face.font)
         let actual = CTFontCopyFamilyName(base) as String
-        guard actual.caseInsensitiveCompare(face.font) == .orderedSame else {
+        let traits = CTFontSymbolicTraits(rawValue: (face.style & 1 != 0 ? CTFontSymbolicTraits.traitBold.rawValue : 0) | (face.style & 2 != 0 ? CTFontSymbolicTraits.traitItalic.rawValue : 0))
+        func styled(_ font: CTFont) -> CTFont {
+            CTFontCreateCopyWithSymbolicTraits(font, 1000, nil, traits, [.traitBold, .traitItalic]) ?? font
+        }
+        let preferred = actual.caseInsensitiveCompare(face.font) == .orderedSame ? [styled(base)] : []
+        let namedFallbacks = (face.fallbackFonts ?? []).prefix(4).compactMap { family -> CTFont? in
+            let font = namedFont(family)
+            return (CTFontCopyFamilyName(font) as String).caseInsensitiveCompare(family) == .orderedSame ? styled(font) : nil
+        }
+        let candidates = preferred + namedFallbacks
+        guard !candidates.isEmpty || face.fallbackFonts != nil else {
             throw NSError(domain: "EquationFont", code: 3, userInfo: [NSLocalizedDescriptionKey: "Font unavailable: \(face.font) (system resolved \(actual))"])
         }
-        let traits = CTFontSymbolicTraits(rawValue: (face.style & 1 != 0 ? CTFontSymbolicTraits.traitBold.rawValue : 0) | (face.style & 2 != 0 ? CTFontSymbolicTraits.traitItalic.rawValue : 0))
-        let font = CTFontCreateCopyWithSymbolicTraits(base, 1000, nil, traits, [.traitBold, .traitItalic]) ?? base
-        let actualTraits = CTFontGetSymbolicTraits(font)
-        let syntheticItalic = face.style & 2 != 0 && !actualTraits.contains(.traitItalic)
-        let syntheticBold = face.style & 1 != 0 && !actualTraits.contains(.traitBold)
+        let metricsFont = candidates.first ?? styled(base)
+        var usedFont: CTFont?, usesSyntheticItalic = false, usesSyntheticBold = false
         var glyphs: [String: Any] = [:]
-        for code in Set(face.characters) {
+        for code in Set(face.characters).sorted() {
             guard code > 0, let scalar = UnicodeScalar(code) else { throw NSError(domain: "EquationFont", code: 5) }
-            var characters = Array(String(scalar).utf16), mapped = [CGGlyph](repeating: 0, count: String(scalar).utf16.count)
-            let found = CTFontGetGlyphsForCharacters(font, &characters, &mapped, characters.count)
-            var glyph = mapped[0]
-            guard found, glyph != 0 else {
+            let text = String(scalar)
+            var match: (CTFont, CGGlyph)?
+            for font in candidates {
+                if let glyph = glyphForText(text, font) { match = (font, glyph); break }
+            }
+            if match == nil, face.fallbackFonts != nil {
+                let fallback = CTFontCreateForString(metricsFont, text as CFString, CFRange(location: 0, length: text.utf16.count))
+                let font = styled(fallback)
+                if let glyph = glyphForText(text, font) { match = (font, glyph) }
+            }
+            guard let (font, position) = match else {
                 throw NSError(domain: "EquationFont", code: 6, userInfo: [NSLocalizedDescriptionKey: "Missing glyph U+\(String(code, radix: 16)) in \(face.font)"])
             }
+            if usedFont == nil { usedFont = font }
+            let actualTraits = CTFontGetSymbolicTraits(font)
+            let syntheticItalic = face.style & 2 != 0 && !actualTraits.contains(.traitItalic)
+            let syntheticBold = face.style & 1 != 0 && !actualTraits.contains(.traitBold)
+            usesSyntheticItalic = usesSyntheticItalic || syntheticItalic
+            usesSyntheticBold = usesSyntheticBold || syntheticBold
+            var glyph = position
             var advance = CGSize.zero
             CTFontGetAdvancesForGlyphs(font, .horizontal, &glyph, &advance, 1)
             var transform = CGAffineTransform(a: 1, b: 0, c: syntheticItalic ? 0.2 : 0, d: 1, tx: 0, ty: 0)
@@ -174,9 +307,23 @@ func process(_ bytes: Data) throws -> [String: Any] {
             let rect = outline?.boundingBoxOfPath ?? .zero
             glyphs[String(code)] = ["advance": advance.width, "height": max(0, rect.maxY), "depth": max(0, -rect.minY), "left": rect.minX, "right": rect.maxX, "path": outline.map(pathData) ?? ""]
         }
-        result.append(["font": actual, "style": face.style, "postscript": CTFontCopyPostScriptName(font) as String, "syntheticItalic": syntheticItalic, "syntheticBold": syntheticBold, "glyphs": glyphs, "metrics": ["ascent": CTFontGetAscent(font), "descent": CTFontGetDescent(font), "xHeight": CTFontGetXHeight(font), "capHeight": CTFontGetCapHeight(font)]])
+        let font = preferred.first ?? usedFont ?? metricsFont
+        result.append(["font": face.font, "style": face.style, "postscript": CTFontCopyPostScriptName(font) as String, "syntheticItalic": usesSyntheticItalic, "syntheticBold": usesSyntheticBold, "glyphs": glyphs, "metrics": ["ascent": CTFontGetAscent(font), "descent": CTFontGetDescent(font), "xHeight": CTFontGetXHeight(font), "capHeight": CTFontGetCapHeight(font)]])
     }
     return ["faces": result]
+}
+private func namedFont(_ family: String) -> CTFont {
+    if family.caseInsensitiveCompare("STIX Two Math") == .orderedSame, let descriptor = shippedMathDescriptor {
+        return CTFontCreateWithFontDescriptor(descriptor, 1000, nil)
+    }
+    return CTFontCreateWithName(family as CFString, 1000, nil)
+}
+private func glyphForText(_ text: String, _ font: CTFont) -> CGGlyph? {
+    let postscript = (CTFontCopyPostScriptName(font) as String).lowercased()
+    guard !postscript.contains("lastresort") else { return nil }
+    var characters = Array(text.utf16), mapped = [CGGlyph](repeating: 0, count: characters.count)
+    let found = CTFontGetGlyphsForCharacters(font, &characters, &mapped, characters.count)
+    return found && mapped[0] != 0 ? mapped[0] : nil
 }
 func response(_ bytes: Data) -> Data {
     do { return try JSONSerialization.data(withJSONObject: process(bytes), options: [.sortedKeys]) }

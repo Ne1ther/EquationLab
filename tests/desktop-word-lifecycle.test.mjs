@@ -25,6 +25,11 @@ function installCommit(context){
  const lifecycle=slice('window.nativeCommitWordSession=()=>{',"$('word-session-save').onclick");
  vm.runInContext(code.split('\n').find(line=>line.startsWith('function wordSourceUnavailable()'))+'\n'+bind+'\n'+lifecycle,context);
 }
+function deferred(){
+ let resolve;
+ const promise=new Promise(done=>{resolve=done;});
+ return {promise,resolve};
+}
 test('Thirty direct Word activations replace clean sessions, release every old ticket and bind the selected equation',async()=>{
  const {context,calls,messages}=editor();
  for(let i=1;i<=30;i++){
@@ -50,6 +55,35 @@ test('A failed replacement read preserves the old source binding and cancels onl
  const p=editor(),a='a'.repeat(64),b='b'.repeat(64);await p.context.window.nativeOpenWordSession(a);const original=p.context.source;p.failRead();
  assert.equal(await p.context.window.nativeOpenWordSession(b),false);assert.equal(p.context.wordTicket,a);assert.equal(p.context.source,original);
  assert.deepEqual(p.calls.filter(c=>c.action==='wordSessionCancel').map(c=>c.payload.ticket),[b]);assert.equal(p.context.busy,false);
+});
+
+test('Selecting a writable row from a read-only Word activation submits the selected row hash',async()=>{
+ const p=editor(),c=p.context,ticket='f'.repeat(64),identity='protected-owner';
+ const first={index:0,latex:'z_{0}',error:'Read-only',formulaIssue:{code:'native-extension',recordType:199},nativeSha256:'a'.repeat(64)};
+ const second={index:1,latex:'y_{1}',nativeSha256:'b'.repeat(64),editorDetailsLoaded:false};
+ const document={path:'/temporary/document.docx',activePath:'/temporary/owner.docx',activeIndex:0,hasDocumentContext:true,documentIdentity:identity,documentSnapshot:4,objects:[first,second]};
+ c.native=async(action,payload)=>{
+  p.calls.push({action,payload});
+  if(action==='wordSessionRead')return document;
+  if(action==='wordSessionObject')return {characters:[],ruler:[]};
+  if(action==='wordSessionSave')return {acknowledgement:false};
+  return {};
+ };
+ c.ensureValid=async()=>{};c.sourceEditMode=()=> 'rebuild';c.rulerPatch=()=>({});
+ installCommit(c);
+ vm.runInContext(slice('window.nativeSelectObject=async index=>','window.nativeFavorite=index=>'),c);
+ assert.equal(await c.window.nativeOpenWordSession(ticket),true);
+ assert.equal(c.selected,first);
+ assert.equal(await c.window.nativeSelectObject(1),true);
+ assert.equal(c.selected,second);
+ c.mf.value='y_{2}';
+ assert.equal(await c.window.nativeCommitWordSession(),true);
+ const call=p.calls.find(entry=>entry.action==='wordSessionSave');
+ assert.equal(call.payload.input,document.activePath);
+ assert.equal(call.payload.latex,'y_{2}');
+ assert.equal(call.payload.target.index,1);
+ assert.equal(call.payload.target.expectedNativeSha256,second.nativeSha256);
+ assert.equal(call.payload.target.documentIdentity,identity);
 });
 
 test('Save and window-close share one commit, keep App in front while waiting, and clear only after acknowledgement',async()=>{
@@ -122,6 +156,114 @@ test('Closing a valid formula with an expired save binding offers recovery inste
  assert.equal(await c.window.nativePrepareToClose(),false);assert.equal(c.mf.value,'important draft');assert.equal(c.wordTicket,'a'.repeat(64));assert.equal(c.busy,false);
  assert.ok(p.calls.some(call=>call.action==='confirmWordSessionSwitch'&&call.payload.closing));
  p.discard(true);assert.equal(await c.window.nativePrepareToClose(),true);assert.equal(c.wordTicket,null);assert.equal(c.mf.value,'');
+});
+
+test('A Word quit that expires during draft backup never starts a save or asks to discard',async()=>{
+ const p=editor(),c=p.context,ticket='a'.repeat(64);
+ await c.window.nativeOpenWordSession(ticket);installCommit(c);c.mf.value='recoverable Word edit';
+ c.ensureValid=async()=>{};c.sourceEditMode=()=> 'rebuild';c.rulerPatch=()=>({});
+ let clock=0;c.Date={now:()=>clock};
+ const backupStarted=deferred(),backup=deferred(),wordActions=[];
+ c.window.nativeFlushDraft=()=>{backupStarted.resolve();return backup.promise;};
+ c.native=async(action,payload)=>{wordActions.push({action,payload});return {acknowledgement:false};};
+
+ const expired=c.window.nativePrepareToClose(1,6000);
+ await backupStarted.promise;
+ // WebKit wakes before it has handled Swift's invalidation message.
+ clock=6000;backup.resolve(true);
+ assert.equal(await expired,false);
+ assert.deepEqual(wordActions,[]);
+ assert.equal(c.wordTicket,ticket);assert.equal(c.mf.value,'recoverable Word edit');
+ assert.equal(c.window.wordSaveInFlight,false);
+
+ const retryBackupStarted=deferred(),retryBackup=deferred();
+ c.window.nativeFlushDraft=()=>{retryBackupStarted.resolve();return retryBackup.promise;};
+ const retry=c.window.nativePrepareToClose(2,12000);
+ await retryBackupStarted.promise;
+ c.window.nativeInvalidateQuitPreparation(1);
+ retryBackup.resolve(true);
+ assert.equal(await retry,true);
+ assert.deepEqual(wordActions.map(({action,payload})=>[action,payload.quitToken]),[['wordSessionSave',2]]);
+});
+
+test('An expired Word quit ignores a late discard answer and preserves the draft',async()=>{
+ const p=editor(),c=p.context,ticket='a'.repeat(64);
+ await c.window.nativeOpenWordSession(ticket);installCommit(c);c.mf.value='keep this draft';
+ c.ensureValid=async()=>{};c.sourceEditMode=()=> 'rebuild';c.rulerPatch=()=>({});
+ let clock=0;c.Date={now:()=>clock};
+ const confirmationStarted=deferred(),confirmation=deferred(),wordActions=[];
+ c.native=async(action,payload)=>{
+  wordActions.push({action,payload});
+  if(action==='wordSessionSave')throw Object.assign(Error('save refused'),{submissionState:'not-submitted'});
+  if(action==='confirmWordSessionSwitch'){confirmationStarted.resolve();return confirmation.promise;}
+  assert.fail('The abandoned quit cannot cancel the session');
+ };
+
+ const quit=c.window.nativePrepareToClose(3,6000);
+ await confirmationStarted.promise;
+ clock=6000;c.window.nativeInvalidateQuitPreparation(3);confirmation.resolve({discard:true});
+ assert.equal(await quit,false);
+ assert.deepEqual(wordActions.map(({action,payload})=>[action,payload.quitToken]),[['wordSessionSave',3],['confirmWordSessionSwitch',3]]);
+ assert.equal(wordActions[1].payload.closing,true);
+ assert.equal(c.wordTicket,ticket);assert.equal(c.mf.value,'keep this draft');
+});
+
+test('A discard rejected by the native quit deadline leaves the editor draft intact',async()=>{
+ const p=editor(),c=p.context,ticket='a'.repeat(64);
+ await c.window.nativeOpenWordSession(ticket);installCommit(c);c.mf.value='retain until native cancellation';
+ c.ensureValid=async()=>{};c.sourceEditMode=()=> 'rebuild';c.rulerPatch=()=>({});
+ let clock=0;c.Date={now:()=>clock};
+ const cancellationStarted=deferred(),cancel=deferred();
+ c.native=async(action,payload)=>{
+  if(action==='wordSessionSave')throw Object.assign(Error('save refused'),{submissionState:'not-submitted'});
+  if(action==='confirmWordSessionSwitch')return {discard:true};
+  if(action==='wordSessionCancel'){cancellationStarted.resolve(payload);return cancel.promise;}
+  assert.fail('Unexpected native action '+action);
+ };
+ c.syncSidebar=async()=>assert.fail('A cancelled discard must not end the local session');
+
+ const quit=c.window.nativePrepareToClose(4,6000);
+ const payload=await cancellationStarted.promise;
+ assert.equal(payload.quitToken,4);
+ assert.equal(c.wordTicket,ticket);assert.equal(c.mf.value,'retain until native cancellation');
+ clock=6000;c.window.nativeInvalidateQuitPreparation(4);cancel.resolve(null);
+ assert.equal(await quit,false);
+ assert.equal(c.wordTicket,ticket);assert.equal(c.mf.value,'retain until native cancellation');
+
+ c.native=async action=>{
+  if(action==='wordSessionSave')throw Object.assign(Error('save refused'),{submissionState:'not-submitted'});
+  if(action==='confirmWordSessionSwitch')return {discard:true};
+  if(action==='wordSessionCancel')return {state:'cancelled'};
+  assert.fail('Unexpected native action '+action);
+ };
+ c.syncSidebar=async()=>{};
+ assert.equal(await c.window.nativePrepareToClose(5,12000),true);
+ assert.equal(c.wordTicket,null);assert.equal(c.mf.value,'');
+});
+
+test('A superseded deferred numbering save cannot submit or ask to discard',async()=>{
+ const p=editor(),c=p.context,ticket='a'.repeat(64);
+ await c.window.nativeOpenWordSession(ticket);installCommit(c);c.mode='rebuild';c.mf.value='numbering draft';
+ c.ensureValid=async()=>{};c.sourceEditMode=()=> 'rebuild';c.rulerPatch=()=>({});
+ c.Date={now:()=>0};
+ const ready=deferred();
+ c.source.documentReady=ready.promise;c.source.documentLoading=true;
+ c.source.savedNumberingLayout={mode:'numbered-right',numberFormat:'(#E1)'};
+ c.selected.editorNumberFormatBaseline='(#E1)';
+ c.$('layout-format').value='[#E1]';
+ const wordActions=[];c.native=async action=>{wordActions.push(action);};
+
+ const oldQuit=c.window.nativePrepareToClose(7,6000);
+ await Promise.resolve();
+ assert.ok(c.window.wordNumberingSaveWaiting);
+ // Invalidation can run before the newer prepare call reaches the page.
+ c.window.nativeInvalidateQuitPreparation(8);
+ assert.equal(await c.window.nativePrepareToClose(8,6000),false);
+ ready.resolve();
+ assert.equal(await oldQuit,false);
+ assert.deepEqual(wordActions,[]);
+ assert.equal(c.window.wordNumberingSaveWaiting,null);
+ assert.equal(c.wordTicket,ticket);assert.equal(c.mf.value,'numbering draft');
 });
 
 test('Reopening the same live document object on a fresh ticket restores its existing draft automatically',async()=>{

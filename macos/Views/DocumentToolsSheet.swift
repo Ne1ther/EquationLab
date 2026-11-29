@@ -53,6 +53,26 @@ enum DocumentAuditEquationResolver {
     }
 }
 
+enum DocumentReportClipboard {
+    static func text(for result: [String: Any], displayedReason: ([String: Any]) -> String?) -> String? {
+        var report = result
+        // The sheet uses the saved path to open the copy. The shared report
+        // retains only the document-relative coordinates of its entries.
+        report.removeValue(forKey: "path")
+        for group in ["targets", "issues"] {
+            guard let rows = report[group] as? [[String: Any]] else { continue }
+            report[group] = rows.map { row in
+                var displayRow = row
+                if let reason = displayedReason(row) { displayRow["reason"] = reason }
+                displayRow.removeValue(forKey: "reasonMessages")
+                return displayRow
+            }
+        }
+        guard let bytes = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) else { return nil }
+        return String(data: bytes, encoding: .utf8)
+    }
+}
+
 struct DocumentToolsSheet: View {
     @ObservedObject var bridge: DesktopBridge
     @State private var query = ""
@@ -113,23 +133,22 @@ struct DocumentToolsSheet: View {
         "Changing the counters of this legacy number requires Word": "请在 Word 中调整此旧编号的计数器。",
         "Changing the literal boundaries of this legacy number requires Word": "请在 Word 中调整此旧编号的固定字符分段。",
         "Duplicate numbering bookmarks require Word": "存在同名的编号书签，请在 Word 中处理。",
-        "Duplicate numbering bookmark identities require Word": "编号书签标识重复，请在 Word 中处理。",
-        "The object has no supported internal preview layout": "此公式没有可用于批量排版的内嵌预览。",
-        "The object has an ambiguous or unsupported wrapper": "此公式的 Word 对象结构不支持批量排版。",
-        "The equation shares a text run with other content; its baseline requires a Word host operation": "公式与其他内容共用一个文本片段，请在 Word 中调整基线。",
-        "Tracked or content-controlled equations require a Word host operation": "公式受修订或内容控件影响，请在 Word 中处理。",
-        "Requested preferences already match": "此公式已使用所选样式。",
-        "Invalid regenerated equation preview": "无法生成可用的公式预览。"
+        "Duplicate numbering bookmark identities require Word": "编号书签标识重复，请在 Word 中处理。"
     ]
 
     private func label(_ zh: String, _ en: String) -> String { english ? en : zh }
 
-    private func displayedReason(_ reason: String) -> String {
-        guard !english && !audit else { return reason }
-        let glyphWarning = "Preview has unresolved glyphs: "
-        if reason.hasPrefix(glyphWarning) {
-            return "公式预览缺少字形：" + reason.dropFirst(glyphWarning.count)
+    private func displayedReason(in row: [String: Any]) -> String? {
+        if let translations = row["reasonMessages"] as? [String: String],
+           let message = translations[english ? "en" : "zh"] { return message }
+        guard let reason = row["reason"] as? String, !reason.isEmpty else { return nil }
+        if audit, row["code"] as? String == "unreadable-equation" {
+            return label("无法读取这条公式的原生 MathType 数据。", "The native MathType data for this equation could not be read.")
         }
+        if isTypographyPlan || result["schema"] as? String == "equationlab.document-typography-result.v1" {
+            return label("无法安全应用所选样式，已保留原始公式数据。", "The selected typography could not be applied safely. The original equation data was preserved.")
+        }
+        guard !english && !audit else { return reason }
         return Self.chinesePreflightReasons[reason] ?? reason
     }
 
@@ -276,7 +295,7 @@ struct DocumentToolsSheet: View {
             Divider()
             HStack {
                 Button(label("复制报告", "Copy report")) {
-                    guard let bytes = try? JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]), let text = String(data: bytes, encoding: .utf8) else { return }
+                    guard let text = DocumentReportClipboard.text(for: result, displayedReason: displayedReason) else { return }
                     NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string)
                 }
                 Spacer()
@@ -612,8 +631,8 @@ struct DocumentToolsSheet: View {
                 }
             }
 
-            if let reason = row["reason"] as? String, !reason.isEmpty {
-                Text(displayedReason(reason)).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            if let reason = displayedReason(in: row) {
+                Text(reason).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
             if let references = row["referenceIds"] as? [String] {
                 HStack(spacing: 8) {
@@ -700,7 +719,7 @@ struct DocumentToolsSheet: View {
 
     private func rowSearchText(_ row: [String: Any]) -> String {
         var parts = [title(row)]
-        if let reason = row["reason"] as? String { parts.append(displayedReason(reason)) }
+        if let reason = displayedReason(in: row) { parts.append(reason) }
         if let before = row["beforeNumber"] as? String { parts.append(before) }
         if let after = row["afterNumber"] as? String { parts.append(after) }
         if let bookmark = row["bookmark"] as? String { parts.append(bookmark) }

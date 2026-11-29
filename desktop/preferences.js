@@ -2,16 +2,42 @@
 (()=>{
  function decodedPreviewSwap(image,visibility,makeImage=()=>new Image()){
   let generation=0,displayed='';
+  function paperColor(next){
+   try{
+    const canvas=document.createElement('canvas');
+    canvas.width=Math.min(96,next.naturalWidth);canvas.height=Math.min(48,next.naturalHeight);
+    const context=canvas.getContext('2d',{willReadFrequently:true});
+    context.drawImage(next,0,0,canvas.width,canvas.height);
+    const pixels=context.getImageData(0,0,canvas.width,canvas.height).data;
+    let covered=0,light=0,dark=0,transparent=false;
+    for(let i=0;i<pixels.length;i+=4){
+     const alpha=pixels[i+3];
+     if(alpha<249)transparent=true;
+     if(alpha<8)continue;
+     const value=(2126*pixels[i]+7152*pixels[i+1]+722*pixels[i+2])/10000;
+     covered+=alpha;
+     if(value>=170)light+=alpha;
+     if(value<=80)dark+=alpha;
+    }
+    // Opaque pictures already carry their own backdrop. A tiny opaque mark
+    // still needs contrasting paper so its boundary can be seen.
+    if((transparent||next.naturalWidth*next.naturalHeight<=16)&&light*8>covered){
+     return dark*8>covered?'#777':'#25272a';
+    }
+   }catch{/* The image is still valid when pixel sampling is unavailable. */}
+   return '#fff';
+  }
   return async (url,stillCurrent=()=>true)=>{
    if(!stillCurrent())return false;
    const current=++generation;
    if(!url){displayed='';image.removeAttribute('src');visibility(false);return false;}
    if(url===displayed){visibility(true);return true;}
    const next=makeImage();next.decoding='async';next.src=url;
-   try{await next.decode();}
+   try{await next.decode();if(next.naturalWidth===0||next.naturalHeight===0)throw Error('Invalid image dimensions');}
    catch{if(current===generation&&stillCurrent()){displayed='';image.removeAttribute('src');visibility(false);}return false;}
    if(current!==generation||!stillCurrent())return false;
    image.style.setProperty('--word-preview-natural-width',next.naturalWidth+'px');
+   image.parentElement?.style.setProperty('--word-preview-paper',paperColor(next));
    image.src=url;displayed=url;visibility(true);return true;
   };
  }
@@ -84,10 +110,17 @@
  const swapPreview=decodedPreviewSwap($('desktop-font-preview-image'),visible=>{
   $('desktop-font-preview').hidden=!visible;
   const empty=$('word-preview-placeholder');
-  if(empty){empty.hidden=visible;empty.textContent=mf.value.trim()?$('status-detail').textContent:(window.workbenchEnglish?'Enter an equation to preview its font and size.':'输入公式后，查看实际字体与字号。');}
+  if(empty){
+   empty.hidden=visible;
+   const english=!!window.workbenchEnglish;
+   empty.textContent=selected?.error||mf.value.trim()
+    ? (english?'Preview unavailable for this equation.':'这条公式暂无可用预览。')
+    : (english?'Enter an equation to preview its font and size.':'输入公式后，查看实际字体与字号。');
+  }
   requestWorkbenchSync();
  });
  window.desktopFontPreview=(svg,stillCurrent)=>swapPreview(svg?'data:image/svg+xml;base64,'+btoa(unescape(encodeURIComponent(svg))):null,stillCurrent);
+ window.desktopStoredPreview=(url,stillCurrent)=>swapPreview(url,stillCurrent);
  window.desktopTypographyNew=(preset=defaults)=>{if(factory)load(factory,preset);};
  $('desktop-reset-fonts').onclick=()=>{render(base,original);changed();};
  $('desktop-factory-fonts').onclick=()=>perform(async()=>{if(selected)throw Error('请先新建公式；已有公式可恢复其原始设置');if(!factory)throw Error('原厂偏好尚未载入');render(factory);changed();message('当前新公式已恢复原厂 Times+Symbol 12 偏好；已保存的自定义默认未改动。如需以后使用此设置，请再点“设为新公式默认”。');});

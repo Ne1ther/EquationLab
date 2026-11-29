@@ -7,7 +7,8 @@
   const numberStatus=(freshness,numberText)=>freshness==='stale'?'stale':freshness==='loading'&&!numberText?'pending':'snapshot';
   const row=(object,document,freshness,id=object.index)=>{
    const numberText=typeof object.layout?.numberText==='string'?object.layout.numberText.trim():'';
-   return {id,position:document.documentPosition===undefined||document.savedCatalogue?object.index+1:document.documentPosition+1,label:'公式 '+(id+1),detail:object.error||(document.savedCatalogue?'在 Word 中打开此公式':'原生 MathType · '+object.application),latex:object.latex||'',image:object.image||null,readOnly:!!object.error,numberText:numberText||null,numberStatus:document.savedCatalogue&&freshness!=='stale'?'catalogue':numberStatus(freshness,numberText),
+   const detail=object.formulaMessages?.zh??(object.error?'这条公式已设为只读，保留原始 MathType 数据。':document.savedCatalogue?'在 Word 中打开此公式':'原生 MathType · '+object.application);
+   return {id,position:document.documentPosition===undefined||document.savedCatalogue?object.index+1:document.documentPosition+1,label:'公式 '+(id+1),detail,...object.formulaMessages?{detailEnglish:object.formulaMessages.en}:{},latex:object.error&&!object.formulaMessages?'':object.latex||'',image:object.image||null,...object.imageDeferred?{imageDeferred:true}:{},readOnly:!!object.error,numberText:numberText||null,numberStatus:document.savedCatalogue&&freshness!=='stale'?'catalogue':numberStatus(freshness,numberText),
     ...revealBinding?{revealToken:revealBinding(document,id)}:{}};
   };
   function catalogueRow(document,freshness,id){
@@ -17,7 +18,7 @@
     const active=row(owner,document,freshness,id);
     return !active.numberText&&preview?.numberText?{...active,numberText:preview.numberText,numberStatus:'catalogue'}:active;
    }
-   return {id,position:id+1,label:'公式 '+(id+1),detail:'在 Word 中打开此公式',latex:preview?.latex||'',image:null,readOnly:false,numberText:preview?.numberText??null,numberStatus:preview?'catalogue':'pending',
+   return {id,position:id+1,label:'公式 '+(id+1),detail:preview?.formulaMessages?.zh??'在 Word 中打开此公式',...preview?.formulaMessages?{detailEnglish:preview.formulaMessages.en}:{},latex:preview?.latex||'',image:null,readOnly:!!preview?.formulaMessages,numberText:preview?.numberText??null,numberStatus:preview?'catalogue':'pending',
     ...revealBinding?{revealToken:revealBinding(document,id)}:{}};
   }
   function rowsFor(document,freshness){

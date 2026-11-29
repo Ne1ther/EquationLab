@@ -2,30 +2,11 @@ import AppKit
 import SwiftUI
 import EquationUpdates
 
-private final class UpdateTransferDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    let limit: Int64
-    let progress: @Sendable (Double) -> Void
-    private let lock = NSLock()
-    private var limitExceeded = false
-    var exceededLimit: Bool { lock.withLock { limitExceeded } }
-    init(limit: Int64, progress: @escaping @Sendable (Double) -> Void) { self.limit = limit; self.progress = progress }
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(request.url.map(UpdateNetworkPolicy.allows) == true ? request : nil)
-    }
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        if totalBytesWritten > limit || totalBytesExpectedToWrite > limit {
-            lock.withLock { limitExceeded = true }; downloadTask.cancel(); return
-        }
-        progress(min(1, Double(totalBytesWritten) / Double(limit)))
-    }
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
-}
-
 @MainActor
 final class AppUpdater: ObservableObject {
-    typealias Fetcher = @Sendable (URL, Int64, @escaping @Sendable (Double) -> Void) async throws -> URL
-    enum Phase: Equatable { case idle, checking, current, available, downloading, verifying, ready, failed }
-    enum InstallBlocker: String {
+    typealias Fetcher = @Sendable (URL, Int64, Int64?, @escaping @Sendable (UpdateDownloadProgress) -> Void) async throws -> URL
+    enum Phase: Equatable { case idle, checking, current, available, downloading, verifying, ready, installing, failed }
+    enum InstallBlocker: String, Error {
         case editing = "请先保存或结束当前的 Word 公式编辑，再安装更新。"
         case wordRunning = "请先保存文档并完全退出 Word（⌘Q），再安装更新。"
         case busy = "Equation Lab 正在处理，请完成当前操作后再安装更新。"
@@ -34,8 +15,9 @@ final class AppUpdater: ObservableObject {
     @Published var phase: Phase = .idle
     @Published var showPanel = false
     @Published var manifest: UpdateManifest?
-    @Published var progress = 0.0
-    @Published var errorMessage = ""
+    @Published private(set) var downloadProgress: UpdateDownloadProgress?
+    @Published private(set) var failure: UpdateFailure?
+    @Published private(set) var blockedInstallation: InstallBlocker?
     @Published var lastChecked: Date?
     @Published var automaticChecks: Bool { didSet { defaults.set(automaticChecks, forKey: "updates.automaticChecks") } }
     @Published var automaticDownloads: Bool { didSet { defaults.set(automaticDownloads, forKey: "updates.automaticDownloads") } }
@@ -46,19 +28,27 @@ final class AppUpdater: ObservableObject {
     private let fetcher: Fetcher
     private let verificationKey: String
     private let downloadDirectory: URL?
+    private let wordIsRunning: @MainActor () -> Bool
     private var timer: Timer?
     private var started = false
     private var installedUpdate: UpdateManifest?
     private(set) var packageURL: URL?
-    var working: Bool { [.checking, .downloading, .verifying].contains(phase) }
+    private enum RetryAction { case check, download, install }
+    private var retryAction: RetryAction?
+    private var downloadID: UUID?
+    var quitAndInstall: (@MainActor (UpdateManifest, URL) async throws -> Bool)?
+    var working: Bool { [.checking, .downloading, .verifying, .installing].contains(phase) }
     var hasUpdate: Bool { manifest != nil }
     var releaseURL: URL { manifest?.releaseURL ?? URL(string: "https://github.com/Ne1ther/EquationLab/releases/latest")! }
 
-    init(bundle: Bundle = .main, defaults: UserDefaults = .standard, installed: (version: String, build: Int)? = nil, fetcher: Fetcher? = nil, verificationKey: String = UpdateTrust.publicKey, downloadDirectory: URL? = nil) {
+    init(bundle: Bundle = .main, defaults: UserDefaults = .standard, installed: (version: String, build: Int)? = nil, fetcher: Fetcher? = nil, verificationKey: String = UpdateTrust.publicKey, downloadDirectory: URL? = nil, wordIsRunning: @escaping @MainActor () -> Bool = { AppUpdater.isWordRunning }) {
         self.defaults = defaults
-        self.fetcher = fetcher ?? { url, limit, progress in try await Self.fetch(url, limit: limit, progress: progress) }
+        self.fetcher = fetcher ?? { url, limit, exactSize, progress in
+            try await UpdateTransfer.fetch(url, limit: limit, exactSize: exactSize, progress: progress)
+        }
         self.verificationKey = verificationKey
         self.downloadDirectory = downloadDirectory
+        self.wordIsRunning = wordIsRunning
         currentVersion = installed?.version ?? bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
         currentBuild = installed?.build ?? Int(bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0
         automaticChecks = defaults.object(forKey: "updates.automaticChecks") as? Bool ?? true
@@ -80,6 +70,8 @@ final class AppUpdater: ObservableObject {
     deinit { timer?.invalidate(); operation?.cancel() }
     func start() {
         guard !started else { return }; started = true
+        UpdateTransfer.pruneExpiredTemporaryDownloads()
+        UpdateInstallPackage.pruneExpired()
         pruneInstalledDownloads(installedUpdate)
         installedUpdate = nil
         restorePendingDownload()
@@ -96,9 +88,9 @@ final class AppUpdater: ObservableObject {
             if FileManager.default.fileExists(atPath: file.path) {
                 phase = .verifying
                 operation = Task {
-                    do { try await Self.verify(update, file: file); packageURL = file; progress = 1; phase = .ready }
+                    do { try await Self.verify(update, file: file); setReady(file, for: update) }
                     catch {
-                        if Task.isCancelled { handle(error); return }
+                        if Task.isCancelled { handle(error, retry: .download); return }
                         try? FileManager.default.removeItem(at: file)
                         phase = .available
                         if automaticDownloads { beginDownload(update) }
@@ -116,17 +108,22 @@ final class AppUpdater: ObservableObject {
         check(manually: false)
     }
     func check(manually: Bool = true) {
+        guard phase != .installing else { return }
         if manually { showPanel = true }
         guard !working else { return }
         defaults.set(Date(), forKey: "updates.lastAttempt")
-        phase = .checking; errorMessage = ""
+        clearFailure()
+        downloadProgress = nil
+        phase = .checking
         operation = Task {
             do {
                 // GitHub's documented latest-asset URL avoids shared-IP REST
                 // quotas. Trust comes from the pinned signature, not API data.
-                let signedFile = try await fetcher(URL(string: "https://github.com/Ne1ther/EquationLab/releases/latest/download/EquationLab-update.json")!, 128 * 1024, { _ in })
+                let signedFile = try await fetcher(URL(string: "https://github.com/Ne1ther/EquationLab/releases/latest/download/EquationLab-update.json")!, 128 * 1024, nil, { _ in })
                 defer { try? FileManager.default.removeItem(at: signedFile) }
-                let signedData = try Data(contentsOf: signedFile)
+                let signedData: Data
+                do { signedData = try Data(contentsOf: signedFile) }
+                catch { throw UpdateError.localRead(code: (error as NSError).code) }
                 let update = try UpdateManifest.verified(signedData, publicKey: verificationKey)
                 try Task.checkCancellation()
                 guard try update.isNewer(than: currentVersion, build: currentBuild) else {
@@ -140,61 +137,96 @@ final class AppUpdater: ObservableObject {
                     phase = .verifying
                     do {
                         try await Self.verify(update, file: file)
-                        packageURL = file; progress = 1; phase = .ready; recordSuccess()
+                        setReady(file, for: update); recordSuccess()
                         return
                     } catch {
                         if Task.isCancelled { throw error }
                         try? FileManager.default.removeItem(at: file)
                     }
                 }
-                packageURL = nil; progress = 0; phase = .available; recordSuccess()
+                packageURL = nil; phase = .available; recordSuccess()
                 if automaticDownloads { beginDownload(update) }
-            } catch { handle(error) }
+            } catch { handle(error, retry: .check) }
         }
     }
     private func recordSuccess() { lastChecked = Date(); defaults.set(lastChecked, forKey: "updates.lastSuccess") }
     func download() { guard let manifest, !working else { return }; beginDownload(manifest) }
     private func beginDownload(_ update: UpdateManifest) {
-        phase = .downloading; progress = 0; errorMessage = ""
+        clearFailure()
+        let id = UUID()
+        downloadID = id
+        packageURL = nil
+        downloadProgress = UpdateDownloadProgress(receivedBytes: 0, totalBytes: update.size)
+        phase = .downloading
         operation = Task { [self] in
             var temporary: URL?
+            defer { downloadID = nil }
             do {
                 guard try update.supports(os: ProcessInfo.processInfo.operatingSystemVersion) else { throw UpdateError.incompatibleSystem }
-                let cache = try downloadDirectory ?? Self.cacheDirectory()
-                try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                let cache: URL
+                do {
+                    cache = try downloadDirectory ?? Self.cacheDirectory()
+                    try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                } catch { throw UpdateError.localSave(code: (error as NSError).code) }
                 let destination = cache.appendingPathComponent(update.sha256 + "-" + update.filename)
                 if FileManager.default.fileExists(atPath: destination.path) {
-                    do { try await Self.verify(update, file: destination); packageURL = destination; progress = 1; phase = .ready; return }
-                    catch { try? FileManager.default.removeItem(at: destination) }
+                    do { try await Self.verify(update, file: destination); setReady(destination, for: update); return }
+                    catch {
+                        try Task.checkCancellation()
+                        do { try FileManager.default.removeItem(at: destination) }
+                        catch { throw UpdateError.localSave(code: (error as NSError).code) }
+                    }
                 }
-                let file = try await fetcher(update.url, update.size, { [weak owner = self] value in
-                    Task { @MainActor in if owner?.phase == .downloading { owner?.progress = value } }
+                let file = try await fetcher(update.url, update.size, update.size, { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, downloadID == id, phase == .downloading,
+                              progress.receivedBytes >= (downloadProgress?.receivedBytes ?? 0) else { return }
+                        downloadProgress = progress
+                    }
                 })
                 temporary = file; phase = .verifying
                 try await Self.verify(update, file: file)
                 try Task.checkCancellation()
-                try FileManager.default.moveItem(at: file, to: destination)
+                do { try FileManager.default.moveItem(at: file, to: destination) }
+                catch { throw UpdateError.localSave(code: (error as NSError).code) }
                 temporary = nil
                 Self.pruneDownloads(in: cache, olderThan: update.version)
-                packageURL = destination; progress = 1; phase = .ready
-            } catch { if let temporary { try? FileManager.default.removeItem(at: temporary) }; handle(error) }
+                setReady(destination, for: update)
+            } catch {
+                if let temporary { try? FileManager.default.removeItem(at: temporary) }
+                handle(error, retry: .download)
+            }
         }
     }
-    func cancel() { operation?.cancel() }
-    private func handle(_ error: Error) {
-        if error is CancellationError || (error as? URLError)?.code == .cancelled {
-            phase = manifest == nil ? .idle : .available; errorMessage = ""; return
+    private func setReady(_ file: URL, for update: UpdateManifest) {
+        packageURL = file
+        downloadProgress = UpdateDownloadProgress(receivedBytes: update.size, totalBytes: update.size)
+        phase = .ready
+    }
+    func cancel() { if phase != .installing { operation?.cancel() } }
+    func retry(bridge: DesktopBridge) {
+        guard phase == .failed, let action = retryAction else { return }
+        switch action {
+        case .check: check()
+        case .download: download()
+        case .install: beginInstallation(bridge: bridge)
         }
+    }
+    private func clearFailure() {
+        failure = nil
+        clearInstallationBlocker()
+        retryAction = nil
+    }
+    func clearInstallationBlocker() { blockedInstallation = nil }
+    private func handle(_ error: Error, retry: RetryAction) {
+        if Task.isCancelled || error is CancellationError {
+            clearFailure()
+            phase = manifest == nil ? .idle : .available
+            return
+        }
+        failure = UpdateFailure(error)
+        retryAction = retry
         phase = .failed
-        switch error {
-        case UpdateError.invalidSignature: errorMessage = "更新签名验证未通过，请到 GitHub 查看发布。"
-        case UpdateError.checksumMismatch: errorMessage = "安装包校验未通过，请重新下载。"
-        case UpdateError.downloadTooLarge: errorMessage = "下载文件超出发布记录的大小，请重新检查更新。"
-        case UpdateError.incompatibleSystem: errorMessage = "新版需要更高版本的 macOS，请查看发布说明。"
-        case UpdateError.http(403), UpdateError.http(429): errorMessage = "GitHub 暂时限制了请求，请稍后再试。"
-        case UpdateError.invalidManifest, UpdateError.invalidVersion, UpdateError.http(404): errorMessage = "发布信息不完整，请到 GitHub 查看更新。"
-        default: errorMessage = "无法完成更新检查或下载，请检查网络后重试。"
-        }
     }
     static var isWordRunning: Bool {
         !NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word").isEmpty
@@ -203,40 +235,43 @@ final class AppUpdater: ObservableObject {
         if bridge.installationRunning { return .installingPlugin }
         if bridge.hasWordSessionOrRequest { return .editing }
         if wordRunning { return .wordRunning }
-        if bridge.state.busy { return .busy }
+        if bridge.state.busy || bridge.filePanelPending { return .busy }
         return nil
     }
     func install(bridge: DesktopBridge) {
-        guard phase == .ready, let manifest, let packageURL else { return }
-        if let blocker = installBlocker(bridge: bridge, wordRunning: Self.isWordRunning) {
-            errorMessage = blocker.rawValue
+        guard phase == .ready else { return }
+        beginInstallation(bridge: bridge)
+    }
+    private func beginInstallation(bridge: DesktopBridge) {
+        guard let manifest, let packageURL else { return }
+        clearFailure()
+        if let blocker = installBlocker(bridge: bridge, wordRunning: wordIsRunning()) {
+            blockedInstallation = blocker
+            phase = .ready
             return
         }
-        errorMessage = ""
-        let alert = NSAlert()
-        alert.messageText = bridge.t("安装 Equation Lab 更新")
-        alert.informativeText = bridge.t("请先保存当前公式。继续后会打开 macOS 安装器并退出 Equation Lab；安装器可能需要管理员验证。安装完成后重新打开应用。")
-        alert.addButton(withTitle: bridge.t("打开安装器并退出")); alert.addButton(withTitle: bridge.t("取消"))
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        phase = .verifying
-        operation = Task {
+        phase = .installing
+        operation = Task { [self] in
             do {
-                // Recheck immediately before handing the local file to Installer.
-                try await Self.verify(manifest, file: packageURL)
-                if let blocker = installBlocker(bridge: bridge, wordRunning: Self.isWordRunning) {
-                    phase = .ready
-                    errorMessage = blocker.rawValue
-                    return
-                }
+                guard let quitAndInstall else { throw UpdateError.quitForInstall }
+                let installationStarted = try await quitAndInstall(manifest, packageURL)
+                if !installationStarted { phase = .ready }
+            } catch let blocker as InstallBlocker {
+                blockedInstallation = blocker
                 phase = .ready
-                let configuration = NSWorkspace.OpenConfiguration()
-                NSWorkspace.shared.open([packageURL], withApplicationAt: URL(fileURLWithPath: "/System/Library/CoreServices/Installer.app"), configuration: configuration) { _, error in
-                    Task { @MainActor in
-                        if error == nil { NSApp.terminate(nil) }
-                        else { self.errorMessage = "无法打开 macOS 安装器，请重试或从 GitHub 下载安装包。" }
-                    }
+                showPanel = true
+            } catch let error as UpdateInstallHandoff.PackagePreparationError {
+                if let cause = error.cause as? UpdateError, case .localSave = cause {
+                    handle(cause, retry: .install)
+                } else {
+                    self.packageURL = nil
+                    handle(error.cause, retry: .download)
                 }
-            } catch { handle(error) }
+                showPanel = true
+            } catch {
+                handle(error, retry: .install)
+                showPanel = true
+            }
         }
     }
     nonisolated private static func verify(_ update: UpdateManifest, file: URL) async throws {
@@ -275,25 +310,5 @@ final class AppUpdater: ObservableObject {
                   attributes.isRegularFile == true, attributes.isSymbolicLink == false else { continue }
             try? fileManager.removeItem(at: file)
         }
-    }
-    nonisolated static func fetch(_ url: URL, limit: Int64, progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> URL {
-        guard UpdateNetworkPolicy.allows(url) else { throw UpdateError.invalidManifest }
-        let delegate = UpdateTransferDelegate(limit: limit, progress: progress)
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30; config.timeoutIntervalForResource = 10 * 60
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-        request.setValue("EquationLab-Updater", forHTTPHeaderField: "User-Agent")
-        let file: URL, response: URLResponse
-        do { (file, response) = try await session.download(for: request, delegate: delegate) }
-        catch { if delegate.exceededLimit { throw UpdateError.downloadTooLarge }; throw error }
-        do {
-            guard let response = response as? HTTPURLResponse, response.statusCode == 200 else { throw UpdateError.http((response as? HTTPURLResponse)?.statusCode ?? 0) }
-            let bytes = (try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value ?? 0
-            guard bytes > 0, bytes <= limit else { throw UpdateError.downloadTooLarge }
-            try Task.checkCancellation()
-            return file
-        } catch { try? FileManager.default.removeItem(at: file); throw error }
     }
 }

@@ -16,6 +16,8 @@ Private Declare PtrSafe Sub ELffiCall Lib "/usr/lib/libffi.dylib" Alias "ffi_cal
 Private mNativeHandle As LongPtr
 Private mFfiHandle As LongPtr
 Private mReturnType As LongPtr
+Private mPointerType As LongPtr
+Private mSubmitCapture As LongPtr
 #End If
 
 Private mAttempted As Boolean
@@ -113,16 +115,16 @@ Private Function CallOwnInt32(ByVal name As String, Optional ByVal token As Long
     CallOwnInt32 = InvokeInt32(pointer, token)
 End Function
 
-Private Function InvokeInt32(ByVal pointer As LongPtr, Optional ByVal token As Long = 0) As Long
+Private Function InvokeInt32(ByVal pointer As LongPtr, Optional ByVal token As Long = 0, Optional ByVal bytes As LongPtr = 0, Optional ByVal byteCount As Long = 0) As Long
     On Error GoTo Failed
     Dim cif As LongPtr
     Dim result As LongPtr
     Dim ignored As LongPtr
     Dim value As Long
     Dim status As Long
-    Dim argumentType As LongPtr, argumentPointer As LongPtr
+    Dim argumentTypes(0 To 2) As LongPtr, arguments(0 To 2) As LongPtr
+    Dim count As Long, argumentTypePointer As LongPtr, argumentsPointer As LongPtr
     Dim number As Long
-    Dim description As String
     If pointer = 0 Then Err.Raise vbObjectError + 7305, "Equation Lab", "Cannot call a missing entry point."
     ' arm64 SDK proof: FFI_DEFAULT_ABI=1; ffi_cif size40/align8; ffi_arg size8.
     ' calloc supplies native alignment. Never use a four-byte result allocation:
@@ -130,19 +132,21 @@ Private Function InvokeInt32(ByVal pointer As LongPtr, Optional ByVal token As L
     cif = ELcalloc(1, 256)
     result = ELcalloc(1, 8)
     If cif = 0 Or result = 0 Then Err.Raise vbObjectError + 7306, "Equation Lab", "Native call allocation failed."
-    If token = 0 Then
-        status = ELffiPrep(cif, 1, 0, mReturnType, 0)
-    Else
-        argumentType = mReturnType
-        argumentPointer = VarPtr(token)
-        status = ELffiPrep(cif, 1, 1, mReturnType, VarPtr(argumentType))
+    If token <> 0 Or bytes <> 0 Then
+        count = 1
+        argumentTypes(0) = mReturnType
+        arguments(0) = VarPtr(token)
+        argumentTypePointer = VarPtr(argumentTypes(0))
+        argumentsPointer = VarPtr(arguments(0))
     End If
+    If bytes <> 0 Then
+        count = 3
+        argumentTypes(1) = mPointerType: arguments(1) = VarPtr(bytes)
+        argumentTypes(2) = mReturnType: arguments(2) = VarPtr(byteCount)
+    End If
+    status = ELffiPrep(cif, 1, count, mReturnType, argumentTypePointer)
     If status <> 0 Then Err.Raise vbObjectError + 7307, "Equation Lab", "Unsupported native libffi ABI."
-    If token = 0 Then
-        ELffiCall cif, pointer, result, 0
-    Else
-        ELffiCall cif, pointer, result, VarPtr(argumentPointer)
-    End If
+    ELffiCall cif, pointer, result, argumentsPointer
     ignored = ELcopyLong(value, result, 4)
     InvokeInt32 = value
     ELfree result
@@ -150,10 +154,9 @@ Private Function InvokeInt32(ByVal pointer As LongPtr, Optional ByVal token As L
     Exit Function
 Failed:
     number = Err.Number
-    description = Err.Description
     If result <> 0 Then ELfree result
     If cif <> 0 Then ELfree cif
-    Err.Raise number, "Equation Lab", description
+    Err.Raise number, "Equation Lab", "Could not call the Word native component (" & CStr(number) & ")."
 End Function
 
 Private Sub EncodeUtf8Z(ByVal value As String, ByRef bytes() As Byte)
@@ -190,6 +193,21 @@ Private Sub EncodeUtf8Z(ByVal value As String, ByRef bytes() As Byte)
     ReDim Preserve bytes(0 To used)
 End Sub
 #End If
+
+Public Function EquationLabSubmitWordCapture(ByRef bytes() As Byte, ByVal action As Long) As Long
+    If Not mConnected Then ConnectDynamicBridge
+    If Not mConnected Then Err.Raise vbObjectError + 7310, "Equation Lab", "Word native component is not connected."
+#If Mac And VBA7 Then
+    If mSubmitCapture = 0 Then mSubmitCapture = FindSymbol(mNativeHandle, "MathTypeBridgeSubmitWordCaptureV2")
+    If mPointerType = 0 Then mPointerType = FindSymbol(mFfiHandle, "ffi_type_pointer")
+    If mSubmitCapture = 0 Or mPointerType = 0 Then Err.Raise vbObjectError + 7364, "Equation Lab", "Update the Equation Lab Word add-in before capturing a document."
+    Dim first As Long
+    first = LBound(bytes)
+    EquationLabSubmitWordCapture = InvokeInt32(mSubmitCapture, action, VarPtr(bytes(first)), UBound(bytes) - first + 1)
+#Else
+    EquationLabSubmitWordCapture = -1
+#End If
+End Function
 
 Public Sub ELShowNativeConnectionStatus()
     MsgBox "Connected: " & CStr(mConnected) & vbCrLf & _

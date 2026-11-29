@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto';
 import JSZip from 'jszip';
 import {DOMParser} from '@xmldom/xmldom';
 import {inspectOle} from './native.mjs';
+import {formulaIssue,formulaMessages} from './formula-diagnostics.mjs';
 
 const W='http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const R='http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -238,7 +239,10 @@ export async function auditDocx(input,{mainStoryOnly=false}={}){
     const rel=rels.get(object.node.getAttributeNS(R,'id'));if(!rel||rel.getAttribute('TargetMode')==='External')throw Error('Missing internal OLE relationship');
     const path=resolveDocxPart(rel.getAttribute('Target'),scan.part),entry=zip.file(path);if(!entry)throw Error('Missing embedded OLE part');
     equation.nativeSha256=digest(inspectOle(await entry.async('nodebuffer')).native);
-   }catch(error){issue('unreadable-equation','warning',equation.location,{equationIndex:equation.index,reason:error.message});}
+   }catch(error){
+    const reasonMessages=formulaMessages(formulaIssue(error,'native-parse'));
+    issue('unreadable-equation','warning',equation.location,{equationIndex:equation.index,reason:reasonMessages.en,reasonMessages});
+   }
    equations.push(equation);
   }
   for(const bookmark of scan.bookmarks){

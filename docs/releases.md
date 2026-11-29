@@ -1,5 +1,13 @@
 # 版本记录
 
+## 0.7.12 · build116
+
+更新下载现在会持续显示进度，失败时会说明原因，「关闭 App 并更新」会自动关闭更新窗口并启动安装。新公式使用 Windows 11 自带字体显示中日韩和扩展文本。独立草稿插入 Word 时会保护已经修改过的编号设置，同时修复了含注释公式的编辑和预览黑块。
+
+Downloads now show progress and explain failures. Quit & Install dismisses the update window and starts the installer. New equations use built-in Windows 11 fonts for CJK and extended text. Inserting a standalone draft into Word protects edited numbering settings. This release also fixes editing equations with comments and black-box previews.
+
+[下载 0.7.12 · Download 0.7.12](https://github.com/Ne1ther/EquationLab/releases/tag/v0.7.12)
+
 ## 0.7.11 · build115
 
 可以从公式侧栏定位到 Word 原文。更新修复了 Word 中公式插入、大公式保存和 LaTeX 粘贴的问题，改善了公式缩略图和符号显示。

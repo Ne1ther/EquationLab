@@ -20,6 +20,16 @@ test('audit is read-only, indexes exact saved objects and treats chapter resets 
  assert.equal(getReferenceTargets(audit,{query:'2.1'})[0].bookmark,'EL_CORPUS_3');
 });
 
+test('unreadable equations produce portable bilingual audit reasons',async()=>{
+ const original=await fixture('el-chapters-reset'),{objects:[first]}=await inspectDocx(original);
+ const bytes=await mutateDocument(original,(_document,zip)=>zip.file(first.path,'invalid OLE /private/notes.docx'));
+ const audit=await auditDocx(bytes),issue=audit.issues.find(row=>row.code==='unreadable-equation');
+ assert.equal(issue.equationIndex,0);
+ assert.match(issue.reasonMessages.zh,/无法读取.*原生 MathType 数据/);
+ assert.match(issue.reasonMessages.en,/native MathType data.*could not be read/);
+ assert.doesNotMatch(JSON.stringify(issue),/private|notes\.docx/);
+});
+
 test('nested legacy fields and hidden bookmark names remain distinct from Equation Lab targets',async()=>{
  const audit=await auditDocx(await fixture('legacy-nested-fields'));
  assert.equal(audit.targets.length,3);assert.ok(audit.targets.every(t=>t.family==='mathtype'));
