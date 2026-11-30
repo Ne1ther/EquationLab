@@ -88,8 +88,8 @@ struct EquationLabSkillInstallation: Sendable {
             && files.isReadableFile(atPath: resources.appendingPathComponent("engine/src/cli.mjs").path)
     }
 
-    func statusSnapshot() -> StatusSnapshot {
-        let shared = existing(at: sharedDestination, verifySymlinkTarget: false)
+    func statusSnapshot(verifySymlinkTarget: Bool = false) -> StatusSnapshot {
+        let shared = existing(at: sharedDestination, verifySymlinkTarget: verifySymlinkTarget)
         var clients: [Client: ClientLinkStatus] = [:]
         for client in Client.allCases {
             clients[client] = clientLinkStatus(client, sharedExisting: shared)
@@ -101,6 +101,25 @@ struct EquationLabSkillInstallation: Sendable {
         existing(at: destination, verifySymlinkTarget: true)
     }
 
+    func isSymlinkTargetTCCSensitive(_ resolvedURL: URL) -> Bool {
+        let targetPath = resolvedURL.standardizedFileURL.path
+        let homeRoots = Set([
+            userHome.standardizedFileURL.path,
+            userHome.resolvingSymlinksInPath().standardizedFileURL.path,
+        ])
+        let sensitiveFolders = ["Documents", "Desktop", "Downloads"]
+        for home in homeRoots {
+            let trimmedHome = home.hasSuffix("/") ? String(home.dropLast()) : home
+            for folder in sensitiveFolders {
+                let prefix = trimmedHome + "/" + folder
+                if targetPath == prefix || targetPath.hasPrefix(prefix + "/") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private func existing(at destination: URL, verifySymlinkTarget: Bool) -> Existing {
         if let rawTarget = try? files.destinationOfSymbolicLink(atPath: destination.path) {
             guard isSharedDestinationPath(destination) else {
@@ -109,10 +128,10 @@ struct EquationLabSkillInstallation: Sendable {
             if pointsToSharedDestination(rawTarget, relativeTo: destination.deletingLastPathComponent()) {
                 return .conflict
             }
-            guard verifySymlinkTarget else {
+            let target = resolveRawLinkTarget(rawTarget, relativeTo: destination.deletingLastPathComponent())
+            if !verifySymlinkTarget && isSymlinkTargetTCCSensitive(target) {
                 return .unverifiedLink
             }
-            let target = resolveRawLinkTarget(rawTarget, relativeTo: destination.deletingLastPathComponent())
             return isEquationLabSkill(at: target.resolvingSymlinksInPath()) ? .linked : .conflict
         }
         let attributes: [FileAttributeKey: Any]
@@ -211,14 +230,14 @@ struct EquationLabSkillInstallation: Sendable {
         return destination
     }
 
-    func clientLinkStatus(_ client: Client) -> ClientLinkStatus {
-        clientLinkStatus(client, sharedExisting: nil)
+    func clientLinkStatus(_ client: Client, verifySymlinkTarget: Bool = false) -> ClientLinkStatus {
+        clientLinkStatus(client, sharedExisting: nil, verifySymlinkTarget: verifySymlinkTarget)
     }
 
-    private func clientLinkStatus(_ client: Client, sharedExisting: Existing?) -> ClientLinkStatus {
+    private func clientLinkStatus(_ client: Client, sharedExisting: Existing?, verifySymlinkTarget: Bool = false) -> ClientLinkStatus {
         let directory = userHome.appendingPathComponent(client.skillDirectory, isDirectory: true)
         let destination = directory.appendingPathComponent(folderName, isDirectory: true)
-        let resolvedShared = { sharedExisting ?? existing(at: sharedDestination, verifySymlinkTarget: false) }
+        let resolvedShared = { sharedExisting ?? existing(at: sharedDestination, verifySymlinkTarget: verifySymlinkTarget) }
         if directory.resolvingSymlinksInPath().path == sharedDirectory.resolvingSymlinksInPath().path {
             return clientLinkStatus(forShared: resolvedShared())
         }

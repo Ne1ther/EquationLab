@@ -5,10 +5,12 @@ import {homedir} from 'node:os';
 import {isMainModule} from './cli-entry.mjs';
 import {APP_VERSION} from './version.mjs';
 import {wordDocumentRequests} from './word-document-requests.mjs';
+import {pptWorkspace} from './ppt-workspace.mjs';
 import {MAX_CATALOGUE_REQUEST_BYTES} from './word-catalogue-limits.mjs';
 
 export async function operation(path,body) {
  if(path.startsWith('native-document-'))return wordDocumentRequests.handle(path,body);
+ if(path.startsWith('ppt-'))return pptWorkspace.handle(path,body);
  const {createDocx,chapterDocx,numberDocx,flatOpc}=await import('./document.mjs');
  const {nativeSessionOperation}=await import('./word-native-session.mjs');
  if(['ribbon-create','ribbon-number','ribbon-chapter'].includes(path)){
@@ -36,19 +38,21 @@ export function localServer({port=37952}={}) {
     if(!req.headers['content-type']?.startsWith('application/json'))throw Error('JSON required');
     const catalogueRequest=req.url==='/api/native-catalogue-part';
     const nativeRequest=catalogueRequest||/^\/api\/native-(open|insert-open|insert-verify|read|poll|complete|cancel|ack|status|navigate|enrich|enrich-request|document-request|document-status|document-take|document-finish|document-cancel|document-workspace|document-workspace-status)$/.test(req.url);
+    const pptResultRequest=req.url==='/api/ppt-workspace-result';
+    const pptRequest=pptResultRequest||/^\/api\/ppt-(workspace-update|workspace-status|workspace-poll|document-open|document-thumbnails|equation-activate)$/.test(req.url);
     const ribbonRequest=/^\/api\/ribbon-(create|number|chapter)$/.test(req.url);
-    if(!nativeRequest&&!ribbonRequest){res.writeHead(404);return res.end();}
+    if(!nativeRequest&&!pptRequest&&!ribbonRequest){res.writeHead(404);return res.end();}
     if(currentPort!==37952)throw Error('原生 Word 服务只在本机 37952 端口提供');
-    const limit=catalogueRequest?MAX_CATALOGUE_REQUEST_BYTES:nativeRequest?48_000_000:30_000_000;
+    const limit=catalogueRequest?MAX_CATALOGUE_REQUEST_BYTES:pptResultRequest?96_000_000:(nativeRequest||pptRequest)?48_000_000:30_000_000;
     let chunks=[],size=0;for await(const c of req){size+=c.length;if(size>limit)throw Error('请求过大');chunks.push(c);}
     const body=JSON.parse(Buffer.concat(chunks).toString());
     let result;
     try{result=await operation(req.url.replace(/^\/api\//,''),body);}
     catch(error){
-     if(nativeRequest)trace({stage:'native',operation:req.url,state:'rejected',status:error.statusCode||400});
+     if(nativeRequest||pptRequest)trace({stage:pptRequest?'ppt':'native',operation:req.url,state:'rejected',status:error.statusCode||400});
      throw error;
     }
-    trace({stage:nativeRequest?'native':'ribbon',operation:req.url,state:result.state||'opened'});
+    trace({stage:pptRequest?'ppt':nativeRequest?'native':'ribbon',operation:req.url,state:result.state||'opened'});
     res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify(result));
    }
    if(req.method!=='GET'){res.writeHead(405);return res.end();}

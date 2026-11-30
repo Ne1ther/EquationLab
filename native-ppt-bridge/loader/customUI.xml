@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<customUI xmlns="http://schemas.microsoft.com/office/2009/07/customui">
+  <ribbon>
+    <tabs>
+      <tab id="EquationLabPptTab" label="Equation Lab">
+        <group id="EquationLabPptEquations" label="公式 / Equations">
+          <button id="EquationLabPptInsert"
+                  label="插入公式"
+                  size="large"
+                  imageMso="EquationInsertNew"
+                  screentip="插入 Equation Lab 公式"
+                  supertip="打开 Equation Lab 编辑新公式，确认后以原生 MathType 对象插入当前幻灯片。"
+                  onAction="ELPptRibbonInsert"/>
+          <button id="EquationLabPptEdit"
+                  label="编辑公式"
+                  size="large"
+                  imageMso="EquationEdit"
+                  screentip="编辑选中公式"
+                  supertip="在 Equation Lab 中编辑当前选中的 MathType 公式（也可直接双击公式）。"
+                  onAction="ELPptRibbonEdit"/>
+          <button id="EquationLabPptOpenApp"
+                  label="打开工作台"
+                  size="normal"
+                  imageMso="ApplicationOptionsDialog"
+                  screentip="打开 Equation Lab"
+                  supertip="打开 Equation Lab 桌面工作台。"
+                  onAction="ELPptRibbonOpenApp"/>
+        </group>
+      </tab>
+    </tabs>
+  </ribbon>
+</customUI>

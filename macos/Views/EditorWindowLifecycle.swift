@@ -38,9 +38,22 @@ struct EditorWindowLifecycle: NSViewRepresentable {
             closing = true
             bridge.prepareToClose { [weak self, weak sender] saved in
                 self?.closing = false
-                if saved { sender?.orderOut(nil) }
+                if saved { self?.bridge?.finishWindowClose(sender) }
             }
             return false
+        }
+        func windowDidMiniaturize(_ notification: Notification) {
+            bridge?.updateWorkspacePollingSchedule()
+        }
+        func windowDidDeminiaturize(_ notification: Notification) {
+            bridge?.updateWorkspacePollingSchedule()
+            bridge?.syncActiveWordWorkspace()
+        }
+        func windowDidBecomeKey(_ notification: Notification) {
+            bridge?.updateWorkspacePollingSchedule()
+        }
+        func windowDidResignKey(_ notification: Notification) {
+            bridge?.updateWorkspacePollingSchedule()
         }
     }
 }

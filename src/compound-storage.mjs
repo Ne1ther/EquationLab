@@ -45,12 +45,78 @@ export function writeCompoundStorage(storage) {
   }
   // The writer may leave a reused start sector on an empty stream. Its
   // directory entry still exists, but it has no chain to follow.
+  const directoryOffsets = [];
   for (let id = firstDirectorySector; id !== endOfChain; id = file.readUInt32LE(fatEntryOffset(id))) {
     const start = sectorOffset(id);
     for (let entry = start; entry < start + sectorSize; entry += 128) {
+      directoryOffsets.push(entry);
       if (file[entry + 66] === 2 && file.readBigUInt64LE(entry + 120) === 0n) {
         file.writeUInt32LE(endOfChain, entry + 116);
       }
+    }
+  }
+
+  // cfb 1.2.2 emits a degenerate all-black right-spine sibling list that
+  // violates MS-CFB Section 2.6.4 Red-Black tree invariants. Rebuild each
+  // storage's direct-child sibling tree as a balanced Red-Black BST in place.
+  const noStream = 0xffffffff;
+  const entryName = idx => {
+    const off = directoryOffsets[idx];
+    const byteLen = file.readUInt16LE(off + 64);
+    return byteLen >= 2 ? file.subarray(off, off + byteLen - 2).toString('utf16le') : '';
+  };
+  const compareMscfbName = (a, b) => {
+    if (a.length !== b.length) return a.length - b.length;
+    const ua = a.toUpperCase(), ub = b.toUpperCase();
+    for (let i = 0; i < ua.length; i++) {
+      const diff = ua.charCodeAt(i) - ub.charCodeAt(i);
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  };
+  const rebuildTree = childIdx => {
+    if (childIdx === noStream || childIdx >= directoryOffsets.length) return noStream;
+    const direct = [];
+    const visited = new Set();
+    const stack = [childIdx];
+    while (stack.length) {
+      const idx = stack.pop();
+      if (idx === noStream || idx >= directoryOffsets.length || visited.has(idx)) continue;
+      const off = directoryOffsets[idx];
+      if (file[off + 66] === 0) continue;
+      visited.add(idx);
+      direct.push({ idx, name: entryName(idx) });
+      const left = file.readUInt32LE(off + 68);
+      const right = file.readUInt32LE(off + 72);
+      if (left !== noStream) stack.push(left);
+      if (right !== noStream) stack.push(right);
+    }
+    if (!direct.length) return noStream;
+    direct.sort((a, b) => compareMscfbName(a.name, b.name));
+    const maxDepth = Math.floor(Math.log2(direct.length));
+    const full = direct.length === (1 << (maxDepth + 1)) - 1;
+    const build = (lo, hi, depth) => {
+      if (lo > hi) return noStream;
+      const mid = (lo + hi) >> 1;
+      const idx = direct[mid].idx;
+      const off = directoryOffsets[idx];
+      const left = build(lo, mid - 1, depth + 1);
+      const right = build(mid + 1, hi, depth + 1);
+      file[off + 67] = !full && depth === maxDepth ? 0 : 1; // 0 = RED, 1 = BLACK
+      file.writeUInt32LE(left, off + 68);
+      file.writeUInt32LE(right, off + 72);
+      return idx;
+    };
+    return build(0, direct.length - 1, 0);
+  };
+  for (let idx = 0; idx < directoryOffsets.length; idx++) {
+    const off = directoryOffsets[idx];
+    const type = file[off + 66];
+    if (type === 5 || type === 1) {
+      // Root Entry (5) or Storage (1): rebuild direct children tree.
+      if (type === 5) file[off + 67] = 1;
+      const child = file.readUInt32LE(off + 76);
+      file.writeUInt32LE(rebuildTree(child), off + 76);
     }
   }
   return file;

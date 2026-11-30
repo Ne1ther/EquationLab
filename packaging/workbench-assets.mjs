@@ -10,6 +10,7 @@ export async function buildWorkbenchAssets({root, resources}) {
  const inputs=[
   ['EquationLab-header','design/workbench-concepts/assets/equationlab-header-mark.svg',144,96],
   ['Word','design/office-product-icons/microsoft-20251117/word_48x1.svg',64,64],
+  ['PowerPoint','design/office-product-icons/microsoft-20251117/powerpoint_48x1.svg',64,64],
   ['Microsoft365','design/office-product-icons/microsoft-20251117/m365_48x1.svg',64,64]
  ];
  const clientMarks=['Codex.png','Antigravity.png','ClaudeCode.svg','DeepSeekHarness.svg','DeepSeekHarnessDark.svg'];

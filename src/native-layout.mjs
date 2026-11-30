@@ -14,15 +14,27 @@ import {readFileSync} from 'node:fs';
 const {tables}=JSON.parse(readFileSync(new URL('./native-spacing-tables.json',import.meta.url)));
 const {jstat,integralOverlays,jointGeometry}=JSON.parse(readFileSync(new URL('./native-template-pieces.json',import.meta.url)));
 const text=n=>n.getText?.()??n.childNodes?.map(text).join('')??'';
+const isInvisibleOperator=n=>n?.kind==='mo'&&/^[\u2061-\u2064]+$/.test(text(n));
 function nativeRatio(n){const own=n.getProperty?.('equationNativeSize')??n.getProperty?.('elNativeBoxRatio');if(own)return own;for(const child of n.childNodes??[]){const r=nativeRatio(child);if(r)return r;}return 1;}
-function tokenClass(node){
+function fenceBoundary(node,side){
+ const items=node.childNodes??[];
+ if(items.length<2)return null;
+ const first=items[0],last=items.at(-1);
+ const openFence=first?.kind==='mo'&&first.attributes?.get('fence')&&text(first).trim();
+ const closeFence=last?.kind==='mo'&&last.attributes?.get('fence')&&text(last).trim();
+ if(!openFence&&!closeFence)return null;
+ if(side==='left'&&openFence)return tokenClass(first,side);
+ if(side==='right'&&closeFence)return tokenClass(last,side);
+ return null;
+}
+function tokenClass(node,side='all'){
  const kind=node.kind,value=text(node);
- if(node.getProperty('elNativePrime'))return tokenClass(node.childNodes[0]);
- if(['msup','msub','msubsup','mmultiscripts'].includes(kind))return tokenClass(node.childNodes[0]);
+ if(node.getProperty('elNativePrime'))return tokenClass(node.childNodes[0],side);
+ if(['msup','msub','msubsup','mmultiscripts'].includes(kind))return tokenClass(node.childNodes[0],side);
  if(['mfrac','msqrt','mroot','mtable','menclose'].includes(kind))return 10;
- if(['munderover','mover','munder'].includes(kind)){if(node.attributes.get('accent')||node.attributes.get('accentunder'))return tokenClass(node.childNodes[0]);return 4;}
+ if(['munderover','mover','munder'].includes(kind)){if(node.attributes.get('accent')||node.attributes.get('accentunder'))return tokenClass(node.childNodes[0],side);return 4;}
  if(kind==='TeXAtom'&&node.texClass===1)return 3;
- if(['mrow','inferredMrow','TeXAtom','mstyle','mpadded'].includes(kind)){const items=node.childNodes??[];return items.length===1?tokenClass(items[0]):10;}
+ if(['mrow','inferredMrow','TeXAtom','mstyle','mpadded'].includes(kind)){const items=node.childNodes??[];if(items.length===1)return tokenClass(items[0],side);if(side!=='all'){const edge=fenceBoundary(node,side);if(edge!==null)return edge;}return 10;}
  if(/^\d+$/.test(value))return 1;
  if(/^[A-Za-z\u0370-\u03ff]+$/.test(value))return 2;
  if(/^[+−\-±∓×÷⋅·∗∪∩\\]$/.test(value))return 5;
@@ -73,6 +85,12 @@ export function createNativeLayout(prefs,full,nativeFaces){
     this.nativeFenceCenter=(WH[0]-WH[1])/2;
     const over=Math.max(0,P(15,nativeRatio(this.node))??0);
     return super.getStretchedVariant([WH[0]+over,WH[1]+over],true);
+   }
+   if(this.node.attributes.get('fence')&&WH.length>=1){
+    const over=Math.max(0,P(15,nativeRatio(this.node))??0),span=super.getWH(WH);
+    if(over>0&&span>1){
+     return super.getStretchedVariant(WH.length===2?[WH[0]+over,WH[1]+over]:[span+2*over],exact);
+    }
    }
    return super.getStretchedVariant(WH,exact);
   }
@@ -151,9 +169,40 @@ export function createNativeLayout(prefs,full,nativeFaces){
  }
  function scriptClass(Base){return class extends Base{
   getBaseWidth(){return super.getBaseWidth()+(P(5,nativeRatio(this.baseChild.node))??0);}
-  getU(){const ratio=nativeRatio(this.baseChild.node),prime=/[′″‴‵‶‷]/.test(text(this.scriptChild?.node??{}));return Math.max(P(prime?24:3,ratio)??super.getU(),this.scriptChild?.getOuterBBox().d??0);}
-  getV(){return P(4,nativeRatio(this.baseChild.node))??super.getV();}
-  getUVQ(){if(!this.subChild||!this.supChild)return super.getUVQ();const sub=this.subChild.getOuterBBox(),sup=this.supChild.getOuterBBox(),r=nativeRatio(this.baseChild.node);let u=P(3,r)??.45,v=P(4,r)??.25;const gap=P(19,r)??0,q=u+v-sup.d*sup.rscale-sub.h*sub.rscale;if(q<gap){u+=(gap-q)/2;v+=(gap-q)/2;}return [u,-v,u+v-sup.d*sup.rscale-sub.h*sub.rscale];}
+  getU(){
+   const ratio=nativeRatio(this.baseChild.node),prime=/[′″‴‵‶‷]/.test(text(this.scriptChild?.node??{}));
+   const baseBox=this.baseChild.getOuterBBox(),scriptBox=this.scriptChild?.getOuterBBox(),sScale=scriptBox?.rscale??1;
+   // ScrBoxClass 0x681e43..0x681ebe: for non-char/template bases (fences,
+   // fractions, matrices, etc.), MathType aligns the superscript's math axis
+   // (baseline - m2) to base.top + 0.1 * E(base.size): u = base.h - 0.1*r - axis*sScale.
+   const baseLift=this.baseCharZero(baseBox.h*baseBox.rscale-.1*ratio-this.font.params.axis_height*sScale);
+   return Math.max(baseLift,P(prime?24:3,ratio)??super.getU(),(scriptBox?.d??0)*sScale);
+  }
+  getV(){
+   const ratio=nativeRatio(this.baseChild.node);
+   const baseBox=this.baseChild.getOuterBBox(),scriptBox=this.scriptChild?.getOuterBBox();
+   const baseDrop=this.baseCharZero(baseBox.d*baseBox.rscale+this.font.params.sub_drop*(scriptBox?.rscale??1));
+   return Math.max(baseDrop,P(4,ratio)??super.getV());
+  }
+  getUVQ(){
+   if(!this.subChild||!this.supChild)return super.getUVQ();
+   const baseBox=this.baseChild.getOuterBBox(),sub=this.subChild.getOuterBBox(),sup=this.supChild.getOuterBBox(),r=nativeRatio(this.baseChild.node);
+   let u=Math.max(this.baseCharZero(baseBox.h*baseBox.rscale-.1*r-this.font.params.axis_height*sup.rscale),P(3,r)??.45);
+   let v=Math.max(this.baseCharZero(baseBox.d*baseBox.rscale+this.font.params.sub_drop*sub.rscale),P(4,r)??.25);
+   const gap=P(19,r)??0,q=u+v-sup.d*sup.rscale-sub.h*sub.rscale;
+   if(q<gap){u+=(gap-q)/2;v+=(gap-q)/2;}
+   return [u,-v,u+v-sup.d*sup.rscale-sub.h*sub.rscale];
+  }
+  computeBBox(bbox,recompute){
+   super.computeBBox(bbox,recompute);
+   // LineBoxClass 0x67b430 initializes every script LineBox top to baseline - M0.
+   const sup=this.supChild??(this.node.kind==='msup'?this.scriptChild:null);
+   if(sup){
+    const sScale=sup.getOuterBBox().rscale??1;
+    const u=this.subChild&&this.supChild?this.getUVQ()[0]:this.getU();
+    bbox.h=Math.max(bbox.h,u+M0*sScale);
+   }
+  }
  };}
  function markClass(Base){return class extends Base{
   getOverKU(base,over){const child=this.overChild??this.scriptChild,r=nativeRatio(this.baseChild.node),accent=this.node.attributes.get('accent'),horizontal=/[⏞⏜]/.test(text(child?.node??{}));
@@ -188,8 +237,9 @@ export function createNativeLayout(prefs,full,nativeFaces){
    // shoulder and scale that clearance, while honoring PrimeHeight changes.
    const shoulder=.025*ratio,referenceLift=22/384,referencePrimeHeight=.45;
    const x=base.w*base.rscale+shoulder;
+   const capHeight=(metric?.ascent??750)/1000*ratio;
    const y=referenceLift*ratio+((P(24,ratio)??referencePrimeHeight*ratio)-referencePrimeHeight*ratio)
-    +Math.max(0,base.h*base.rscale-(metric?.xHeight??447)/1000*ratio);
+    +Math.max(0,base.h*base.rscale-capHeight);
    return {base,mark,x,y};
   }
   barGeometry(){const bar=this.node.getProperty('elNativeBar');if(!bar)return null;const box=this.childNodes[0].getOuterBBox(),r=nativeRatio(this.node),t=Math.max(0,P(12,r)??.04),gap=P(23,r)??0;return {...bar,box,t,gap};}
@@ -248,17 +298,18 @@ export function createNativeLayout(prefs,full,nativeFaces){
  for(const kind of factory.getKinds()){const Base=factory.getNodeClass(kind);factory.setNodeClass(kind,class extends Base{getSpace(){const gap=this.node.getProperty('elGap');if(gap===undefined)super.getSpace();else {this.bbox.L=gap;this.bbox.R=0;}} computeBBox(bbox,recompute){super.computeBBox(bbox,recompute);bbox.w+=this.node.getProperty('elCharWidth')??0;const clearance=this.node.getProperty('elLetterClearance');if(clearance!==undefined)bbox.w+=clearance-bbox.ic;}});}
  const postFilter=({data})=>{
   data.root.walkTree(node=>{
-   if(node.kind==='mo'){node.attributes.set('lspace','0em');node.attributes.set('rspace','0em');if(node.attributes.get('fence')){node.attributes.set('minsize',(100+2*(P(15)??0)*100)+'%');}}
+   if(node.kind==='mo'){node.attributes.set('lspace','0em');node.attributes.set('rspace','0em');if(isInvisibleOperator(node))node.setProperty('elGap',0);}
    if(node.kind==='mfrac'){let parent=node.parent,nesting=0;while(parent){if(parent.kind==='mfrac')nesting++;parent=parent.parent;}const thick=P(nesting?13:12);if(thick!==undefined&&!node.attributes.get('bevelled'))node.attributes.set('linethickness',Math.max(0,Q(thick))+'em');}
    if(node.kind==='menclose'){const notation=node.attributes.get('notation')??'',strike=/strike/.test(notation);node.attributes.set('data-thickness',Math.max(0,P(strike?26:25)??.04)+'em');node.attributes.set('data-padding',Math.max(0,P(20)??.1)+'em');}
    if(node.kind==='mtable')node.setProperty('useHeight',false);
    if(node.kind==='mrow'||node.kind==='inferredMrow'){
-    const children=node.childNodes.filter(c=>c.kind!=='mspace'),classes=children.map(tokenClass);
-    for(let i=0;i<classes.length;i++)if(classes[i]===5&&(!i||[4,5,6,7,9].includes(classes[i-1])||[6,8,9].includes(classes[i+1])))classes[i]=4;
+    const children=node.childNodes.filter(c=>c.kind!=='mspace'&&!isInvisibleOperator(c));
+    const leftClasses=children.map(c=>tokenClass(c,'left')),rightClasses=children.map(c=>tokenClass(c,'right'));
+    for(let i=0;i<leftClasses.length;i++)if(leftClasses[i]===5&&(!i||[4,5,6,7,9].includes(rightClasses[i-1])||[6,8,9].includes(leftClasses[i+1]))){leftClasses[i]=4;rightClasses[i]=4;}
     children.forEach((child,i)=>{
      const ratio=nativeRatio(child),previous=children[i-1],previousGlyph=glyphMetrics(previous);
-     let gap=i?boundaryGap(classes[i-1],classes[i],ratio):0;
-     if(ratio>=.9&&classes[i]===1&&text(previous??{})==='='&&previousGlyph&&glyphMetrics(child)){
+     let gap=i?boundaryGap(rightClasses[i-1],leftClasses[i],ratio):0;
+     if(ratio>=.9&&leftClasses[i]===1&&text(previous??{})==='='&&previousGlyph&&glyphMetrics(child)){
       // WMF draws equals-to-number with the smaller clearance measured
       // from the relation ink. Preserve operator spacing preferences.
       const trailingBearing=Math.max(0,previousGlyph.advance-previousGlyph.right)/1000*nativeRatio(previous);
@@ -269,7 +320,7 @@ export function createNativeLayout(prefs,full,nativeFaces){
      // italic correction is still useful for a letter carrying a script.
      const glyph=glyphMetrics(child),nextGlyph=glyphMetrics(nextLetter);
      const variant=glyph&&child.attributes.get('mathvariant');
-     if(classes[i]===2&&classes[i+1]===2&&glyph&&nextGlyph&&ratio===nativeRatio(nextLetter)&&variant===nextLetter.attributes.get('mathvariant')){
+     if(rightClasses[i]===2&&leftClasses[i+1]===2&&glyph&&nextGlyph&&ratio===nativeRatio(nextLetter)&&variant===nextLetter.attributes.get('mathvariant')){
       const widthAdjustment=P(18,ratio)??0,gapAfter=boundaryGap(2,2,ratio);
       const advance=glyph.advance+1000*(gapAfter+widthAdjustment)/ratio;
       child.setProperty('elLetterClearance',outlineLetterClearance(glyph,nextGlyph,advance)/1000);
@@ -280,5 +331,5 @@ export function createNativeLayout(prefs,full,nativeFaces){
   });
  };
  const symbolGlyphs=nativeFaces.find(f=>f.font===prefs.styles[5]?.font&&f.style===prefs.styles[5]?.style)?.glyphs,axis=symbolGlyphs?.[61]?(symbolGlyphs[61].height-symbolGlyphs[61].depth)/2000:undefined;
- return {factory,postFilter,spacing:{get:G,em:P},fontParameters:{axis_height:axis,x_height:metric?.xHeight?metric.xHeight/1000:undefined,sup1:P(3),sup2:P(3),sup3:P(3),sub1:P(4),sub2:P(4),num1:P(9),num2:P(9),num3:P(9),denom1:P(10),denom2:P(10),big_op_spacing1:P(23),big_op_spacing2:P(23),big_op_spacing3:P(6),big_op_spacing4:P(7)}};
+ return {factory,postFilter,spacing:{get:G,em:P},lineMinAscent:M0,fontParameters:{axis_height:axis,x_height:metric?.xHeight?metric.xHeight/1000:undefined,sup1:P(3),sup2:P(3),sup3:P(3),sub1:P(4),sub2:P(4),num1:P(9),num2:P(9),num3:P(9),denom1:P(10),denom2:P(10),big_op_spacing1:P(23),big_op_spacing2:P(23),big_op_spacing3:P(6),big_op_spacing4:P(7)}};
 }

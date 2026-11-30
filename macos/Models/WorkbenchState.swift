@@ -37,11 +37,14 @@ struct SidebarFormula: Identifiable, Decodable {
     var position: Int? = nil
     var numberText: String? = nil
     var numberStatus: String? = nil
+    var slideIndex: Int? = nil
+    var slideOrdinal: Int? = nil
+    var slideEquationCount: Int? = nil
     var revealToken: String? = nil
     private var imageCacheKey: NSString? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case id, label, detail, detailEnglish, latex, image, imageDeferred, readOnly, position, numberText, numberStatus, revealToken
+        case id, label, detail, detailEnglish, latex, image, imageDeferred, readOnly, position, numberText, numberStatus, slideIndex, slideOrdinal, slideEquationCount, revealToken
     }
 
     init(from decoder: Decoder) throws {
@@ -59,6 +62,9 @@ struct SidebarFormula: Identifiable, Decodable {
         position = try values.decodeIfPresent(Int.self, forKey: .position)
         numberText = try values.decodeIfPresent(String.self, forKey: .numberText)
         numberStatus = try values.decodeIfPresent(String.self, forKey: .numberStatus)
+        slideIndex = try values.decodeIfPresent(Int.self, forKey: .slideIndex)
+        slideOrdinal = try values.decodeIfPresent(Int.self, forKey: .slideOrdinal)
+        slideEquationCount = try values.decodeIfPresent(Int.self, forKey: .slideEquationCount)
         revealToken = try values.decodeIfPresent(String.self, forKey: .revealToken)
     }
 
@@ -71,7 +77,8 @@ struct SidebarFormula: Identifiable, Decodable {
     }
 
     func matchesSearch(terms: [String]) -> Bool {
-        let content = "\(position ?? id + 1) \(numberText ?? "") \(latex) \(label) \(detail)"
+        let slideTerm = slideIndex.map { "幻灯片 \($0) Slide \($0)" } ?? ""
+        let content = "\(position ?? id + 1) \(numberText ?? "") \(slideTerm) \(latex) \(label) \(detail)"
         return terms.allSatisfy { content.localizedCaseInsensitiveContains($0) }
     }
     var thumbnail: NSImage? {
@@ -80,6 +87,14 @@ struct SidebarFormula: Identifiable, Decodable {
     var thumbnailPresentation: FormulaThumbnail? {
         guard let image else { return nil }
         return FormulaImageCache.shared.thumbnail(for: image, cacheKey: imageCacheKey)
+    }
+    var cachedThumbnailPresentation: FormulaThumbnail? {
+        guard let image else { return nil }
+        return FormulaImageCache.shared.cachedThumbnail(for: image, cacheKey: imageCacheKey)
+    }
+    var resolvedImageCacheKey: NSString? {
+        guard let image else { return nil }
+        return imageCacheKey ?? FormulaImageCache.cacheKey(for: image)
     }
     fileprivate var prewarmEntry: (dataURI: String, cacheKey: NSString)? {
         guard let image else { return nil }
@@ -151,9 +166,9 @@ final class FormulaThumbnail {
 
 final class FormulaImageCache {
     static let shared = FormulaImageCache()
-    static let maxPrewarmBatch = 12
-    static let maxPendingPrewarms = 24
-    private let cache: NSCache<NSString, FormulaThumbnail> = { let result = NSCache<NSString, FormulaThumbnail>(); result.totalCostLimit = 48 * 1024 * 1024; result.countLimit = 128; return result }()
+    static let maxPrewarmBatch = 32
+    static let maxPendingPrewarms = 64
+    private let cache: NSCache<NSString, FormulaThumbnail> = { let result = NSCache<NSString, FormulaThumbnail>(); result.totalCostLimit = 48 * 1024 * 1024; result.countLimit = 192; return result }()
     private let decodeQueue = DispatchQueue(label: "app.equationlab.formula-image-cache", qos: .utility)
     private let lock = NSLock()
     private var pendingKeys = Set<String>()
@@ -193,8 +208,12 @@ final class FormulaImageCache {
         return decoded.thumbnail
     }
 
+    func cachedThumbnail(for dataURI: String, cacheKey: NSString? = nil) -> FormulaThumbnail? {
+        cache.object(forKey: cacheKey ?? Self.cacheKey(for: dataURI))
+    }
+
     func cachedImage(for dataURI: String, cacheKey: NSString? = nil) -> NSImage? {
-        cache.object(forKey: cacheKey ?? Self.cacheKey(for: dataURI))?.image
+        cachedThumbnail(for: dataURI, cacheKey: cacheKey)?.image
     }
 
     func prewarm(_ items: [(dataURI: String, cacheKey: NSString)], limit: Int = maxPrewarmBatch, completion: (() -> Void)? = nil) {
@@ -253,6 +272,23 @@ struct OpenWordDocument: Decodable, Identifiable, Equatable {
     private enum CodingKeys: String, CodingKey { case identity, name, readOnly }
 }
 
+struct OpenPowerPointPresentation: Decodable, Identifiable, Equatable {
+    let identity: String
+    let name: String
+    let readOnly: Bool
+    let slideCount: Int
+    var id: String { identity }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        identity = try values.decode(String.self, forKey: .identity)
+        name = try values.decodeIfPresent(String.self, forKey: .name) ?? "PowerPoint 演示文稿"
+        readOnly = try values.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+        slideCount = try values.decodeIfPresent(Int.self, forKey: .slideCount) ?? 0
+    }
+    private enum CodingKeys: String, CodingKey { case identity, name, readOnly, slideCount }
+}
+
 struct EditorOption: Identifiable, Decodable {
     let value: String
     let label: String
@@ -293,12 +329,16 @@ struct DocumentNumbering: Decodable {
 }
 
 struct WorkbenchState: Decodable {
+    var activeHost = "standalone"
     var documentName = "新建公式"
     var otherWordDocumentName: String? = nil
     var openWordDocuments: [OpenWordDocument] = []
     var wordWorkspaceConnected = false
     var wordAppInsertionSupported = false
     var wordDocumentIdentity: String? = nil
+    var openPowerPointPresentations: [OpenPowerPointPresentation] = []
+    var powerPointWorkspaceConnected = false
+    var powerPointDocumentIdentity: String? = nil
     var documentPath = ""
     var fileCopyGeneration: Int? = nil
     var latex = ""
@@ -357,12 +397,16 @@ struct WorkbenchState: Decodable {
             guard let raw = payload[key] else { return nil }
             return try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: raw, options: [.fragmentsAllowed]))
         }
+        if let v = try value("activeHost", String.self) { activeHost = v }
         if let v = try value("documentName", String.self) { documentName = v }
         if payload["otherWordDocumentName"] is NSNull { otherWordDocumentName = nil } else if let v = try value("otherWordDocumentName", String.self) { otherWordDocumentName = v }
         if payload["openWordDocuments"] is NSNull { openWordDocuments = [] } else if let v = try value("openWordDocuments", [OpenWordDocument].self) { openWordDocuments = v }
         if payload["wordWorkspaceConnected"] is NSNull { wordWorkspaceConnected = false } else if let v = try value("wordWorkspaceConnected", Bool.self) { wordWorkspaceConnected = v }
         if let v = try value("wordAppInsertionSupported", Bool.self) { wordAppInsertionSupported = v }
         if payload["wordDocumentIdentity"] is NSNull { wordDocumentIdentity = nil } else if let v = try value("wordDocumentIdentity", String.self) { wordDocumentIdentity = v }
+        if payload["openPowerPointPresentations"] is NSNull { openPowerPointPresentations = [] } else if let v = try value("openPowerPointPresentations", [OpenPowerPointPresentation].self) { openPowerPointPresentations = v }
+        if payload["powerPointWorkspaceConnected"] is NSNull { powerPointWorkspaceConnected = false } else if let v = try value("powerPointWorkspaceConnected", Bool.self) { powerPointWorkspaceConnected = v }
+        if payload["powerPointDocumentIdentity"] is NSNull { powerPointDocumentIdentity = nil } else if let v = try value("powerPointDocumentIdentity", String.self) { powerPointDocumentIdentity = v }
         if let v = try value("documentPath", String.self) { documentPath = v }
         if payload["fileCopyGeneration"] is NSNull { fileCopyGeneration = nil } else if let v = try value("fileCopyGeneration", Int.self) { fileCopyGeneration = v }
         if let v = try value("latex", String.self) { latex = v }

@@ -34,5 +34,6 @@ window.setWorkbenchLanguage = language => {
  for (const input of document.querySelectorAll('#character-editor input')) input.setAttribute('aria-label', english
   ? `Replace character at ${input.dataset.offset}` : `替换字符，位置 ${input.dataset.offset}`);
  window.syncWordEditorControls?.();
+ window.syncPreviewBackdropControl?.();
  window.syncFormulaPreviewLanguage?.();
 };

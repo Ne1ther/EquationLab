@@ -4,7 +4,7 @@ import JSZip from 'jszip';
 import {DOMParser,XMLSerializer} from '@xmldom/xmldom';
 import {createDocx,inspectDocx,arrangeDocx,replaceDocxEquation,NS} from '../src/document.mjs';
 import {documentGeometry} from '../src/document-geometry.mjs';
-import {renderNative} from '../src/font-renderer.mjs';
+import {renderNative,alignWordPreviewBaseline} from '../src/font-renderer.mjs';
 import {wordPreviewBox} from '../src/word-preview.mjs';
 
 const parse=xml=>new DOMParser().parseFromString(xml,'application/xml');
@@ -266,4 +266,17 @@ test('geometry rejects style cycles and paragraphs outside the main document bod
  const doc=parse(`<w:document xmlns:w="${NS.w}"><w:body><w:p><w:pPr><w:pStyle w:val="A"/></w:pPr></w:p>${section()}</w:body></w:document>`),styles=parse(`<w:styles xmlns:w="${NS.w}"><w:style w:type="paragraph" w:styleId="A"><w:basedOn w:val="B"/></w:style><w:style w:type="paragraph" w:styleId="B"><w:basedOn w:val="A"/></w:style></w:styles>`);
  assert.throws(()=>documentGeometry(doc,{styles})(first(doc,'p')),/循环继承/);
  assert.throws(()=>documentGeometry(parse(`<w:hdr xmlns:w="${NS.w}"><w:p/></w:hdr>`))(first(doc,'p')),/不是正文容器/);
+});
+
+test('in-place Word baseline calibration pads SVG bottom to match retained w:position without scaling ink',()=>{
+ const sample={width:100,height:24,depth:10,svg:'<svg viewBox="0 -1400 10000 2400" width="100pt" height="24pt"></svg>'};
+ const aligned=alignWordPreviewBaseline(sample,{retainedPosition:-12});
+ assert.equal(aligned.depth,12);
+ assert.equal(aligned.height,26);
+ assert.match(aligned.svg,/viewBox="0 -1400 10000 2600"/);
+ assert.match(aligned.svg,/height="26pt"/);
+ // Already deep enough, non-lowered, or selection-only captures remain unchanged.
+ assert.equal(alignWordPreviewBaseline(sample,{retainedPosition:-9}),sample);
+ assert.equal(alignWordPreviewBaseline(sample,{retainedPosition:0}),sample);
+ assert.equal(alignWordPreviewBaseline(sample,{retainedPosition:-12,pendingOwnerCapture:true}),sample);
 });

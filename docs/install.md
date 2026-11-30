@@ -1,15 +1,26 @@
 # 安装与使用
 
-**[下载 Equation Lab 0.7.13（build117）](https://github.com/Ne1ther/EquationLab/releases/download/v0.7.13/Equation-Lab-0.7.13.pkg)**
+**[下载 Equation Lab 0.8.0（build118）](https://github.com/Ne1ther/EquationLab/releases/download/v0.8.0/Equation-Lab-0.8.0.pkg)**
 
-适用 M 系列 Mac、macOS 14 及以上；Word 功能需要桌面版 Word for Mac。App、插件、字体资源和运行时已打包在一起，不用另外安装开发工具。
+适用 M 系列 Mac、macOS 14 及以上；Word 联动需要桌面版 Word for Mac（可选 PowerPoint 联动需要桌面版 PowerPoint for Mac）。App、插件、字体资源和运行时已打包在一起，不用另外安装开发工具。
 
 此安装包中的 App 使用 ad-hoc 签名，未经过 Apple 公证；macOS 可能提示无法验证开发者。请从本项目的 GitHub Releases 获取安装包，并先核对同一版本提供的 SHA256SUMS。
 
 1. 保存文档，退出 Word 和 Equation Lab。
 2. 双击安装包，按 macOS 安装器提示完成安装。
 3. 打开 Equation Lab；如果提示访问 Office 文件夹，按提示授权，再点击“安装 / 更新 Word 插件”。
-4. 重新打开 Word，新建或打开文档，点击顶部的 **Equation Lab**。
+4. 重新打开 **Word**，新建或打开文档，点击顶部的 **Equation Lab**。
+
+## 可选：PowerPoint for Mac 插件（默认不安装）
+
+正式安装包默认**不会**安装 PowerPoint 插件。如果你也需要在桌面版 PowerPoint for Mac 里编辑或插入原生 MathType 公式：
+
+1. 先保存演示文稿并完全退出 **PowerPoint**。
+2. 打开 **Equation Lab** 右上角的 **Office 插件** 面板，阅读 PowerPoint 卡片中的权限与风险说明后，点击 **安装 / 更新 PowerPoint 插件…** 并确认。
+3. 安装会先把加载项与原生桥接放入用户 Startup 目录，再按需请求一次 macOS 管理员授权把 `EquationLab.reg` 写入 `/Library/Application Support/Microsoft/Registries/com.microsoft.PowerPoint/`（用于顶栏新建公式；若取消授权，仍可双击编辑已有公式）。
+4. 重新打开 PowerPoint，打开 `.pptx` 即可在左侧自动发现并浏览全幻灯片公式，或双击幻灯片中的公式原地编辑。不需要时可随时在同一面板一键 **移除…**（同步清理用户组件与 `EquationLab.reg`）。
+
+> 注意：PowerPoint 插件注册的是 `Equation.DSMT4` 类标识，若本机同时安装了 MathType 或 MathCapture 的 PowerPoint 插件可能存在冲突；仅需 Word 时无需安装。
 
 ## 在 AI 客户端中使用 Skill
 
@@ -77,9 +88,9 @@
 
 # Installation and use
 
-**[Download Equation Lab 0.7.13 (build117)](https://github.com/Ne1ther/EquationLab/releases/download/v0.7.13/Equation-Lab-0.7.13.pkg)**
+**[Download Equation Lab 0.8.0 (build118)](https://github.com/Ne1ther/EquationLab/releases/download/v0.8.0/Equation-Lab-0.8.0.pkg)**
 
-Use an Apple Silicon Mac with macOS 14 or later. Word integration requires desktop Word for Mac. The package includes the app, plugin, fonts, and runtime.
+Use an Apple Silicon Mac with macOS 14 or later. Word integration requires desktop Word for Mac (optional PowerPoint integration requires desktop PowerPoint for Mac). The package includes the app, plugin, fonts, and runtime.
 
 The app uses ad-hoc signing and has not been notarized by Apple, so macOS may report that it cannot verify the developer. Download the package from this project's GitHub Releases and check it against the matching SHA256SUMS first.
 
@@ -87,6 +98,17 @@ The app uses ad-hoc signing and has not been notarized by Apple, so macOS may re
 2. Open the package and follow the macOS Installer.
 3. Open Equation Lab. If prompted for Office folder access, grant it and choose **Install / Update Word plugin**.
 4. Reopen Word, create or open a document, and choose the **Equation Lab** ribbon.
+
+## Optional: PowerPoint for Mac plugin (not installed by default)
+
+The main installer does **not** install the PowerPoint plugin by default. If you also want to edit or insert native MathType equations in desktop PowerPoint for Mac:
+
+1. Save your presentations and quit **PowerPoint** completely.
+2. Open the **Office Plugins** panel from the top-right toolbar in **Equation Lab**, review the permissions and risks shown on the PowerPoint card, and click **Install / Update PowerPoint add-in…**.
+3. The installer places the add-in and native bridge in your user Startup folder, then prompts once for macOS administrator authorization to install `EquationLab.reg` under `/Library/Application Support/Microsoft/Registries/com.microsoft.PowerPoint/` (required for inserting new equations from the ribbon; cancelling authorization still leaves double-click editing working).
+4. Reopen PowerPoint to browse equations across open `.pptx` slides in the sidebar or double-click equations in place. Click **Remove…** in the same panel at any time to remove both user files and `EquationLab.reg`.
+
+> Note: The PowerPoint plugin registers the `Equation.DSMT4` class and may conflict if another MathType or MathCapture PowerPoint add-in is installed. Skip it if you only use Word.
 
 ## Use the Skill in your AI client
 

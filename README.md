@@ -5,18 +5,18 @@
 <h1 align="center">Equation Lab</h1>
 
 <p align="center">
-  在 Apple Silicon Mac 的 Word 里，把原来的 MathType 公式接着写下去。
+  在 Apple Silicon Mac 的 Word（以及可选 PowerPoint）里，把原来的 MathType 公式接着写下去。
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.7.13"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.0"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-2f3437?style=flat-square" alt="macOS 14+ Apple Silicon">
-  <img src="https://img.shields.io/badge/Word-Desktop%20for%20Mac-1f6feb?style=flat-square" alt="Word for Mac">
+  <img src="https://img.shields.io/badge/Office-Word%20%2B%20Optional%20PowerPoint-1f6feb?style=flat-square" alt="Word and optional PowerPoint for Mac">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.7.13/Equation-Lab-0.7.13.pkg"><strong>⬇ 下载 v0.7.13 安装包（build 117）</strong></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.8.0/Equation-Lab-0.8.0.pkg"><strong>⬇ 下载 v0.8.0 安装包（build 118）</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4">▶ 29 秒演示</a>
   &nbsp;·&nbsp;
@@ -34,7 +34,7 @@
 </p>
 
 > [!NOTE]
-> 适用 **Apple Silicon（M 系列）Mac，macOS 14 及以上**，Word 联动需要**桌面版 Word for Mac**。安装包已内置 App、Word 插件、字体与运行时，无需另装 MathType。
+> 适用 **Apple Silicon（M 系列）Mac，macOS 14 及以上**，联动需要**桌面版 Word / PowerPoint for Mac**。安装包内置 App、Word 插件、可选 PowerPoint 插件、字体与运行时，无需另装 MathType。**默认安装包只装 App 和 Word 插件，PowerPoint 插件需在 App 内确认权限与风险后按需开启。**
 
 ---
 
@@ -45,8 +45,8 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>Word 原地编辑 &amp; 独立写公式</strong><br><br>
-      在 Word 顶部 <strong>Equation Lab</strong> 功能区插入行内、居中或左右编号公式，或直接<strong>双击已有 MathType 公式</strong>进入编辑器，改完点<strong>更新公式</strong>写回原位。左侧同时列出多份打开的 Word 文档（同名文件也能区分），支持按编号和 LaTeX 搜索、渐进加载长文档、导出 PDF / SVG / PNG，以及未保存草稿保护。<br><br>
+      <strong>Word 原地编辑 &amp; 可选 PowerPoint 插件</strong><br><br>
+      在 Word 顶部 <strong>Equation Lab</strong> 功能区插入行内、居中或左右编号公式，或直接<strong>双击已有 MathType 公式</strong>写回原位；排版边界留白、上标位置与 STIX Two Math 可拉伸定界符已向 Windows MathType 7.8 对齐。也可在 <strong>Office 插件</strong> 面板按需安装可选 <strong>PowerPoint 插件</strong>，支持深色幻灯片透明公式、自动发现已打开的 <code>.pptx</code> 并列出全幻灯片公式目录、双击编辑与顶栏新建。<br><br>
       <a href="docs/features.md">编辑与样式说明</a> · <a href="docs/draft-recovery.md">草稿恢复说明</a>
     </td>
     <td width="50%" valign="top">
@@ -94,9 +94,9 @@
 ## 快速上手
 
 1. 保存正在写的文档，完全退出 **Word** 和 **Equation Lab**。
-2. 从 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) 下载 `Equation-Lab-0.7.13.pkg`（可对照同版本 `SHA256SUMS.txt` 核对校验和）并双击安装。
+2. 从 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) 下载 `Equation-Lab-0.8.0.pkg`（可对照同版本 `SHA256SUMS.txt` 核对校验和）并双击安装。
 3. 先打开 **Equation Lab**，按提示授予 Office 文件夹访问权限并完成 **安装 / 更新 Word 插件**。
-4. 重新打开 **Word**，顶部即出现 **Equation Lab** 功能区，可直接插入或双击编辑已有 MathType 公式。
+4. 重新打开 **Word**，顶部即出现 **Equation Lab** 功能区，可直接插入或双击编辑已有 MathType 公式。如需搭配 **PowerPoint**，可在右上角 **Office 插件** 面板阅读权限与风险说明后按需单独开启（详见 [安装与排查](docs/install.md)）。
 
 > [!TIP]
 > **拿一份现成文档直接试**：**[下载 30 公式 Word 示例（DOCX）](docs/examples/equation-lab-30-formulas.docx)** · [查看 PDF 预览](docs/examples/equation-lab-30-formulas.pdf)。内含根式、求和、积分、矩阵、编号与交叉引用，打开 Word 即可体验双击编辑、更新编号与批量整理。

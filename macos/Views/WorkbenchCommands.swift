@@ -246,7 +246,7 @@ struct WorkbenchCommands: Commands {
                 Button(bridge.t(wordSessionSaveLabel)) {
                     bridge.invoke("nativeCommitWordSession")
                 }.disabled(!bridge.state.canExport || bridge.state.busy || bridge.state.wordOutcomeUnknown)
-                Button(bridge.t("取消当前 Word 编辑")) { bridge.invoke("nativeCancelWordSession") }.disabled(bridge.state.busy)
+                Button(bridge.t(bridge.activeNativeHost == "powerpoint" ? "取消当前 PowerPoint 编辑" : "取消当前 Word 编辑")) { bridge.invoke("nativeCancelWordSession") }.disabled(bridge.state.busy)
             }
         }
         CommandGroup(replacing: .help) {

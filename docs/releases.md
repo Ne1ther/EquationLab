@@ -1,5 +1,17 @@
 # 版本记录
 
+## 0.8.0 · build118
+
+- **可选 PowerPoint for Mac 原生公式插件**。正式安装包默认仍只安装 App 与 Word 插件；需要时可在 App 的 **Office 插件** 面板确认权限与风险后一键安装或移除 PowerPoint 插件。支持双击原地编辑已有 MathType 公式、深色幻灯片透明排版、自动发现已打开的演示文稿并列出全幻灯片公式目录；授一次系统管理员权限写入 `EquationLab.reg` 后即可解锁顶栏新建公式（跳过授权仍可双击编辑）。
+- **Windows / Mac MathType 7.8 排版一致性**。对齐公式 2 pt 图片边界留白、整点取整、`LineBox` 定位与模板基底上标的数学轴对齐，引入 STIX Two Math 13 档可拉伸定界符，修复带撇号函数名（如 `tanh'(x)`）及 Word 编辑回写焦点切换。
+- **双宿主界面、流畅度与 AI Skill 核验**。工具栏右上角新增 Word + PowerPoint 合并式叠放状态按钮，优化动画与空闲轮询开销、缩略图后台解码，并在 **AI Skill** 面板点击检测时直接核验手工符号链接状态。
+
+- **Optional PowerPoint for Mac native equation plugin.** The main installer continues to install only the app and Word plugin by default. When needed, install or remove the optional PowerPoint plugin from the app’s **Office Plugins** panel after reviewing permissions and risks. Supports double-click in-place editing of existing MathType equations, transparent rendering on dark slides, automatic discovery of open presentations with a slide-by-slide equation list, and ribbon insertion once `EquationLab.reg` is installed with one administrator authorization (skipping authorization still leaves double-click editing working).
+- **Windows / Mac MathType 7.8 layout parity.** Aligns 2 pt picture padding, whole-point ceiling bounds, `LineBox` sizing, and template-base superscript math-axis placement, adds 13-size STIX Two Math stretched delimiters, and fixes primed function names (such as `tanh'(x)`) and Word focus handoff.
+- **Dual-host toolbar, smoothness & AI Skill checks.** Unifies the Word + PowerPoint toolbar status control, reduces idle polling and main-thread thumbnail decoding overhead, and verifies manual AI Skill symlinks directly on check.
+
+[下载 0.8.0 · Download 0.8.0](https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.0)
+
 ## 0.7.13 · build117
 
 恢复 22 条原版 MathType 求和与 min/max 公式的编辑。修复大运算符模板变体、嵌套字号与脚标，统一复制到剪贴板的 LaTeX，并修复双限和单限积分及 `\overgroup` 的回导。

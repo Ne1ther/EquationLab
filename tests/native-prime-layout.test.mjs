@@ -4,7 +4,8 @@ import {readFile} from 'node:fs/promises';
 import {DOMParser,XMLSerializer} from '@xmldom/xmldom';
 import JSZip from 'jszip';
 import sharp from 'sharp';
-import {inspectOle,oleLatex,replaceOleLatex} from '../src/native.mjs';
+import {inspectOle,oleLatex,replaceOleLatex,wrapNative} from '../src/native.mjs';
+import {publicEquationLatex} from '../src/public-latex.mjs';
 import {makeNewOle} from '../src/new-formula.mjs';
 import {renderNative} from '../src/font-renderer.mjs';
 import {hash} from '../src/document.mjs';
@@ -103,4 +104,53 @@ test('Repeated native prime ink retains the base size, while an explicit prime k
  const explicit=await renderNative(makeNewOle(tex`y^{\prime}`),{raster:false});
  const [base,mark]=vectorPdfRequest(explicit.svg,explicit.width,explicit.height).vector;
  assert.ok(mark.matrix[0]<base.matrix[0]*.7);
+});
+
+test('Primed function names and short fenced arguments stay contiguous, unstretched, and character-editable',async()=>{
+ const source=makeNewOle(tex`\tanh\left(x\right)=\frac{e^x-e^{-x}}{e^x+e^{-x}}\quad \tanh'\left(x\right)=1-\left(\frac{2}{1+e^{-2x}}\right)^2`);
+ const decoded=oleLatex(source);
+ assert.match(decoded,/\\mtembD\{\\tanh \}\\left\(x\\right\)/,'primed function stays intact rather than splitting into tan + h');
+ assert.equal(publicEquationLatex(decoded),tex`\tanh \left(x\right)=\frac{e^{x}-e^{-x}}{e^{x}+e^{-x}}\quad \tanh'\left(x\right)=1-\left(\frac{2}{1+e^{-2x}}\right)^{2}`);
+ const edited=replaceOleLatex(source,decoded.replace(/\^\{2\}$/,'^{3}'));
+ const before=inspectOle(source).native,after=inspectOle(edited).native;
+ assert.equal(after.length,before.length,'digit-only edit preserves exact native MTEF length');
+ let changedBytes=0;
+ for(let i=0;i<before.length;i++)if(before[i]!==after[i])changedBytes++;
+ assert.equal(changedBytes,1,'changing ^2 to ^3 patches only the single character byte');
+ const plain=await renderNative(makeNewOle(tex`\tanh(x)`),{raster:false});
+ const fenced=await renderNative(makeNewOle(tex`\tanh\left(x\right)`),{raster:false});
+ const spaced=await renderNative(makeNewOle(tex`\tanh x`),{raster:false});
+ assert.ok(fenced.height<plain.height+1,'short fenced argument does not jump to an oversized stretchy parenthesis');
+ assert.ok(fenced.width<plain.width+2,'short fenced function argument adds no bogus thin space before (');
+ const fencedStarts=[...fenced.svg.matchAll(/data-mml-node="(?:mi|mstyle)"[^>]*transform="translate\(([^,)]+)/g)].map(m=>Number(m[1]));
+ const spacedStarts=[...spaced.svg.matchAll(/data-mml-node="mi"[^>]*transform="translate\(([^,)]+)/g)].map(m=>Number(m[1]));
+ assert.ok(spacedStarts.at(-1)-fencedStarts.at(-1)>120,'function-to-variable spacing still preserves thin space when not fenced');
+ const primed=await renderNative(makeNewOle(tex`\tanh'\left(x\right)`),{raster:false});
+ assert.match(primed.svg,/data-mml-node="TeXAtom" data-mjx-texclass="OP"[^>]*>(?:(?!<\/g><g data-mml-node="mo").)*data-c="74".*data-c="61".*data-c="6E".*data-c="68"/,'tanh prime stays inside one function OP atom');
+ assert.ok(primed.height<fenced.height+1.5,'prime on ascender function letter h stays level instead of floating high above h');
+ // Function-typeface (tf=2) parentheses must not be wrapped in \mathop and sprayed with thin spaces.
+ const fnParenSource=makeNewOle(tex`\tanh(x)`),{native:fnNative,parsed:fnParsed}=inspectOle(fnParenSource);
+ const patched=Buffer.from(fnNative);
+ for(const c of fnParsed.records.find(r=>r.type===1).children.filter(r=>r.type===2&&(r.code===0x28||r.code===0x29))){
+  // CHAR record layout: tag(1), options(1), typeface(1 = tf+128), ...
+  patched[28+c.start+2]=128+2;
+ }
+ const fnParenOle=wrapNative(patched,fnParenSource);
+ const fnParenRendered=await renderNative(fnParenOle,{raster:false});
+ assert.ok(fnParenRendered.width<plain.width+1,'function-typeface parentheses add no bogus thin spaces around tanh(x)');
+ // Superscript on a tall fenced fraction must sit near the top of the closing fence
+ // (ScrBoxClass 0x681e43..0x681ebe aligns sup math axis to base.top + 0.1*em),
+ // use Times-matched STIX Two Math delimiters, and follow MathType 7.8 0x679aa0
+ // whole-point ceiling + PicturePadding = 2pt margins on all four sides.
+ const tallSup=await renderNative(makeNewOle(tex`1-\left(\frac{2}{1+e^{-2x}}\right)^3`),{raster:false});
+ const supY=Number(/data-mml-node="TeXAtom" transform="translate\([^,]+,([^)]+)\)(?:[^"]*)"[^>]*><g data-mml-node="mn"[^>]*><use data-c="33"/.exec(tallSup.svg)?.[1]);
+ assert.ok(supY>1000,`tall fenced fraction superscript should follow 0x681e43 top anchor, got y=${supY}`);
+ assert.match(tallSup.svg,/TEX-STIX\d+-28/,'tall fence uses Times-matched STIX Two Math delimiter');
+ assert.ok(tallSup.width<80,`tight STIX Two Math fence with 2pt PicturePadding keeps width compact, got ${tallSup.width}`);
+ assert.equal(tallSup.width,Math.round(tallSup.width),'MathType 0x679aa0 picture width is rounded to integer points');
+ assert.equal(tallSup.height,Math.round(tallSup.height),'MathType 0x679aa0 picture height is rounded to integer points');
+ assert.equal(tallSup.depth,Math.round(tallSup.depth),'MathType 0x679aa0 picture depth is rounded to integer points');
+ const fullTanh=await renderNative(source,{raster:false});
+ assert.ok(fullTanh.height>=33&&fullTanh.height<=39,`full tanh equation height matches Windows MathType 37pt WMF closely, got ${fullTanh.height}`);
+ assert.ok(fullTanh.depth>=12&&fullTanh.depth<=15,`full tanh equation depth matches Windows MathType 14pt WMF closely, got ${fullTanh.depth}`);
 });

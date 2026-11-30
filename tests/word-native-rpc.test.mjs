@@ -427,3 +427,24 @@ test('Offline protocol regression reads and directly saves every formula in the 
  assert.equal(calls.filter(c=>c.operation==='native-complete').length,60);assert.equal(calls.some(c=>c.operation==='native-navigate'),false);
  timings.sort((a,b)=>a-b);t.diagnostic(`Offline only: 60/60 direct-target saves; read/render/stage/poll p50=${timings[30].toFixed(1)} ms, p95=${timings[57].toFixed(1)} ms. No Word GUI or host persistence was exercised.`);
 });
+
+test('PowerPoint native-open exposes presentation documentName and renders real sidebar PNG thumbnails via wordSessionThumbnails',async()=>{
+ const ole=makeOle('x^{2}+y^{2}');
+ const native=inspectOle(ole).native.toString('base64');
+ const opened=await sessionOperation('native-open',{session:String(next++),host:'powerpoint',native,document:{name:'Quarterly Review.pptx'}});
+ live.add(opened.ticket);
+ const read=await desktopRequest({action:'wordSessionRead',payload:{ticket:opened.ticket}});
+ assert.equal(read.host,'powerpoint');
+ assert.equal(read.documentName,'Quarterly Review.pptx');
+ assert.equal(read.hasDocumentContext,false);
+ assert.equal(read.documentIdentity,null);
+ assert.equal(read.documentSnapshot,null);
+ assert.equal(read.objects.length,1);
+ assert.equal(read.activeIndex,0);
+
+ // Mirrors desktop/app.js sending documentIdentity: null & documentSnapshot: null for PowerPoint sessions.
+ const thumbs=await desktopRequest({action:'wordSessionThumbnails',payload:{ticket:opened.ticket,indices:[0],documentIdentity:read.documentIdentity,documentSnapshot:read.documentSnapshot}});
+ assert.equal(thumbs.images.length,1);
+ assert.equal(thumbs.images[0].index,0);
+ assert.match(thumbs.images[0].image??'',/^data:image\/png;base64,iVBORw0KGgo/);
+});

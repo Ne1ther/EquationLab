@@ -146,6 +146,30 @@ try {
   await copyFile(join(root,'packaging','word-native-installer','installer.mjs'),join(resources,'installer','word-native-installer.mjs'));
   await mkdir(join(resources,'installer','word-native-installer'),{recursive:true});
   for(const file of ['installer.mjs','automatic-install.mjs','build-automatic-pkg.mjs'])await copyFile(join(root,'packaging','word-native-installer',file),join(resources,'installer','word-native-installer',file));
+  await mkdir(join(resources,'installer','ppt-native-installer'),{recursive:true});
+  for(const file of ['installer.mjs','build-ppt-pkg.mjs'])await copyFile(join(root,'packaging','ppt-native-installer',file),join(resources,'installer','ppt-native-installer',file));
+  if(process.env.EQUATIONLAB_NATIVE_PPT_ARTIFACTS_DIR){
+    const {treeInventory:pptInventory}=await import('./ppt-native-installer/installer.mjs');
+    const pptSource=await realpath(process.env.EQUATIONLAB_NATIVE_PPT_ARTIFACTS_DIR);
+    const pptBundle=join(pptSource,'EquationLabPptBridge.bundle'),pptAddin=join(pptSource,'EquationLabPowerPoint.ppam');
+    const pptRegistry=join(pptBundle,'Contents/Resources/EquationLab.reg');
+    if(!await exists(pptBundle)||!await exists(pptAddin))throw Error('EQUATIONLAB_NATIVE_PPT_ARTIFACTS_DIR must contain EquationLabPptBridge.bundle and EquationLabPowerPoint.ppam.');
+    if(!await exists(pptRegistry))throw Error('EquationLabPptBridge.bundle must contain Contents/Resources/EquationLab.reg.');
+    const bundleInfo=await pptInventory(pptBundle);
+    if((await lstat(pptAddin)).isSymbolicLink())throw Error('EquationLabPowerPoint.ppam must not be a symlink.');
+    await cp(pptSource,join(resources,'native-ppt-artifacts'),{recursive:true,dereference:false,verbatimSymlinks:true,preserveTimestamps:true});
+    report.nativePowerPointIntegration={
+      available:true,
+      defaultInstall:false,
+      optInOnly:true,
+      registryFileIncluded:true,
+      bundleSha256:bundleInfo.sha256,
+      registrySha256:createHash('sha256').update(await readFile(pptRegistry)).digest('hex'),
+      addInSha256:createHash('sha256').update(await readFile(pptAddin)).digest('hex'),
+    };
+  }else{
+    report.nativePowerPointIntegration={available:false,defaultInstall:false,optInOnly:true};
+  }
   await mkdir(approvedNativeRoot,{recursive:true});
   if(preparedNativeArtifacts){
     // Keep host-accepted native bytes/signatures unchanged. Signing the outer app

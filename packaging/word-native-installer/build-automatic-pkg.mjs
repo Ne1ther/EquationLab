@@ -47,7 +47,7 @@ export async function buildAutomaticPackage({app,artifacts,output,version,kind='
   const title=removing?'Equation Lab Word 插件卸载':kind==='full'?'Equation Lab':'Equation Lab Word 插件';
   const introduction=`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><style>body{font:14px -apple-system;padding:16px;color:#252525;line-height:1.7}h1{font-size:24px}li{margin:8px 0}</style><h1>${title}</h1><p>${removing?'将移除本安装器管理的 Word 顶栏组件和后台服务，保留 Equation Lab App 和个人公式。':kind==='full'?'安装 App 和当前用户的 Word 插件。如果 macOS 要求访问 Office 文件夹，可在安装后打开 App，按提示完成授权。':'安装完成后，重新打开 Word 并新建或打开一篇文档，即可看到 Equation Lab 顶栏。安装器会自动放置全部组件，无需选择插件目录。'}</p><ul><li>请先保存文档并退出 Microsoft Word。${kind==='full'?'同时退出 Equation Lab。':''}</li><li>适用于 Apple Silicon Mac 和桌面版 Microsoft Word。</li><li>${kind==='full'?'App 安装到“应用程序”，Word 插件安装到当前登录用户的启动目录。':'用于已安装 Equation Lab 的当前 macOS 登录用户。'}</li></ul></html>`;
   await fs.writeFile(path.join(resources,'welcome.html'),introduction);
-  await fs.writeFile(path.join(resources,'conclusion.html'),`<!doctype html><meta charset="utf-8"><style>body{font:15px -apple-system;padding:20px;line-height:1.7}</style><p>${removing?'Word 插件已卸载。':kind==='full'?'Equation Lab App 已安装。打开 App 检查 Word 插件连接；如果 macOS 尚未允许访问 Office 文件夹，App 会引导完成授权和插件安装。':'Word 插件已安装。重新打开 Word，新建或打开一篇文档，在顶部点击 Equation Lab 即可开始。'}</p><p>以后可在 Equation Lab App 的“Office 插件”入口安装、修复或卸载。</p>`);
+  await fs.writeFile(path.join(resources,'conclusion.html'),`<!doctype html><meta charset="utf-8"><style>body{font:15px -apple-system;padding:20px;line-height:1.7}</style><p>${removing?'Word 插件已卸载。':kind==='full'?'Equation Lab App 已安装。打开 App 检查 Word 插件连接；如果 macOS 尚未允许访问 Office 文件夹，App 会引导完成授权和插件安装。':'Word 插件已安装。重新打开 Word，新建或打开一篇文档，在顶部点击 Equation Lab 即可开始。'}</p><p>${kind==='full'?'PowerPoint 插件属于可选扩展，默认未随安装包安装；如有需要，可在打开 App 后前往“Office 插件”查看所需权限与风险后按需安装。':'以后可在 Equation Lab App 的“Office 插件”入口安装、修复或卸载。'}</p>`);
   const distribution=path.join(temporary,'Distribution.xml');
   // Let Installer explain the running-app requirement before privileged scripts
   // start. Keep preinstall's process check as protection against a later launch.
@@ -58,8 +58,19 @@ export async function buildAutomaticPackage({app,artifacts,output,version,kind='
   run('/usr/bin/productbuild',['--distribution',distribution,'--package-path',temporary,'--resources',resources,...(signIdentity?['--sign',signIdentity]:[]),target]);
   const expanded=path.join(temporary,'expanded');run('/usr/sbin/pkgutil',[kind==='full'?'--expand-full':'--expand',target,expanded]);
   const observed=await fs.readFile(path.join(expanded,'Distribution'),'utf8');if(!observed.includes('customize="never"')||observed.includes('enable_anywhere="true"'))throw Error('Package unexpectedly exposes installation customization.');
-  if(kind==='full')run('/usr/bin/codesign',['--verify','--deep','--strict',path.join(expanded,'component.pkg/Payload/Applications/Equation Lab.app')]);
-  return {file:filename,kind,automaticWordInstall:!removing,signed:!!signIdentity,notarized:false,templateBuildId:accepted.manifest.template.buildId};
+  let bundledPowerPointOptional=false;
+  if(kind==='full'){
+   const expandedApp=path.join(expanded,'component.pkg/Payload/Applications/Equation Lab.app');
+   run('/usr/bin/codesign',['--verify','--deep','--strict',expandedApp]);
+   const pptBundle=path.join(expandedApp,'Contents/Resources/native-ppt-artifacts/EquationLabPptBridge.bundle');
+   const pptReg=path.join(pptBundle,'Contents/Resources/EquationLab.reg');
+   if(await fs.lstat(pptBundle).then(()=>true,e=>e.code==='ENOENT'?false:Promise.reject(e))){
+    run('/usr/bin/codesign',['--verify','--deep','--strict',pptBundle]);
+    await fs.access(pptReg);
+    bundledPowerPointOptional=true;
+   }
+  }
+  return {file:filename,kind,automaticWordInstall:!removing,automaticPowerPointInstall:false,bundledPowerPointOptional,signed:!!signIdentity,notarized:false,templateBuildId:accepted.manifest.template.buildId};
  }finally{await fs.rm(temporary,{recursive:true,force:true});}
 }
 

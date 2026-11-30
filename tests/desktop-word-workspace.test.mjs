@@ -1396,3 +1396,56 @@ test('Diverged or unverified partial saves never stay marked fresh and still inv
   assert.equal(cached.formatSaveRevision,null,variant);
  }
 });
+
+test('PowerPoint sessions isolate Word workspace polling and cleanly switch back to any open Word document',async()=>{
+ const e=setup();
+ const wordDoc=document();
+ e.workspace.accepted(wordDoc);
+
+ const pptTicket='e'.repeat(64);
+ const pptSource={host:'powerpoint',hasDocumentContext:false,documentName:'Talk.pptx',activeIndex:0,wordTicket:pptTicket,objects:[{index:0,latex:'E=mc^{2}',nativeSha256:digest}]};
+ e.state.source=pptSource;
+ e.state.wordTicket=pptTicket;
+ e.workspace.accepted(pptSource);
+
+ // Word reports another document and even retires an older document while PowerPoint is active.
+ e.behavior(async action=>action==='wordWorkspaceStatus'?{
+  connected:true,
+  revision:9,
+  active:{identity:wordDoc.documentIdentity,name:wordDoc.documentName},
+  retiredIdentities:['word:old-closed'],
+  documents:[
+   {identity:wordDoc.documentIdentity,name:wordDoc.documentName,readOnly:false},
+   {identity:'word:1:3',name:'Appendix.docx',readOnly:false},
+  ],
+ }:undefined);
+
+ // syncCurrent must be a complete no-op while PowerPoint owns the editor.
+ assert.equal(await e.workspace.syncCurrent(),false);
+ assert.equal(e.state.source,pptSource);
+ assert.equal(e.state.wordTicket,pptTicket);
+ assert.equal(e.calls.some(call=>call.action==='detach'||call.action==='wordDocumentOpen'),false);
+
+ // refreshList passively refreshes the Word document picker without marking PowerPoint unavailable or touching source.
+ assert.equal(await e.workspace.refreshList(),true);
+ assert.equal(e.workspace.connected,true);
+ assert.deepEqual(e.workspace.openDocuments.map(d=>d.identity),[wordDoc.documentIdentity,'word:1:3']);
+ assert.equal(e.workspace.wordDocumentUnavailable,false);
+ assert.strictEqual(e.workspace.visibleSource(pptSource),pptSource);
+
+ // Choosing the previously open Word document while PowerPoint draft is dirty asks host-aware confirmation.
+ e.state.draftChanged=true;
+ assert.equal(await e.workspace.chooseDocument(wordDoc.documentIdentity),false);
+ const confirmCall=e.calls.find(call=>call.action==='confirmWordSessionSwitch');
+ assert.deepEqual({...confirmCall.payload},{document:true,currentHost:'powerpoint',incomingHost:'word'});
+ assert.equal(e.state.wordTicket,pptTicket,'declining confirmation keeps PowerPoint session active');
+
+ // Confirming detaches PowerPoint first, then opens the selected Word document.
+ e.discard();
+ assert.equal(await e.workspace.chooseDocument(wordDoc.documentIdentity),true);
+ const detachIdx=e.calls.findIndex(call=>call.action==='detach');
+ const openIdx=e.calls.findIndex(call=>call.action==='wordDocumentOpen');
+ assert.ok(detachIdx>=0&&openIdx>detachIdx,'PowerPoint session must detach before requesting Word document');
+ assert.equal(e.state.wordTicket,null);
+ assert.equal(e.calls[openIdx].payload.documentIdentity,wordDoc.documentIdentity);
+});

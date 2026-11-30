@@ -1,5 +1,5 @@
 {
-  "version": "0.7.13",
-  "zh": "恢复 22 条原版 MathType 求和与 min/max 公式的编辑。修复大运算符模板变体、嵌套字号与脚标，统一复制到剪贴板的 LaTeX，并修复双限和单限积分及 \\overgroup 的回导。",
-  "en": "Restores editing for 22 original MathType sum and min/max equations. Fixes large-operator template variants, nested sizes and scripts, makes copied LaTeX consistent, and fixes reimport of integrals with one or two limits and \\overgroup."
+  "version": "0.8.0",
+  "zh": "新增可选 PowerPoint for Mac 原生公式插件（默认不自动安装，在 Office 插件面板按需一键安装/移除，支持顶栏新建、双击编辑、深色幻灯片透明渲染与全幻灯片公式列表）；对齐 Windows MathType 7.8 的公式边界留白、上标对齐与可拉伸定界符，并优化工具栏与侧栏流畅度及 AI Skill 链接核验。",
+  "en": "Adds an optional PowerPoint for Mac native equation plugin (opt-in from the Office Plugins panel with one-click install/uninstall, ribbon insertion, double-click editing, dark-slide transparency, and a full-deck slide formula list). Aligns equation padding, superscript alignment, and stretched delimiters with Windows MathType 7.8, and improves toolbar/sidebar smoothness and AI Skill link verification."
 }

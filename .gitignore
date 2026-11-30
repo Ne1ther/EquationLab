@@ -14,6 +14,7 @@ research/
 # Local Word probes, frozen binaries and host-compiled templates
 native-word-probe/build*/
 native-word-probe/releases/
+native-ppt-bridge/build*/
 native-word-probe/PrivateWordLoader.docm
 native-word-probe/*Loader.bas
 native-word-probe/Office*.bas

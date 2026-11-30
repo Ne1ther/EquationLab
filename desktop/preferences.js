@@ -37,7 +37,7 @@
    catch{if(current===generation&&stillCurrent()){displayed='';image.removeAttribute('src');visibility(false);}return false;}
    if(current!==generation||!stillCurrent())return false;
    image.style.setProperty('--word-preview-natural-width',next.naturalWidth+'px');
-   image.parentElement?.style.setProperty('--word-preview-paper',paperColor(next));
+   if(!image.parentElement?.dataset?.backdrop)image.parentElement?.style.setProperty('--word-preview-paper',paperColor(next));
    image.src=url;displayed=url;visibility(true);return true;
   };
  }
@@ -85,7 +85,10 @@
   for(const row of document.querySelectorAll('.preference-dimension')){if(row.querySelector('input').disabled)continue;({sizes,spaces,extraSizes})[row.dataset.kind][row.dataset.id]={unit:row.querySelector('select').value,value:row.querySelector('input').value};}
   return {styles,sizes,spaces,extraSizes};
  }
- function load(profile,preset=null){render(profile,preset);original=base?snapshot():null;}
+ function load(profile,preset=null){
+  if(!profile){base=null;original=null;return;}
+  render(profile,preset);original=base?snapshot():null;
+ }
  window.desktopTypographyLoad=profile=>load(profile);
  window.desktopTypographySnapshot=()=>base?snapshot():null;
  // Export compares with the native profile. Dirty state compares with what

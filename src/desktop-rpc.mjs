@@ -174,7 +174,7 @@ async function verifyWordThumbnailSession(payload,expected=null){
  let session;
  try{session=await wordSession('native-read',{ticket:payload.ticket});}
  catch(error){throw expected?abortedThumbnailError(error.message):error;}
- const identity=session.document?.identity,snapshot=session.document?.snapshot,path=session.document?.path??session.path;
+ const identity=session.document?.identity??null,snapshot=session.document?.snapshot??null,path=session.document?.path??session.path;
  if(payload.documentIdentity!==undefined&&payload.documentIdentity!==identity||payload.documentSnapshot!==undefined&&payload.documentSnapshot!==snapshot)throw abortedThumbnailError();
  if(expected&&(identity!==expected.identity||snapshot!==expected.snapshot||path!==expected.path))throw abortedThumbnailError();
  return {session,identity,snapshot,path};
@@ -203,12 +203,12 @@ async function checkedStoredThumbnail(object,sourceSha256){
  return images?.[object.imagePath]??null;
 }
 
-async function nativeWordRequest(path,payload){
+async function nativeWordRequest(path,payload,timeoutMs=15000){
  // A lost reply to complete cannot tell us whether Word already received the
  // mutation. Preserve that distinction all the way to the editor.
  let response;
  try{
-  response=await fetch('http://127.0.0.1:37952/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(15000)});
+  response=await fetch('http://127.0.0.1:37952/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(timeoutMs)});
   const result=await response.json();
   if(!response.ok)throw Object.assign(Error(result.error||'Word 会话服务不可用'),{submissionState:'rejected'});
   return result;
@@ -234,7 +234,7 @@ async function checkedDocumentToolsSource(payload){
 }
 async function readWordSession(ticket,execution={},initial=false){
  const session=await wordSession('native-read',{ticket});checkedWordSource(session,ticket);
- const insertion=session.insertion===true,activeIndex=insertion?null:session.document?.index??0;
+ const insertion=session.insertion===true,powerpoint=session.host==='powerpoint',activeIndex=insertion?null:session.document?.index??0;
  // Read the directory and one selected equation from the exact checked
  // saved snapshot. An existing full parse is cheaper than making a directory.
  const savedSha256=initial?session.document?.savedSha256:null;
@@ -242,15 +242,16 @@ async function readWordSession(ticket,execution={},initial=false){
  const useOptions={...execution,wordMainStoryOnly:true,...session.document?.identity&&session.document.snapshot!=null?{wordActiveIndex:activeIndex}:{},...savedCatalogue?{wordDirectorySha256:savedSha256}:{}};
  const result=await desktopRequest({action:'inspect',payload:{path:session.document?.path??session.path,thumbnails:false}},useOptions);
  if(insertion){
-  if(session.document?.index!==-1||!session.layout)throw Error('Word 插入会话源数据无效');
+  if(!powerpoint&&(session.document?.index!==-1||!session.layout))throw Error('Word 插入会话源数据无效');
  }else{
   const selected=result.objects[activeIndex],native=Buffer.from(session.native,'base64');
   try{if(!selected||selected.mainDocument!==true||native.length===0||native.toString('base64')!==session.native||selected.nativeSha256!==hash(native))throw Error('Word 文档快照与当前公式不一致，请重新打开公式');}finally{native.fill(0);}
  }
  const documentIdentity=session.document?.identity??null;
- const documentContext=session.documentContext??{state:session.document?'available':'missing',reason:session.document?'legacy-capture':'not-captured',identity:documentIdentity,snapshot:null,count:session.document?result.objects.filter(object=>object.mainDocument===true).length:0,index:session.document?activeIndex:null};
+ const hasDocumentContext=Boolean(session.document&&!powerpoint&&session.document.path);
+ const documentContext=session.documentContext??{state:hasDocumentContext?'available':'missing',reason:hasDocumentContext?'legacy-capture':'not-captured',identity:documentIdentity,snapshot:null,count:hasDocumentContext?result.objects.filter(object=>object.mainDocument===true).length:0,index:hasDocumentContext?activeIndex:null};
  if(savedCatalogue&&result.objects.length!==documentContext.count)throw Error('Word directory count changed while reading');
- return {...result,documentNumberingRevision:session.document?.numberingRevision??result.documentNumberingRevision,...insertion&&session.document?.scope==='insertion'?{objects:[]}: {},activePath:session.path,activeIndex,documentName:session.document?.name??null,documentIdentity,documentSnapshot:session.document?.snapshot??null,...['selection','insertion'].includes(session.document?.scope)?{documentLoading:true,documentPosition:session.document.position,documentTotal:session.document.count}:{},...savedCatalogue?{savedCatalogue:true,documentLoading:true,documentPosition:activeIndex,documentTotal:documentContext.count}:{},...session.document?.scope==='selection'&&typeof session.catalogProof==='string'?{catalogProof:session.catalogProof,cataloguePreviewAvailable:session.cataloguePreviewAvailable===true}:{},documentContext,hasDocumentContext:!!session.document,wordNumberingSupported:session.numberingSupport===true,wordNumberingContextSupported:session.numberingContextSupport===true,wordNumberingExistingSupported:session.numberingExistingSupport===true&&session.acknowledgement===true,...insertion?{insertion:true,insertionLayout:session.layout,wordInsertionTargetCheckSupported:session.insertionTargetCheckSupport===true}:{},wordTicket:ticket};
+ return {...result,documentNumberingRevision:session.document?.numberingRevision??result.documentNumberingRevision,...insertion&&(session.document?.scope==='insertion'||powerpoint)?{objects:[]}:{},activePath:session.path,activeIndex,documentName:session.document?.name??null,documentIdentity,documentSnapshot:session.document?.snapshot??null,...powerpoint?{host:'powerpoint'}:{},...['selection','insertion'].includes(session.document?.scope)?{documentLoading:true,documentPosition:session.document.position,documentTotal:session.document.count}:{},...savedCatalogue?{savedCatalogue:true,documentLoading:true,documentPosition:activeIndex,documentTotal:documentContext.count}:{},...session.document?.scope==='selection'&&typeof session.catalogProof==='string'?{catalogProof:session.catalogProof,cataloguePreviewAvailable:session.cataloguePreviewAvailable===true}:{},documentContext,hasDocumentContext,wordNumberingSupported:session.numberingSupport===true,wordNumberingContextSupported:session.numberingContextSupport===true,wordNumberingExistingSupported:session.numberingExistingSupport===true&&session.acknowledgement===true,...insertion?{insertion:true,...session.layout?{insertionLayout:session.layout}:{},wordInsertionTargetCheckSupported:session.insertionTargetCheckSupport===true}:{},wordTicket:ticket};
 }
 
 function insertionLayout(value,retained){
@@ -272,13 +273,17 @@ async function insertWordEquation(payload){
  if(payload.session!==undefined&&typeof payload.session!=='string'||typeof payload.input!=='string')throw Error('Word insertion source is invalid');
  if(typeof payload.latex!=='string'||!payload.latex.trim()||payload.latex.length>20000)throw Error('新公式 LaTeX 不能为空且不能超过 20000 个字符');
  const session=await wordSession('native-read',{ticket:payload.ticket});checkedWordSource(session,payload.ticket);
- if(session.insertion!==true||session.document?.index!==-1)throw Error('Word edit session cannot accept an insertion payload');
+ const powerpoint=session.host==='powerpoint';
+ if(session.insertion!==true||!powerpoint&&session.document?.index!==-1)throw Error('Word edit session cannot accept an insertion payload');
  if(payload.session!==undefined&&session.session!==payload.session)throw Error('Word insertion source session does not match');
- const layout=insertionLayout(payload.layout,session.layout);
- const changedContext=layout.chapter!==session.layout.chapter||layout.section!==session.layout.section||session.numberingContextSupport&&session.layout.contextEstablished===false&&layout.mode.startsWith('numbered-')&&/#[CS]/.test(layout.numberFormat);
- if(changedContext&&!session.numberingContextSupport)throw Error('Word insertion layout must retain the captured numbering values with this plugin; chapter/section changes require the updated plugin');
- if(changedContext&&!layout.mode.startsWith('numbered-'))throw Error('Chapter/section changes require a numbered equation');
- if(changedContext)layout.equation=1;
+ let layout=null,changedContext=false;
+ if(!powerpoint){
+  layout=insertionLayout(payload.layout,session.layout);
+  changedContext=layout.chapter!==session.layout.chapter||layout.section!==session.layout.section||session.numberingContextSupport&&session.layout.contextEstablished===false&&layout.mode.startsWith('numbered-')&&/#[CS]/.test(layout.numberFormat);
+  if(changedContext&&!session.numberingContextSupport)throw Error('Word insertion layout must retain the captured numbering values with this plugin; chapter/section changes require the updated plugin');
+  if(changedContext&&!layout.mode.startsWith('numbered-'))throw Error('Chapter/section changes require a numbered equation');
+  if(changedContext)layout.equation=1;
+ }
  const sourcePath=await realpath(session.path),inputPath=await realpath(payload.input);
  if(inputPath!==sourcePath)throw Error('Word 插入源文件不属于当前 Word 会话');
  const {objects}=await inspectDocx(await readFile(sourcePath));
@@ -291,6 +296,11 @@ async function insertWordEquation(payload){
   ole=applyRuler(base,{ruler:payload.ruler});if(ole!==base)base.fill(0);
   native=inspectOle(ole).native;
   const pdf=await nativePdf(ole,{forWord:true});
+  if(powerpoint){
+   const result=await wordSession('native-complete',{ticket:payload.ticket,session:session.session,native:native.toString('base64'),...pdf});
+   markWordTicketEnded(payload.ticket);
+   return {...result,insertion:true,host:'powerpoint',acknowledgement:session.acknowledgement===true};
+  }
   docx=await createDocx([{ole,layout}],{fragment:true,initializeContext:changedContext,numberingFamily:'mathtype',insertionBody:true});
   const result=await wordSession('native-complete',{ticket:payload.ticket,session:session.session,native:native.toString('base64'),...pdf,docx:docx.toString('base64')});
   markWordTicketEnded(payload.ticket);
@@ -355,6 +365,10 @@ export async function desktopRequest(request,execution={}) {
  if(action==='wordDocumentStatus')return nativeWordRequest('native-document-status',payload);
  if(action==='wordDocumentCancel')return nativeWordRequest('native-document-cancel',payload);
  if(action==='wordWorkspaceStatus')return nativeWordRequest('native-document-workspace-status',payload);
+ if(action==='pptWorkspaceStatus')return nativeWordRequest('ppt-workspace-status',payload??{});
+ if(action==='pptDocumentOpen')return nativeWordRequest('ppt-document-open',payload,30000);
+ if(action==='pptDocumentThumbnails')return nativeWordRequest('ppt-document-thumbnails',payload,30000);
+ if(action==='pptEquationActivate')return nativeWordRequest('ppt-equation-activate',payload,25000);
  if(action==='numberingPreview')return {text:previewNumberFormat(payload.pattern,payload.values)};
  if(action==='typography-default')return {profile:factoryTypography(),spaces:TYPOGRAPHY_SPACES,extraSizes:TYPOGRAPHY_EXTRA_SIZES,factorySource:MATHTYPE_FACTORY_SOURCE};
  if(action==='preferencesImport'){
@@ -398,7 +412,7 @@ export async function desktopRequest(request,execution={}) {
  if(action==='wordSessionInsert')return insertWordEquation(payload);
  if(action==='wordSessionNavigate'){const result=await wordSession('native-navigate',{ticket:payload.ticket,index:payload.index});markWordTicketEnded(payload.ticket);return result;}
  if(action==='wordSessionThumbnails'){
-  if(!Array.isArray(payload.indices)||payload.indices.length>4||payload.indices.some(i=>!Number.isInteger(i)||i<0))throw Error('Invalid thumbnail batch');
+  if(!Array.isArray(payload.indices)||payload.indices.length>8||payload.indices.some(i=>!Number.isInteger(i)||i<0))throw Error('Invalid thumbnail batch');
   const initial=await verifyWordThumbnailSession(payload);
   let scheduled=0;
   const renderThumbnail=async o=>{
@@ -505,7 +519,7 @@ export async function desktopRequest(request,execution={}) {
   let submittedNative,nativeSha256;
   try{submittedNative=editedNative.toString('base64');nativeSha256=hash(editedNative);}finally{editedNative.fill(0);}
   if(existingNumberOnly&&submittedNative!==session.native)throw Error('仅改编号时不能修改公式内容');
-  const needsThumbnail=session.acknowledgement===true&&!!session.document?.identity&&!thumbnailCache.has(nativeSha256);
+  const needsThumbnail=session.acknowledgement===true&&(!!session.document?.identity||session.host==='powerpoint')&&!thumbnailCache.has(nativeSha256);
   let png,preview;
   if(existingNumberOnly){
    preview=numberOnlyPreview;
@@ -516,7 +530,8 @@ export async function desktopRequest(request,execution={}) {
   if(png)cacheThumbnail(nativeSha256,previewDataUrl(png));
   const result=await wordSession('native-complete',{ticket:payload.ticket,session:session.session,native:submittedNative,...preview,...target?{target}:{},...numbering?{numbering}:{}});
   markWordTicketEnded(payload.ticket);
-  return {...result,...session.acknowledgement?{acknowledgement:true}:{}};
+  const pptThumb=session.host==='powerpoint'&&thumbnailCache.has(nativeSha256)?{thumbnail:{nativeSha256,image:thumbnailCache.get(nativeSha256)}}:{};
+  return {...result,...session.host==='powerpoint'?{host:'powerpoint',nativeSha256,...pptThumb}:{},...session.acknowledgement?{acknowledgement:true}:{}};
  }
  if(action==='validate') {
   const ole=applyRuler(makeNewOle(payload.latex,payload.typography),payload),o=inspectOle(ole),latex=oleLatex(ole);
@@ -557,7 +572,7 @@ export async function desktopRequest(request,execution={}) {
   const mainStoryOnly=execution.wordMainStoryOnly===true;
   let chosen=mainStoryOnly?objects.filter(object=>object.mainDocument):objects;
   if(payload.onlyIndices!==undefined){
-   if(!Array.isArray(payload.onlyIndices)||payload.onlyIndices.length>4||payload.onlyIndices.some(i=>!Number.isInteger(i)||i<0||!objects[i]||mainStoryOnly&&!objects[i].mainDocument))throw Error('Invalid thumbnail indices');
+   if(!Array.isArray(payload.onlyIndices)||payload.onlyIndices.length>8||payload.onlyIndices.some(i=>!Number.isInteger(i)||i<0||!objects[i]||mainStoryOnly&&!objects[i].mainDocument))throw Error('Invalid thumbnail indices');
    chosen=[...new Set(payload.onlyIndices)].map(index=>objects[index]);
   }
   const storedPaths=new Map(),protectedPreviews=new Map(),entries=[];
@@ -673,7 +688,7 @@ function writeWorkerReply(reply){
 if(await isMainModule(import.meta.url)){
  if(process.argv.includes('--stdio-worker')){
   const rendering=createRenderScheduler(warmNativeRenderer().catch(()=>process.stderr.write('Renderer warmup failed\n')));
-  const control=new Set(['wordSessionRead','wordSessionVerifyInsertion','wordSessionDocument','wordSessionObject','wordSessionCancel','wordSessionStatus','wordSessionNavigate','wordDocumentOpen','wordDocumentStatus','wordDocumentCancel','wordDocumentThumbnailCancel','wordWorkspaceStatus','typography-default','numberingPreview','draftStatus','draftSave','draftClear']),inflight=new Set();
+  const control=new Set(['wordSessionRead','wordSessionVerifyInsertion','wordSessionDocument','wordSessionObject','wordSessionCancel','wordSessionStatus','wordSessionNavigate','wordDocumentOpen','wordDocumentStatus','wordDocumentCancel','wordDocumentThumbnailCancel','wordWorkspaceStatus','pptWorkspaceStatus','pptDocumentOpen','pptDocumentThumbnails','pptEquationActivate','typography-default','numberingPreview','draftStatus','draftSave','draftClear']),inflight=new Set();
   // One app-owned process, no socket/listener. Preserve the existing one-shot
   // protocol for installers and tooling. A rejected request never poisons the
   // next request, and all writes/exports retain the same validation path.

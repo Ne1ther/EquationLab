@@ -24,13 +24,19 @@ struct EquationLabApp: App {
                     delegate.connect(bridge: bridge, updater: updater)
                     bridge.ensureNativeService()
                     bridge.verifyWordPlugin()
+                    bridge.verifyPowerPointPlugin()
                     bridge.presentDeferredWordSetup()
                     bridge.startWordWorkspaceObservation()
                     updater.start()
                 }
                 .onOpenURL { bridge.openWordURL($0) }
                 .onChange(of: scenePhase) { _, phase in
-                    if phase == .active { bridge.verifyWordPlugin(); updater.checkAutomaticallyIfDue() }
+                    if phase == .active {
+                        bridge.refreshRunningOfficeHosts()
+                        bridge.verifyWordPlugin()
+                        bridge.verifyPowerPointPlugin()
+                        updater.checkAutomaticallyIfDue()
+                    }
                 }
         }
         .defaultSize(width: 1380, height: 900)
@@ -125,9 +131,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidBecomeActive(_ notification: Notification) {
         bridge?.recordApplicationFocus(true)
         bridge?.refreshVisibleWordDocumentIfNeeded()
+        bridge?.updateWorkspacePollingSchedule()
         bridge?.syncActiveWordWorkspace()
     }
-    func applicationDidResignActive(_ notification: Notification) { bridge?.recordApplicationFocus(false) }
+    func applicationDidResignActive(_ notification: Notification) {
+        bridge?.recordApplicationFocus(false)
+        bridge?.completeDeferredReturnHideIfNeeded()
+        bridge?.updateWorkspacePollingSchedule()
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !updateInstall.inProgress { bridge?.reopenEditorFromDock() }

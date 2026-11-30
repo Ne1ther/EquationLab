@@ -56,10 +56,14 @@ function readStorage(file) {
   const cutoff=file.readUInt32LE(56);
   assert.equal(cutoff,4096);
   const streams=new Map();
-  for(let i=128;i<directory.length;i+=128){
+  const dirEntries=[];
+  for(let i=0;i<directory.length;i+=128){
     const entry=directory.subarray(i,i+128);
-    if(entry[66]!==2)continue;
+    const type=entry[66];
+    if(type===0){dirEntries.push(null);continue;}
     const name=entry.subarray(0,entry.readUInt16LE(64)-2).toString('utf16le');
+    dirEntries.push({idx:i/128,type,name,color:entry[67],left:entry.readInt32LE(68),right:entry.readInt32LE(72),child:entry.readInt32LE(76)});
+    if(type!==2)continue;
     const start=entry.readInt32LE(116),size=entry.readUInt32LE(120),regular=size>=cutoff;
     assert.equal(entry.readUInt32LE(124),0);
     const contents=regular?chain(start,fat,seen,size,sector):
@@ -69,6 +73,34 @@ function readStorage(file) {
       });
     assert.equal(contents.length,size);
     streams.set(name,{contents,regular});
+  }
+  // Verify MS-CFB Section 2.6.4 Red-Black BST invariants on Root Entry children.
+  const cmpName=(a,b)=>{
+    if(a.length!==b.length)return a.length-b.length;
+    const ua=a.toUpperCase(),ub=b.toUpperCase();
+    for(let k=0;k<ua.length;k++){const d=ua.charCodeAt(k)-ub.charCodeAt(k);if(d!==0)return d;}
+    return 0;
+  };
+  const rootChild=dirEntries[0].child;
+  if(rootChild>=0){
+    assert.equal(dirEntries[rootChild].color,1,'MS-CFB root child must be BLACK');
+    const checkRb=(idx,min,max)=>{
+      if(idx<0)return 1;
+      const node=dirEntries[idx];
+      assert.ok(node,`directory node ${idx} must exist`);
+      assert.ok(node.color===0||node.color===1,'node color must be RED(0) or BLACK(1)');
+      if(min!==null)assert.ok(cmpName(node.name,min)>0,`BST order violated: ${node.name} <= ${min}`);
+      if(max!==null)assert.ok(cmpName(node.name,max)<0,`BST order violated: ${node.name} >= ${max}`);
+      if(node.color===0){
+        if(node.left>=0)assert.equal(dirEntries[node.left].color,1,'consecutive RED nodes on left');
+        if(node.right>=0)assert.equal(dirEntries[node.right].color,1,'consecutive RED nodes on right');
+      }
+      const lh=checkRb(node.left,min,node.name);
+      const rh=checkRb(node.right,node.name,max);
+      assert.equal(lh,rh,`Red-Black black-height mismatch at ${node.name}`);
+      return lh+(node.color===1?1:0);
+    };
+    checkRb(rootChild,null,null);
   }
   assert.ok(fat.every((entry,i)=>seen.has(i)||entry===free),'unused FAT entries must be FREESECT');
   assert.ok(miniFat.every((entry,i)=>seenMini.has(i)||entry===free),'unused MiniFAT entries must be FREESECT');

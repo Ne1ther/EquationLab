@@ -6,9 +6,12 @@
   let current,numberFreshness,rows=[],epoch=0,revision=0,reset=true;const dirty=new Set(),previewDirty=new Set();
   const numberStatus=(freshness,numberText)=>freshness==='stale'?'stale':freshness==='loading'&&!numberText?'pending':'snapshot';
   const row=(object,document,freshness,id=object.index)=>{
-   const numberText=typeof object.layout?.numberText==='string'?object.layout.numberText.trim():'';
-   const detail=object.formulaMessages?.zh??(object.error?'这条公式已设为只读，保留原始 MathType 数据。':document.savedCatalogue?'在 Word 中打开此公式':'原生 MathType · '+object.application);
-   return {id,position:document.documentPosition===undefined||document.savedCatalogue?object.index+1:document.documentPosition+1,label:'公式 '+(id+1),detail,...object.formulaMessages?{detailEnglish:object.formulaMessages.en}:{},latex:object.error&&!object.formulaMessages?'':object.latex||'',image:object.image||null,...object.imageDeferred?{imageDeferred:true}:{},readOnly:!!object.error,numberText:numberText||null,numberStatus:document.savedCatalogue&&freshness!=='stale'?'catalogue':numberStatus(freshness,numberText),
+   const rawNumber=typeof object.layout?.numberText==='string'?object.layout.numberText:typeof object.numberText==='string'?object.numberText:'';
+   const numberText=rawNumber.trim();
+   const isPptCatalog=document?.host==='powerpoint'&&document?.pptCatalog===true;
+   const detail=object.formulaMessages?.zh??(object.error?'这条公式已设为只读，保留原始 MathType 数据。':isPptCatalog?'点击在 PowerPoint 中编辑此公式':document.savedCatalogue?'在 Word 中打开此公式':'原生 MathType · '+(object.application||'MathType'));
+   const detailEnglish=object.formulaMessages?.en??(isPptCatalog?'Click to edit this equation in PowerPoint':undefined);
+   return {id,position:document.documentPosition===undefined||document.savedCatalogue?object.index+1:document.documentPosition+1,label:'公式 '+(id+1),detail,...detailEnglish?{detailEnglish}:{},latex:object.error&&!object.formulaMessages?'':object.latex||'',image:object.image||null,...object.imageDeferred?{imageDeferred:true}:{},readOnly:!!object.error||object.readOnly===true,numberText:numberText||null,...Number.isInteger(object.slideIndex)?{slideIndex:object.slideIndex}:{},...Number.isInteger(object.slideOrdinal)?{slideOrdinal:object.slideOrdinal}:{},...Number.isInteger(object.slideEquationCount)?{slideEquationCount:object.slideEquationCount}:{},numberStatus:document.savedCatalogue&&freshness!=='stale'?'catalogue':numberStatus(freshness,numberText),
     ...revealBinding?{revealToken:revealBinding(document,id)}:{}};
   };
   function catalogueRow(document,freshness,id){

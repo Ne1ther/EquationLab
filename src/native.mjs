@@ -687,6 +687,18 @@ function stixCharRecord(value,ctx,binding,embellishments){
  const typeface=ctx.explicit({font:'STIX Two Math',nativeEncoding:binding.encoding,bits:binding.bits},value);
  return charRecord(matching?original:value,{typeface,embellishments,...matching?{fontPosition:binding.position,widePosition:binding.widePosition}:{}});
 }
+function embellishedFunction(node){
+ if(node?.kind==='seq'&&node.items.length===1)return embellishedFunction(node.items[0]);
+ if(node?.kind==='accent'){
+  const id=node.embellishment??accentCodes[node.command];
+  if(!primeCounts[id])return null;
+  const fn=embellishedFunction(node.body);
+  if(fn)fn.embellishments.push(id);
+  return fn;
+ }
+ if(node?.kind==='function'&&node.value.length)return {value:node.value,embellishments:[]};
+ return null;
+}
 function embellishedCharacter(node,style){
  if(node?.kind==='seq'&&node.items.length===1)return embellishedCharacter(node.items[0],style);
  if(node?.kind==='style')return embellishedCharacter(node.body,combineStyle(style,node.style));
@@ -841,6 +853,8 @@ function emit(n,ctx,style){
     const hat=n.command==='widehat',arc=n.command==='overparen',joint=n.command==='mtjstat';return tmpl(joint?35:arc?34:hat?33:32,[slot(n.body,ctx,undefined,style),charRecord(joint?'\uee0d':arc?'⌢':hat?'̂':'̃',{typeface:22})]);
   }
   if(n.kind==='accent'||n.kind==='stixGlyph'){
+    const fn=n.kind==='accent'?embellishedFunction(n):null;
+    if(fn)return cat(...[...fn.value].map((ch,i)=>charRecord(ch,{typeface:2,options:i===0?2:0,...i===fn.value.length-1?{embellishments:fn.embellishments}:{}})));
     const c=embellishedCharacter(n,style);
     if(!c){
       if(n.command==='bar')return tmpl(13,[slot(n.body,ctx,undefined,style)]);
@@ -1504,6 +1518,17 @@ function renderLine(n,ctx){
   const latex=renderNodes(n.children,local);
   return ctx.line?ctx.line(n,latex,local):rulerLatex(latex,local);
 }
+function trailingFunctionPrimes(node,ctx){
+  if(!node.children?.length)return null;
+  const primes=[];
+  for(const e of node.children){
+    if(isDefinition(e.type)||isSizeRecord(e.type)||e.type===7)continue;
+    if(e.type!==6||!primeCounts[e.embellishment])return null;
+    if(!ctx.fontToken&&!ctx.copying&&ctx.recordColors.get(e.start)!==ctx.charColors.get(node.start))return null;
+    primes.push(e);
+  }
+  return primes.length?primes:null;
+}
 function renderNodes(nodes,ctx,{top=false}={}){
   // Our encoder brackets explicit \displaystyle with native Full-size records.
   // Decode only a paired scope, so ordinary MathType size changes stay native
@@ -1540,14 +1565,38 @@ function renderNodes(nodes,ctx,{top=false}={}){
           for(const c of run)out.push(renderChar(c,ctx));
         }
         i=end-1;
-      }else if(n.typeface===2&&!(n.children?.length)&&ctx.fontToken){
-        const group=[n];let j=i+1;for(;j<nodes.length;j++){const c=nodes[j];if(c.type!==2||c.typeface!==2||c.children?.length||c.options&2||!/[A-Za-z]/.test(String.fromCharCode(c.code)))break;group.push(c);}out.push(`\\mathop{${group.map(c=>renderChar(c,ctx)).join('')}}\\nolimits`);i=j-1;
-      }else if(n.typeface===2&&!(n.children?.length)&&!ctx.fontToken){
+      }else if(n.typeface===2&&/[A-Za-z]/.test(String.fromCharCode(n.code))&&(!(n.children?.length)||trailingFunctionPrimes(n,ctx))&&ctx.fontToken){
+        const group=[n];let j=i+1;
+        if(!n.children?.length){
+          for(;j<nodes.length;j++){
+            const c=nodes[j];
+            if(c.type!==2||c.typeface!==2||c.options&2||!/[A-Za-z]/.test(String.fromCharCode(c.code)))break;
+            if(!c.children?.length){group.push(c);continue;}
+            if(trailingFunctionPrimes(c,ctx)){group.push(c);j++;}
+            break;
+          }
+        }
+        out.push(`\\mathop{${group.map(c=>renderChar(c,ctx)).join('')}}\\nolimits`);i=j-1;
+      }else if(n.typeface===2&&(!(n.children?.length)||trailingFunctionPrimes(n,ctx)&&/[A-Za-z]/.test(String.fromCharCode(n.code)))&&!ctx.fontToken){
         if(characterStyle(n,ctx)!=='function'){out.push(renderChar(n,ctx));continue;}
-        let name=String.fromCharCode(n.code),j=i+1;
-        for(;j<nodes.length;j++){const c=nodes[j];if(c.type!==2||c.typeface!==2||c.children?.length||c.options&0xc2||!/[A-Za-z]/.test(String.fromCharCode(c.code))||characterStyle(c,ctx)!=='function'||ctx.charColors.get(c.start)!==ctx.charColors.get(n.start))break;name+=String.fromCharCode(c.code);}
+        let name=String.fromCharCode(n.code),j=i+1,primes=n.children?.length?trailingFunctionPrimes(n,ctx):null;
+        if(!primes){
+          for(;j<nodes.length;j++){
+            const c=nodes[j];
+            if(c.type!==2||c.typeface!==2||c.options&0xc2||!/[A-Za-z]/.test(String.fromCharCode(c.code))||characterStyle(c,ctx)!=='function'||ctx.charColors.get(c.start)!==ctx.charColors.get(n.start))break;
+            if(!c.children?.length){name+=String.fromCharCode(c.code);continue;}
+            const tailPrimes=trailingFunctionPrimes(c,ctx);
+            if(tailPrimes){name+=String.fromCharCode(c.code);primes=tailPrimes;j++;}
+            break;
+          }
+        }
         characterStyle(n,ctx);
-        if(/^[A-Za-z]+$/.test(name)){const expression=['min','max'].includes(name)?`\\${name}\\nolimits `:functions.has(name)||['lim','limsup','liminf','sup','inf'].includes(name)?`\\${name} `:`\\operatorname{${name}}`,color=ctx.charColors?.get(n.start);out.push(editableColor(expression,color,ctx));i=j-1;}else out.push(renderChar(n,ctx));
+        if(/^[A-Za-z]+$/.test(name)){
+          let expression=['min','max'].includes(name)?`\\${name}\\nolimits `:functions.has(name)||['lim','limsup','liminf','sup','inf'].includes(name)?`\\${name} `:`\\operatorname{${name}}`;
+          if(primes)for(const e of primes)expression=preservedMacro(embellishmentMacro(e.embellishment),expression);
+          const color=ctx.charColors?.get(n.start);
+          out.push(editableColor(expression,color,ctx));i=j-1;
+        }else out.push(renderChar(n,ctx));
       }else out.push(renderChar(n,ctx));
     }
     else if(n.type===3){const script=[27,28,29].includes(n.selector)&&!n.variation,local=script?ctx:structureColorContext(n,ctx),latex=renderTemplate(n,local),rendered=ctx.template?ctx.template(n,latex,local):script?latex:editableColor(latex,local.inheritedColor,ctx),previous=nodes.slice(0,i).findLast(c=>[1,2,3,4,5].includes(c.type)),previousScript=previous?.type===3&&[27,28,29].includes(previous.selector)&&!previous.variation;

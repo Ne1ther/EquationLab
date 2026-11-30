@@ -5,18 +5,18 @@
 <h1 align="center">Equation Lab</h1>
 
 <p align="center">
-  Keep editing existing MathType equations in Word on Apple Silicon Macs.
+  Keep editing existing MathType equations in Word (and optionally PowerPoint) on Apple Silicon Macs.
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.7.13"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.0"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-2f3437?style=flat-square" alt="macOS 14+ Apple Silicon">
-  <img src="https://img.shields.io/badge/Word-Desktop%20for%20Mac-1f6feb?style=flat-square" alt="Word for Mac">
+  <img src="https://img.shields.io/badge/Office-Word%20%2B%20Optional%20PowerPoint-1f6feb?style=flat-square" alt="Word and optional PowerPoint for Mac">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.7.13/Equation-Lab-0.7.13.pkg"><strong>⬇ Download v0.7.13 Installer (build 117)</strong></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.8.0/Equation-Lab-0.8.0.pkg"><strong>⬇ Download v0.8.0 Installer (build 118)</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4">▶ 29s Walkthrough</a>
   &nbsp;·&nbsp;
@@ -34,7 +34,7 @@
 </p>
 
 > [!NOTE]
-> Requires an **Apple Silicon Mac running macOS 14 or later** and **desktop Word for Mac** for Word integration. The installer bundles the app, Word plugin, fonts, and runtime — MathType is not required.
+> Requires an **Apple Silicon Mac running macOS 14 or later** and **desktop Word / PowerPoint for Mac** for Office integration. The installer bundles the app, Word plugin, optional PowerPoint plugin, fonts, and runtime — MathType is not required. **By default, the installer only installs the app and Word plugin; the PowerPoint plugin is strictly opt-in from the app’s Office Plugins panel after reviewing permissions and risks.**
 
 ---
 
@@ -45,8 +45,8 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>In-place Word editing &amp; standalone drafting</strong><br><br>
-      Use the <strong>Equation Lab</strong> ribbon in Word to insert inline, centered, or left/right-numbered equations, or <strong>double-click an existing MathType equation</strong> to edit and save it back in place. Browse multiple open Word documents in the sidebar (even files with the same name), search by number or LaTeX, load long documents progressively, export PDF / SVG / PNG, and rely on unsaved-draft protection.<br><br>
+      <strong>In-place Word editing &amp; optional PowerPoint plugin</strong><br><br>
+      Use the <strong>Equation Lab</strong> ribbon in Word to insert inline, centered, or left/right-numbered equations, or <strong>double-click an existing MathType equation</strong> to edit in place — with equation padding, superscript alignment, and STIX Two Math stretched delimiters aligned to Windows MathType 7.8. You can also opt in to the <strong>PowerPoint plugin</strong> from the <strong>Office Plugins</strong> panel for dark-slide transparent equations, automatic discovery of open <code>.pptx</code> decks with a slide-by-slide formula list, double-click editing, and ribbon insertion.<br><br>
       <a href="docs/features.md">Editor guide</a> · <a href="docs/draft-recovery.md">Draft recovery</a>
     </td>
     <td width="50%" valign="top">
@@ -94,9 +94,9 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
 ## Quick start
 
 1. Save your open documents and quit both **Word** and **Equation Lab**.
-2. Download `Equation-Lab-0.7.13.pkg` from [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) (verify against `SHA256SUMS.txt`) and run the installer.
+2. Download `Equation-Lab-0.8.0.pkg` from [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) (verify against `SHA256SUMS.txt`) and run the installer.
 3. Open **Equation Lab** first, grant Office folder access if prompted, and run **Install / Update Word plugin**.
-4. Reopen **Word** to use the **Equation Lab** ribbon at the top, or double-click an existing MathType equation.
+4. Reopen **Word** to use the **Equation Lab** ribbon at the top, or double-click an existing MathType equation. To also enable **PowerPoint**, open the **Office Plugins** panel in the top-right toolbar and review its permissions and risks first (see [Install &amp; Troubleshooting](docs/install.md)).
 
 > [!TIP]
 > **Try a ready-made document**: **[Download the 30-equation Word sample (DOCX)](docs/examples/equation-lab-30-formulas.docx)** · [View PDF](docs/examples/equation-lab-30-formulas.pdf). Includes radicals, sums, integrals, matrices, numbering, and cross-references so you can test double-click editing and batch tools right away.

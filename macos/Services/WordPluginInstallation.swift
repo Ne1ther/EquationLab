@@ -219,6 +219,9 @@ extension DesktopBridge {
         restoreWordOfficeAccess()
         guard refreshWordApplication() else {
             wordPluginDiagnosticInput = ["installation": ["phase": "failed", "error": ["code": "WORD_NOT_FOUND"]]]
+            wordPluginConnected = false
+            wordPluginPhase = ""
+            wordPluginNeedsUpdate = false
             nativeWordStatus = "没有找到桌面版 Microsoft Word。请安装 Word，或选择它的实际位置。"
             if showResult { installationMessage = nativeWordStatus }
             return
@@ -275,7 +278,8 @@ extension DesktopBridge {
                 let success = completed["ok"] as? Bool == true
                 let phase = completed["phase"] as? String ?? "failed"
                 let errorCode = (completed["error"] as? [String: Any])?["code"] as? String
-                self.wordOfficeAccessRequired = ["WORD_SETTINGS_ACCESS_DENIED", "WORD_STARTUP_ACCESS_DENIED"].contains(errorCode ?? "")
+                let nextOfficeAccess = ["WORD_SETTINGS_ACCESS_DENIED", "WORD_STARTUP_ACCESS_DENIED"].contains(errorCode ?? "")
+                if self.wordOfficeAccessRequired != nextOfficeAccess { self.wordOfficeAccessRequired = nextOfficeAccess }
                 let expectedVersion = self.nativeArtifactURL?
                     .appendingPathComponent("artifact-manifest.json")
                 let expected = expectedVersion.flatMap { try? Data(contentsOf: $0) }
@@ -286,13 +290,19 @@ extension DesktopBridge {
                 self.wordPluginDiagnosticInput["installation"] = completed
                 self.wordPluginDiagnosticInput["installationElapsedMs"] = elapsedMs
                 if let expected { self.wordPluginDiagnosticInput["expectedHelperVersion"] = expected }
+                let needsUpdate = success && expected != nil && installedVersion != nil && expected != installedVersion
+                let nextPhase = success ? phase : ""
+                if self.wordPluginPhase != nextPhase { self.wordPluginPhase = nextPhase }
+                if self.wordPluginNeedsUpdate != needsUpdate { self.wordPluginNeedsUpdate = needsUpdate }
+                let nextConnected = success && phase == "native-registered"
+                if self.wordPluginConnected != nextConnected { self.wordPluginConnected = nextConnected }
                 let message: String
                 if !success {
                     message = self.wordOfficeAccessRequired
                         ? "macOS 尚未允许访问 Word 文件夹。请点击“允许访问 Word 文件夹”，在系统文件窗口中确认已定位的 Office 文件夹，然后重试。"
                         : (completed["error"] as? [String: Any])?["message"] as? String
                         ?? completed["error"] as? String ?? "Word 插件操作未完成。"
-                } else if let expected, let installedVersion, expected != installedVersion {
+                } else if needsUpdate {
                     message = "当前 Word 插件需要更新。点击“安装 / 更新 Word 插件”即可自动完成。"
                 } else {
                     switch phase {
@@ -305,7 +315,8 @@ extension DesktopBridge {
                     default: message = "Word 插件操作已完成。"
                     }
                 }
-                self.nativeWordStatus = success || self.wordOfficeAccessRequired ? message : "未能确认 Word 插件连接。"
+                let nextWordStatus = success || self.wordOfficeAccessRequired ? message : "未能确认 Word 插件连接。"
+                if self.nativeWordStatus != nextWordStatus { self.nativeWordStatus = nextWordStatus }
                 if showResult { self.installationMessage = message }
             }
         }

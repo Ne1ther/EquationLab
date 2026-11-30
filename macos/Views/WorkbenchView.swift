@@ -6,6 +6,7 @@ struct WorkbenchView: View {
     @ObservedObject var updater: AppUpdater
     @State private var columns: NavigationSplitViewVisibility = .all
     @State private var showsSkillFirst = false
+    @State private var preferredOfficeHost: OfficeHostProduct? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -56,12 +57,15 @@ struct WorkbenchView: View {
                 .fixedSize()
                 .help(bridge.t("搜索现有命令、符号与模板 (⌘K)"))
                 .accessibilityLabel(bridge.t("搜索命令"))
-                Button { bridge.showOfficePlugins = true } label: { OfficeProductLabel(bridge: bridge, showsTitle: false).frame(width: 28, height: 26) }
-                    .buttonStyle(WorkbenchButtonStyle(horizontalPadding: 2))
-                    .help(pluginSetupLabel)
-                    .accessibilityLabel(pluginSetupLabel)
+                OfficeHostStackControl(state: bridge.officeHostStackState) { host in
+                    showsSkillFirst = false
+                    preferredOfficeHost = host
+                    bridge.showOfficePlugins = true
+                }
+                .equatable()
                 AICoordinationControl(english: bridge.language.usesEnglish) {
                     showsSkillFirst = true
+                    preferredOfficeHost = nil
                     bridge.showOfficePlugins = true
                 }
                 InterfaceLanguageMenu(bridge: bridge)
@@ -93,18 +97,21 @@ struct WorkbenchView: View {
         }) { CommandSearch(bridge: bridge) }
         .sheet(isPresented: $bridge.showCompatibility) { CompatibilitySheet(bridge: bridge) }
         .sheet(isPresented: $updater.showPanel) { AppUpdateSheet(updater: updater, bridge: bridge) }
-        .sheet(isPresented: $bridge.showOfficePlugins, onDismiss: { showsSkillFirst = false }) {
-            OfficePluginSheet(bridge: bridge, showsSkillFirst: showsSkillFirst)
+        .sheet(isPresented: $bridge.showOfficePlugins, onDismiss: {
+            showsSkillFirst = false
+            preferredOfficeHost = nil
+        }) {
+            OfficePluginSheet(bridge: bridge, showsSkillFirst: showsSkillFirst, preferredHost: preferredOfficeHost)
         }
         .sheet(isPresented: $bridge.showDocumentTools) { DocumentToolsSheet(bridge: bridge) }
         .sheet(isPresented: $bridge.showMatrixBuilder) { MatrixBuilder(bridge: bridge) }
-        .alert(bridge.t("Word 插件安装"), isPresented: Binding(get: { !bridge.showOfficePlugins && !bridge.installationMessage.isEmpty }, set: { if !$0 { bridge.installationMessage = "" } })) {
+        .alert(bridge.t("Office 插件"), isPresented: Binding(get: { !bridge.showOfficePlugins && !bridge.installationMessage.isEmpty }, set: { if !$0 { bridge.installationMessage = "" } })) {
             Button(bridge.t("好"), role: .cancel) { bridge.installationMessage = "" }
         } message: { Text(bridge.t(bridge.installationMessage)) }
     }
 
     private var pluginSetupLabel: String {
-        bridge.language.usesEnglish ? "Manage Word Add-in and Skill" : "管理 Word 插件与 Skill"
+        bridge.language.usesEnglish ? "Manage Word, PowerPoint Add-ins and Skill" : "管理 Word / PowerPoint 插件与 Skill"
     }
 
     private var editorPane: some View {

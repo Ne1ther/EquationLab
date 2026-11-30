@@ -267,11 +267,11 @@ test('Rapid scrolling coalesces surviving visible rows into bounded thumbnail ba
  const {show,source}=thumbnailVisibilityTest(async indices=>batches.push(indices));
  for(const index of [4,5,6,7,8])show(index);
  for(const index of [4,5,6,7,8])show(index,false);
- for(const index of [71,72,73,74,75,76])show(index);
+ for(const index of [71,72,73,74,75,76,77,78,79,80])show(index);
  await settle();
- assert.deepEqual(batches,[[71,72,73,74],[75,76]]);
+ assert.deepEqual(batches,[[71,72,73,74,75,76,77,78],[79,80]]);
  assert.equal(source.objects[4].image,undefined);
- assert.equal(source.objects[76].image,'image-76');
+ assert.equal(source.objects[80].image,'image-80');
 });
 
 test('Favorite thumbnails discard late results for an evicted entry and schedule the new list',async()=>{

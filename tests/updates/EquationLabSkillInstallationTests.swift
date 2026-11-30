@@ -290,32 +290,56 @@ final class EquationLabSkillInstallationTests: XCTestCase {
         }
     }
 
-    func testPassiveStatusDoesNotProbeManualSharedSymlinkAndExplicitActionsStillProtect() throws {
+    func testPassiveStatusProtectsTCCSensitiveSymlinksWhileVerifyingSafeAndExplicitChecks() throws {
         try withFixture { installer in
             let files = FileManager.default
             try files.createDirectory(at: installer.sharedDirectory, withIntermediateDirectories: true)
 
-            // 1. Valid external skill linked at ~/.agents/skills/equation-lab must stay unverified in passive status.
+            // 1. Safe (non-TCC) symlink at ~/.agents/skills/equation-lab verifies immediately on passive load!
             try files.createSymbolicLink(at: installer.sharedDestination, withDestinationURL: installer.source)
             let claudeDir = installer.userHome.appendingPathComponent(".claude/skills", isDirectory: true)
             let claudeDest = claudeDir.appendingPathComponent("equation-lab")
             try files.createDirectory(at: claudeDir, withIntermediateDirectories: true)
             try files.createSymbolicLink(atPath: claudeDest.path, withDestinationPath: "../../.agents/skills/equation-lab")
 
-            let validSnapshot = installer.statusSnapshot()
-            XCTAssertEqual(validSnapshot.shared, .unverifiedLink)
-            XCTAssertEqual(validSnapshot.linkStatus(for: .claude), .unverifiedLink)
-            XCTAssertEqual(validSnapshot.linkStatus(for: .antigravity), .notLinked)
-            XCTAssertEqual(installer.clientLinkStatus(.claude), .unverifiedLink)
+            XCTAssertFalse(installer.isSymlinkTargetTCCSensitive(installer.source))
+            let safeSnapshot = installer.statusSnapshot()
+            XCTAssertEqual(safeSnapshot.shared, .linked)
+            XCTAssertEqual(safeSnapshot.linkStatus(for: .claude), .linked)
+            XCTAssertEqual(safeSnapshot.linkStatus(for: .antigravity), .notLinked)
+            XCTAssertEqual(installer.clientLinkStatus(.claude), .linked)
 
-            // Explicit checks and operations still verify and preserve the valid manual symlink.
+            // Explicit operations still verify and preserve the valid manual symlink.
             XCTAssertEqual(installer.existing(at: installer.sharedDestination), .linked)
             XCTAssertEqual(try installer.install(in: installer.sharedDirectory), installer.sharedDestination)
             XCTAssertEqual(try installer.link(.claude).path, claudeDest.path)
             XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: installer.sharedDestination.path), installer.source.path)
 
-            // 2. Unreadable target (0o000 parent) must not block or fail passive status, client status, or export.
-            let lockedParent = installer.userHome.deletingLastPathComponent().appendingPathComponent("Locked Docs", isDirectory: true)
+            // 2. TCC-sensitive symlink target under userHome/Documents stays .unverifiedLink on passive load,
+            //    and turns .linked when explicitly checked with verifySymlinkTarget: true!
+            let docsTarget = installer.userHome.appendingPathComponent("Documents/Skills/equation-lab", isDirectory: true)
+            try files.createDirectory(at: docsTarget.appendingPathComponent("scripts", isDirectory: true), withIntermediateDirectories: true)
+            try fixtureSkill.write(to: docsTarget.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+            try "#!/bin/sh\n".write(to: docsTarget.appendingPathComponent("scripts/run"), atomically: true, encoding: .utf8)
+            XCTAssertTrue(installer.isSymlinkTargetTCCSensitive(docsTarget))
+            XCTAssertTrue(installer.isSymlinkTargetTCCSensitive(installer.userHome.appendingPathComponent("Desktop/skill")))
+            XCTAssertTrue(installer.isSymlinkTargetTCCSensitive(installer.userHome.appendingPathComponent("Downloads/skill")))
+
+            try files.removeItem(at: installer.sharedDestination)
+            try files.createSymbolicLink(at: installer.sharedDestination, withDestinationURL: docsTarget)
+
+            let passiveDocsSnapshot = installer.statusSnapshot(verifySymlinkTarget: false)
+            XCTAssertEqual(passiveDocsSnapshot.shared, .unverifiedLink)
+            XCTAssertEqual(passiveDocsSnapshot.linkStatus(for: .claude), .unverifiedLink)
+            XCTAssertEqual(installer.clientLinkStatus(.claude), .unverifiedLink)
+
+            let verifiedDocsSnapshot = installer.statusSnapshot(verifySymlinkTarget: true)
+            XCTAssertEqual(verifiedDocsSnapshot.shared, .linked)
+            XCTAssertEqual(verifiedDocsSnapshot.linkStatus(for: .claude), .linked)
+            XCTAssertEqual(installer.clientLinkStatus(.claude, verifySymlinkTarget: true), .linked)
+
+            // 3. Unreadable target under TCC-sensitive Documents stays .unverifiedLink passively, .conflict explicitly.
+            let lockedParent = installer.userHome.appendingPathComponent("Documents/Locked Docs", isDirectory: true)
             let lockedTarget = lockedParent.appendingPathComponent("skills/equation-lab", isDirectory: true)
             try files.createDirectory(at: lockedTarget.appendingPathComponent("scripts", isDirectory: true), withIntermediateDirectories: true)
             try fixtureSkill.write(to: lockedTarget.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
@@ -349,6 +373,7 @@ final class EquationLabSkillInstallationTests: XCTestCase {
             // Explicit install/link against the unreadable target still protects the existing symlink as conflict.
             if geteuid() != 0 {
                 XCTAssertEqual(installer.existing(at: installer.sharedDestination), .conflict)
+                XCTAssertEqual(installer.statusSnapshot(verifySymlinkTarget: true).shared, .conflict)
                 XCTAssertThrowsError(try installer.install(in: installer.sharedDirectory)) {
                     XCTAssertEqual(($0 as? EquationLabSkillInstallation.Conflict)?.destination, installer.sharedDestination)
                 }
@@ -357,12 +382,12 @@ final class EquationLabSkillInstallationTests: XCTestCase {
                 }
             }
 
-            // 3. Dangling target and multi-hop external cycle stay unverified in passive status, conflict in explicit checks.
+            // 4. Dangling target and multi-hop external cycle outside TCC are caught immediately as .conflict.
             let missingTarget = installer.userHome.deletingLastPathComponent().appendingPathComponent("nonexistent/equation-lab")
             try files.removeItem(at: installer.sharedDestination)
             try files.createSymbolicLink(at: installer.sharedDestination, withDestinationURL: missingTarget)
-            XCTAssertEqual(installer.statusSnapshot().shared, .unverifiedLink)
-            XCTAssertEqual(installer.statusSnapshot().linkStatus(for: .claude), .unverifiedLink)
+            XCTAssertEqual(installer.statusSnapshot().shared, .conflict)
+            XCTAssertEqual(installer.statusSnapshot().linkStatus(for: .claude), .conflict)
             XCTAssertEqual(installer.existing(at: installer.sharedDestination), .conflict)
             XCTAssertThrowsError(try installer.install(in: installer.sharedDirectory)) {
                 XCTAssertEqual(($0 as? EquationLabSkillInstallation.Conflict)?.destination, installer.sharedDestination)
@@ -376,7 +401,7 @@ final class EquationLabSkillInstallationTests: XCTestCase {
             try files.createSymbolicLink(at: loopB, withDestinationURL: loopA)
             try files.removeItem(at: installer.sharedDestination)
             try files.createSymbolicLink(at: installer.sharedDestination, withDestinationURL: loopA)
-            XCTAssertEqual(installer.statusSnapshot().shared, .unverifiedLink)
+            XCTAssertEqual(installer.statusSnapshot().shared, .conflict)
             XCTAssertEqual(installer.existing(at: installer.sharedDestination), .conflict)
         }
     }
@@ -402,9 +427,14 @@ final class EquationLabSkillInstallationTests: XCTestCase {
             XCTAssertEqual(managedSnapshot.linkStatus(for: .claude), .linked)
             XCTAssertEqual(managedSnapshot.linkStatus(for: .antigravity), .linked)
 
-            // Replace the final item under the symlinked shared root with a manual external symlink.
+            // Replace the final item under the symlinked shared root with a TCC-sensitive manual symlink.
+            let docsSkill = installer.userHome.appendingPathComponent("Documents/LocalSkill/equation-lab", isDirectory: true)
+            try files.createDirectory(at: docsSkill.appendingPathComponent("scripts", isDirectory: true), withIntermediateDirectories: true)
+            try fixtureSkill.write(to: docsSkill.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+            try "#!/bin/sh\n".write(to: docsSkill.appendingPathComponent("scripts/run"), atomically: true, encoding: .utf8)
+
             try files.removeItem(at: realShared.appendingPathComponent("equation-lab", isDirectory: true))
-            try files.createSymbolicLink(at: realShared.appendingPathComponent("equation-lab"), withDestinationURL: installer.source)
+            try files.createSymbolicLink(at: realShared.appendingPathComponent("equation-lab"), withDestinationURL: docsSkill)
 
             let manualSnapshot = installer.statusSnapshot()
             XCTAssertEqual(manualSnapshot.shared, .unverifiedLink)
@@ -413,10 +443,16 @@ final class EquationLabSkillInstallationTests: XCTestCase {
             XCTAssertEqual(installer.clientLinkStatus(.claude), .unverifiedLink)
             XCTAssertEqual(installer.clientLinkStatus(.antigravity), .unverifiedLink)
 
+            let verifiedSnapshot = installer.statusSnapshot(verifySymlinkTarget: true)
+            XCTAssertEqual(verifiedSnapshot.shared, .linked)
+            XCTAssertEqual(verifiedSnapshot.linkStatus(for: .claude), .linked)
+            XCTAssertEqual(verifiedSnapshot.linkStatus(for: .antigravity), .linked)
+
             // Also verify lexical ~/.agents/skills/equation-lab client link and conflicting external client link.
             try files.removeItem(at: antigravityDest)
             try files.createSymbolicLink(atPath: antigravityDest.path, withDestinationPath: "../../../.agents/skills/equation-lab")
             XCTAssertEqual(installer.clientLinkStatus(.antigravity), .unverifiedLink)
+            XCTAssertEqual(installer.clientLinkStatus(.antigravity, verifySymlinkTarget: true), .linked)
 
             try files.removeItem(at: antigravityDest)
             try files.createSymbolicLink(at: antigravityDest, withDestinationURL: installer.source)

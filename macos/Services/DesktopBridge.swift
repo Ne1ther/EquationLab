@@ -80,9 +80,22 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     @Published var showOfficePlugins = false
     @Published var installationMessage = ""
     @Published var installationRunning = false
+    @Published var powerPointPluginChecking = false
     @Published var nativeWordStatus = "尚未安装 Word 插件"
     @Published var wordApplicationPath = ""
     @Published var wordApplicationVersion = ""
+    @Published var wordPluginConnected = false
+    @Published var wordPluginPhase = ""
+    @Published var wordPluginNeedsUpdate = false
+    @Published var nativePowerPointStatus = "尚未安装 PowerPoint 插件"
+    @Published var powerPointApplicationPath = ""
+    @Published var powerPointApplicationVersion = ""
+    @Published var powerPointRegistryInstalled = false
+    @Published var powerPointPluginConnected = false
+    @Published var powerPointPluginPhase = ""
+    @Published var isWordRunning = false
+    @Published var isPowerPointRunning = false
+    @Published var activeNativeHost = "word"
     @Published var wordOfficeAccessRequired = false
     @Published var wordPluginSetupPending = false
     @Published var wordPluginInstallationPending = false
@@ -93,6 +106,14 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     @Published var wordSessionIsInsertion = false
     @Published var wordDocumentRequestPending = false
     var lastWordPluginVerification: (date: Date, wordPID: pid_t?)?
+    var lastPowerPointPluginVerification: (date: Date, pptPID: pid_t?)?
+    private(set) var lastEndedNativeHost = "word"
+    var activeHostBundleIdentifier: String {
+        activeNativeHost == "powerpoint" ? PowerPointHostInstallation.bundleIdentifier : "com.microsoft.Word"
+    }
+    var returnHostBundleIdentifier: String {
+        lastEndedNativeHost == "powerpoint" ? PowerPointHostInstallation.bundleIdentifier : "com.microsoft.Word"
+    }
     var wordTicket: String?
     private var editorReady = false
     private var wordSessionDelivered = false
@@ -104,58 +125,238 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     private var deliveringWordTicket: String?
     private(set) var refreshWordDocumentAfterLoad = false
     private var wordWorkspaceTimer: Timer?
-    private var wordLaunchObserver: NSObjectProtocol?
+    private var wordWorkspaceTimerInterval: TimeInterval?
+    private var officeAppObservers: [NSObjectProtocol] = []
 
-    func startWordWorkspaceObservation() {
-        if wordLaunchObserver == nil {
-            wordLaunchObserver = NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
-            ) { [weak self] notification in
-                let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                guard application?.bundleIdentifier == "com.microsoft.Word" else { return }
-                Task { @MainActor [weak self] in
-                    self?.startWordWorkspaceObservation()
-                    self?.syncActiveWordWorkspace()
-                }
+    override init() {
+        super.init()
+        refreshRunningOfficeHosts()
+    }
+
+    var effectiveOfficeHost: OfficeHostProduct {
+        if wordSessionActive {
+            return activeNativeHost == "powerpoint" ? .powerpoint : .word
+        }
+        if state.activeHost == "powerpoint" || state.powerPointDocumentIdentity != nil {
+            return .powerpoint
+        }
+        if state.wordWorkspaceConnected || !state.openWordDocuments.isEmpty {
+            return .word
+        }
+        if state.powerPointWorkspaceConnected || !state.openPowerPointPresentations.isEmpty {
+            return .powerpoint
+        }
+        if isPowerPointRunning && !isWordRunning {
+            return .powerpoint
+        }
+        return .word
+    }
+
+    var wordConnectionStatus: OfficeHostConnectionStatus {
+        if wordPluginConnected || state.wordWorkspaceConnected || (wordSessionActive && activeNativeHost == "word") {
+            return wordPluginNeedsUpdate ? .partial : .connected
+        }
+        if wordPluginSetupPending || wordOfficeAccessRequired || wordPluginNeedsUpdate ||
+            wordPluginPhase == "awaiting-word-restart" || wordPluginPhase == "startup-path-mismatch" {
+            return .partial
+        }
+        return .idle
+    }
+
+    var powerPointConnectionStatus: OfficeHostConnectionStatus {
+        if powerPointPluginPhase == "native-registered" {
+            return .connected
+        }
+        if powerPointPluginPhase == "native-registered-edit-only" || powerPointPluginPhase == "awaiting-ppt-restart" {
+            return .partial
+        }
+        if (wordSessionActive && activeNativeHost == "powerpoint") || state.powerPointWorkspaceConnected {
+            return powerPointRegistryInstalled ? .connected : .partial
+        }
+        if powerPointPluginConnected {
+            return powerPointRegistryInstalled ? .connected : .partial
+        }
+        return .idle
+    }
+
+    var officeHostStackState: OfficeHostStackState {
+        let english = language.usesEnglish
+        let primary: OfficeHostProduct = effectiveOfficeHost == .powerpoint ? .powerpoint : .word
+        let wordStatus = wordConnectionStatus
+        let pptStatus = powerPointConnectionStatus
+        let wordText = t(nativeWordStatus)
+        let wordTooltip = english ? "Word Add-in: \(wordText)" : "Word 插件：\(wordText)"
+        let pptTooltip: String
+        if powerPointPluginPhase == "native-registered-edit-only" ||
+            (pptStatus == .partial && (powerPointPluginConnected || state.powerPointWorkspaceConnected) && !powerPointRegistryInstalled) {
+            pptTooltip = english
+                ? "PowerPoint Add-in connected (double-click edit ready; install EquationLab.reg to create new equations)"
+                : "PowerPoint 插件已连接（可双击编辑；装入 EquationLab.reg 后支持新建）"
+        } else {
+            let pptText = t(nativePowerPointStatus)
+            pptTooltip = english ? "PowerPoint Add-in: \(pptText)" : "PowerPoint 插件：\(pptText)"
+        }
+        let wordSummary: String
+        switch wordStatus {
+        case .connected:
+            wordSummary = english ? "Word connected" : "Word 已连接"
+        case .partial:
+            wordSummary = english ? "Word needs attention" : "Word 待完善"
+        case .idle:
+            wordSummary = english ? "Word not connected" : "Word 未连接"
+        }
+        let pptSummary: String
+        switch pptStatus {
+        case .connected:
+            pptSummary = english ? "PowerPoint connected" : "PowerPoint 已连接"
+        case .partial:
+            if powerPointPluginPhase == "native-registered-edit-only" ||
+                ((powerPointPluginConnected || state.powerPointWorkspaceConnected) && !powerPointRegistryInstalled) {
+                pptSummary = english ? "PowerPoint edit-only" : "PowerPoint 仅编辑模式"
+            } else {
+                pptSummary = english ? "PowerPoint needs restart" : "PowerPoint 待重启"
             }
+        case .idle:
+            pptSummary = english ? "PowerPoint not connected" : "PowerPoint 未连接"
         }
-        // Word can start after Equation Lab. The launch notification starts the
-        // timer then, so standalone editing does not wake up once per second.
-        guard wordWorkspaceTimer == nil, shouldPollWordWorkspace(wordRunning: isWordRunning) else { return }
-        let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.syncActiveWordWorkspace() }
-        }
-        timer.tolerance = 0.2
-        wordWorkspaceTimer = timer
+        let combinedTooltip = english
+            ? "\(wordSummary) · \(pptSummary) (Click to manage Office plugins)"
+            : "\(wordSummary) · \(pptSummary)（点击管理 Office 插件）"
+        let accessibilityLabel = english
+            ? "Manage Word and PowerPoint Add-ins"
+            : "管理 Word 与 PowerPoint 插件"
+        return OfficeHostStackState(
+            primaryHost: primary,
+            wordStatus: wordStatus,
+            powerPointStatus: pptStatus,
+            wordTooltip: wordTooltip,
+            powerPointTooltip: pptTooltip,
+            combinedTooltip: combinedTooltip,
+            accessibilityLabel: accessibilityLabel
+        )
     }
-    func shouldPollWordWorkspace(wordRunning: Bool) -> Bool {
-        hasWordSessionOrRequest || state.wordWorkspaceConnected || !state.openWordDocuments.isEmpty || wordRunning
+
+    func refreshRunningOfficeHosts() {
+        let wordRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word").isEmpty
+        let pptRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: PowerPointHostInstallation.bundleIdentifier).isEmpty
+        if isWordRunning != wordRunning { isWordRunning = wordRunning }
+        if isPowerPointRunning != pptRunning { isPowerPointRunning = pptRunning }
     }
-    private var isWordRunning: Bool {
-        !NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word").isEmpty
+
+    func workspacePollInterval(editorIsFrontmost: Bool, windowVisible: Bool, windowMiniaturized: Bool) -> TimeInterval? {
+        guard windowVisible && !windowMiniaturized else { return nil }
+        return editorIsFrontmost ? 2.0 : 4.0
     }
-    func syncActiveWordWorkspace() {
-        guard shouldPollWordWorkspace(wordRunning: isWordRunning) else {
+
+    func updateWorkspacePollingSchedule() {
+        refreshRunningOfficeHosts()
+        guard shouldPollWordWorkspace(wordRunning: isWordRunning, powerPointRunning: isPowerPointRunning) else {
             wordWorkspaceTimer?.invalidate()
             wordWorkspaceTimer = nil
+            wordWorkspaceTimerInterval = nil
             return
         }
-        guard editorReady, let webView, editorWindow?.isVisible == true,
-              deliveringWordTicket == nil, pendingWordTickets.isEmpty, !wordDocumentRequestPending, !filePanelPending else { return }
-        // Keep the picker current while the window is visible behind Word.
-        // Only a foreground editor may follow another document into an edit.
+        let windowVisible = editorWindow?.isVisible ?? true
+        let windowMiniaturized = editorWindow?.isMiniaturized ?? false
         let editorIsFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
-        let operation = editorIsFrontmost ? "nativeSyncWordWorkspace" : "nativeRefreshWordDocumentList"
+        guard let desired = workspacePollInterval(
+            editorIsFrontmost: editorIsFrontmost,
+            windowVisible: windowVisible,
+            windowMiniaturized: windowMiniaturized
+        ) else {
+            wordWorkspaceTimer?.invalidate()
+            wordWorkspaceTimer = nil
+            wordWorkspaceTimerInterval = nil
+            return
+        }
+        if wordWorkspaceTimer != nil && wordWorkspaceTimerInterval == desired { return }
+        wordWorkspaceTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: desired, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.syncActiveWordWorkspace() }
+        }
+        timer.tolerance = 0.4
+        wordWorkspaceTimer = timer
+        wordWorkspaceTimerInterval = desired
+    }
+
+    func startWordWorkspaceObservation() {
+        refreshRunningOfficeHosts()
+        if officeAppObservers.isEmpty {
+            let center = NSWorkspace.shared.notificationCenter
+            let handleOfficeLifecycle: @Sendable (Notification) -> Void = { [weak self] notification in
+                let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let bundleID = application?.bundleIdentifier
+                let isWord = bundleID == "com.microsoft.Word"
+                let isPowerPoint = bundleID?.caseInsensitiveCompare(PowerPointHostInstallation.bundleIdentifier) == .orderedSame
+                guard isWord || isPowerPoint else { return }
+                let launched = notification.name == NSWorkspace.didLaunchApplicationNotification
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.refreshRunningOfficeHosts()
+                    if isWord {
+                        if launched {
+                            self.updateWorkspacePollingSchedule()
+                            self.syncActiveWordWorkspace()
+                        } else {
+                            self.lastWordPluginVerification = nil
+                        }
+                        self.verifyWordPlugin()
+                    }
+                    if isPowerPoint {
+                        self.lastPowerPointPluginVerification = nil
+                        if launched {
+                            self.updateWorkspacePollingSchedule()
+                            self.syncActiveWordWorkspace()
+                        }
+                        self.verifyPowerPointPlugin()
+                    }
+                }
+            }
+            officeAppObservers = [
+                center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main, using: handleOfficeLifecycle),
+                center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main, using: handleOfficeLifecycle)
+            ]
+        }
+        updateWorkspacePollingSchedule()
+    }
+    func shouldPollWordWorkspace(wordRunning: Bool, powerPointRunning: Bool = false) -> Bool {
+        hasWordSessionOrRequest || state.wordWorkspaceConnected || !state.openWordDocuments.isEmpty ||
+            state.powerPointWorkspaceConnected || !state.openPowerPointPresentations.isEmpty ||
+            wordRunning || powerPointRunning
+    }
+    func wordWorkspaceSyncOperation(editorIsFrontmost: Bool) -> String {
+        if wordSessionActive && activeNativeHost == "powerpoint" {
+            return "nativeRefreshWordDocumentList"
+        }
+        return editorIsFrontmost ? "nativeSyncWordWorkspace" : "nativeRefreshWordDocumentList"
+    }
+    func syncActiveWordWorkspace() {
+        refreshRunningOfficeHosts()
+        guard shouldPollWordWorkspace(wordRunning: isWordRunning, powerPointRunning: isPowerPointRunning) else {
+            wordWorkspaceTimer?.invalidate()
+            wordWorkspaceTimer = nil
+            wordWorkspaceTimerInterval = nil
+            return
+        }
+        guard editorReady, let webView, editorWindow?.isVisible == true, editorWindow?.isMiniaturized != true,
+              deliveringWordTicket == nil, pendingWordTickets.isEmpty, !wordDocumentRequestPending, !filePanelPending else { return }
+        // Keep the picker current while the window is visible behind Word or
+        // while a PowerPoint session owns the editor. Only a foreground editor
+        // outside a PowerPoint session may follow another Word document.
+        let editorIsFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        let operation = wordWorkspaceSyncOperation(editorIsFrontmost: editorIsFrontmost)
         webView.evaluateJavaScript("window.\(operation)?.()", completionHandler: nil)
     }
     deinit {
         wordWorkspaceTimer?.invalidate()
-        if let wordLaunchObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wordLaunchObserver)
+        for observer in officeAppObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
     }
     private(set) var pendingEditorReveal: (reason: String, ticket: String?, generation: Int)?
     private(set) var wordPresentationGeneration = 0
+    private var pendingReturnHideGeneration = 0
+    private(set) var waitingForResignHide = false
     private var focusEventSequence = 0
     private func recordWindowEvent(_ event: String, reason: String) {
         focusEventSequence += 1
@@ -245,6 +446,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         if let tool = query.first(where: { $0.name == "tool" })?.value { wordToolIntents[ticket] = tool }
         if let request = query.first(where: { $0.name == "request" })?.value { wordDocumentRequestIDs[ticket] = request }
         guard deliveringWordTicket != ticket, !pendingWordTickets.contains(ticket) else { return }
+        cancelPendingReturnHide()
         // Only the most recent not-yet-opened selection matters. Release
         // superseded requests instead of replaying every click through Word.
         for obsolete in pendingWordTickets { wordToolIntents.removeValue(forKey: obsolete); wordDocumentRequestIDs.removeValue(forKey: obsolete); cancelUndeliveredWordTicket(obsolete) }
@@ -252,6 +454,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         if editorReady { deliverWordSession() }
     }
     func showEditorWindow(reason: String = "user") {
+        cancelPendingReturnHide()
         // A retained SwiftUI sidebar may already exist with the same selection;
         // signal every accepted Word reveal even when no selection value changes.
         if reason == "word-delivered" { wordPresentationRevision &+= 1 }
@@ -260,28 +463,40 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         pendingEditorReveal = nil
         let front = NSWorkspace.shared.frontmostApplication
         let editorIsFrontmost = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
-        let word = NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word").first
-        let wordIsFrontmost = word != nil && front?.processIdentifier == word?.processIdentifier
+        let hostApp = NSRunningApplication.runningApplications(withBundleIdentifier: activeHostBundleIdentifier).first
+        let hostIsFrontmost = hostApp != nil && front?.processIdentifier == hostApp?.processIdentifier
+        let fromWord = reason == "word-delivered"
+        if fromWord && !editorIsFrontmost && !hostIsFrontmost {
+            // The user already switched to another app while the host prepared
+            // this formula. Keep the session ready without popping the window
+            // behind or over the user's current foreground app.
+            recordWindowEvent("reveal_background_skipped", reason: reason)
+            return
+        }
         guard !editorWindow.isVisible || !editorWindow.isKeyWindow || !editorIsFrontmost else { recordWindowEvent("reveal_unchanged", reason: reason); return }
         recordWindowEvent("reveal", reason: reason)
         EditorLifecycleLog.logger.info("editor_presentation front_pid=\(front?.processIdentifier ?? 0, privacy: .public) editor_active=\(NSApp.isActive, privacy: .public) hidden=\(NSApp.isHidden, privacy: .public)")
         if NSApp.isHidden { NSApp.unhideWithoutActivation() }
         if editorWindow.isMiniaturized { editorWindow.deminiaturize(nil) }
-        editorWindow.makeKeyAndOrderFront(nil)
-        webView?.evaluateJavaScript("window.nativeResumeWordThumbnails?.()", completionHandler: nil)
-        (webView as? EquationWKWebView)?.refreshAfterReveal()
-        WordFocusHandoff.begin(editorIsFrontmost: editorIsFrontmost, wordIsFrontmost: wordIsFrontmost, fromWord: reason == "word-delivered",
-            activateFromWord: { if let word {
-                let allowed = NSRunningApplication.current.activate(from: word, options: [])
+        // Request activation before ordering the window front so WindowServer
+        // raises the editor already active in one frame instead of flashing an
+        // unfocused window chrome first and snapping forward on a second frame.
+        WordFocusHandoff.begin(editorIsFrontmost: editorIsFrontmost, wordIsFrontmost: hostIsFrontmost, fromWord: fromWord,
+            activateFromWord: { if let hostApp {
+                let allowed = NSRunningApplication.current.activate(from: hostApp, options: [])
                 EditorLifecycleLog.logger.info("word_focus_request allowed=\(allowed, privacy: .public)")
-                if !allowed, NSWorkspace.shared.frontmostApplication?.processIdentifier == word.processIdentifier {
-                    // Same explicit Word gesture, still on Word. Do not retry
+                if !allowed, NSWorkspace.shared.frontmostApplication?.processIdentifier == hostApp.processIdentifier {
+                    // Same explicit host gesture, still on host app. Do not retry
                     // later over an app the user has switched to.
                     NSApp.activate()
                 }
             } },
             activate: { NSApp.activate() })
-        if reason == "word-delivered", let ticket = wordTicket {
+        editorWindow.makeKeyAndOrderFront(nil)
+        updateWorkspacePollingSchedule()
+        webView?.evaluateJavaScript("window.nativeResumeWordThumbnails?.()", completionHandler: nil)
+        (webView as? EquationWKWebView)?.refreshAfterReveal()
+        if fromWord, let ticket = wordTicket {
             let generation = wordPresentationGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                 guard let self, generation == self.wordPresentationGeneration,
@@ -322,21 +537,38 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     }
     // Returns whether this state update should hand the visible editor back to Word.
     func updateWordSessionState(_ payload: [String: Any]) -> Bool {
-        if let pending = payload["wordDocumentRequestPending"] as? Bool { wordDocumentRequestPending = pending }
+        if let pending = payload["wordDocumentRequestPending"] as? Bool, wordDocumentRequestPending != pending {
+            wordDocumentRequestPending = pending
+        }
         guard let active = payload["wordSession"] as? Bool else { return false }
         if active {
+            cancelPendingReturnHide()
             refreshWordDocumentAfterLoad = false
-            wordSessionActive = true; wordSessionDelivered = true
-            wordSessionIsInsertion = payload["wordSessionIsInsertion"] as? Bool ?? false
+            if !wordSessionActive { wordSessionActive = true }
+            wordSessionDelivered = true
+            let nextInsertion = payload["wordSessionIsInsertion"] as? Bool ?? false
+            if wordSessionIsInsertion != nextInsertion { wordSessionIsInsertion = nextInsertion }
+            let nextHost = (payload["nativeHost"] as? String == "powerpoint") ? "powerpoint" : "word"
+            if activeNativeHost != nextHost { activeNativeHost = nextHost }
             if let ticket = payload["wordTicket"] as? String { wordTicket = ticket }
         } else if payload["wordSessionEnded"] as? Bool == true {
             guard let ended = payload["endedWordTicket"] as? String,
                   ended == wordTicket || ended == deliveringWordTicket || pendingWordTickets.contains(ended) else { return false }
             let wasActive = wordSessionActive && ended == wordTicket
+            if wasActive {
+                let endedHost = payload["nativeHost"] as? String
+                lastEndedNativeHost = (endedHost == "powerpoint" || activeNativeHost == "powerpoint") ? "powerpoint" : "word"
+            }
             // An older cancellation must not invalidate a replacement already
             // being delivered, clear its ticket, or hide its window.
             if ended == deliveringWordTicket { wordPresentationGeneration += 1 }
-            if ended == wordTicket { wordSessionActive = false; wordSessionIsInsertion = false; wordTicket = nil; wordSessionDelivered = false }
+            if ended == wordTicket {
+                if wordSessionActive { wordSessionActive = false }
+                if wordSessionIsInsertion { wordSessionIsInsertion = false }
+                wordTicket = nil
+                wordSessionDelivered = false
+                if activeNativeHost != "word" { activeNativeHost = "word" }
+            }
             if pendingEditorReveal?.ticket == ended { pendingEditorReveal = nil }
             wordToolIntents.removeValue(forKey: ended)
             wordDocumentRequestIDs.removeValue(forKey: ended)
@@ -392,7 +624,8 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
                 // A WebKit failure must release the newly-created Word request.
                 // Never cancel the older ticket whose unsaved edits remain open.
                 self.cancelUndeliveredWordTicket(ticket)
-                self.state.message = "未能打开 Word 公式：\(error.localizedDescription)"; self.state.messageError = true
+                let hostName = self.activeNativeHost == "powerpoint" ? "PowerPoint" : "Word"
+                self.state.message = "未能打开 \(hostName) 公式：\(error.localizedDescription)"; self.state.messageError = true
             }
             if !reveal { self.wordToolIntents.removeValue(forKey: ticket) }
             self.recordWindowEvent("word_delivery_end", reason: reveal ? "accepted" : "rejected")
@@ -407,24 +640,64 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         request.httpBody = try? JSONSerialization.data(withJSONObject: ["ticket": ticket])
         URLSession.shared.dataTask(with: request).resume()
     }
-    func returnToWord(hideEditor: Bool = true) {
+    func cancelPendingReturnHide() {
+        pendingReturnHideGeneration &+= 1
+        waitingForResignHide = false
+    }
+    func completeDeferredReturnHideIfNeeded() {
+        guard waitingForResignHide else { return }
+        waitingForResignHide = false
+        pendingReturnHideGeneration &+= 1
+        guard !hasWordSessionOrRequest else { return }
+        editorWindow?.orderOut(nil)
+        updateWorkspacePollingSchedule()
+        EditorLifecycleLog.logger.info("word_editor_hidden")
+    }
+    func finishWindowClose(_ sender: NSWindow?) {
+        // When saving back to Word already scheduled a resign-triggered hide,
+        // wait for Word to take the foreground before ordering the window out.
+        guard !waitingForResignHide else { return }
+        sender?.orderOut(nil)
+        updateWorkspacePollingSchedule()
+    }
+    func returnToWord(hideEditor: Bool = true, hostBundleIdentifier: String? = nil) {
+        let targetBundle = hostBundleIdentifier ?? (hideEditor ? returnHostBundleIdentifier : activeHostBundleIdentifier)
         recordWindowEvent("word_return", reason: hideEditor ? "session-ended" : "handoff")
-        let word = NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word").first
+        let hostApp = NSRunningApplication.runningApplications(withBundleIdentifier: targetBundle).first
         let front = NSWorkspace.shared.frontmostApplication
-        WordFocusHandoff.finish(editorIsActive: front?.processIdentifier == ProcessInfo.processInfo.processIdentifier,
-            wordIsActive: word == nil || front?.processIdentifier == word?.processIdentifier,
-            yield: { if let word { NSApp.yieldActivation(to: word) } },
-            activate: { if let word {
-                let allowed = word.activate(from: .current, options: [])
+        let editorIsActive = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        let wordIsActive = hostApp == nil || front?.processIdentifier == hostApp?.processIdentifier
+        WordFocusHandoff.finish(editorIsActive: editorIsActive,
+            wordIsActive: wordIsActive,
+            yield: { if let hostApp { NSApp.yieldActivation(to: hostApp) } },
+            activate: { if let hostApp {
+                let allowed = hostApp.activate(from: .current, options: [])
                 EditorLifecycleLog.logger.info("word_return_focus allowed=\(allowed, privacy: .public)")
+                if !allowed {
+                    _ = hostApp.activate(options: [])
+                }
             } },
             hide: { if hideEditor {
                 self.webView?.evaluateJavaScript("window.nativeStopWordThumbnails?.()", completionHandler: nil)
-                self.editorWindow?.orderOut(nil)
+                if editorIsActive && !wordIsActive && hostApp != nil {
+                    // Defer orderOut until Word actually takes foreground focus
+                    // (applicationDidResignActive) so the desktop/background
+                    // apps do not flash between hiding the editor and raising Word.
+                    self.pendingReturnHideGeneration &+= 1
+                    let generation = self.pendingReturnHideGeneration
+                    self.waitingForResignHide = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                        guard let self, self.waitingForResignHide, self.pendingReturnHideGeneration == generation else { return }
+                        self.completeDeferredReturnHideIfNeeded()
+                    }
+                } else {
+                    self.cancelPendingReturnHide()
+                    self.editorWindow?.orderOut(nil)
+                    EditorLifecycleLog.logger.info("word_editor_hidden")
+                }
             } })
         // Retain the window and engine so the next OLE activation is warm.
-        if hideEditor { EditorLifecycleLog.logger.info("word_editor_hidden") }
-        else { EditorLifecycleLog.logger.info("word_navigation_handoff") }
+        if !hideEditor { EditorLifecycleLog.logger.info("word_navigation_handoff") }
     }
     var canRevealWordFormula: Bool {
         state.wordDocumentIdentity != nil && state.fileCopyGeneration == nil && !state.busy &&
@@ -527,7 +800,10 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     }
     private func wordQuitPreparationTimedOut() {
         webView?.evaluateJavaScript("window.nativeResumeWordThumbnails?.()", completionHandler: nil)
-        state.message = language.usesEnglish ? "Timed out waiting for the Word session. Save the equation before trying to quit again." : "等待 Word 会话响应超时，已取消退出。请保存公式后重试。"
+        let hostName = activeNativeHost == "powerpoint" ? "PowerPoint" : "Word"
+        state.message = language.usesEnglish
+            ? "Timed out waiting for the \(hostName) session. Save the equation before trying to quit again."
+            : "等待 \(hostName) 会话响应超时，已取消退出。请保存公式后重试。"
         state.messageError = true
     }
     func prepareDraftToQuit(_ completion: @escaping (Bool) -> Void) {
@@ -724,16 +1000,38 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             let newFormula = payload["newFormula"] as? Bool == true
             let fileCopy = payload["fileCopy"] as? Bool == true
             let characterMode = payload["characterMode"] as? Bool == true
+            let currentHost = (payload["currentHost"] as? String) ?? activeNativeHost
+            let incomingHost = payload["incomingHost"] as? String
+            let powerpoint = currentHost == "powerpoint"
+            let currentHostName = powerpoint ? "PowerPoint" : "Word"
+            let incomingHostName = incomingHost == "powerpoint" ? "PowerPoint" : "Word"
+            let crossHost = incomingHost != nil && incomingHost != currentHost
             alert.messageText = t(closing ? "当前公式尚不能保存" : "当前公式还有未保存的修改")
             if characterMode {
                 alert.informativeText = t("保留结构模式只修改原公式的字符。你可以继续编辑，或放弃结构修改并切换模式。")
             } else if fileCopy {
                 alert.informativeText = t("继续编辑当前公式，或放弃草稿并打开所选文件。")
+            } else if closing {
+                alert.informativeText = t(powerpoint
+                    ? "可以继续保留当前编辑，或结束本次编辑并返回 PowerPoint。保存失败时，请检查 PowerPoint 中的公式。"
+                    : "可以继续保留当前编辑，或结束本次编辑并返回 Word。保存失败时，请检查 Word 中的公式。")
+            } else if switchingDocument && incomingHost == "powerpoint" {
+                alert.informativeText = language.usesEnglish
+                    ? "Your current equation has unsaved changes. Keep editing, or discard these changes and switch to the selected PowerPoint presentation."
+                    : "当前公式还有未保存的修改。继续编辑当前公式，或放弃草稿并切换到所选 PowerPoint 演示文稿。"
+            } else if switchingDocument && powerpoint {
+                alert.informativeText = language.usesEnglish
+                    ? "Your current PowerPoint equation has unsaved changes. Keep editing, or discard these changes and switch to the selected Word document."
+                    : "当前 PowerPoint 公式还有未保存的修改。继续编辑当前公式，或放弃草稿并切换到所选 Word 文档。"
+            } else if crossHost {
+                alert.informativeText = language.usesEnglish
+                    ? "Your current \(currentHostName) equation has unsaved changes. Keep editing, or discard these changes and open the \(incomingHostName) equation."
+                    : "当前 \(currentHostName) 公式还有未保存的修改。继续编辑当前公式，或放弃这些修改并打开 \(incomingHostName) 中的公式。"
             } else {
-                alert.informativeText = t(closing ? "可以继续保留当前编辑，或结束本次编辑并返回 Word。保存失败时，请检查 Word 中的公式。" : newFormula ? "继续编辑当前公式，或放弃草稿并新建公式。" : switchingDocument ? "继续编辑当前公式，或放弃草稿并切换到所选 Word 文档。" : browsing ? "继续编辑当前公式，或放弃草稿并打开选中的公式。" : "继续编辑当前公式，或放弃这些修改并打开刚才双击的公式。")
+                alert.informativeText = t(newFormula ? "继续编辑当前公式，或放弃草稿并新建公式。" : switchingDocument ? "继续编辑当前公式，或放弃草稿并切换到所选 Word 文档。" : browsing ? "继续编辑当前公式，或放弃草稿并打开选中的公式。" : "继续编辑当前公式，或放弃这些修改并打开刚才双击的公式。")
             }
             alert.addButton(withTitle: t("继续编辑当前公式"))
-            alert.addButton(withTitle: t(characterMode ? "放弃结构修改并切换" : closing ? "放弃修改并返回 Word" : newFormula ? "放弃修改并新建" : "放弃修改并打开"))
+            alert.addButton(withTitle: t(characterMode ? "放弃结构修改并切换" : closing ? (powerpoint ? "放弃修改并返回 PowerPoint" : "放弃修改并返回 Word") : newFormula ? "放弃修改并新建" : "放弃修改并打开"))
             let answer: NSApplication.ModalResponse
             answer = alert.runModal()
             reply(id, ["ok": true, "data": ["discard": answer == .alertSecondButtonReturn]]); return

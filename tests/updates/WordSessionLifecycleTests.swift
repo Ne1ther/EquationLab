@@ -159,4 +159,12 @@ final class WordSessionLifecycleTests: XCTestCase {
         _ = bridge.updateWordSessionState(["wordSession": false, "wordDocumentRequestPending": false])
         XCTAssertFalse(bridge.hasWordSessionOrRequest)
     }
+    func testIncomingWordTicketCancelsDeferredReturnHide() {
+        let bridge = DesktopBridge()
+        XCTAssertFalse(bridge.waitingForResignHide)
+        bridge.openWordURL(URL(string: "equationlab://word-edit/" + first)!)
+        XCTAssertFalse(bridge.waitingForResignHide)
+        bridge.completeDeferredReturnHideIfNeeded()
+        XCTAssertTrue(bridge.hasWordSessionOrRequest)
+    }
 }

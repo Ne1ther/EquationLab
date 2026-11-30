@@ -368,7 +368,7 @@ struct SkillInstallationCard: View {
         let generation = stateGeneration
         activeOperation = Task { @MainActor in
             let snapshot = await Task.detached(priority: .userInitiated) {
-                installer.statusSnapshot()
+                installer.statusSnapshot(verifySymlinkTarget: true)
             }.value
             operationInFlight = false
             checking = false
@@ -390,8 +390,8 @@ struct SkillInstallationCard: View {
                            "A green check confirms a local Skill or link. Select a client to see how to use it."))
             }
         case .unverifiedLink:
-            show(label("共享目录使用手工链接。目标内容待核验。",
-                       "The shared folder uses a manual link. Its target is unverified."))
+            show(label("共享目录使用手工链接。点击「检测 Skill」即可核验目标内容。",
+                       "The shared folder uses a manual link. Click Check Skill to verify its target."))
         case .relink:
             show(label("App 位置已变化。更新共享 Skill 即可恢复连接。", "The app moved. Update the shared Skill to restore its connection."))
         case .upgrade:
@@ -434,7 +434,7 @@ struct SkillInstallationCard: View {
                     } catch {
                         result = .failure(error)
                     }
-                    return (result, installer.statusSnapshot())
+                    return (result, installer.statusSnapshot(verifySymlinkTarget: true))
                 }.value
             operationInFlight = false
             activeOperation = nil

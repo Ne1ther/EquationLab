@@ -180,6 +180,20 @@ export async function buildWordTestBundle({root,buildDirectory}){
   await fs.copyFile(path.join(root,'packaging/word-service.mjs'),path.join(resources,'installer/word-service.mjs'));
   await fs.copyFile(path.join(root,'packaging/word-native-installer/installer.mjs'),path.join(resources,'installer/word-native-installer.mjs'));
   for(const file of ['installer.mjs','automatic-install.mjs','build-automatic-pkg.mjs'])await fs.copyFile(path.join(root,'packaging/word-native-installer',file),path.join(resources,'installer/word-native-installer',file));
+  await fs.mkdir(path.join(resources,'installer/ppt-native-installer'),{recursive:true});
+  for(const file of ['installer.mjs','build-ppt-pkg.mjs'])await fs.copyFile(path.join(root,'packaging/ppt-native-installer',file),path.join(resources,'installer/ppt-native-installer',file));
+  const pptArtifactsSource=path.join(root,'.local/ppt-build/artifacts');
+  const pptBridgeSource=path.join(pptArtifactsSource,'EquationLabPptBridge.bundle');
+  const pptAddInSource=path.join(pptArtifactsSource,'EquationLabPowerPoint.ppam');
+  let pptBundleBundled=null;
+  if((await present(pptBridgeSource))?.isDirectory()&&(await present(pptAddInSource))?.isFile()){
+   const pptTarget=path.join(resources,'native-ppt-artifacts');
+   await fs.rm(pptTarget,{recursive:true,force:true});
+   await fs.mkdir(pptTarget,{recursive:true});
+   await fs.cp(pptBridgeSource,path.join(pptTarget,'EquationLabPptBridge.bundle'),{recursive:true,dereference:false,verbatimSymlinks:true,preserveTimestamps:true});
+   await fs.copyFile(pptAddInSource,path.join(pptTarget,'EquationLabPowerPoint.ppam'));
+   pptBundleBundled=path.join(pptTarget,'EquationLabPptBridge.bundle');
+  }
   // The release seed contains the browser bundle, not MathLive's npm package.
   // Use the existing npm-ci checkout to rebuild the adapter, while retaining
   // the seed's locked production dependencies inside the standalone bundle.
@@ -197,6 +211,10 @@ export async function buildWordTestBundle({root,buildDirectory}){
   await fs.copyFile(path.join(resources,'release-manifest.json'),path.join(resources,'seed-release-manifest.json'));
   await fs.writeFile(path.join(resources,'release-manifest.json'),JSON.stringify({equationlabBundle:true,purpose:'local-word-test',version:config.version,build:config.build,developmentBuild:id,developmentRoot:root,runtime:{version:config.nodeVersion,sha256:seed.runtimeSha256},seed:seed.app,nativeArtifactsManifestSha256:seed.native.manifestSha256,actualWordUsed:false},null,2)+'\n');
   await command('/usr/bin/codesign',['--force','--sign','-',path.join(engine,'bin/EquationFontMetrics')]);
+  if(pptBundleBundled){
+   await command('/usr/bin/codesign',['--force','--sign','-',pptBundleBundled]);
+   await command('/usr/bin/codesign',['--verify','--deep','--strict',pptBundleBundled]);
+  }
   await command('/usr/bin/codesign',['--force','--sign','-',stage]);
   await command('/usr/bin/codesign',['--verify','--deep','--strict',stage]);
   const native=await readArtifacts(path.join(resources,'native-word-artifacts'));

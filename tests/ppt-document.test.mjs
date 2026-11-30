@@ -1,0 +1,113 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import JSZip from 'jszip';
+import {inspectPptx,formatSlideBadge} from '../src/ppt-document.mjs';
+import {makeNewOle} from '../src/new-formula.mjs';
+import {inspectOle} from '../src/native.mjs';
+import {createHash} from 'node:crypto';
+
+const sha256=bytes=>createHash('sha256').update(bytes).digest('hex');
+
+async function buildPptx({slides,order}){
+ const zip=new JSZip();
+ const sldOrder=order??slides.map((_,i)=>i+1);
+ const presSlideIds=sldOrder.map((slideNum,idx)=>`<p:sldId id="${256+idx}" r:id="rIdSlide${slideNum}"/>`).join('');
+ const presRels=slides.map((_,i)=>`<Relationship Id="rIdSlide${i+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${i+1}.xml"/>`).join('');
+ zip.file('ppt/presentation.xml',`<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst>${presSlideIds}</p:sldIdLst></p:presentation>`);
+ zip.file('ppt/_rels/presentation.xml.rels',`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${presRels}</Relationships>`);
+
+ let embedCounter=1;
+ for(let i=0;i<slides.length;i++){
+  const slideNum=i+1;
+  const shapes=slides[i];
+  const rels=[];
+  const xmlShapes=[];
+  for(const s of shapes){
+   const rId=`rIdOle${embedCounter}`;
+   const embName=`oleObject${embedCounter}.bin`;
+   embedCounter++;
+   zip.file(`ppt/embeddings/${embName}`,s.bytes);
+   rels.push(`<Relationship Id="${rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="../embeddings/${embName}"/>`);
+   const oleTag=`<p:oleObj progId="${s.progId??'Equation.DSMT4'}" r:id="${rId}"/>`;
+   const body=s.alternateContent
+    ?`<mc:AlternateContent><mc:Choice Requires="v">${oleTag}</mc:Choice><mc:Fallback>${oleTag}<p:pic/></mc:Fallback></mc:AlternateContent>`
+    :oleTag;
+   xmlShapes.push(`<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="${s.shapeId}" name="${s.shapeName}"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><a:graphic><a:graphicData>${body}</a:graphicData></a:graphic></p:graphicFrame>`);
+  }
+  zip.file(`ppt/slides/slide${slideNum}.xml`,`<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><p:cSld><p:spTree>${xmlShapes.join('')}</p:spTree></p:cSld></p:sld>`);
+  zip.file(`ppt/slides/_rels/slide${slideNum}.xml.rels`,`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rels.join('')}</Relationships>`);
+ }
+ return zip.generateAsync({type:'nodebuffer'});
+}
+
+test('inspectPptx enumerates slides in presentation order, avoids mc:Fallback duplicates, and filters non-MathType OLEs',async()=>{
+ const ole1=makeNewOle('E=mc^{2}');
+ const ole2=makeNewOle('\\frac{a+b}{c}');
+ const ole3=makeNewOle('f^{\\prime}(x)');
+ const bytes=await buildPptx({
+  // Presentation order is slide2 first, then slide1!
+  order:[2,1],
+  slides:[
+   // slide1.xml (will be slideIndex 2) has two equations + one Excel OLE
+   [
+    {shapeId:10,shapeName:'Object 10',bytes:ole2,alternateContent:true},
+    {shapeId:11,shapeName:'Excel Sheet',progId:'Excel.Sheet.12',bytes:Buffer.from('not-a-mathtype-ole')},
+    {shapeId:12,shapeName:'Object 12',bytes:ole3,progId:''}, // empty progId but valid MathType OLE bin
+   ],
+   // slide2.xml (will be slideIndex 1) has one equation
+   [
+    {shapeId:5,shapeName:'Equation 5',bytes:ole1,alternateContent:true},
+   ],
+  ],
+ });
+
+ const result=await inspectPptx(bytes);
+ assert.equal(result.slideCount,2);
+ assert.equal(result.objects.length,3);
+
+ // Slide 1 (slide2.xml)
+ assert.equal(result.objects[0].index,0);
+ assert.equal(result.objects[0].slideIndex,1);
+ assert.equal(result.objects[0].slideOrdinal,1);
+ assert.equal(result.objects[0].slideEquationCount,1);
+ assert.equal(result.objects[0].shapeId,5);
+ assert.equal(result.objects[0].shapeName,'Equation 5');
+ assert.equal(result.objects[0].latex,'E=mc^{2}');
+ assert.equal(result.objects[0].publicLatex,'E=mc^{2}');
+ assert.equal(result.objects[0].nativeSha256,sha256(inspectOle(ole1).native));
+ assert.equal(result.objects[0].readOnly,false);
+ assert.equal(result.objects[0].numberText,'幻灯片 1');
+ assert.ok(Buffer.isBuffer(result.objects[0].oleBytes));
+
+ // Slide 2 (slide1.xml) - 2 equations, Excel filtered out
+ assert.equal(result.objects[1].index,1);
+ assert.equal(result.objects[1].slideIndex,2);
+ assert.equal(result.objects[1].slideOrdinal,1);
+ assert.equal(result.objects[1].slideEquationCount,2);
+ assert.equal(result.objects[1].shapeId,10);
+ assert.equal(result.objects[1].numberText,'幻灯片 2 · #1');
+ assert.equal(result.objects[1].latex,'\\frac{a+b}{c}');
+
+ assert.equal(result.objects[2].index,2);
+ assert.equal(result.objects[2].slideIndex,2);
+ assert.equal(result.objects[2].slideOrdinal,2);
+ assert.equal(result.objects[2].slideEquationCount,2);
+ assert.equal(result.objects[2].shapeId,12);
+ assert.equal(result.objects[2].numberText,'幻灯片 2 · #2');
+ assert.equal(result.objects[2].publicLatex,result.objects[2].latex.replaceAll('\\elprime','\\prime'));
+ assert.equal(formatSlideBadge(2,2,2,{english:true}),'Slide 2 · #2');
+});
+
+test('inspectPptx marks corrupt Equation.DSMT4 as readOnly and rejects malformed archives',async()=>{
+ const bytes=await buildPptx({
+  slides:[[{shapeId:7,shapeName:'Broken Eq',progId:'Equation.DSMT4',bytes:Buffer.from('corrupt-bytes')}]],
+ });
+ const result=await inspectPptx(bytes);
+ assert.equal(result.objects.length,1);
+ assert.equal(result.objects[0].readOnly,true);
+ assert.ok(result.objects[0].error);
+ assert.equal(result.objects[0].nativeSha256,null);
+
+ await assert.rejects(()=>inspectPptx(Buffer.alloc(0)),/Invalid PowerPoint file/);
+ await assert.rejects(()=>inspectPptx(Buffer.from('not-a-zip')),/Can't find end of central directory|Corrupted zip/);
+});

@@ -23,6 +23,7 @@ import {isStoredPreviewCandidate,pngPreviewDimensions,previewDataUrl} from './pr
 
 const adaptor=liteAdaptor();RegisterHTMLHandler(adaptor);
 const {mtExtraOperators={}}=JSON.parse(readFileSync(new URL('./native-template-pieces.json',import.meta.url)));
+const stixFences=JSON.parse(readFileSync(new URL('./stix-fences.json',import.meta.url)));
 const symbolAngleOutlines=Object.freeze({0x2329:0x3008,0x232a:0x3009,0x27e8:0x3008,0x27e9:0x3009});
 new CommandMap('equation-native-glyphs',{elglyph:'Glyph',elprime:'Prime',elroot:'Root',elmeta:'Metadata',elruler:'Ruler',elrows:'PileRows',elwhite:'WhiteFence',elbar:'Bar',elDoubleArrow:'DoubleArrow',elStretchIntegral:'StretchIntegral',elJstat:'Jstat',overrightharpoon:'Harpoon',underrightharpoon:'Harpoon'},{Glyph(parser,name){
  const variant=parser.GetArgument(name),size=Number(parser.GetArgument(name)),code=Number.parseInt(parser.GetArgument(name),16),color=parser.GetArgument(name);
@@ -249,6 +250,27 @@ export async function renderNative(ole,{raster=true,maxWidth,maxHeight,allowUnkn
  // Function Full ascent/x-height. Keep those two font probes separate.
  if(prefs?.styles[5]?.font){const definition=prefs.styles[5],index=faces.findIndex(f=>f.font===definition.font&&f.style===definition.style);if(index<0)faces.push({font:definition.font,style:definition.style,fallbackFonts:textFontFallbacks(definition.font),characters:[61]});else if(!faces[index].characters.includes(61))faces[index].characters.push(61);}
  const nativeFaces=await metrics(faces),font=new TeXFont(),layout=createNativeLayout(prefs,full,nativeFaces);
+ // Use Times-matched STIX Two Math vertical delimiter variants (13 fine
+ // optical sizes from 0.93em to 3.82em) instead of thin Computer Modern fences
+ // with wide TeX sidebearings. Keep existing multi-piece assembly for >3.82em.
+ font.sizeVariants=[...font.sizeVariants];
+ const stixBase=font.sizeVariants.length;
+ font.delimiters={...font.delimiters};
+ for(let s=0;s<stixFences.maxVariants;s++){
+  const name=`-stix-s${s}`;
+  font.createVariant(name,'normal');font.variant[name].cacheID=`TEX-STIX${s}`;font.sizeVariants.push(name);
+ }
+ for(const [codeText,entries]of Object.entries(stixFences.delimiters)){
+  const code=Number(codeText),sizes=[],variants=[];
+  for(let s=0;s<entries.length;s++){
+   const [h,d,w,p]=entries[s];
+   font.defineChars(`-stix-s${s}`,{[code]:[h,d,w,{p}]});
+   sizes.push(h+d);variants.push(stixBase+s);
+  }
+  const [h0,d0,w0,p0]=entries[0];
+  font.defineChars('normal',{[code]:[h0,d0,w0,{p:p0}]});
+  font.delimiters[code]={...(font.delimiters[code]??{dir:1}),sizes,variants};
+ }
  for(const [name,value]of Object.entries(layout.fontParameters??{}))if(value!==undefined)font.params[name]=value;
  for(let i=0;i<nativeFaces.length;i++){
   const name='el'+i; font.createVariant(name,'normal');font.variant[name].cacheID=name;
@@ -262,16 +284,24 @@ export async function renderNative(ole,{raster=true,maxWidth,maxHeight,allowUnkn
  svg=svg.slice(svg.indexOf('<svg'),svg.lastIndexOf('</svg>')+6);
  const [,view]=/viewBox="([^"]+)"/.exec(svg),[x,y,w,h]=view.split(/\s+/).map(Number);
  const left=Math.max(0,...nativeFaces.slice(0,usedFaceCount).flatMap(f=>Object.values(f.glyphs).map(g=>-g.left))),right=20;
- // A tight ink box cuts off antialiasing at glyph extrema (notably italic s
- // and the radical bar). Reserve a small physical margin on every edge and
- // include the bottom margin in the baseline used by Word.
- // Layout advances do not include every overhanging accent or the final
- // transformed integral contour. Union the actual vector ink before adding
- // padding, so PNG, editor SVG and Word PDF share one complete physical box.
- const ink=vectorInkBounds(vectorPdfRequest(svg,1,1)),padding=.5,pad=padding*1000/full;
+ // MathType 7.8 picture box contract (mathtype.ex_ 0x679aa0 -> 0x69a2a0 ->
+ // 0x698380 PicturePadding default 2pt -> USER32!InflateRect(rc, +2pt, +2pt);
+ // LineBoxClass 0x67b430 initializes line top to baseline - M0).
+ // Union layout box with actual vector ink first, enforce the top-line M0
+ // ascent floor, round ascent/descent/width UP to whole points (32 internal
+ // units), then inflate all four sides by 2pt so Word line spacing and
+ // baseline depth match Windows MathType WMF boxes.
+ const ink=vectorInkBounds(vectorPdfRequest(svg,1,1)),picturePadding=2,unitsPerPt=1000/full;
  const minX=Math.min(x-left,ink?.[0]??x),minY=Math.min(y,ink?.[1]??y),maxX=Math.max(x+w+right,ink?.[2]??x+w),maxY=Math.max(y+h,ink?.[3]??y+h);
- const width=Math.max(2,(maxX-minX)*full/1000)+2*padding,height=Math.max(2,(maxY-minY)*full/1000)+2*padding,depth=Math.max(0,maxY*full/1000)+padding;
- svg=svg.replace(/viewBox="[^"]+"/,`viewBox="${minX-pad} ${minY-pad} ${maxX-minX+2*pad} ${maxY-minY+2*pad}"`);
+ const ceilPt=v=>Math.ceil(Math.max(0,v)-1e-6);
+ const lineMinAscentPt=(layout.lineMinAscent??0)*full;
+ const rawWidthPt=Math.max(0,(maxX-minX)*full/1000);
+ const rawAscentPt=Math.max(lineMinAscentPt,-minY*full/1000);
+ const rawDescentPt=Math.max(0,maxY*full/1000);
+ const ascent=ceilPt(rawAscentPt)+picturePadding,descent=ceilPt(rawDescentPt)+picturePadding;
+ const width=Math.max(2,ceilPt(rawWidthPt))+2*picturePadding,height=ascent+descent,depth=descent;
+ const boxMinX=minX-picturePadding*unitsPerPt,boxMinY=-ascent*unitsPerPt;
+ svg=svg.replace(/viewBox="[^"]+"/,`viewBox="${boxMinX} ${boxMinY} ${width*unitsPerPt} ${height*unitsPerPt}"`);
  svg=svg.replace(/width="[^"]+"/,`width="${width}pt"`).replace(/height="[^"]+"/,`height="${height}pt"`);
  if(width*height*16>32_000_000)throw Error('公式预览超过像素限制，请减小字号或拆分公式');
  // Editor validation displays SVG directly. Rasterize only for an actual PNG
@@ -310,12 +340,33 @@ export async function storedPreviewDataUrl(bytes,type){
  }catch{return null;}
 }
 
+export function alignWordPreviewBaseline(rendered,wordLayout){
+ const retained=wordLayout?.retainedPosition;
+ if(wordLayout?.pendingOwnerCapture||typeof retained!=='number'||!Number.isFinite(retained)||retained>=0)return rendered;
+ const delta=-retained-rendered.depth;
+ if(!(delta>.05))return rendered;
+ const desiredPad=Math.min(delta,Math.max(6,rendered.height*.5));
+ const baseBox=wordPreviewBox(rendered,wordLayout);
+ const paddedBox=wordPreviewBox({...rendered,height:rendered.height+desiredPad,depth:rendered.depth+desiredPad},wordLayout);
+ if(paddedBox.width<baseBox.width-.001)return rendered;
+ const viewMatch=/viewBox="([^"]+)"/.exec(rendered.svg);
+ if(!viewMatch)return rendered;
+ const [vx,vy,vw,vh]=viewMatch[1].split(/\s+/).map(Number);
+ if(![vx,vy,vw,vh].every(Number.isFinite)||!(vh>0)||!(rendered.height>0))return rendered;
+ const extraUnits=desiredPad*(vh/rendered.height),nextHeight=rendered.height+desiredPad;
+ const svg=rendered.svg
+  .replace(/viewBox="[^"]+"/,`viewBox="${vx} ${vy} ${vw} ${vh+extraUnits}"`)
+  .replace(/height="[^"]+"/,`height="${nextHeight}pt"`);
+ return {...rendered,svg,height:nextHeight,depth:rendered.depth+desiredPad};
+}
+
 export async function nativePdf(ole,{forWord=false,wordLayout,thumbnail}={}){
- const rendered=await renderNative(ole,{raster:false});
+ const rawRendered=await renderNative(ole,{raster:false});
+ const rendered=forWord?alignWordPreviewBaseline(rawRendered,wordLayout):rawRendered;
  const {width,height}=forWord?wordPreviewBox(rendered,wordLayout):rendered;
  const response=await helperRequest(vectorPdfRequest(rendered.svg,width,height));
  // A sidebar preview uses the editor's normal bounds and the same Native
  // layout. Its optional raster must not invalidate an otherwise valid PDF.
- const png=thumbnail?await rasterizeNativeSvg(rendered.svg,rendered.width,rendered.height,thumbnail).catch(()=>null):null;
+ const png=thumbnail?await rasterizeNativeSvg(rawRendered.svg,rawRendered.width,rawRendered.height,thumbnail).catch(()=>null):null;
  return {pdf:response.pdf,width:Math.max(1,Math.round(width*2540/72)),height:Math.max(1,Math.round(height*2540/72)),...png?{png}:{}};
 }
