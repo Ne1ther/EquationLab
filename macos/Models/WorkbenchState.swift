@@ -338,6 +338,7 @@ struct WorkbenchState: Decodable {
     var wordDocumentIdentity: String? = nil
     var openPowerPointPresentations: [OpenPowerPointPresentation] = []
     var powerPointWorkspaceConnected = false
+    var powerPointSnapshotRevision: Int? = nil
     var powerPointDocumentIdentity: String? = nil
     var documentPath = ""
     var fileCopyGeneration: Int? = nil
@@ -406,6 +407,7 @@ struct WorkbenchState: Decodable {
         if payload["wordDocumentIdentity"] is NSNull { wordDocumentIdentity = nil } else if let v = try value("wordDocumentIdentity", String.self) { wordDocumentIdentity = v }
         if payload["openPowerPointPresentations"] is NSNull { openPowerPointPresentations = [] } else if let v = try value("openPowerPointPresentations", [OpenPowerPointPresentation].self) { openPowerPointPresentations = v }
         if payload["powerPointWorkspaceConnected"] is NSNull { powerPointWorkspaceConnected = false } else if let v = try value("powerPointWorkspaceConnected", Bool.self) { powerPointWorkspaceConnected = v }
+        if payload["powerPointSnapshotRevision"] is NSNull { powerPointSnapshotRevision = nil } else if let v = try value("powerPointSnapshotRevision", Int.self) { powerPointSnapshotRevision = v }
         if payload["powerPointDocumentIdentity"] is NSNull { powerPointDocumentIdentity = nil } else if let v = try value("powerPointDocumentIdentity", String.self) { powerPointDocumentIdentity = v }
         if let v = try value("documentPath", String.self) { documentPath = v }
         if payload["fileCopyGeneration"] is NSNull { fileCopyGeneration = nil } else if let v = try value("fileCopyGeneration", Int.self) { fileCopyGeneration = v }

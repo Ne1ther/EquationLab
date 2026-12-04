@@ -43,6 +43,17 @@ test('Stale, duplicate and ambiguous edits are rejected; a verified no-op preser
   assert.deepEqual((await editDocxBatch(source,[edit(0,{latex:objects[0].latex})])).bytes,source);
 });
 
+test('Editing a subset still validates compressed data of the other embedded equations',async()=>{
+  const damaged=Buffer.from(source);
+  const name=Buffer.from(objects[2].path);
+  const central=damaged.lastIndexOf(name)-46;
+  assert.equal(damaged.readUInt32LE(central),0x02014b50);
+  // Overstate the uncompressed length in this ZIP central-directory entry.
+  const size=central+24;
+  damaged.writeUInt32LE(damaged.readUInt32LE(size)+1,size);
+  await assert.rejects(editDocxBatch(damaged,[edit(0,{latex:'a'})]));
+});
+
 test('The public batch CLI produces only a new copy and never publishes a failed batch',async()=>{
   const root=await mkdtemp(join(tmpdir(),'equationlab-edit-batch-'));
   try{

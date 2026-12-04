@@ -126,8 +126,9 @@ function request(operation,body){
  for(const key of ['document','target','layout','numbering'])if(body[key]&&typeof body[key]==='object'&&!Array.isArray(body[key]))body[key]={...body[key]};
  if(body.document?.insertionAfter&&typeof body.document.insertionAfter==='object')body.document.insertionAfter={...body.document.insertionAfter};
  if(body.numbering?.context&&typeof body.numbering.context==='object')body.numbering.context={...body.numbering.context};
- const allowed=operation==='native-open'?['session','native','acknowledgement','host','numberingSupport','numberingContextSupport','numberingExistingSupport','document']:operation==='native-insert-open'?['session','acknowledgement','host','numberingContextSupport','insertionTargetCheckSupport','document','layout']:operation==='native-complete'?['ticket','session','native','pdf','width','height','target','docx','numbering']:operation==='native-enrich'?['ticket','session','document','initialSnapshot','failed']:operation==='native-catalogue-part'?['ticket','session','initialSnapshot','snapshot','ordinal','ooxml','encoding']:operation==='native-enrich-request'?['ticket','session','catalogueCount']:operation==='native-ack'?['ticket','session','ok','uncertain','numberingLocal']:operation==='native-navigate'?['ticket','index']:operation==='native-poll'?['ticket','session','insertionReplay','insertionTargetCheck']:['ticket','session'];
+ const allowed=operation==='native-open'?['session','native','acknowledgement','host','numberingSupport','numberingContextSupport','numberingExistingSupport','document']:operation==='native-insert-open'?['session','acknowledgement','host','numberingContextSupport','insertionTargetCheckSupport','document','layout']:operation==='native-complete'?['ticket','session','native','pdf','width','height','target','docx','numbering']:operation==='native-enrich'?['ticket','session','document','initialSnapshot','failed']:operation==='native-catalogue-part'?['ticket','session','initialSnapshot','snapshot','ordinal','ooxml','encoding']:operation==='native-enrich-request'?['ticket','session','catalogueCount']:operation==='native-status'?['ticket','session','waitForAck']:operation==='native-ack'?['ticket','session','ok','uncertain','numberingLocal']:operation==='native-navigate'?['ticket','index']:operation==='native-poll'?['ticket','session','insertionReplay','insertionTargetCheck']:['ticket','session'];
  if(Object.keys(body).some(key=>!allowed.includes(key)))throw Error('Invalid native session request fields');
+ if(Object.hasOwn(body,'waitForAck')&&body.waitForAck!==true)throw Error('Invalid native receipt wait');
  if(body.host!==undefined&&!['word','powerpoint'].includes(body.host))throw Error('Invalid native session host');
  if(Object.hasOwn(body,'insertionReplay')&&(body.insertionReplay!==true||body.session===undefined))throw Error('Invalid Word insertion delivery request');
  if(Object.hasOwn(body,'insertionTargetCheck')){
@@ -152,6 +153,7 @@ function markReceiptDelivered(receipt,now){
 function finalizeReceipt(receipt,state,now){
  if(receipt.state===state)return;
  receipt.state=state;
+ receipt.finishWait?.();
  receipt.expires=now+TTL;
  if(state==='committed'||state==='failed')receipt.protectedUntil=now+ACK_CONFIRMATION_TIMEOUT;
 }
@@ -487,6 +489,24 @@ export async function nativeSessionOperation(path,body){
  const operation=typeof path==='string'?path.replace(/^\/api\//,''):path;body=request(operation,body);
  if(operation==='native-enrich')return enrichDocument(body);
  if(operation==='native-catalogue-part')return previewCataloguePart(body);
+ if(operation==='native-status'&&body.waitForAck){
+  // Register and check atomically, then release the queue so poll/ack can run.
+  const {pending}=await serial(async()=>{
+   await expire();
+   const receipt=receipts.get(body.ticket);
+   if(!receipt||body.session!==undefined&&receipt.session!==body.session)throw Error('Unknown or expired native receipt');
+   if(!['queued','delivered'].includes(receipt.state))return {};
+   if(receipt.finishWait)throw Error('A native receipt wait is already active');
+   return {pending:new Promise(resolve=>{
+    const timer=setTimeout(finish,1000);
+    function finish(){clearTimeout(timer);delete receipt.finishWait;resolve();}
+    receipt.finishWait=finish;
+   })};
+  });
+  await pending;
+  delete body.waitForAck;
+  return nativeSessionOperation(operation,body);
+ }
  if(operation==='native-insert-verify'){
   // The host must be able to poll while the caller awaits the answer.
   const {result}=await serial(async()=>{await expire();return {result:startInsertionTargetCheck(current(body))};});

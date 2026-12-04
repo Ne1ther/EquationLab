@@ -423,7 +423,7 @@ async function waitForEditorIdle(timeoutMs=25000){
  });
 }
 function retireStandaloneDraft(){window.wordDetachedCleanBaseline=null;if(!window.restoringRecoveryDraft){window.draftOutcomeUnknown=false;void window.clearSavedDrafts?.().catch(()=>{});}}
-function resetNewFormula(){if(wordTicket){const host=source?.host==='powerpoint'?'PowerPoint':'Word';message(window.workbenchEnglish?`Save or cancel the current ${host} edit session first.`:`请先保存或取消当前 ${host} 编辑会话。`,true);return false;}retireStandaloneDraft();window.wordDocumentWorkspace?.clearUnavailable();source=null;selected=null;mode='rebuild';loadObjectLayout({});editingRuler=undefined;$('source-panel').hidden=true;$('save-edit').hidden=true;$('arrange-source').hidden=true;$('title').textContent='新建公式';$('eyebrow').textContent='FORMULA EDITOR';$('subtitle').textContent='点击模板、输入内容，再导出可编辑的 Word 公式。';mf.value='';window.resetEditorHistory?.();renderModes();renderObjects();window.desktopTypographyNew?.();changed();}
+function resetNewFormula(){if(wordTicket){const host=source?.host==='powerpoint'?'PowerPoint':'Word';message(window.workbenchEnglish?`Save or cancel the current ${host} edit session first.`:`请先保存或取消当前 ${host} 编辑会话。`,true);return false;}retireStandaloneDraft();window.wordDocumentWorkspace?.clearUnavailable();source=null;selected=null;mode='rebuild';loadObjectLayout({});editingRuler=undefined;$('source-panel').hidden=true;$('save-edit').hidden=true;$('arrange-source').hidden=true;$('title').textContent='新建公式';$('eyebrow').textContent='FORMULA EDITOR';$('subtitle').textContent='点击模板、输入内容，再导出可编辑的 Word 公式。';mf.value='';window.resetEditorHistory?.();renderModes();renderObjects(false);window.desktopTypographyNew?.();changed();}
 async function confirmDraftReplacement(options){
  const answer=await native('confirmWordSessionSwitch',options);
  if(answer?.discard)return true;
@@ -805,6 +805,7 @@ async function loadWordThumbnails(ticket,document,indices=[selected?.index??docu
  if(job.running||!job.queue.size&&(!canPreload||job.cursor>=document.objects.length))return;
  job.running=true;
  const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms)),retried=new Set();
+ let idleRowsSincePause=0;
  const interactive=()=>busy||wordCommitRunning||validationPending||validationRunning||workspace?.pending||workspace?.revealing||window.editorIsComposing?.();
  const cacheRequest=async(index,visible)=>{
   const requestId=window.wordThumbnailRequestId=(window.wordThumbnailRequestId??0)+1;
@@ -817,8 +818,9 @@ async function loadWordThumbnails(ticket,document,indices=[selected?.index??docu
   await pause(16);
   while(current()){
    if(!job.queue.size&&!canPreload)return;
-   if(interactive()){await pause(60);continue;}
+   if(interactive()){idleRowsSincePause=0;await pause(60);continue;}
    if(job.queue.size){
+    idleRowsSincePause=0;
     const batch=[];
     const limit=ticket||document.fileCopyGeneration?8:1;
     if(job.queue.delete(selected?.index)&&needsThumbnail(selected.index))batch.push(selected.index);
@@ -846,7 +848,9 @@ async function loadWordThumbnails(ticket,document,indices=[selected?.index??docu
    // thumbnails between jobs, and no idle job requests a new Word capture.
    while(job.cursor<document.objects.length&&(!needsThumbnail(job.cursor)||!document.objects[job.cursor].imageDeferred&&!/^[a-f0-9]{64}$/.test(document.objects[job.cursor].nativeSha256??'')))job.cursor++;
    if(job.cursor>=document.objects.length)return;
-   await pause(20);
+   // Each native request already yields to the event loop. Leave an extra
+   // quiet interval between groups while allowing visible rows to preempt each RPC.
+   if(idleRowsSincePause===0)await pause(20);
    if(!current())return;
    if(job.queue.size||interactive())continue;
    const index=job.cursor,nativeSha256=document.objects[index]?.nativeSha256;
@@ -858,6 +862,7 @@ async function loadWordThumbnails(ticket,document,indices=[selected?.index??docu
     if(document.objects[index]?.nativeSha256===nativeSha256)publish([{index,image:result?.image}]);
    }catch{if(!current())return;}
    job.cursor++;
+   idleRowsSincePause=(idleRowsSincePause+1)%8;
   }
  }finally{job.running=false;}
 }
@@ -910,6 +915,13 @@ window.nativeReleaseWordThumbnail=index=>{
 window.nativeWordThumbnailVisibility=value=>{try{
  const workspace=window.wordDocumentWorkspace,document=workspace?workspace.visibleSource(source):source;
  const item=JSON.parse(value);
+ const deck=window.pptWorkspace?.visibleDeck?.(source);
+ if(deck){
+  if(item.documentIdentity===deck.documentIdentity&&item.powerPointSnapshotRevision===deck.snapshotRevision&&item.path===(source?.path??'')&&Number.isInteger(item.index)&&typeof item.visible==='boolean'){
+   window.pptWorkspace.thumbnailVisibility(deck,item.index,item.visible);
+  }
+  return;
+ }
  if(!document||item.path!==(document.path??'')||item.documentIdentity&&item.documentIdentity!==document.documentIdentity||
     item.fileCopyGeneration!==document.fileCopyGeneration||!Number.isInteger(item.index))return;
  if(item.visible===true)window.nativeRequestWordThumbnail(item.index);else if(item.visible===false)window.nativeReleaseWordThumbnail(item.index);
@@ -1092,7 +1104,7 @@ async function finishWordSave(timing,confirmation,numbering,saveResult=null){
  let draftCleared=true;try{await window.clearSavedDrafts?.();}catch{draftCleared=false;}if(wordTicket)return;
  resetNewFormula();$('word-session-actions').hidden=true;$('export').hidden=false;
  if(updatedPptDeck&&!wordTicket){
-  source=updatedPptDeck;selected=null;renderObjects();controls();
+  source=updatedPptDeck;selected=null;renderObjects(false);controls();
  }
  message(draftCleared?(english?`Saved to ${host} equation.`:`已保存回 ${host} 原生公式。`):(english?`Saved to ${host}; local draft cleanup will retry.`:`已保存回 ${host}；本地草稿清理尚未完成，会继续重试。`));
  if(confirmed!==null){
@@ -1108,11 +1120,11 @@ function markWordOutcomeUnknown(ticket,generation){
 }
 async function waitForWordSave(){
  const host=source?.host==='powerpoint'?'PowerPoint':'Word',english=!!window.workbenchEnglish;
- message(english?`Saving to ${host}…`:`正在保存回 ${host}…`);const ticket=wordTicket,generation=window.wordSessionGeneration??0,deadline=Date.now()+60000;let nextNotice=Date.now()+20000,pollDelay=250,timeoutId;const timedOut={timeout:true};
+ message(english?`Saving to ${host}…`:`正在保存回 ${host}…`);const ticket=wordTicket,generation=window.wordSessionGeneration??0,deadline=Date.now()+60000;let nextNotice=Date.now()+20000,pollDelay=250,waitForAck=true,timeoutId;const timedOut={timeout:true};
  const deadlineReached=new Promise(resolve=>{timeoutId=setTimeout(()=>resolve(timedOut),Math.max(0,deadline-Date.now()));});
  while(true){
   if(wordTicket!==ticket||generation!==(window.wordSessionGeneration??0)){clearTimeout(timeoutId);throw Error(english?'This edit session has ended.':'本次编辑已结束。');}
-  const pending=Promise.resolve().then(()=>native('wordSessionStatus',{ticket})).then(result=>({result}),error=>({error}));
+  const pending=Promise.resolve().then(()=>native('wordSessionStatus',{ticket,...waitForAck?{waitForAck:true}:{}})).then(result=>({result}),error=>({error}));
   const response=await Promise.race([pending,deadlineReached]);
   if(response===timedOut){markWordOutcomeUnknown(ticket,generation);return 'unconfirmed';}
   if(wordTicket!==ticket||generation!==(window.wordSessionGeneration??0)){clearTimeout(timeoutId);throw Error(english?'This edit session has ended.':'本次编辑已结束。');}
@@ -1121,6 +1133,8 @@ async function waitForWordSave(){
   if(response.result?.state==='unconfirmed'){clearTimeout(timeoutId);markWordOutcomeUnknown(ticket,generation);return 'unconfirmed';}
   if(Date.now()>=nextNotice){message(english?`Still waiting for ${host} to confirm the save; your edits are kept.`:`仍在等待 ${host} 确认保存；编辑内容会继续保留。`);nextNotice=Date.now()+20000;}
   const remaining=deadline-Date.now();if(remaining<=0){clearTimeout(timeoutId);markWordOutcomeUnknown(ticket,generation);return 'unconfirmed';}
+  if(response.result?.waitForAck===true)continue;
+  if(response.result)waitForAck=false;
   const pause=await Promise.race([new Promise(resolve=>setTimeout(resolve,Math.min(pollDelay,remaining))),deadlineReached]);
   if(pause===timedOut){markWordOutcomeUnknown(ticket,generation);return 'unconfirmed';}
   pollDelay=Math.min(1000,Math.ceil(pollDelay*1.5));
@@ -1252,7 +1266,7 @@ function publishWorkbenchState(){
   activeHost:isPowerPointActive?'powerpoint':(wordTicket||documentSource?.hasDocumentContext||source?.fileCopyGeneration!=null)?'word':'standalone',
   documentName:isPowerPointActive?(documentSource?.documentName||'PowerPoint 演示文稿'):(documentSource?.documentName||window.wordDocumentWorkspace?.documentName||window.wordDocumentWorkspace?.otherWordDocumentName||(wordTicket?'Word 中的公式':source?.path?.split(/[\\/]/).pop()||'新建公式')),otherWordDocumentName:window.wordDocumentWorkspace?.otherWordDocumentName||null,wordDocumentUnavailable:!isPowerPointActive&&!!window.wordDocumentWorkspace?.wordDocumentUnavailable,documentPath:source?.path||'',latex:selected?.error?$('latex').value:mf.value,
   openWordDocuments:window.wordDocumentWorkspace?.openDocuments||[],wordWorkspaceConnected:!!window.wordDocumentWorkspace?.connected,wordDocumentIdentity:window.wordDocumentWorkspace?.documentIdentity||null,
-  openPowerPointPresentations:window.pptWorkspace?.presentations||[],powerPointWorkspaceConnected:!!window.pptWorkspace?.connected,powerPointDocumentIdentity:window.pptWorkspace?.activeDeckIdentity||null,
+  openPowerPointPresentations:window.pptWorkspace?.presentations||[],powerPointWorkspaceConnected:!!window.pptWorkspace?.connected,powerPointDocumentIdentity:window.pptWorkspace?.activeDeckIdentity||null,powerPointSnapshotRevision:documentSource?.pptCatalog?documentSource.snapshotRevision:null,
   wordAppInsertionSupported:!!window.wordDocumentWorkspace?.insertionSupported,
   selected:source?.host==='powerpoint'&&Number.isInteger(source?.pptDeckIndex)?source.pptDeckIndex:(source?.catalogProof||documentSource!==source&&source?.documentPosition!==undefined?source.documentPosition:selected?.index??null),
   wordInsertionEquation:source?.insertion?source.insertionLayout?.equation??null:null,

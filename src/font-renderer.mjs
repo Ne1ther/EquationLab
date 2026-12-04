@@ -126,6 +126,43 @@ function pointValue(d,full){
  return nativeDimension32(d,Math.trunc(full*32))/32;
 }
 
+let baseFont;
+function formulaFont(){
+ if(!baseFont)baseFont=createBaseFont();
+ // Layout overrides only these two dictionaries. Each elN variant is newly
+ // created and inherits the common normal outlines without changing them.
+ const font=Object.create(baseFont);
+ font.params={...baseFont.params};
+ font.variant={...baseFont.variant};
+ return font;
+}
+
+function createBaseFont(){
+ const font=new TeXFont();
+ // Use Times-matched STIX Two Math vertical delimiter variants (13 fine
+ // optical sizes from 0.93em to 3.82em) instead of thin Computer Modern fences
+ // with wide TeX sidebearings. Keep existing multi-piece assembly for >3.82em.
+ font.sizeVariants=[...font.sizeVariants];
+ const stixBase=font.sizeVariants.length;
+ font.delimiters={...font.delimiters};
+ for(let s=0;s<stixFences.maxVariants;s++){
+  const name=`-stix-s${s}`;
+  font.createVariant(name,'normal');font.variant[name].cacheID=`TEX-STIX${s}`;font.sizeVariants.push(name);
+ }
+ for(const [codeText,entries]of Object.entries(stixFences.delimiters)){
+  const code=Number(codeText),sizes=[],variants=[];
+  for(let s=0;s<entries.length;s++){
+   const [h,d,w,p]=entries[s];
+   font.defineChars(`-stix-s${s}`,{[code]:[h,d,w,{p}]});
+   sizes.push(h+d);variants.push(stixBase+s);
+  }
+  const [h0,d0,w0,p0]=entries[0];
+  font.defineChars('normal',{[code]:[h0,d0,w0,{p:p0}]});
+  font.delimiters[code]={...(font.delimiters[code]??{dir:1}),sizes,variants};
+ }
+ return font;
+}
+
 /** Actual CoreText outlines/advances drive MathJax's layout. This does not
  * claim pixel-identical MathType spacing or replace stretchy template pieces. */
 export async function renderNative(ole,options={}){
@@ -134,7 +171,7 @@ export async function renderNative(ole,options={}){
 }
 
 async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnknownExtensions=false}={}){
- const {parsed}=inspectOle(ole);
+ const inspected=inspectOle(ole),{parsed}=inspected;
  function validatePreferenceDigits(nodes){for(const n of nodes){
   // MTEF defines numeric digits0..9, decimal A and minus B. C/D/E in
   // numeric text cannot be emitted by the original preference writer658470.
@@ -146,7 +183,7 @@ async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnk
  function containsPreferences(nodes){return nodes.some(n=>n.type===18||n.children&&containsPreferences(n.children));}
  // A MathPage Symbol payload has no EQN_PREFS: its glyph state is fully
  // explicit. Do not manufacture global styles or logical sizes for that case.
- const prefs=containsPreferences(parsed.records)?readTypography(ole):null;
+ const prefs=containsPreferences(parsed.records)?readTypography(ole,inspected):null;
  let full=prefs?pointValue(prefs.sizes[0],12):undefined;
  if(prefs&&(full<2||full>127))throw Error('预览支持 2–127 pt 的完整字号');
  const sizes=prefs?[...prefs.sizes,...prefs.extraSizes].map(d=>pointValue(d,full)):[],fonts=[],encodings=[],styles=[],states=new Map(),layoutSizes=new Map(),layoutColors=new Map(),colors=[prefs?'#000000':undefined];
@@ -254,28 +291,7 @@ async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnk
  // 677140 takes the mathematical axis from Symbol Full independently of the
  // Function Full ascent/x-height. Keep those two font probes separate.
  if(prefs?.styles[5]?.font){const definition=prefs.styles[5],index=faces.findIndex(f=>f.font===definition.font&&f.style===definition.style);if(index<0)faces.push({font:definition.font,style:definition.style,fallbackFonts:textFontFallbacks(definition.font),characters:[61]});else if(!faces[index].characters.includes(61))faces[index].characters.push(61);}
- const nativeFaces=await metrics(faces),font=new TeXFont(),layout=createNativeLayout(prefs,full,nativeFaces);
- // Use Times-matched STIX Two Math vertical delimiter variants (13 fine
- // optical sizes from 0.93em to 3.82em) instead of thin Computer Modern fences
- // with wide TeX sidebearings. Keep existing multi-piece assembly for >3.82em.
- font.sizeVariants=[...font.sizeVariants];
- const stixBase=font.sizeVariants.length;
- font.delimiters={...font.delimiters};
- for(let s=0;s<stixFences.maxVariants;s++){
-  const name=`-stix-s${s}`;
-  font.createVariant(name,'normal');font.variant[name].cacheID=`TEX-STIX${s}`;font.sizeVariants.push(name);
- }
- for(const [codeText,entries]of Object.entries(stixFences.delimiters)){
-  const code=Number(codeText),sizes=[],variants=[];
-  for(let s=0;s<entries.length;s++){
-   const [h,d,w,p]=entries[s];
-   font.defineChars(`-stix-s${s}`,{[code]:[h,d,w,{p}]});
-   sizes.push(h+d);variants.push(stixBase+s);
-  }
-  const [h0,d0,w0,p0]=entries[0];
-  font.defineChars('normal',{[code]:[h0,d0,w0,{p:p0}]});
-  font.delimiters[code]={...(font.delimiters[code]??{dir:1}),sizes,variants};
- }
+ const nativeFaces=await metrics(faces),font=formulaFont(),layout=createNativeLayout(prefs,full,nativeFaces);
  for(const [name,value]of Object.entries(layout.fontParameters??{}))if(value!==undefined)font.params[name]=value;
  for(let i=0;i<nativeFaces.length;i++){
   const name='el'+i; font.createVariant(name,'normal');font.variant[name].cacheID=name;
@@ -329,12 +345,21 @@ async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnk
 /** CoreGraphics PNG from the same vector vocabulary used by Word PDF.
  * maxWidth/maxHeight are pixel bounds; point geometry is kept unchanged. */
 export async function rasterizeNativeSvg(svg,width,height,{maxWidth,maxHeight,scale=8}={}){
+ scale=rasterScale(width,height,{maxWidth,maxHeight,scale});
+ const response=await helperRequest({...vectorPdfRequest(svg,width,height),format:'png',scale});
+ return decodedPng(response,width,height,scale);
+}
+
+function rasterScale(width,height,{maxWidth,maxHeight,scale=8}){
  if(!Number.isFinite(scale)||scale<=0||scale>8)throw Error('Invalid raster scale');
  for(const value of [maxWidth,maxHeight])if(value!==undefined&&(!Number.isFinite(value)||value<1||value>32000000))throw Error('Invalid raster pixel bound');
  scale=Math.min(scale,maxWidth===undefined?scale:maxWidth/width,maxHeight===undefined?scale:maxHeight/height);
  // Keep the decoded bitmap bounded even for a large valid equation.
  if(Math.ceil(width*scale)*Math.ceil(height*scale)>32000000)scale=Math.min(scale,Math.sqrt(31000000/(width*height)));
- const response=await helperRequest({...vectorPdfRequest(svg,width,height),format:'png',scale});
+ return scale;
+}
+
+function decodedPng(response,width,height,scale){
  const png=Buffer.from(response.png??'','base64'),dimensions=pngPreviewDimensions(png);
  if(dimensions?.width!==Math.ceil(width*scale)||dimensions.height!==Math.ceil(height*scale)){
   throw Object.assign(Error('Invalid raster preview dimensions'),{code:'native-preview'});
@@ -379,9 +404,29 @@ export async function nativePdf(ole,{forWord=false,wordLayout,thumbnail}={}){
  const rawRendered=await renderNativeInternal(ole,{raster:false});
  const rendered=forWord?alignWordPreviewBaseline(rawRendered,wordLayout):rawRendered;
  const {width,height}=forWord?wordPreviewBox(rendered,wordLayout):rendered;
- const response=await helperRequest(vectorPdfRequest(rendered.svg,width,height,{textGlyphs:rawRendered.textGlyphs}));
- // A sidebar preview uses the editor's normal bounds and the same Native
- // layout. Its optional raster must not invalidate an otherwise valid PDF.
- const png=thumbnail?await rasterizeNativeSvg(rawRendered.svg,rawRendered.width,rawRendered.height,thumbnail).catch(()=>null):null;
+ const request=vectorPdfRequest(rendered.svg,width,height,{textGlyphs:rawRendered.textGlyphs});
+ // PDF baseline padding can change its viewport. The thumbnail keeps the
+ // original viewport and dimensions while sharing the same decoded outlines.
+ let raster;
+ if(thumbnail){
+  try {
+   const {width,height,svg}=rawRendered;
+   const scale=rasterScale(width,height,thumbnail);
+   if(Math.ceil(width*scale)*Math.ceil(height*scale)<=512*512){
+    raster={width,height,scale,viewBox:/viewBox="([^"]+)"/.exec(svg)[1].split(/\s+/).map(Number)};
+   }
+  }catch{} // Invalid optional thumbnail settings still allow a valid PDF.
+ }
+ const response=raster
+  ?await helperRequest({...request,thumbnail:raster}).catch(()=>helperRequest(request))
+  :await helperRequest(request);
+ let png;
+ if(thumbnail){
+  try {
+   // Older helpers ignore the extra field and return only the PDF.
+   png=response.png&&raster?decodedPng(response,raster.width,raster.height,raster.scale)
+    :await rasterizeNativeSvg(rawRendered.svg,rawRendered.width,rawRendered.height,thumbnail);
+  }catch{} // A failed optional thumbnail never discards a valid PDF.
+ }
  return {pdf:response.pdf,width:Math.max(1,Math.round(width*2540/72)),height:Math.max(1,Math.round(height*2540/72)),...png?{png}:{}};
 }

@@ -107,6 +107,17 @@ test('Hybrid real-font PDF embeds TrueType subsets compactly without CFF bloat a
  const whitePreview=await renderNative(makeNewOle(String.raw`\textcolor{#ffffff}{x^2+1}`),{raster:false});
  assert.match(whitePreview.svg,/fill="#ffffff"/i);
 });
+test('Word PDF and thumbnail share outlines while retaining independent baseline and scale',async()=>{
+ const ole=makeNewOle(String.raw`\frac{a_{1}}{b^2}`),thumbnail={maxWidth:144,maxHeight:75};
+ const original=await renderNative(ole,thumbnail);
+ const result=await nativePdf(ole,{forWord:true,wordLayout:{retainedPosition:-24},thumbnail});
+ assert.deepEqual(result.png,original.png);
+ assert.match(Buffer.from(result.pdf,'base64').toString('latin1'),/\/FontFile2\b/);
+ const invalid=await nativePdf(ole,{thumbnail:{scale:0}});
+ assert.equal(invalid.png,undefined);
+ assert.match(Buffer.from(invalid.pdf,'base64').toString('latin1'),/^%PDF-/);
+});
+
 test('Font metrics helper rejects invalid or unsafe text-glyph payloads',()=>{
  const binary=['../bin/EquationFontMetrics','../.build/release/EquationFontMetrics','../.build/out/Products/Release/EquationFontMetrics','../.build/debug/EquationFontMetrics']
   .map(candidate=>fileURLToPath(new URL(candidate,import.meta.url))).find(existsSync);

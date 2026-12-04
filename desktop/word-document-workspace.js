@@ -1056,31 +1056,46 @@ window.createPowerPointWorkspace = api => {
   return metadataFlight;
  }
 
+ // Keep at most one thumbnail RPC active per deck. SwiftUI supplies additional
+ // visible indices as the user scrolls, including distant search results.
  async function loadThumbnails(deck){
-  if(!deck?.objects?.length)return;
-  const currentGen=generation;
-  const missing=deck.objects.filter(o=>!o.image&&!o.readOnly&&o.nativeSha256).map(o=>o.index);
-  for(let offset=0;offset<missing.length;offset+=8){
-   if(currentGen!==generation||cachedDeck!==deck)return;
-   const batch=missing.slice(offset,offset+8);
-   try{
-    const res=await api.native('pptDocumentThumbnails',{identity:deck.documentIdentity,snapshotRevision:deck.snapshotRevision,indices:batch});
-    if(currentGen!==generation||cachedDeck!==deck||!res?.images)return;
+  if(deck.thumbnailLoading)return;
+  deck.thumbnailLoading=true;
+  try{
+   while(deck===cachedDeck&&activeDeckIdentity===deck.documentIdentity&&deck.thumbnailQueue.size){
+    const requested=new Map();
+    for(const index of deck.thumbnailQueue){
+     deck.thumbnailQueue.delete(index);
+     const row=deck.objects[index];
+     if(row&&!row.image&&!row.readOnly&&row.nativeSha256&&!row.savedAfterCapture)requested.set(index,row);
+     if(requested.size===8)break;
+    }
+    if(!requested.size)continue;
+    const res=await api.native('pptDocumentThumbnails',{identity:deck.documentIdentity,snapshotRevision:deck.snapshotRevision,indices:[...requested.keys()]});
+    if(deck!==cachedDeck||activeDeckIdentity!==deck.documentIdentity||!res?.images)return;
     const updated=[];
     for(const {index,image} of res.images){
-     const obj=deck.objects[index];
-     if(!obj||!image)continue;
-     obj.image=image;
-     if(obj.nativeSha256)thumbnailCache.set(obj.nativeSha256,image);
+     const row=requested.get(index);
+     if(!image||!row||deck.objects[index]!==row)continue;
+     row.image=image;
+     thumbnailCache.set(row.nativeSha256,image);
      updated.push(index);
     }
-    if(updated.length){
-     api.invalidateSidebar?.(deck,updated);
-     changed();
-    }
-   }catch{
-    return;
+    if(updated.length)api.invalidateSidebar?.(deck,updated);
    }
+  }catch{
+   // A later visibility notification can retry a failed batch.
+  }finally{
+   deck.thumbnailLoading=false;
+  }
+ }
+
+ function thumbnailVisibility(deck,index,visible){
+  if(deck!==cachedDeck||!deck.objects[index])return;
+  if(!visible){deck.thumbnailQueue.delete(index);return;}
+  if(!deck.objects[index].image){
+   deck.thumbnailQueue.add(index);
+   void loadThumbnails(deck);
   }
  }
 
@@ -1122,6 +1137,7 @@ window.createPowerPointWorkspace = api => {
     slideCount:result.slideCount??target.slideCount??0,
     snapshotRevision:result.snapshotRevision??1,
     path:'',
+    thumbnailQueue:new Set(),
     objects:(result.objects||[]).map(o=>({
      ...o,
      image:o.image||(o.nativeSha256?thumbnailCache.get(o.nativeSha256):null)||null,
@@ -1134,6 +1150,7 @@ window.createPowerPointWorkspace = api => {
    api.message(deck.objects.length
     ?(english?`Loaded ${deck.objects.length} PowerPoint equations.`:`已载入 ${deck.documentName} 中的 ${deck.objects.length} 个公式。`)
     :(english?`No MathType equations found in ${deck.documentName}.`:`${deck.documentName} 中暂无 MathType 公式。`));
+   for(const row of deck.objects.slice(0,8))deck.thumbnailQueue.add(row.index);
    void loadThumbnails(deck);
    return true;
   }catch(error){
@@ -1229,13 +1246,15 @@ window.createPowerPointWorkspace = api => {
   const idx=savedSource.pptDeckIndex;
   if(savedSource.pptDeckIdentity!==cachedDeck.documentIdentity||!Number.isInteger(idx)||!cachedDeck.objects[idx])return null;
   const row=cachedDeck.objects[idx];
-  const nextImage=thumbnail?.image&&thumbnail.image.startsWith('data:image/png;base64,')?thumbnail.image:row.image;
   const nextSha=savedNativeSha256||row.nativeSha256;
+  const confirmedImage=thumbnail?.image?.startsWith('data:image/png;base64,')&&(!thumbnail.nativeSha256||thumbnail.nativeSha256===nextSha);
+  const nextImage=confirmedImage?thumbnail.image:nextSha===row.nativeSha256?row.image:null;
   if(nextSha&&nextImage)thumbnailCache.set(nextSha,nextImage);
   cachedDeck.objects[idx]={
    ...row,
    latex:savedLatex??row.latex,
    nativeSha256:nextSha,
+   savedAfterCapture:row.savedAfterCapture||nextSha!==row.nativeSha256,
    image:nextImage,
   };
   api.invalidateSidebar?.(cachedDeck,[idx]);
@@ -1259,6 +1278,7 @@ window.createPowerPointWorkspace = api => {
   refreshList,
   openPresentation,
   refreshCurrentPresentation,
+  thumbnailVisibility,
   activateRow,
   attachLiveSession,
   rememberAfterSave,

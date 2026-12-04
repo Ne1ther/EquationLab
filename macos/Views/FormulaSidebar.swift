@@ -374,12 +374,13 @@ struct FormulaSidebar: View {
                         .background {
                             let thumbnailDocument = bridge.state.documentPath
                             let fileCopyGeneration = bridge.state.fileCopyGeneration
-                            let documentIdentity = (fileCopyGeneration == nil && !isPowerPointDocument) ? bridge.state.wordDocumentIdentity : nil
+                            let documentIdentity = fileCopyGeneration == nil ? (isPowerPointDocument ? bridge.state.powerPointDocumentIdentity : bridge.state.wordDocumentIdentity) : nil
+                            let deckRevision = isPowerPointDocument ? bridge.state.powerPointSnapshotRevision : nil
                             let canRequest = fileCopyGeneration != nil || bridge.wordSessionActive || documentIdentity != nil
-                            FormulaThumbnailVisibility(key: "\(thumbnailDocument):\(documentIdentity ?? ""):\(fileCopyGeneration ?? 0):\(item.id)", enabled: canRequest && !showingFavorites && !bridge.state.wordCatalogAvailable && item.image == nil && (item.imageDeferred || !item.readOnly || !item.latex.isEmpty)) {
-                                thumbnailVisibility(item.id, document: thumbnailDocument, documentIdentity: documentIdentity, fileCopyGeneration: fileCopyGeneration, visible: true)
+                            FormulaThumbnailVisibility(key: "\(thumbnailDocument):\(documentIdentity ?? ""):\(fileCopyGeneration ?? 0):\(deckRevision ?? 0):\(item.id)", enabled: canRequest && !showingFavorites && !bridge.state.wordCatalogAvailable && item.image == nil && (item.imageDeferred || !item.readOnly || !item.latex.isEmpty)) {
+                                thumbnailVisibility(item.id, document: thumbnailDocument, documentIdentity: documentIdentity, fileCopyGeneration: fileCopyGeneration, deckRevision: deckRevision, visible: true)
                             } onHidden: {
-                                thumbnailVisibility(item.id, document: thumbnailDocument, documentIdentity: documentIdentity, fileCopyGeneration: fileCopyGeneration, visible: false)
+                                thumbnailVisibility(item.id, document: thumbnailDocument, documentIdentity: documentIdentity, fileCopyGeneration: fileCopyGeneration, deckRevision: deckRevision, visible: false)
                             }
                         }
                         .listRowBackground(rowSelectionBackground(for: item.id))
@@ -816,9 +817,10 @@ struct FormulaSidebar: View {
             scroll.scrollTo(selected, anchor: .center)
         }
     }
-    private func thumbnailVisibility(_ index: Int, document: String, documentIdentity: String?, fileCopyGeneration: Int?, visible: Bool) {
+    private func thumbnailVisibility(_ index: Int, document: String, documentIdentity: String?, fileCopyGeneration: Int?, deckRevision: Int?, visible: Bool) {
         var payload: [String: Any] = ["index": index, "path": document, "visible": visible]
         if let documentIdentity { payload["documentIdentity"] = documentIdentity }
+        if let deckRevision { payload["powerPointSnapshotRevision"] = deckRevision }
         if let fileCopyGeneration { payload["fileCopyGeneration"] = fileCopyGeneration }
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
               let argument = String(data: data, encoding: .utf8) else { return }

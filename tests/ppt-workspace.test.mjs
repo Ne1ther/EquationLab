@@ -342,3 +342,73 @@ test('createPptWorkspace rejects non-pptx, oversized, symlink, and unreadable lo
   await rm(tmpDir,{recursive:true,force:true});
  }
 });
+
+test('PowerPoint fetches the first page and visible rows and retires thumbnails replaced by a save',async()=>{
+ const context=vm.createContext({window:{}});
+ vm.runInContext(await readFile(new URL('../desktop/word-document-workspace.js',import.meta.url),'utf8'),context);
+ const identity='ppt:/tmp/many.pptx',requests=[];
+ let deck,resolveBatch;
+ const ppt=context.window.createPowerPointWorkspace({
+  now:Date.now,state:()=>({source:deck}),changed(){},message(){},showDeck:value=>{deck=value;},
+  async native(action,payload){
+   if(action==='pptWorkspaceStatus')return {connected:true,presentations:[{identity,name:'many.pptx'}]};
+   if(action==='pptDocumentOpen')return {identity,objects:Array.from({length:100},(_,index)=>({index,nativeSha256:index.toString(16).padStart(64,'0')}))};
+   assert.equal(action,'pptDocumentThumbnails');
+   requests.push([...payload.indices]);
+   return new Promise(resolve=>{resolveBatch=()=>resolve({images:payload.indices.map(index=>({index,image:'old-'+index}))});});
+  },
+ });
+ await ppt.openPresentation(identity);
+ assert.deepEqual(requests,[[0,1,2,3,4,5,6,7]]);
+ const source={host:'powerpoint',pptDeckIdentity:identity,pptDeckIndex:1};
+ ppt.rememberAfterSave(source,'x+3','f'.repeat(64),null);
+ ppt.thumbnailVisibility(deck,88,true);
+ ppt.thumbnailVisibility(deck,77,true);
+ ppt.thumbnailVisibility(deck,77,false);
+ resolveBatch();
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(deck.objects[0].image,'old-0');
+ assert.equal(deck.objects[1].image,null);
+ assert.deepEqual(requests,[[0,1,2,3,4,5,6,7],[88]]);
+ ppt.thumbnailVisibility(deck,1,true);
+ resolveBatch();
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(deck.objects[88].image,'old-88');
+ assert.equal(requests.length,2);
+});
+
+test('refreshing the same PowerPoint deck accepts only visibility events and thumbnails for its new snapshot',async()=>{
+ const context=vm.createContext({window:{},source:null});
+ const workspaceCode=await readFile(new URL('../desktop/word-document-workspace.js',import.meta.url),'utf8');
+ const app=await readFile(new URL('../desktop/app.js',import.meta.url),'utf8');
+ vm.runInContext(workspaceCode,context);
+ vm.runInContext(app.slice(app.indexOf('window.nativeWordThumbnailVisibility='),app.indexOf('window.nativeResetSidebar=')),context);
+ const identity='ppt:/tmp/refresh.pptx',requests=[];
+ let revision=0;
+ const ppt=context.window.pptWorkspace=context.window.createPowerPointWorkspace({
+  now:Date.now,state:()=>({source:context.source}),changed(){},message(){},showDeck:deck=>{context.source=deck;},
+  async native(action,payload){
+   if(action==='pptWorkspaceStatus')return {connected:true,presentations:[{identity,name:'refresh.pptx'}]};
+   if(action==='pptDocumentOpen')return {identity,snapshotRevision:++revision,objects:Array.from({length:100},(_,index)=>({index,nativeSha256:index.toString(16).padStart(64,'0')}))};
+   assert.equal(action,'pptDocumentThumbnails');
+   const {snapshotRevision,indices}=payload;
+   return new Promise(resolve=>requests.push({snapshotRevision,indices:[...indices],finish:()=>resolve({images:indices.map(index=>({index,image:'snapshot-'+snapshotRevision}))})}));
+  },
+ });
+ const show=(index,visible,revision)=>context.window.nativeWordThumbnailVisibility(JSON.stringify({documentIdentity:identity,path:'',index,visible,powerPointSnapshotRevision:revision}));
+ await ppt.openPresentation(identity);
+ const previous=context.source;
+ show(90,true,1);
+ await ppt.refreshCurrentPresentation();
+ show(90,true,2);
+ show(90,false,1);
+ show(89,true,1);
+ requests[0].finish();
+ requests[1].finish();
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(previous.objects[0].image,null);
+ assert.deepEqual(requests.map(r=>[r.snapshotRevision,r.indices]),[[1,[0,1,2,3,4,5,6,7]],[2,[0,1,2,3,4,5,6,7]],[2,[90]]]);
+ requests[2].finish();
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(context.source.objects[90].image,'snapshot-2');
+});

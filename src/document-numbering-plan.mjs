@@ -232,7 +232,8 @@ function normalizeOptions(value,count){
  return {options,indices:[...indices].sort((a,b)=>a-b)};
 }
 async function makePlan(bytes,options,{checkpoint}={}){
- const document=await inspectDocx(bytes,{checkpoint}),selection=normalizeOptions(options,document.objects.length),normalized=selection.options,settings=await settingsInfo(document);
+ const scans=new Map();
+ const document=await inspectDocx(bytes,{checkpoint,numberingScans:scans}),selection=normalizeOptions(options,document.objects.length),normalized=selection.options,settings=await settingsInfo(document);
  if(Object.keys(document.zip.files).some(path=>/^_xmlsignatures\//.test(path)))throw Error('Signed documents cannot be changed by the copy engine');
  if(descendants(settings.doc,'documentProtection').some(node=>node.getAttributeNS(NS.w,'enforcement')&&!['false','0','off'].includes(node.getAttributeNS(NS.w,'enforcement'))))throw Error('Protected documents require a Word host operation');
  const bookmarkNames=new Map(),bookmarkIDs=new Map();let scannedBookmarks=0;
@@ -242,7 +243,7 @@ async function makePlan(bytes,options,{checkpoint}={}){
   let ids=bookmarkIDs.get(doc);if(!ids){ids=new Map();bookmarkIDs.set(doc,ids);}ids.set(id,(ids.get(id)??0)+1);
   if(checkpoint&&++scannedBookmarks%32===0)await checkpoint();
  }
- const prepared=new Map(),targets=[],scans=new Map();
+ const prepared=new Map(),targets=[];
  const getScan=object=>{
   if(!scans.has(object.partDoc))scans.set(object.partDoc,scanWordNumberingPart(object.partDoc,object.part));
   return scans.get(object.partDoc);

@@ -124,15 +124,15 @@ export function scanWordNumberingPart(doc,part){
      // MathType saves both simple and complex field results as instrText.
      // It is a cache, not another executable instruction or a recalculation.
      for(const field of stack)if(field.mode==='result')field.cachedText+=node.textContent;
-     if(!hidden&&!stack.some(f=>f.mode==='code'))texts.push({position:ordinal,text:node.textContent});
+     if(openBookmarks.size&&!hidden&&!stack.some(f=>f.mode==='code'))texts.push({position:ordinal,text:node.textContent});
     }
    }else if(node.localName==='t'){
     for(const field of stack)if(field.mode==='result')field.cachedText+=node.textContent;
-    if(!hidden&&!stack.some(f=>f.mode==='code'))texts.push({position:ordinal,text:node.textContent});
+    if(openBookmarks.size&&!hidden&&!stack.some(f=>f.mode==='code'))texts.push({position:ordinal,text:node.textContent});
    }
   }
   if(node.namespaceURI===O&&node.localName==='OLEObject')objects.push({node,location:location(),order:ordinal,progId:node.getAttribute('ProgID'),reviewState:reviewState(node)});
-  for(const child of Array.from(node.childNodes))visit(child,hidden);
+  for(let child=node.firstChild;child;child=child.nextSibling)visit(child,hidden);
   if(simple){if(stack.at(-1)===simple){stack.pop();simple.end=ordinal;simple.endParagraph=paragraph;}else structural.push({code:'unclosed-nested-field',location:simple.location});}
  }
  visit(doc.documentElement);

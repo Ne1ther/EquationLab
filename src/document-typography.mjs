@@ -110,7 +110,7 @@ function targetReason(error,object,rendering){
  return zh?{zh,en:error.message}:formulaMessages({code:rendering?'native-preview':'native-typography'});
 }
 function projection(plan){const {planSha256,...body}=plan;return body;}
-async function makePlan(bytes,options,{checkpoint}={}){
+async function makePlan(bytes,options,{checkpoint}={},previousPreviews){
  keys(options,['indices','typography','preset'],'batch typography options');
  const patch=options.typography===undefined?(options.preset?normalizeTypographyPreset(options.preset).typography:null):normalizeTypographyPatch(options.typography);
  const preset=options.preset===undefined?undefined:options.preset===null?null:normalizeTypographyPreset(options.preset);
@@ -131,7 +131,7 @@ async function makePlan(bytes,options,{checkpoint}={}){
   let rendering=false;
   try{
    const reason=safetyReason(object);if(reason)throw Error(reason);
-   const before=readTypography(object.ole),ole=patchTypography(object.ole,patch),afterNativeSha256=hash(inspectOle(ole).native);
+   const before=object.typography??readTypography(object.ole),ole=patchTypography(object.ole,patch),afterNativeSha256=hash(inspectOle(ole).native);
    target.afterNativeSha256=afterNativeSha256;target.preservedLocalFormatting={explicitStyles:before.explicitStyleCount,localSizes:before.localSizeCount};
    target.warnings=before.warnings??[];
    if(ole.equals(object.ole)){
@@ -141,10 +141,15 @@ async function makePlan(bytes,options,{checkpoint}={}){
    else {
     assertEditableFormula(object);
     rendering=true;
-    const rendered=await renderNative(ole);
-    if(rendered.warnings?.length)throw Error('Preview has unresolved glyphs');
-    const {widthTwips,heightTwips}=object.wordPreview??{};
-    const preview={png:rendered.png,...wordPreviewBox(rendered,{widthTwips,heightTwips})};
+    const cached=previousPreviews?.get(index);
+    let preview;
+    if(cached&&ole.equals(cached.ole))preview=cached.preview;
+    else{
+     const rendered=await renderNative(ole);
+     if(rendered.warnings?.length)throw Error('Preview has unresolved glyphs');
+     const {widthTwips,heightTwips}=object.wordPreview??{};
+     preview={png:rendered.png,...wordPreviewBox(rendered,{widthTwips,heightTwips})};
+    }
     if(!preview.png?.length||![preview.width,preview.height,preview.depth].every(Number.isFinite)||preview.width<=0||preview.height<=0)throw Error('Invalid regenerated equation preview');
     target.status='ready';target.preview={pngSha256:hash(preview.png),width:preview.width,height:preview.height,depth:preview.depth};prepared.set(index,{ole,preview});
    }
@@ -162,8 +167,19 @@ async function makePlan(bytes,options,{checkpoint}={}){
  plan.planSha256=hash(stable(plan));return {plan,document,prepared};
 }
 
+// The UI sends its preflight plan back as JSON. Keep only the last plan's
+// generated buffers, never the source ZIP or mutable DOM. A CLI apply in a
+// different process, a cache eviction, or a changed plan rerenders normally.
+let recentPreviews;
+const maxPreviewPlanBytes=8*1024*1024;
+
 /** Validates every selected object and its regenerated preview without writing. */
-export async function preflightTypography(input,options={},hooks){return (await makePlan(await readDocxInput(input),options,hooks)).plan;}
+export async function preflightTypography(input,options={},hooks){
+ const {plan,prepared}=await makePlan(await readDocxInput(input),options,hooks);
+ let bytes=0;for(const {ole,preview} of prepared.values())bytes+=ole.length+preview.png.length;
+ recentPreviews=bytes<=maxPreviewPlanBytes?{key:plan.planSha256,prepared}:null;
+ return plan;
+}
 
 function relation(rels,type,target){
  const ids=new Set(Array.from(rels.documentElement.childNodes).filter(n=>n.nodeType===1).map(n=>n.getAttribute('Id')));let n=1;while(ids.has('rELTypography'+n))n++;
@@ -199,7 +215,8 @@ async function writePreset(document,preset,types,serializer){
 export async function applyTypography(input,plan,{output}={}){
  plain(plan,'typography plan');if(plan.schema!==PLAN_SCHEMA||typeof plan.planSha256!=='string'||hash(stable(projection(plan)))!==plan.planSha256)throw Error('Typography plan has been modified');
  const bytes=await readDocxInput(input);if(hash(bytes)!==plan.sourceSha256)throw Error('DOCX changed since typography preflight; inspect it again');
- const fresh=await makePlan(bytes,plan.options);if(fresh.plan.planSha256!==plan.planSha256)throw Error('Typography preflight no longer matches; no output was written');
+ const cached=recentPreviews?.key===plan.planSha256?recentPreviews.prepared:null;
+ const fresh=await makePlan(bytes,plan.options,{},cached);if(fresh.plan.planSha256!==plan.planSha256)throw Error('Typography preflight no longer matches; no output was written');
  const {document,prepared}=fresh,serializer=new XMLSerializer(),changedParts=new Map(),changedRels=new Map();
  let buffer=bytes;
  if(plan.summary.ready||plan.presetChanged){
@@ -223,8 +240,9 @@ export async function applyTypography(input,plan,{output}={}){
   if(plan.presetChanged)await writePreset(document,plan.options.preset,types,serializer);
   document.zip.file('[Content_Types].xml',serializer.serializeToString(types));
   buffer=await document.zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
-  const checked=await inspectDocx(buffer);if(checked.objects.length!==document.objects.length)throw Error('Typography output changed the equation count');
-  for(const object of checked.objects){const target=plan.targets.find(t=>t.index===object.index),expected=target?.status==='ready'?target.afterNativeSha256:document.objects[object.index].nativeSha256;if(object.nativeSha256!==expected)throw Error('Typography output failed native identity verification');}
+  const checked=await inspectDocx(buffer,{nativeIndexOnly:true});if(checked.objects.length!==document.objects.length)throw Error('Typography output changed the equation count');
+  const targets=new Map(plan.targets.map(target=>[target.index,target]));
+  for(const [index,object] of checked.objects.entries()){const target=targets.get(index),expected=target?.status==='ready'?target.afterNativeSha256:document.objects[index].nativeSha256;if(object.nativeSha256!==expected)throw Error('Typography output failed native identity verification');}
  }
  let path=null;
  if(output!==undefined){

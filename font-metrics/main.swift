@@ -28,7 +28,8 @@ struct OutlineCommand: Decodable { let op: String; let values: [Double] }
 struct VectorClip: Decodable { let matrix: [Double]; let rect: [Double] }
 struct VectorGlyph: Decodable { let postscript: String; let glyphId: Int; let code: Int; let syntheticItalic: Bool? }
 struct VectorOutline: Decodable { let matrix: [Double]; let commands: [OutlineCommand]; let fill: String; let stroke: String; let strokeWidth: Double; let clips: [VectorClip]?; let lineCap: String?; let lineJoin: String?; let glyph: VectorGlyph? }
-struct Request: Decodable { let faces: [Face]?; let vector: [VectorOutline]?; let viewBox: [Double]?; let png: String?; let width: Double?; let height: Double?; let format: String?; let scale: Double?; let storedPreview: String?; let compactStoredPreview: Bool? }
+struct Thumbnail: Decodable { let width: Double; let height: Double; let viewBox: [Double]; let scale: Double }
+struct Request: Decodable { let faces: [Face]?; let vector: [VectorOutline]?; let viewBox: [Double]?; let png: String?; let width: Double?; let height: Double?; let format: String?; let scale: Double?; let storedPreview: String?; let compactStoredPreview: Bool?; let thumbnail: Thumbnail? }
 private func isTrueTypeFont(_ font: CTFont) -> Bool {
     guard CTFontCopyTable(font, CTFontTableTag(kCTFontTableGlyf), []) != nil else { return false }
     if CTFontCopyTable(font, CTFontTableTag(kCTFontTableCFF), []) != nil { return false }
@@ -67,7 +68,7 @@ func vectorPDF(_ request: Request) throws -> Data {
     try drawVectors(vector, context, viewTransform: viewTransform, allowTextGlyphs: true)
     context.endPDFPage(); context.closePDF(); return pdf as Data
 }
-func drawVectors(_ vector: [VectorOutline], _ context: CGContext, viewTransform: CGAffineTransform, allowTextGlyphs: Bool) throws {
+func drawVectors(_ vector: [VectorOutline], _ context: CGContext, viewTransform: CGAffineTransform, allowTextGlyphs: Bool, validatedPDF: Bool = false) throws {
     func invalid() -> NSError { NSError(domain: "EquationFont", code: 9, userInfo: [NSLocalizedDescriptionKey: "Invalid vector geometry"]) }
     func color(_ value: String) throws -> CGColor? {
         if value == "none" { return nil }
@@ -80,7 +81,7 @@ func drawVectors(_ vector: [VectorOutline], _ context: CGContext, viewTransform:
         guard m.count == 6, m.allSatisfy(\.isFinite), outline.commands.count <= 200000, outline.strokeWidth.isFinite, outline.strokeWidth >= 0 else { throw invalid() }
         let fill = try color(outline.fill), stroke = try color(outline.stroke)
         var resolvedGlyph: (CTFont, CGGlyph, CGAffineTransform)?
-        if let glyphInfo = outline.glyph {
+        if !validatedPDF, let glyphInfo = outline.glyph {
             guard let scalar = UnicodeScalar(glyphInfo.code), glyphInfo.code > 0,
                   glyphInfo.glyphId >= 1, glyphInfo.glyphId <= Int(UInt16.max),
                   fill != nil, stroke == nil || outline.strokeWidth == 0,
@@ -145,11 +146,11 @@ func drawVectors(_ vector: [VectorOutline], _ context: CGContext, viewTransform:
         context.restoreGState()
     }
 }
-func vectorPNG(_ request: Request) throws -> Data {
+func vectorPNG(_ request: Request, thumbnail: Thumbnail? = nil) throws -> Data {
     guard request.faces == nil, request.png == nil, let vector = request.vector, !vector.isEmpty, vector.count <= 50000,
-          let v = request.viewBox, v.count == 4, v.allSatisfy(\.isFinite), v[2] > 0, v[3] > 0,
-          let width = request.width, let height = request.height, width.isFinite, height.isFinite, width > 0, height > 0, width <= 10000, height <= 10000,
-          let scale = request.scale, scale.isFinite, scale > 0, scale <= 8 else { throw NSError(domain: "EquationFont", code: 10) }
+          let v = thumbnail?.viewBox ?? request.viewBox, v.count == 4, v.allSatisfy(\.isFinite), v[2] > 0, v[3] > 0,
+          let width = thumbnail?.width ?? request.width, let height = thumbnail?.height ?? request.height, width.isFinite, height.isFinite, width > 0, height > 0, width <= 10000, height <= 10000,
+          let scale = thumbnail?.scale ?? request.scale, scale.isFinite, scale > 0, scale <= 8 else { throw NSError(domain: "EquationFont", code: 10) }
     let w = Int(ceil(width * scale)), h = Int(ceil(height * scale))
     guard w > 0, h > 0, w <= 32000000 / h,
           let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
@@ -157,7 +158,7 @@ func vectorPNG(_ request: Request) throws -> Data {
     context.setAllowsAntialiasing(true); context.setShouldAntialias(true)
     let sx = width * scale / v[2], sy = -height * scale / v[3]
     let viewTransform = CGAffineTransform(a: sx, b: 0, c: 0, d: sy, tx: -v[0] * sx, ty: Double(h) - v[1] * sy)
-    try drawVectors(vector, context, viewTransform: viewTransform, allowTextGlyphs: false)
+    try drawVectors(vector, context, viewTransform: viewTransform, allowTextGlyphs: false, validatedPDF: thumbnail != nil)
     guard let image = context.makeImage() else { throw NSError(domain: "EquationFont", code: 12) }
     return try encodePNG(image)
 }
@@ -301,7 +302,11 @@ func process(_ bytes: Data) throws -> [String: Any] {
     }
     if request.vector != nil {
         if request.format == "png" { return ["png": try vectorPNG(request).base64EncodedString()] }
-        return ["pdf": try vectorPDF(request).base64EncodedString()]
+        var result = ["pdf": try vectorPDF(request).base64EncodedString()]
+        if let thumbnail = request.thumbnail {
+            result["png"] = try? vectorPNG(request, thumbnail: thumbnail).base64EncodedString()
+        }
+        return result
     }
     if let png = request.png {
         guard request.faces == nil, let width = request.width, let height = request.height, width.isFinite, height.isFinite, width > 0, height > 0, width <= 10000, height <= 10000,

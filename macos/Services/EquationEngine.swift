@@ -8,6 +8,7 @@ final class EquationEngine: @unchecked Sendable {
     private let logger = Logger(subsystem: "app.equationlab.mac", category: "EnginePerformance")
     private var process: Process?
     private var input: FileHandle?
+    private static let newline = Data([0x0a])
     private var buffer = Data()
     private var generation = UUID()
     private var pending: [String: (completion: ([String: Any]) -> Void, timeout: DispatchWorkItem, start: UInt64, action: String)] = [:]
@@ -72,12 +73,16 @@ final class EquationEngine: @unchecked Sendable {
 
     private func receive(_ data: Data, generation token: UUID) {
         guard token == generation else { return }
+        // Earlier chunks have already been searched. A large JSON response can
+        // span hundreds of pipe reads before its terminating newline arrives.
+        var searchStart = buffer.endIndex
         buffer.append(data)
-        while let end = buffer.firstIndex(of: 10) {
+        while let end = buffer.range(of: Self.newline, in: searchStart..<buffer.endIndex)?.lowerBound {
             guard buffer.distance(from: buffer.startIndex, to: end) <= 48_000_000 else {
                 failAll("公式引擎返回的数据过大"); return
             }
             let line = Data(buffer[..<end]); buffer.removeSubrange(...end)
+            searchStart = buffer.startIndex
             guard let result = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                   let id = result["id"] as? String, let request = pending.removeValue(forKey: id) else { continue }
             request.timeout.cancel()

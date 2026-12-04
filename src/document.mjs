@@ -141,7 +141,7 @@ export function numberDocx(options={},initializeContext=false) {
 function parseXml(text) {
   text=text.replace(/^\uFEFF/,'');
   const errors=[];
-  const doc = new DOMParser({onError:(level,msg)=>{if(level==='error'||level==='fatalError') errors.push(msg);}}).parseFromString(text,'application/xml');
+  const doc = new DOMParser({locator:false,onError:(level,msg)=>{if(level==='error'||level==='fatalError') errors.push(msg);}}).parseFromString(text,'application/xml');
   if(errors.length) throw Error(errors.join('; ')); return doc;
 }
 function partPath(target, source='word/document.xml') { const p = new URL(target,'https://local/'+source).pathname.slice(1); if(p.includes('..')) throw Error('Invalid relationship'); return p; }
@@ -169,7 +169,7 @@ function fieldCodes(paragraph){
 // Read Word's current content without accepting or rejecting tracked changes.
 // Number bookmarks and complex fields can span multiple insertion wrappers.
 function currentNodes(root){
- const nodes=[];function visit(node){if(node.nodeType!==1)return;if(node.namespaceURI===NS.w&&['del','moveFrom','rPrChange','pPrChange','sectPrChange'].includes(node.localName))return;nodes.push(node);for(const c of Array.from(node.childNodes))visit(c);}visit(root);return nodes;
+ const nodes=[];function visit(node){if(node.nodeType!==1)return;if(node.namespaceURI===NS.w&&['del','moveFrom','rPrChange','pPrChange','sectPrChange'].includes(node.localName))return;nodes.push(node);for(let c=node.firstChild;c;c=c.nextSibling)visit(c);}visit(root);return nodes;
 }
 function currentFieldCodes(root){
  const result=[],stack=[];
@@ -254,7 +254,7 @@ export async function inspectDocx(buffer,options) {
   return inspectWordPackage(await JSZip.loadAsync(buffer),options);
 }
 
-async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCatalogueOnly=false,wordDirectoryActiveIndex,wordPreviewLimits=false}={}) {
+async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCatalogueOnly=false,wordDirectoryActiveIndex,wordPreviewLimits=false,editIndices,numberingScans}={}) {
   const wordDirectory=wordDirectoryActiveIndex!==undefined;
   // A pending editor preview can run before parsing the main document XML.
   if(checkpoint)await checkpoint();
@@ -279,7 +279,8 @@ async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCata
   if(!zip.file(relPart)) continue;
   const rels = parseXml(await zip.file(relPart).async('string'));
   if(part===mainPart)mainRelationships=rels;
-  const numberingScan=nativeIndexOnly?null:scanWordNumberingPart(partDoc,part);
+  const numberingScan=nativeIndexOnly||editIndices?null:scanWordNumberingPart(partDoc,part);
+  if(numberingScan&&numberingScans)numberingScans.set(partDoc,numberingScan);
   const catalogueLocations=new Map(),catalogueCounts=new Map();
   if(wordCatalogueOnly||wordDirectory)for(const object of numberingScan.objects){
     const paragraph=object.location.paragraph;
@@ -290,11 +291,16 @@ async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCata
   if(checkpoint)await checkpoint();
   const references=new Map();if(numberingScan&&!wordCatalogueOnly)for(const code of currentFieldCodes(partDoc.documentElement)){const match=/^\s*REF\s+(\S+)/i.exec(code);if(match)references.set(match[1],(references.get(match[1])??0)+1);}
   const byId = new Map(Array.from(rels.documentElement.childNodes).filter(n=>n.nodeType===1).map(n=>[n.getAttribute('Id'),n]));
-  for(const e of Array.from(partDoc.getElementsByTagNameNS(NS.o,'OLEObject'))) {
+  const embedded=numberingScan?numberingScan.objects.map(object=>object.node):Array.from(partDoc.getElementsByTagNameNS(NS.o,'OLEObject'));
+  for(const e of embedded) {
     const progId = e.getAttribute('ProgID'); if(!['Equation.DSMT4','Equation.3'].includes(progId)) continue;
     const id=e.getAttributeNS(NS.r,'id'), rel=byId.get(id); if(!rel || rel.getAttribute('TargetMode')==='External') throw Error('Missing embedded relationship');
     const path=partPath(rel.getAttribute('Target'),part); if(!zip.file(path)) throw Error('Missing embedded object part');
-    const ole=await zip.file(path).async('nodebuffer'); let inspected,parseError,parseIssue;
+    // Inflate every embedded equation so a damaged ZIP entry still fails a copy.
+    // Only addressed objects need native records, layout bounds and a preview.
+    const index=objects.length,ole=await zip.file(path).async('nodebuffer');
+    if(editIndices&&!editIndices.has(index)){objects.push({index});continue;}
+    let inspected,parseError,parseIssue;
     try {inspected=inspectOle(ole);}catch(error){parseError=error.message;parseIssue=formulaIssue(error,'native-parse');}
     const nativeSha256=inspected?hash(inspected.native):null;
     if(nativeIndexOnly){
@@ -310,14 +316,19 @@ async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCata
         try{previewLatex=nativePreviewLatex(inspected.parsed);}catch{/* The stored preview may still be usable. */}
       }
     }else{previewError=parseError;previewIssue=parseIssue;}
+    const shape=wordCatalogueOnly?null:e.parentNode.getElementsByTagNameNS(NS.v,'shape')[0];
+    const image=shape?.getElementsByTagNameNS(NS.v,'imagedata')[0];
+    const imagePath=storedImagePath(image&&byId.get(image.getAttributeNS(NS.r,'id')),part);
+    if(editIndices){
+      objects.push({index,ole,parseError,previewError,previewLatex,previewIssue,nativeSha256,element:e,shape,image,partDoc,part,rels,relPart});
+      continue;
+    }
     let paragraph=e;while(paragraph&&!(paragraph.namespaceURI===NS.w&&paragraph.localName==='p'))paragraph=paragraph.parentNode;
     const owned=paragraph?.getElementsByTagNameNS(NS.w,'pStyle')[0]?.getAttributeNS(NS.w,'val')==='EquationLab';
     const visible=paragraph?currentNodes(paragraph):[];
     const bookmark=owned?visible.find(b=>b.namespaceURI===NS.w&&b.localName==='bookmarkStart'&&/^EL_/.test(b.getAttributeNS(NS.w,'name'))):null;
     const numberText=bookmark?numberBookmarkNodes(bookmark).filter(n=>n.namespaceURI===NS.w&&n.localName==='t').map(n=>n.textContent).join(''):null;
-    const shape=wordCatalogueOnly?null:e.parentNode.getElementsByTagNameNS(NS.v,'shape')[0];
-    const image=shape?.getElementsByTagNameNS(NS.v,'imagedata')[0];
-    const imagePath=storedImagePath(image&&byId.get(image.getAttributeNS(NS.r,'id')),part);
+
     if(wordCatalogueOnly||wordDirectory&&objects.length!==wordDirectoryActiveIndex){
       // Read the visible field result only. The live chunk may start after
       // chapter/section counters, and may contain incomplete or ambiguous fields.
@@ -374,7 +385,7 @@ async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCata
     // The full inspector may legitimately ignore this part when an Equation
     // Lab numbering default is already authoritative. Preserve that exact
     // acceptance boundary without doing numbering scans on the common path.
-    if(nativeIndexOnly)return inspectWordPackage(zip,{checkpoint});
+    if(nativeIndexOnly||editIndices)return inspectWordPackage(zip,{checkpoint,wordPreviewLimits});
     throw error;
    }
    const property=Array.from(custom.getElementsByTagName('*')).find(n=>n.localName==='property'&&n.getAttribute('name')==='MTEquationNumber2');
@@ -396,7 +407,8 @@ export async function replaceDocxEquation(buffer,index,latex,{typography,ruler}=
 /** Apply exact, independently bound equation edits in one package pass. */
 export async function editDocxBatch(buffer,edits) {
   if(!Array.isArray(edits)||edits.length===0)throw Error('Expected a nonempty equation edit list');
-  const document=await inspectDocx(buffer,{wordPreviewLimits:true});
+  const editIndices=new Set(edits.map(edit=>edit?.index));
+  const document=await inspectWordPackage(await JSZip.loadAsync(buffer),{wordPreviewLimits:true,editIndices});
   const seen=new Set();
   const allowed=new Set(['index','expectedNativeSha256','latex','replacements','typography','ruler']);
   const updates=edits.map(edit=>{
@@ -546,7 +558,7 @@ function isFieldlessEquationLabExport(zip,mainPart,doc,objects,relationships){
 }
 
 async function updateDocx(buffer,index,transform,ruler) {
-  const {zip,objects}=await inspectDocx(buffer,{wordPreviewLimits:true}), obj=objects[index]; if(!obj) throw Error('Equation index not found');
+  const {zip,objects}=await inspectWordPackage(await JSZip.loadAsync(buffer),{wordPreviewLimits:true,editIndices:new Set([Number(index)])}), obj=objects[index]; if(!obj) throw Error('Equation index not found');
   return (await updateDocxObjects(buffer,zip,[{object:obj,transform,ruler}],{skipUnchanged:true})).bytes;
 }
 

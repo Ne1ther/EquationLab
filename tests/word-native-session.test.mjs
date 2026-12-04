@@ -142,11 +142,13 @@ test('Host save receipts bind uint64 identity, distinguish delivery from persist
  assert.equal((await operation('native-read',{ticket:opened.ticket})).acknowledgement,true);
  await operation('native-complete',{...resultBody(opened.ticket),session});
  assert.deepEqual(await operation('native-status',{ticket:opened.ticket}),{state:'queued'});
+ const confirmation=operation('native-status',{ticket:opened.ticket,waitForAck:true});
  await assert.rejects(operation('native-ack',{ticket:opened.ticket,session,ok:true}),/Invalid native acknowledgement/);
  await operation('native-poll',{ticket:opened.ticket});tickets.delete(opened.ticket);
  assert.deepEqual(await operation('native-status',{ticket:opened.ticket}),{state:'delivered'});
  await assert.rejects(operation('native-ack',{ticket:opened.ticket,session:'99000002',ok:true}),/Unknown or expired/);
  assert.deepEqual(await operation('native-ack',{ticket:opened.ticket,session,ok:true}),{state:'committed'});
+ assert.deepEqual(await confirmation,{state:'committed'});
  assert.deepEqual(await operation('native-ack',{ticket:opened.ticket,session,ok:true}),{state:'committed'},'repeating the same acknowledgement returns its terminal state');
  assert.deepEqual(await operation('native-status',{ticket:opened.ticket}),{state:'committed'});
  await assert.rejects(operation('native-ack',{ticket:opened.ticket,session,ok:false}),/Conflicting/);

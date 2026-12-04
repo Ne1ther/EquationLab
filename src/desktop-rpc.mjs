@@ -466,7 +466,16 @@ export async function desktopRequest(request,execution={}) {
   }finally{backgroundThumbnailJobs.delete(requestId);}
  }
  if(action==='wordSessionStatus'){
-  const result=await wordSession('native-status',{ticket:payload.ticket});
+  let waitForAck=payload.waitForAck===true,result;
+  try{
+   result=await wordSession('native-status',{ticket:payload.ticket,...waitForAck?{waitForAck:true}:{}});
+  }catch(error){
+   if(!waitForAck||error.message!=='Invalid native session request fields')throw error;
+   // A service from an earlier installation only supports polling.
+   waitForAck=false;
+   result=await wordSession('native-status',{ticket:payload.ticket});
+  }
+  if(payload.waitForAck===true)result.waitForAck=waitForAck;
   const nativeSha256=result.state==='committed'&&result.change?.nativeSha256;
   const image=nativeSha256&&thumbnailCache.get(nativeSha256);
   return image?{...result,thumbnail:{nativeSha256,image}}:result;
