@@ -34,7 +34,7 @@ struct LetterButton: View {
                 .font(.custom(item.requiresUnicodeFont == true ? "STIX Two Math" : item.family == "latin" ? "Times New Roman" : "Symbol", size: 23))
                 .frame(maxWidth: .infinity, minHeight: 35)
         }
-        .buttonStyle(WorkbenchButtonStyle(selected: selected, surface: true, horizontalPadding: 0, cornerRadius: 6))
+        .buttonStyle(WorkbenchButtonStyle(selected: selected, surface: true, horizontalPadding: 0, cornerRadius: 7))
         .disabled(bridge.state.readOnly || missingGlyph)
         .help(missingGlyph ? bridge.t("Symbol 字体缺少此变体，请先更改小写希腊字母字体。") : "\(item.symbol) · \(item.name) · \(bridge.t(item.caseName)) · \(item.unicode)")
         .accessibilityLabel("\(bridge.t("插入")) \(item.symbol)，\(item.name)，\(bridge.t(item.caseName))")
@@ -57,10 +57,13 @@ struct LetterLibrary: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             HStack {
-                Label(bridge.t("全部字母"), systemImage: "character.book.closed.fill").foregroundStyle(.purple)
+                HStack(spacing: 7) {
+                    WorkbenchIcon(kind: .letterCatalog, tint: .purple, size: 17)
+                    Text(bridge.t("全部字母")).font(.headline)
+                }
                 Spacer()
                 Button { bridge.showLetterLibrary = false } label: { Image(systemName: "xmark").frame(width: 18) }.buttonStyle(WorkbenchButtonStyle()).help(bridge.t("关闭"))
-            }.font(.headline)
+            }
             TextField(bridge.t("搜索字母名称、符号或 Unicode"), text: $query).textFieldStyle(.roundedBorder).focused($searchFocused)
             Picker(bridge.t("字母分类"), selection: $family) {
                 Text(bridge.t("希腊字母")).tag("greek")

@@ -25,7 +25,7 @@ struct SkillInstallationCard: View {
     @StateObject private var exportHandoff = PopoverActionHandoff()
 
     private enum Client: CaseIterable {
-        case codex, antigravity, claude, dsh
+        case codex, antigravity, claude, dsh, workbuddy
 
         var name: String {
             switch self {
@@ -33,6 +33,7 @@ struct SkillInstallationCard: View {
             case .antigravity: "Antigravity"
             case .claude: "Claude Code"
             case .dsh: "DeepSeek Harness"
+            case .workbuddy: "WorkBuddy"
             }
         }
 
@@ -42,6 +43,7 @@ struct SkillInstallationCard: View {
             case .antigravity: WorkbenchArtwork.antigravity
             case .claude: WorkbenchArtwork.claudeCode
             case .dsh: dark ? WorkbenchArtwork.deepSeekHarnessDark : WorkbenchArtwork.deepSeekHarness
+            case .workbuddy: WorkbenchArtwork.workBuddy
             }
         }
 
@@ -50,6 +52,7 @@ struct SkillInstallationCard: View {
             case .codex, .dsh: nil
             case .antigravity: .antigravity
             case .claude: .claude
+            case .workbuddy: .workbuddy
             }
         }
     }
@@ -64,20 +67,10 @@ struct SkillInstallationCard: View {
                 switch loadState {
                 case .loading:
                     header(nil, shared: nil)
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                        ForEach(Client.allCases, id: \.self) { client in
-                            clientButton(client, installer: nil, snapshot: nil)
-                        }
-                    }
-                    otherClientsButton(nil)
+                    clientGrid(installer: nil, snapshot: nil)
                 case .ready(let installer, let snapshot):
                     header(installer, shared: snapshot.shared)
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                        ForEach(Client.allCases, id: \.self) { client in
-                            clientButton(client, installer: installer, snapshot: snapshot)
-                        }
-                    }
-                    otherClientsButton(installer)
+                    clientGrid(installer: installer, snapshot: snapshot)
                     if let feedback {
                         Text(feedback)
                             .font(.callout)
@@ -157,6 +150,21 @@ struct SkillInstallationCard: View {
         }
     }
 
+    private func clientGrid(
+        installer: EquationLabSkillInstallation?,
+        snapshot: EquationLabSkillInstallation.StatusSnapshot?
+    ) -> some View {
+        LazyVGrid(
+            columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
+            spacing: 8
+        ) {
+            ForEach(Client.allCases, id: \.self) { client in
+                clientButton(client, installer: installer, snapshot: snapshot)
+            }
+            otherClientsButton(installer)
+        }
+    }
+
     private func clientButton(
         _ client: Client,
         installer: EquationLabSkillInstallation?,
@@ -198,17 +206,23 @@ struct SkillInstallationCard: View {
                     if let icon = client.icon(dark: colorScheme == .dark) {
                         Image(nsImage: icon)
                             .resizable()
+                            .interpolation(.high)
                             .renderingMode(client == .codex ? .template : .original)
                             .scaledToFit()
-                            .frame(width: 20, height: 20)
+                            .frame(width: 22, height: 22)
                     }
                 }
                 .frame(width: 28, height: 28)
                 .foregroundStyle(.primary)
                 .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(client.name).font(.callout.weight(.semibold))
-                    Text(action).font(.caption).foregroundStyle(status == .conflict ? Color.orange : Color.secondary)
+                    Text(client.name)
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                    Text(action)
+                        .font(.caption)
+                        .foregroundStyle(status == .conflict ? Color.orange : Color.secondary)
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 4)
                 Image(systemName: symbol)
@@ -216,9 +230,10 @@ struct SkillInstallationCard: View {
                     .foregroundStyle(symbolColor)
                     .accessibilityHidden(true)
             }
+            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
             .padding(.vertical, 5)
         }
-        .buttonStyle(WorkbenchButtonStyle(tint: .accentColor, surface: true, horizontalPadding: 8))
+        .buttonStyle(WorkbenchButtonStyle(tint: .accentColor, surface: true, horizontalPadding: 9, cornerRadius: 9))
         .disabled(installer == nil || operationInFlight)
         .accessibilityLabel(client.name + ", " + action)
         .accessibilityHint(status == .ready ? label("显示用法并提供可复制的指令", "Show usage and a command to copy") : action)
@@ -251,10 +266,11 @@ struct SkillInstallationCard: View {
         case .antigravity: label("打开新会话，或先在 agy 里运行 /skills reload。", "Start a new session or run /skills reload in agy first.")
         case .claude: label("在 Claude Code 新会话里粘贴指令。", "Paste the command in a new Claude Code session.")
         case .dsh: label("在 Harness 新会话里粘贴。使用自定义配置时，在 customSkillDirs 中加入共享目录。", "Paste in a new Harness session. For a custom profile, add the shared folder to customSkillDirs.")
+        case .workbuddy: label("在 WorkBuddy 新会话里输入 /equation-lab 或直接提及 equation-lab Skill 即可调用。", "Use /equation-lab or mention the equation-lab Skill in a new WorkBuddy session.")
         }
         let invocation: String = switch client {
         case .codex: "$equation-lab"
-        case .claude: "/equation-lab"
+        case .claude, .workbuddy: "/equation-lab"
         case .antigravity, .dsh: label("请使用 equation-lab Skill，先说明你能做哪些 Word 公式操作。", "Use the equation-lab Skill and list the Word equation actions you can perform.")
         }
         return HStack(alignment: .top, spacing: 8) {
@@ -284,17 +300,25 @@ struct SkillInstallationCard: View {
                     .frame(width: 28, height: 28)
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                Text(label("其他客户端", "Other clients")).font(.callout.weight(.semibold))
-                Spacer(minLength: 6)
-                Text(label("连接说明", "Setup instructions")).font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(label("其他客户端", "Other clients"))
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                    Text(label("连接说明", "Setup instructions"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
             }
-            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+            .padding(.vertical, 5)
         }
-        .buttonStyle(WorkbenchButtonStyle(tint: .pink, surface: true, horizontalPadding: 8))
+        .buttonStyle(WorkbenchButtonStyle(tint: .pink, surface: true, horizontalPadding: 9, cornerRadius: 9))
         .disabled(installer == nil || operationInFlight)
         .popover(isPresented: $showingOtherClients, arrowEdge: .bottom) {
             if let installer {

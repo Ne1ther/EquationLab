@@ -8,6 +8,7 @@ Install Equation Lab on the Mac that will run the Skill. Open **AI → Install o
 | Claude Code | `~/.claude/skills/equation-lab` | Choose the **Claude Code** card to link the shared copy. Use `/equation-lab` in a new session. |
 | Antigravity / agy | `~/.gemini/config/skills/equation-lab` | Choose the **Antigravity** card to link the shared copy for the app and CLI. Start a new session or run `/skills reload` in agy. |
 | DeepSeek Harness | `~/.agents/skills/equation-lab` | Reads the shared copy with the default profile. Use `/equation-lab` or ask to use the Skill by name. |
+| WorkBuddy | `~/.workbuddy/skills/equation-lab` | Choose the **WorkBuddy** card to link the shared copy. Use `/equation-lab` or mention the `equation-lab` Skill in a new session. |
 
 For a Claude Code profile launched with `CLAUDE_CONFIG_DIR`, use that profile's `skills` directory. For a DeepSeek Harness profile with different roots, add the absolute path of the shared `~/.agents/skills` directory to `customSkillDirs`. If Antigravity does not list the link, use an explicit entry for the Skill in the personal [discovery manifest](https://antigravity.google/docs/customization-discovery?tab=cli#share-customizations-across-projects) or export a physical copy to its Skills directory.
 

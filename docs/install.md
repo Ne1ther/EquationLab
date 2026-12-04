@@ -1,6 +1,6 @@
 # 安装与使用
 
-**[下载 Equation Lab 0.8.0（build118）](https://github.com/Ne1ther/EquationLab/releases/download/v0.8.0/Equation-Lab-0.8.0.pkg)**
+**[下载 Equation Lab 0.8.1（build119）](https://github.com/Ne1ther/EquationLab/releases/download/v0.8.1/Equation-Lab-0.8.1.pkg)**
 
 适用 M 系列 Mac、macOS 14 及以上；Word 联动需要桌面版 Word for Mac（可选 PowerPoint 联动需要桌面版 PowerPoint for Mac）。App、插件、字体资源和运行时已打包在一起，不用另外安装开发工具。
 
@@ -26,7 +26,7 @@
 
 在工具栏点 **AI → 安装或导出 Skill…**。点 **安装共享 Skill**，即可安装到 `~/.agents/skills/equation-lab`。在 AI 会话里试一句：`请用 equation-lab 检查这份 Word 的公式、编号和交叉引用。`
 
-每台 Mac 都从本机安装的 Equation Lab 安装一次 Skill。Codex 和 DeepSeek Harness 默认读取共享目录，Claude Code、Antigravity 和其他客户端可连接到同一份 Skill。 [各客户端设置](../skills/equation-lab/references/installing.md)
+每台 Mac 都从本机安装的 Equation Lab 安装一次 Skill。Codex 和 DeepSeek Harness 默认读取共享目录，Claude Code、Antigravity、WorkBuddy 和其他客户端可连接到同一份 Skill。 [各客户端设置](../skills/equation-lab/references/installing.md)
 
 ## 开始编辑
 
@@ -88,7 +88,7 @@
 
 # Installation and use
 
-**[Download Equation Lab 0.8.0 (build118)](https://github.com/Ne1ther/EquationLab/releases/download/v0.8.0/Equation-Lab-0.8.0.pkg)**
+**[Download Equation Lab 0.8.1 (build119)](https://github.com/Ne1ther/EquationLab/releases/download/v0.8.1/Equation-Lab-0.8.1.pkg)**
 
 Use an Apple Silicon Mac with macOS 14 or later. Word integration requires desktop Word for Mac (optional PowerPoint integration requires desktop PowerPoint for Mac). The package includes the app, plugin, fonts, and runtime.
 
@@ -114,7 +114,7 @@ The main installer does **not** install the PowerPoint plugin by default. If you
 
 Choose **AI → Install or Export Skill…** in the toolbar. **Install Shared Skill** puts the Skill in the shared folder at `~/.agents/skills/equation-lab`. In your AI session, try `Use the equation-lab skill to check this Word file’s equations, numbers, and cross-references.`
 
-Install the Skill once from Equation Lab on each Mac. Codex and DeepSeek Harness read the shared folder by default. Claude Code, Antigravity and other local clients can link to the same Skill. [Client setup](../skills/equation-lab/references/installing.md)
+Install the Skill once from Equation Lab on each Mac. Codex and DeepSeek Harness read the shared folder by default. Claude Code, Antigravity, WorkBuddy and other local clients can link to the same Skill. [Client setup](../skills/equation-lab/references/installing.md)
 
 ## Start editing
 

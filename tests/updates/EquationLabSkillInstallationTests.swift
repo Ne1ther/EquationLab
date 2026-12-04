@@ -53,14 +53,18 @@ final class EquationLabSkillInstallationTests: XCTestCase {
             let files = FileManager.default
             let claude = try installer.link(.claude)
             let antigravity = try installer.link(.antigravity)
+            let workbuddy = try installer.link(.workbuddy)
             XCTAssertEqual(claude.path, installer.userHome.path + "/.claude/skills/equation-lab")
             XCTAssertEqual(antigravity.path, installer.userHome.path + "/.gemini/config/skills/equation-lab")
+            XCTAssertEqual(workbuddy.path, installer.userHome.path + "/.workbuddy/skills/equation-lab")
             for (link, target) in [(claude, "../../.agents/skills/equation-lab"),
-                                   (antigravity, "../../../.agents/skills/equation-lab")] {
+                                   (antigravity, "../../../.agents/skills/equation-lab"),
+                                   (workbuddy, "../../.agents/skills/equation-lab")] {
                 XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: link.path), target)
                 XCTAssertEqual(try String(contentsOf: link.appendingPathComponent("SKILL.md"), encoding: .utf8), fixtureSkill)
             }
             XCTAssertEqual(try installer.link(.claude), claude)
+            XCTAssertEqual(try installer.link(.workbuddy), workbuddy)
 
             try files.removeItem(at: claude)
             try files.createDirectory(at: claude, withIntermediateDirectories: false)
@@ -150,6 +154,50 @@ final class EquationLabSkillInstallationTests: XCTestCase {
             let updatedSkill = fixtureSkill + "\nUpgraded\n"
             try updatedSkill.write(to: installer.source.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
             XCTAssertEqual(installer.existing(at: installed), .upgrade)
+        }
+    }
+
+    func testWorkBuddyLinkingStatusVerificationAndConflictPreservation() throws {
+        try withFixture { installer in
+            let files = FileManager.default
+            XCTAssertEqual(installer.clientLinkStatus(.workbuddy), .notLinked)
+            XCTAssertEqual(installer.statusSnapshot().linkStatus(for: .workbuddy), .notLinked)
+            XCTAssertFalse(files.fileExists(atPath: installer.userHome.path))
+
+            let workbuddy = try installer.link(.workbuddy)
+            XCTAssertEqual(workbuddy.path, installer.userHome.path + "/.workbuddy/skills/equation-lab")
+            XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: workbuddy.path), "../../.agents/skills/equation-lab")
+            XCTAssertEqual(try String(contentsOf: workbuddy.appendingPathComponent("SKILL.md"), encoding: .utf8), fixtureSkill)
+
+            let linkedSnapshot = installer.statusSnapshot(verifySymlinkTarget: true)
+            XCTAssertEqual(linkedSnapshot.shared, .current)
+            XCTAssertEqual(linkedSnapshot.linkStatus(for: .workbuddy), .linked)
+            XCTAssertEqual(installer.clientLinkStatus(.workbuddy), .linked)
+            XCTAssertEqual(try installer.link(.workbuddy), workbuddy)
+
+            // Replace WorkBuddy link with an existing custom directory and verify conflict preservation.
+            try files.removeItem(at: workbuddy)
+            try files.createDirectory(at: workbuddy, withIntermediateDirectories: false)
+            let customSkill = workbuddy.appendingPathComponent("SKILL.md")
+            try "Custom WorkBuddy skill".write(to: customSkill, atomically: true, encoding: .utf8)
+
+            XCTAssertEqual(installer.clientLinkStatus(.workbuddy), .conflict)
+            XCTAssertEqual(installer.statusSnapshot().linkStatus(for: .workbuddy), .conflict)
+            XCTAssertThrowsError(try installer.link(.workbuddy)) {
+                XCTAssertEqual(($0 as? EquationLabSkillInstallation.Conflict)?.destination, workbuddy)
+            }
+            XCTAssertEqual(try String(contentsOf: customSkill, encoding: .utf8), "Custom WorkBuddy skill")
+
+            // A symlink pointing elsewhere under WorkBuddy is also detected as a conflict and preserved.
+            try files.removeItem(at: workbuddy)
+            let externalTarget = installer.userHome.appendingPathComponent("other-workbuddy-skill", isDirectory: true)
+            try files.createDirectory(at: externalTarget, withIntermediateDirectories: true)
+            try files.createSymbolicLink(at: workbuddy, withDestinationURL: externalTarget)
+            XCTAssertEqual(installer.clientLinkStatus(.workbuddy), .conflict)
+            XCTAssertThrowsError(try installer.link(.workbuddy)) {
+                XCTAssertEqual(($0 as? EquationLabSkillInstallation.Conflict)?.destination, workbuddy)
+            }
+            XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: workbuddy.path), externalTarget.path)
         }
     }
 

@@ -12,12 +12,13 @@ struct EquationLabSkillInstallation: Sendable {
     }
 
     enum Client: CaseIterable, Hashable, Sendable {
-        case claude, antigravity
+        case claude, antigravity, workbuddy
 
         var skillDirectory: String {
             switch self {
             case .claude: ".claude/skills"
             case .antigravity: ".gemini/config/skills"
+            case .workbuddy: ".workbuddy/skills"
             }
         }
     }

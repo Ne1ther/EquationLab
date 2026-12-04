@@ -12,6 +12,7 @@ enum WorkbenchArtwork {
     static let claudeCode = load("ClaudeCode")
     static let deepSeekHarness = load("DeepSeekHarness")
     static let deepSeekHarnessDark = load("DeepSeekHarnessDark")
+    static let workBuddy = load("WorkBuddy")
     private static func load(_ name: String) -> NSImage? {
         guard let url = Bundle.main.resourceURL?.appendingPathComponent("brand/\(name).png") else { return nil }
         return NSImage(contentsOf: url)

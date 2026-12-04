@@ -9,14 +9,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.0"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.1"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-2f3437?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Office-Word%20%2B%20Optional%20PowerPoint-1f6feb?style=flat-square" alt="Word and optional PowerPoint for Mac">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.8.0/Equation-Lab-0.8.0.pkg"><strong>⬇ 下载 v0.8.0 安装包（build 118）</strong></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.8.1/Equation-Lab-0.8.1.pkg"><strong>⬇ 下载 v0.8.1 安装包（build 119）</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4">▶ 29 秒演示</a>
   &nbsp;·&nbsp;
@@ -62,7 +62,7 @@
     </td>
     <td width="50%" valign="top">
       <strong>本地 AI Skill 批处理文档</strong><br><br>
-      从工具栏 <strong>AI → 安装或导出 Skill…</strong> 一键安装到共享目录 <code>~/.agents/skills/equation-lab</code>，即可在 Codex、Claude Code、Antigravity、DeepSeek Harness 等客户端里，对已保存的 <code>.docx</code> 盘点公式、核对编号引用或批量改样式并输出新副本。<br><br>
+      从工具栏 <strong>AI → 安装或导出 Skill…</strong> 一键安装到共享目录 <code>~/.agents/skills/equation-lab</code>，即可在 Codex、Claude Code、Antigravity、DeepSeek Harness、WorkBuddy 等客户端里，对已保存的 <code>.docx</code> 盘点公式、核对编号引用或批量改样式并输出新副本。<br><br>
       <a href="skills/equation-lab/SKILL.md">Skill 说明</a> · <a href="skills/equation-lab/references/installing.md">客户端配置</a>
     </td>
   </tr>
@@ -94,7 +94,7 @@
 ## 快速上手
 
 1. 保存正在写的文档，完全退出 **Word** 和 **Equation Lab**。
-2. 从 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) 下载 `Equation-Lab-0.8.0.pkg`（可对照同版本 `SHA256SUMS.txt` 核对校验和）并双击安装。
+2. 从 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) 下载 `Equation-Lab-0.8.1.pkg`（可对照同版本 `SHA256SUMS.txt` 核对校验和）并双击安装。
 3. 先打开 **Equation Lab**，按提示授予 Office 文件夹访问权限并完成 **安装 / 更新 Word 插件**。
 4. 重新打开 **Word**，顶部即出现 **Equation Lab** 功能区，可直接插入或双击编辑已有 MathType 公式。如需搭配 **PowerPoint**，可在右上角 **Office 插件** 面板阅读权限与风险说明后按需单独开启（详见 [安装与排查](docs/install.md)）。
 
@@ -113,6 +113,7 @@
 | **DeepSeek Harness (DSH)** | 默认配置读取共享目录 | 使用 `/equation-lab` 或直接按名称调用 |
 | **Claude Code** | 在面板点击 **Claude Code** 卡片自动链接 | 新会话里使用 `/equation-lab` |
 | **Antigravity** | 在面板点击 **Antigravity** 卡片自动链接 | 新开会话，或在 `agy` 中运行 `/skills reload` |
+| **WorkBuddy** | 在面板点击 **WorkBuddy** 卡片自动链接 | 新会话里输入 `/equation-lab` 或直接提及 `equation-lab` Skill |
 | **其他客户端** | 点击 **其他客户端** 复制说明或导出独立 Skill 文件夹 | 按各自客户端方式加载 |
 
 **试一句：**

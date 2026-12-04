@@ -128,7 +128,12 @@ function pointValue(d,full){
 
 /** Actual CoreText outlines/advances drive MathJax's layout. This does not
  * claim pixel-identical MathType spacing or replace stretchy template pieces. */
-export async function renderNative(ole,{raster=true,maxWidth,maxHeight,allowUnknownExtensions=false}={}){
+export async function renderNative(ole,options={}){
+ const {textGlyphs,...result}=await renderNativeInternal(ole,options);
+ return result;
+}
+
+async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnknownExtensions=false}={}){
  const {parsed}=inspectOle(ole);
  function validatePreferenceDigits(nodes){for(const n of nodes){
   // MTEF defines numeric digits0..9, decimal A and minus B. C/D/E in
@@ -308,7 +313,17 @@ export async function renderNative(ole,{raster=true,maxWidth,maxHeight,allowUnkn
  // consumer, rather than doing unused image encoding after every keystroke.
  const png=raster?await rasterizeNativeSvg(svg,width,height,{maxWidth,maxHeight}):undefined;
  const warnings=[];function missingGlyphs(nodes){for(const n of nodes){if(n.type===2&&n.code===0xf700&&!warnings.length)warnings.push('原公式含未映射字符，方框为占位显示；原始字符数据已保留。');if(n.children)missingGlyphs(n.children);}}missingGlyphs(parsed.records);
- return {svg,png,width,height,depth,warnings,faces:nativeFaces.slice(0,usedFaceCount).map(({font,style,postscript,syntheticItalic,syntheticBold})=>({font,style,postscript,syntheticItalic,syntheticBold})),fullSize:prefs?full:null,sizeSource:prefs?'equation-preferences':'explicit-native-glyph-state'};
+ const textGlyphs=new Map();
+ for(let i=0;i<nativeFaces.length;i++){
+  const name='el'+i;
+  for(const [codeText,g]of Object.entries(nativeFaces[i].glyphs)){
+   const code=Number(codeText);
+   if(g?.trueType&&typeof g.postscript==='string'&&Number.isInteger(g.glyphId)&&g.glyphId>0&&g.path){
+    textGlyphs.set(`${name}-${code.toString(16).toUpperCase()}`,{postscript:g.postscript,glyphId:g.glyphId,code,syntheticItalic:!!g.syntheticItalic});
+   }
+  }
+ }
+ return {svg,png,width,height,depth,warnings,faces:nativeFaces.slice(0,usedFaceCount).map(({font,style,postscript,syntheticItalic,syntheticBold})=>({font,style,postscript,syntheticItalic,syntheticBold})),fullSize:prefs?full:null,sizeSource:prefs?'equation-preferences':'explicit-native-glyph-state',textGlyphs};
 }
 
 /** CoreGraphics PNG from the same vector vocabulary used by Word PDF.
@@ -361,10 +376,10 @@ export function alignWordPreviewBaseline(rendered,wordLayout){
 }
 
 export async function nativePdf(ole,{forWord=false,wordLayout,thumbnail}={}){
- const rawRendered=await renderNative(ole,{raster:false});
+ const rawRendered=await renderNativeInternal(ole,{raster:false});
  const rendered=forWord?alignWordPreviewBaseline(rawRendered,wordLayout):rawRendered;
  const {width,height}=forWord?wordPreviewBox(rendered,wordLayout):rendered;
- const response=await helperRequest(vectorPdfRequest(rendered.svg,width,height));
+ const response=await helperRequest(vectorPdfRequest(rendered.svg,width,height,{textGlyphs:rawRendered.textGlyphs}));
  // A sidebar preview uses the editor's normal bounds and the same Native
  // layout. Its optional raster must not invalidate an otherwise valid PDF.
  const png=thumbnail?await rasterizeNativeSvg(rawRendered.svg,rawRendered.width,rawRendered.height,thumbnail).catch(()=>null):null;

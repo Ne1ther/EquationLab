@@ -15,7 +15,11 @@ struct FeatureLibrary: View {
         let gridHeight = min(330, max(170, CGFloat((available.count + 5) / 6) * 92 + (pending.isEmpty ? 0 : 48)))
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label(bridge.t(FeatureCatalog.title(bridge.state.activeCategory)), systemImage: "square.grid.3x3.fill").foregroundStyle(.blue).font(.headline)
+                HStack(spacing: 7) {
+                    WorkbenchIcon(kind: .featureCatalog, tint: .purple, size: 17)
+                    Text(bridge.t(FeatureCatalog.title(bridge.state.activeCategory)))
+                        .font(.headline)
+                }
                 Spacer()
                 Button { bridge.showFeatureLibrary = false } label: { Image(systemName: "xmark") }.buttonStyle(WorkbenchButtonStyle())
             }
@@ -24,7 +28,7 @@ struct FeatureLibrary: View {
                 ForEach(groups + ["全部"], id: \.self) { name in
                     Button { group = name; showPending = false } label: {
                         Text(bridge.t(name)).font(.system(size: 11, weight: .medium)).lineLimit(1).frame(maxWidth: .infinity)
-                    }.buttonStyle(WorkbenchButtonStyle(selected: activeGroup == name, filledSelection: true, horizontalPadding: 5, cornerRadius: 6))
+                    }.buttonStyle(WorkbenchButtonStyle(selected: activeGroup == name, filledSelection: true, horizontalPadding: 5, cornerRadius: 7))
                         .foregroundStyle(activeGroup == name ? .white : .primary)
                         .accessibilityAddTraits(activeGroup == name ? .isSelected : [])
                 }
@@ -39,9 +43,13 @@ struct FeatureLibrary: View {
             }
             if bridge.state.activeCategory == "矩阵" {
                 Button { bridge.openMatrixBuilder() } label: {
-                    Label(bridge.t("自定义行数 × 列数…"), systemImage: "square.grid.3x3.topleft.filled")
-                        .frame(maxWidth: .infinity, minHeight: 28)
-                }.buttonStyle(WorkbenchButtonStyle(tint: .blue, surface: true))
+                    HStack(spacing: 6) {
+                        WorkbenchIcon(kind: .customMatrix, tint: .accentColor, size: 15)
+                        Text(bridge.t("自定义行数 × 列数…"))
+                            .font(.callout.weight(.medium))
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 28)
+                }.buttonStyle(WorkbenchButtonStyle(tint: .accentColor, surface: true, cornerRadius: 9))
             }
             ScrollViewReader { scroll in
               ScrollView {
@@ -83,11 +91,11 @@ struct FeatureLibrary: View {
             ForEach(entries) { item in
                 if item.available {
                     Button { bridge.insertCatalogItem(item); lastInserted = item.label } label: { tile(item) }
-                        .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 3))
+                        .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 3, cornerRadius: 9))
                         .disabled(bridge.state.readOnly).help("\(item.label) · \(item.latex)")
                 } else {
                     tile(item).padding(.horizontal, 3)
-                        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+                        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                         .overlay(alignment: .topTrailing) { Image(systemName: "lock.fill").font(.system(size: 8)).foregroundStyle(.secondary).padding(5) }
                         .help(bridge.t("此原版变体尚待原生保存验证"))
                         .accessibilityElement(children: .ignore)
@@ -100,7 +108,11 @@ struct FeatureLibrary: View {
         VStack(spacing: 5) {
             TemplateGlyph(item: item.template).frame(height: 38)
             Text(bridge.t(item.label.replacingOccurrences(of: "伸缩 · ", with: "")))
-                .font(.system(size: 10)).lineLimit(2).multilineTextAlignment(.center).frame(height: 28)
+                .font(.system(size: 10))
+                .foregroundStyle(Color.primary.opacity(0.76))
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .frame(height: 28)
         }.frame(maxWidth: .infinity).frame(height: 84)
     }
 }
@@ -123,7 +135,10 @@ struct MatrixBuilder: View {
     private let borders = [("无括号", "matrix"), ("圆括号 ( )", "pmatrix"), ("方括号 [ ]", "bmatrix"), ("花括号 { }", "Bmatrix"), ("行列式 | |", "vmatrix"), ("双竖线 ‖ ‖", "Vmatrix")]
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Label(bridge.t("自定义矩阵"), systemImage: "square.grid.3x3.fill").font(.title3.bold()).foregroundStyle(.blue)
+            HStack(spacing: 8) {
+                WorkbenchIcon(kind: .customMatrix, tint: .accentColor, size: 18)
+                Text(bridge.t("自定义矩阵")).font(.title3.bold())
+            }
             HStack(spacing: 24) {
                 dimensionField("行", value: $rows)
                 Text("×").foregroundStyle(.secondary)

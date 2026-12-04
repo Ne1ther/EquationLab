@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {existsSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
 import {DOMParser} from '@xmldom/xmldom';
 import sharp from 'sharp';
 import {nativePdf,renderNative} from '../src/font-renderer.mjs';
@@ -79,4 +82,63 @@ test('Image/PDF size limits fail with actionable guidance and preserve the nativ
  assert.ok(preview.width>10000);assert.ok(preview.svg.includes('<path'));
  await assert.rejects(nativePdf(ole),/10,000 pt.*add line breaks or reduce the font size/);
  assert.deepEqual(ole,before);
+});
+test('Hybrid real-font PDF embeds TrueType subsets compactly without CFF bloat and preserves colors',async()=>{
+ for(const [label,latex,maxBytes] of [
+  ['x_{y^2}','x_{y^2}',35_000],
+  ['complex',String.raw`\frac{\partial f}{\partial x_{y^2}} = \sum_{i=1}^{n} \alpha_i`,35_000],
+  ['stix delimiters',String.raw`\left(\frac{a}{b}\right)`,35_000],
+  ['stix operator',String.raw`a \geqslant b`,35_000],
+  ['cjk',String.raw`\text{中文}+x`,35_000],
+  ['white on dark',String.raw`\textcolor{#ffffff}{x^2+1}`,35_000],
+  ['red colored',String.raw`\textcolor{#ff0000}{x^2+1}`,35_000]
+ ]){
+  const ole=makeNewOle(latex),before=Buffer.from(ole),result=await nativePdf(ole),pdf=Buffer.from(result.pdf,'base64'),text=pdf.toString('latin1');
+  assert.match(text,/^%PDF-/,label);
+  assert.ok(text.includes('Equation Lab Vector Preview v1'),`${label} keeps creator`);
+  assert.match(text,/\/Font\b/,`${label} embeds real font`);
+  assert.match(text,/\/FontFile2\b/,`${label} embeds TrueType subset`);
+  assert.doesNotMatch(text,/\/FontFile3\b/,`${label} must not embed CFF/OTF tables`);
+  assert.doesNotMatch(text,/\/Subtype\s*\/Image/,`${label} must stay vector`);
+  assert.ok(pdf.length<maxBytes,`${label} PDF size ${pdf.length}B exceeds ${maxBytes}B`);
+  assert.deepEqual(ole,before);
+ }
+ // Verify colored formulas carry non-black fill color in the rendered SVG & PDF request.
+ const whitePreview=await renderNative(makeNewOle(String.raw`\textcolor{#ffffff}{x^2+1}`),{raster:false});
+ assert.match(whitePreview.svg,/fill="#ffffff"/i);
+});
+test('Font metrics helper rejects invalid or unsafe text-glyph payloads',()=>{
+ const binary=['../bin/EquationFontMetrics','../.build/release/EquationFontMetrics','../.build/out/Products/Release/EquationFontMetrics','../.build/debug/EquationFontMetrics']
+  .map(candidate=>fileURLToPath(new URL(candidate,import.meta.url))).find(existsSync);
+ assert.ok(binary,'EquationFontMetrics binary must exist');
+ const run=payload=>{
+  const out=spawnSync(binary,[],{input:JSON.stringify(payload),encoding:'utf8',maxBuffer:8_000_000});
+  assert.equal(out.status,0,out.stderr);
+  return JSON.parse(out.stdout);
+ };
+ const metrics=run({faces:[{font:'Times New Roman',style:2,characters:[0x78]}]});
+ const xGlyph=metrics.faces[0].glyphs['120'];
+ assert.equal(xGlyph.trueType,true);assert.equal(xGlyph.postscript,'TimesNewRomanPS-ItalicMT');assert.ok(xGlyph.glyphId>0);
+ const baseOutline={matrix:[1,0,0,-1,0,0],commands:[{op:'M',values:[0,0]},{op:'L',values:[10,10]}],fill:'#000000',stroke:'none',strokeWidth:0,clips:[],lineCap:'butt',lineJoin:'miter',glyph:{postscript:xGlyph.postscript,glyphId:xGlyph.glyphId,code:0x78,syntheticItalic:false}};
+ const baseRequest={vector:[baseOutline],viewBox:[0,-1000,1000,1000],width:12,height:12};
+ const valid=run(baseRequest);
+ assert.equal(valid.error,undefined);assert.match(Buffer.from(valid.pdf,'base64').toString('latin1'),/\/FontFile2\b/);
+ const invalidCases=[
+  ['path traversal postscript',{...baseOutline,glyph:{...baseOutline.glyph,postscript:'../etc/passwd'}}],
+  ['dot-prefixed system font',{...baseOutline,glyph:{...baseOutline.glyph,postscript:'.SFNS-Regular'}}],
+  ['bundled OTF font',{...baseOutline,glyph:{...baseOutline.glyph,postscript:'STIXTwoMath-Regular'}}],
+  ['unknown font',{...baseOutline,glyph:{...baseOutline.glyph,postscript:'NonExistentFont-FakeMT'}}],
+  ['zero glyphId',{...baseOutline,glyph:{...baseOutline.glyph,glyphId:0}}],
+  ['overflow glyphId',{...baseOutline,glyph:{...baseOutline.glyph,glyphId:70000}}],
+  ['mismatched glyphId for code',{...baseOutline,glyph:{...baseOutline.glyph,glyphId:xGlyph.glyphId+1}}],
+  ['surrogate code',{...baseOutline,glyph:{...baseOutline.glyph,code:0xd800}}],
+  ['negative code',{...baseOutline,glyph:{...baseOutline.glyph,code:-1}}],
+  ['stroked glyph',{...baseOutline,stroke:'#000000',strokeWidth:10}],
+  ['unfilled glyph',{...baseOutline,fill:'none'}],
+  ['mirrored matrix',{...baseOutline,matrix:[-1,0,0,-1,0,0]}]
+ ];
+ for(const [label,outline]of invalidCases){
+  const res=run({...baseRequest,vector:[outline]});
+  assert.ok(typeof res.error==='string'&&res.error.length>0,`${label} must be rejected`);
+ }
 });

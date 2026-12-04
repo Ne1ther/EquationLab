@@ -36,21 +36,86 @@ struct WorkbenchButtonStyle: ButtonStyle {
         @State private var hovering = false
         private var emphasized: Bool { enabled && (hovering || configuration.isPressed) }
         private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: style.cornerRadius, style: .continuous) }
-        private var fill: Color {
-            if style.selected && style.filledSelection { return style.tint.opacity(configuration.isPressed ? 0.80 : 1) }
-            if style.selected || emphasized { return style.tint.opacity(configuration.isPressed ? 0.20 : style.selected ? 0.14 : 0.09) }
-            return style.surface ? Color(nsColor: .controlBackgroundColor).opacity(0.72) : .clear
+        private var baseFill: Color {
+            if style.selected && style.filledSelection {
+                return style.tint.opacity(configuration.isPressed ? 0.82 : 1.0)
+            }
+            if style.surface {
+                if colorScheme == .dark {
+                    return Color.white.opacity(emphasized ? 0.085 : 0.055)
+                }
+                return Color(nsColor: .controlBackgroundColor).opacity(emphasized ? 0.94 : 0.82)
+            }
+            if style.selected || emphasized {
+                return style.tint.opacity(configuration.isPressed ? 0.20 : style.selected ? 0.14 : 0.09)
+            }
+            return .clear
         }
+
+        private var tintWash: Color {
+            guard style.surface, !(style.selected && style.filledSelection), style.selected || emphasized else {
+                return .clear
+            }
+            if configuration.isPressed {
+                return style.tint.opacity(colorScheme == .dark ? 0.22 : 0.15)
+            }
+            if style.selected {
+                return style.tint.opacity(colorScheme == .dark ? 0.16 : 0.12)
+            }
+            return style.tint.opacity(colorScheme == .dark ? 0.10 : 0.065)
+        }
+
+        private var borderColor: Color {
+            if style.selected && style.filledSelection {
+                return Color.white.opacity(colorScheme == .dark ? 0.12 : 0.08)
+            }
+            if style.selected {
+                return style.tint.opacity(colorScheme == .dark ? 0.46 : 0.38)
+            }
+            if emphasized {
+                return style.tint.opacity(colorScheme == .dark ? 0.34 : 0.24)
+            }
+            if style.surface {
+                return colorScheme == .dark ? Color.white.opacity(0.09) : Color.primary.opacity(0.08)
+            }
+            return .clear
+        }
+
+        private var topSpecularOpacity: Double {
+            if style.selected && style.filledSelection {
+                return 0.18
+            }
+            guard colorScheme == .dark else { return 0 }
+            if emphasized { return 0.14 }
+            return style.surface ? 0.07 : 0
+        }
+
         var body: some View {
             configuration.label
                 .padding(.horizontal, style.horizontalPadding)
                 .frame(minHeight: WorkbenchMetrics.controlHeight)
-                .background(fill, in: shape)
-                .overlay {
-                    shape.strokeBorder(style.tint.opacity(style.selected ? 0.38 : emphasized ? 0.22 : style.surface ? 0.10 : 0), lineWidth: 0.5)
+                .background {
+                    ZStack {
+                        shape.fill(baseFill)
+                        if tintWash != .clear {
+                            shape.fill(tintWash)
+                        }
+                    }
                 }
-                .overlay(alignment: .top) {
-                    shape.strokeBorder(Color.white.opacity(emphasized && colorScheme == .dark ? 0.08 : 0), lineWidth: 0.5)
+                .overlay {
+                    shape.strokeBorder(borderColor, lineWidth: emphasized || style.selected ? 0.6 : 0.5)
+                }
+                .overlay {
+                    if topSpecularOpacity > 0 {
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(topSpecularOpacity), .clear],
+                                startPoint: .top,
+                                endPoint: .center
+                            ),
+                            lineWidth: 0.5
+                        )
+                    }
                 }
                 .contentShape(shape)
                 .scaleEffect(enabled && configuration.isPressed && !reduceMotion ? 0.965 : 1)

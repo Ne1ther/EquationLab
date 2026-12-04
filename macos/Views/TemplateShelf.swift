@@ -10,16 +10,6 @@ private enum TemplateArtwork {
               let names = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
         return names.compactMapValues { NSImage(contentsOf: root.appendingPathComponent($0)) }
     }()
-    static func symbol(_ category: String) -> String {
-        switch category {
-        case "常用结构": "function"
-        case "积分与求和": "sum"
-        case "矩阵": "square.grid.2x2"
-        case "希腊字母": "character"
-        case "运算与关系": "plus.forwardslash.minus"
-        default: "textformat"
-        }
-    }
 }
 
 enum TemplateShelfOrder {
@@ -119,7 +109,7 @@ struct TemplateShelf: View {
     @ViewBuilder
     private func shelfTopBar(_ density: ShelfTopBarDensity) -> some View {
         let catalogTitle = bridge.t(FeatureCatalog.title(bridge.state.activeCategory))
-        let catalogIcon = bridge.state.activeCategory == "希腊字母" ? "character.book.closed.fill" : "square.grid.3x3.fill"
+        let catalogIconKind: WorkbenchIconKind = bridge.state.activeCategory == "希腊字母" ? .letterCatalog : .featureCatalog
         let showActionLabels = density == .full
         let actionPadding: CGFloat = showActionLabels ? 8 : (density == .tight ? 4 : 5)
         let iconPadding: CGFloat = density == .tight ? 3 : 4
@@ -150,19 +140,15 @@ struct TemplateShelf: View {
                 bridge.action("click", ["id": "add-favorite"])
             } label: {
                 if showActionLabels {
-                    HStack(spacing: 4) {
-                        Image(systemName: "star.fill")
-                            .foregroundStyle(.orange)
-                            .symbolEffect(.bounce, options: .speed(1.5), value: reduceMotion ? 0 : favoriteSuccessCount)
-                            .symbolEffectsRemoved(reduceMotion)
+                    HStack(spacing: 5) {
+                        WorkbenchIcon(kind: .favorite, tint: .orange, size: 14)
+                            .workbenchIconBounce(trigger: favoriteSuccessCount)
                         Text(bridge.t("收藏公式")).lineLimit(1)
                     }
                 } else {
-                    Image(systemName: "star.fill")
-                        .foregroundStyle(.orange)
+                    WorkbenchIcon(kind: .favorite, tint: .orange, size: 14)
                         .frame(width: iconWidth)
-                        .symbolEffect(.bounce, options: .speed(1.5), value: reduceMotion ? 0 : favoriteSuccessCount)
-                        .symbolEffectsRemoved(reduceMotion)
+                        .workbenchIconBounce(trigger: favoriteSuccessCount)
                 }
             }
             .font(.system(size: 11, weight: .medium))
@@ -178,12 +164,13 @@ struct TemplateShelf: View {
                 else { bridge.showFeatureLibrary.toggle() }
             } label: {
                 if showActionLabels {
-                    HStack(spacing: 4) {
-                        Image(systemName: catalogIcon).foregroundStyle(.purple)
+                    HStack(spacing: 5) {
+                        WorkbenchIcon(kind: catalogIconKind, tint: .purple, size: 14)
                         Text(catalogTitle).lineLimit(1)
                     }
                 } else {
-                    Image(systemName: catalogIcon).foregroundStyle(.purple).frame(width: iconWidth)
+                    WorkbenchIcon(kind: catalogIconKind, tint: .purple, size: 14)
+                        .frame(width: iconWidth)
                 }
             }
             .font(.system(size: 11, weight: .medium))
@@ -196,14 +183,16 @@ struct TemplateShelf: View {
 
             HStack(spacing: density == .tight ? 1 : 2) {
                 Button { bridge.showRuler.toggle() } label: {
-                    Image(systemName: "ruler").foregroundStyle(bridge.showRuler ? .blue : .secondary).frame(width: iconWidth)
+                    WorkbenchIcon(kind: .ruler, tint: .blue, size: 14, muted: !bridge.showRuler)
+                        .frame(width: iconWidth)
                 }
                 .buttonStyle(WorkbenchButtonStyle(selected: bridge.showRuler, horizontalPadding: iconPadding))
                 .help(bridge.t("显示或隐藏标尺"))
                 .accessibilityLabel(bridge.t("显示或隐藏标尺"))
 
                 Button { bridge.showEditorMenu() } label: {
-                    Image(systemName: "ellipsis.circle").foregroundStyle(.indigo).frame(width: iconWidth)
+                    WorkbenchIcon(kind: .formulaMenu, tint: .indigo, size: 14)
+                        .frame(width: iconWidth)
                 }
                 .buttonStyle(WorkbenchButtonStyle(tint: .indigo, horizontalPadding: iconPadding))
                 .help(bridge.t("公式菜单"))
@@ -280,25 +269,29 @@ struct TemplateShelf: View {
                 HorizontalToolStrip(title: bridge.t("工具分类"), items: visibleCategories.map { ShelfCategory(id: $0) }, height: 30, itemWidth: 90, spacing: 4, revealID: bridge.state.activeCategory,
                                     previousLabel: bridge.t("向左翻页"), nextLabel: bridge.t("向右翻页")) { item in
                             let category = item.id
+                            let isSelected = bridge.state.activeCategory == category
                             let tapCount = categoryTapCounts[category] ?? 0
                             Button {
-                                if bridge.state.activeCategory != category {
+                                if !isSelected {
                                     categoryTapCounts[category, default: 0] += 1
                                 }
                                 bridge.action("category", ["name": category])
                             } label: {
                                 HStack(spacing: 5) {
-                                    Image(systemName: TemplateArtwork.symbol(category)).symbolRenderingMode(.hierarchical)
-                                        .foregroundStyle(bridge.state.activeCategory == category ? .white : Color.accentColor)
-                                        .symbolEffect(.bounce, options: .speed(1.6), value: reduceMotion ? 0 : tapCount)
-                                        .symbolEffectsRemoved(reduceMotion)
+                                    WorkbenchIcon(
+                                        kind: .forCategory(category),
+                                        tint: .accentColor,
+                                        size: 14,
+                                        inverted: isSelected
+                                    )
+                                    .workbenchIconBounce(trigger: tapCount)
                                     Text(bridge.t(category)).lineLimit(1)
                                 }.font(.system(size: 11, weight: .medium)).padding(.horizontal, 4).fixedSize()
                             }
-                            .buttonStyle(WorkbenchButtonStyle(selected: bridge.state.activeCategory == category, filledSelection: true))
-                            .workbenchOneShotSheen(trigger: reduceMotion ? 0 : tapCount, tint: .white)
-                            .foregroundStyle(bridge.state.activeCategory == category ? .white : .primary)
-                            .accessibilityAddTraits(bridge.state.activeCategory == category ? .isSelected : [])
+                            .buttonStyle(WorkbenchButtonStyle(selected: isSelected, filledSelection: true, cornerRadius: 7))
+                            .workbenchOneShotSheen(trigger: reduceMotion ? 0 : tapCount, tint: .white, cornerRadius: 7)
+                            .foregroundStyle(isSelected ? .white : .primary)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
                 if bridge.state.activeCategory == "希腊字母" {
                     CommonLetters(bridge: bridge)
@@ -306,34 +299,34 @@ struct TemplateShelf: View {
                     HorizontalToolStrip(title: bridge.t("模板"), items: currentTemplates, height: 82, itemWidth: 72,
                                         previousLabel: bridge.t("向左翻页"), nextLabel: bridge.t("向右翻页")) { item in
                             let prioritizedInlineFraction = isWordInlineInsertion && TemplateShelfOrder.isSmallFraction(item)
-                            let tileShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
+                            let tileShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
                             Button {
                                 if item.id == "matrix:custom" { bridge.openMatrixBuilder() }
                                 else { bridge.action("template", ["id": item.id]) }
                             } label: {
-                                VStack(spacing: 6) {
+                                VStack(spacing: 5) {
                                     if item.id == "matrix:custom" {
-                                        Image(systemName: "square.grid.3x3.fill").font(.system(size: 27)).foregroundStyle(.blue)
-                                            .overlay(alignment: .bottomTrailing) { Image(systemName: "plus.circle.fill").font(.system(size: 13)).foregroundStyle(.blue).background(.background, in: Circle()).offset(x: 5, y: 3) }
-                                            .frame(height: 37)
-                                    } else { TemplateGlyph(item: item).frame(height: 37) }
+                                        CustomMatrixTileGlyph()
+                                    } else {
+                                        TemplateGlyph(item: item).frame(height: 37)
+                                    }
                                     Text(bridge.t(item.hint.isEmpty ? item.label : item.hint))
-                                        .font(.system(size: 11, weight: prioritizedInlineFraction ? .medium : .regular))
-                                        .foregroundStyle(prioritizedInlineFraction ? Color.accentColor : .secondary)
+                                        .font(.system(size: 11, weight: prioritizedInlineFraction ? .semibold : .regular))
+                                        .foregroundStyle(prioritizedInlineFraction ? Color.accentColor : Color.primary.opacity(0.74))
                                         .lineLimit(1)
                                         .minimumScaleFactor(0.85)
                                         .allowsTightening(true)
                                         .padding(.horizontal, 4)
                                 }
                                 .frame(width: 72, height: 76)
-                                .background(prioritizedInlineFraction ? Color.accentColor.opacity(0.05) : .clear, in: tileShape)
+                                .background(prioritizedInlineFraction ? Color.accentColor.opacity(0.06) : .clear, in: tileShape)
                                 .overlay {
                                     if prioritizedInlineFraction {
-                                        tileShape.strokeBorder(Color.accentColor.opacity(0.28), lineWidth: 0.75)
+                                        tileShape.strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.75)
                                     }
                                 }
                             }
-                            .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 0))
+                            .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 0, cornerRadius: 9))
                             .disabled(bridge.state.readOnly)
                             .help(templateHelp(item))
                             .accessibilityHint(templateAccessibilityHint(item))
@@ -380,9 +373,16 @@ struct TemplateGlyph: View {
                 // each image to the same height makes a vector's x much smaller
                 // than a dotted x and exaggerates the accents.
                 let scale = min(2.7, 58 / max(1, image.size.width), 32 / max(1, image.size.height))
-                Image(nsImage: image).resizable().renderingMode(.template)
-                    .frame(width: image.size.width * scale, height: image.size.height * scale)
-                    .frame(width: 58, height: 37, alignment: .bottom)
+                if item.category == "标记与函数" {
+                    Image(nsImage: image).resizable().renderingMode(.template)
+                        .frame(width: image.size.width * scale, height: image.size.height * scale)
+                        .frame(width: 58, height: 32, alignment: .bottom)
+                        .frame(width: 58, height: 37, alignment: .center)
+                } else {
+                    Image(nsImage: image).resizable().renderingMode(.template)
+                        .frame(width: image.size.width * scale, height: image.size.height * scale)
+                        .frame(width: 58, height: 37, alignment: .center)
+                }
             } else if item.hint == "分式" {
                 VStack(spacing: 1) {
                     Text("a").italic(); Rectangle().frame(width: 23, height: 1); Text("b").italic()

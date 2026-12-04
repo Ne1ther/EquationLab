@@ -13,7 +13,7 @@ export async function buildWorkbenchAssets({root, resources}) {
   ['PowerPoint','design/office-product-icons/microsoft-20251117/powerpoint_48x1.svg',64,64],
   ['Microsoft365','design/office-product-icons/microsoft-20251117/m365_48x1.svg',64,64]
  ];
- const clientMarks=['Codex.png','Antigravity.png','ClaudeCode.svg','DeepSeekHarness.svg','DeepSeekHarnessDark.svg'];
+ const clientMarks=['Codex.png','Antigravity.png','ClaudeCode.svg','DeepSeekHarness.svg','DeepSeekHarnessDark.svg','WorkBuddy.png'];
  const assets=[];
  for(const [name,path,width,height] of inputs){
   const bytes=await readFile(join(root,path));

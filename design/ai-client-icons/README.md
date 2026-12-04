@@ -8,3 +8,4 @@ Equation Lab shows these product icons next to the corresponding Skill setup act
 | `Antigravity.png` | [Google Antigravity full-color press icon](https://antigravity.google/assets/image/brand/antigravity-icon__full-color.png) |
 | `ClaudeCode.svg` | Orange spark path from the wordmark on Anthropic's [Claude Code product page](https://claude.com/product/claude-code). |
 | `DeepSeekHarness.svg`, `DeepSeekHarnessDark.svg` | `dist/favicon.svg` and `dist/favicon-dark.svg` from DeepSeek's [Harness web frontend](https://www.npmjs.com/package/@deepseek-ai/dsh-web-frontend/v/0.2.2-rc.5). |
+| `WorkBuddy.png` | Official WorkBuddy macOS application icon (`icon.png` / `icon.icns` from WorkBuddy for macOS), trimmed and resized to 256×256 for the app. |

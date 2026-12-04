@@ -1,5 +1,19 @@
 # 版本记录
 
+## 0.8.1 · build119
+
+- **修复 Word 顶栏章节分节符编号重置（#7）**。通过 Word 顶栏插入章节分节符时，会自动附带 `MTEqn` 重置标记，使新章节后的公式序号正确从 `.1` 重新起号（如第 2 章从 `2.1` 开始）。
+- **矢量 PDF 预览的 TrueType 真字体渲染**。在生成 Word 预览的矢量 PDF 时，对 `glyf` TrueType 字体采用子集真字体矢量绘制，OTF/CFF 延展括号与线条结构继续保持精确路径绘制，提升 Word 屏幕上的公式清晰度并保持双层矢量兼容。
+- **AI Skill 面板新增 WorkBuddy 原生接入**。支持一键将共享 Skill 软链至 `~/.workbuddy/skills/equation-lab` 并展示 WorkBuddy 官方图标，客户端面板同步整理为对称的 2×3 网格布局。
+- **组件库定制双色矢量图标与卡片质感**。组件库 6 大分类、顶部功能区（收藏公式、全部结构/字母、标尺、公式菜单）换装 16×16 定制双色面性矢量图标，替换「自定义矩阵」图标为带 `+` 角标的细线括号矩阵，并微调模板卡片的深浅色边框与悬停层次。
+
+- **Fixes Word ribbon chapter break numbering reset (#7).** Inserting a chapter break from the Word ribbon now resets `MTEqn` so equations in the new chapter restart cleanly from `.1` (for example, `2.1` after chapter 2).
+- **TrueType real-font rendering in vector PDF previews.** Uses embedded TrueType font subsets for `glyf` glyphs in vector PDF previews while keeping OTF/CFF stretched delimiters and structural strokes as vector paths, improving on-screen sharpness in Word while preserving dual-layer vector compatibility.
+- **Native WorkBuddy support in AI Skill setup.** Adds one-click linking to `~/.workbuddy/skills/equation-lab` with the official WorkBuddy icon and arranges the client setup cards into a symmetric 2×3 grid.
+- **Custom duotone vector icons and card polish in the component library.** Replaces generic symbols across the 6 template categories and top shelf actions with custom 16×16 duotone vector icons, adds a refined bracketed Custom Matrix tile, and polishes template card surfaces in both light and dark modes.
+
+[下载 0.8.1 · Download 0.8.1](https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.1)
+
 ## 0.8.0 · build118
 
 - **可选 PowerPoint for Mac 原生公式插件**。正式安装包默认仍只安装 App 与 Word 插件；需要时可在 App 的 **Office 插件** 面板确认权限与风险后一键安装或移除 PowerPoint 插件。支持双击原地编辑已有 MathType 公式、深色幻灯片透明排版、自动发现已打开的演示文稿并列出全幻灯片公式目录；授一次系统管理员权限写入 `EquationLab.reg` 后即可解锁顶栏新建公式（跳过授权仍可双击编辑）。

@@ -9,14 +9,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.0"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.1"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-2f3437?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Office-Word%20%2B%20Optional%20PowerPoint-1f6feb?style=flat-square" alt="Word and optional PowerPoint for Mac">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.8.0/Equation-Lab-0.8.0.pkg"><strong>⬇ Download v0.8.0 Installer (build 118)</strong></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.8.1/Equation-Lab-0.8.1.pkg"><strong>⬇ Download v0.8.1 Installer (build 119)</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4">▶ 29s Walkthrough</a>
   &nbsp;·&nbsp;
@@ -62,7 +62,7 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
     </td>
     <td width="50%" valign="top">
       <strong>Local AI Skill for saved <code>.docx</code> files</strong><br><br>
-      Open <strong>AI → Install or Export Skill…</strong> in the toolbar to install to <code>~/.agents/skills/equation-lab</code>. Let Codex, Claude Code, Antigravity, DeepSeek Harness, or other agents inspect equations, verify numbers and references, generate editable equations, or batch-edit into a new copy.<br><br>
+      Open <strong>AI → Install or Export Skill…</strong> in the toolbar to install to <code>~/.agents/skills/equation-lab</code>. Let Codex, Claude Code, Antigravity, DeepSeek Harness, WorkBuddy, or other agents inspect equations, verify numbers and references, generate editable equations, or batch-edit into a new copy.<br><br>
       <a href="skills/equation-lab/SKILL.md">Skill guide</a> · <a href="skills/equation-lab/references/installing.md">Client setup</a>
     </td>
   </tr>
@@ -94,7 +94,7 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
 ## Quick start
 
 1. Save your open documents and quit both **Word** and **Equation Lab**.
-2. Download `Equation-Lab-0.8.0.pkg` from [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) (verify against `SHA256SUMS.txt`) and run the installer.
+2. Download `Equation-Lab-0.8.1.pkg` from [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) (verify against `SHA256SUMS.txt`) and run the installer.
 3. Open **Equation Lab** first, grant Office folder access if prompted, and run **Install / Update Word plugin**.
 4. Reopen **Word** to use the **Equation Lab** ribbon at the top, or double-click an existing MathType equation. To also enable **PowerPoint**, open the **Office Plugins** panel in the top-right toolbar and review its permissions and risks first (see [Install &amp; Troubleshooting](docs/install.md)).
 
@@ -113,6 +113,7 @@ Choose **AI → Install or Export Skill…** in the toolbar and click **Install 
 | **DeepSeek Harness (DSH)** | Reads the shared folder with the default profile | Use `/equation-lab` or invoke by name |
 | **Claude Code** | Click the **Claude Code** card to link | Use `/equation-lab` in a new session |
 | **Antigravity** | Click the **Antigravity** card to link | Open a new session or run `/skills reload` in `agy` |
+| **WorkBuddy** | Click the **WorkBuddy** card to link | Use `/equation-lab` or mention the `equation-lab` Skill in a new session |
 | **Other clients** | Click **Other clients** to copy instructions or export a standalone folder | Load using your client’s skill setup |
 
 **Try this prompt:**

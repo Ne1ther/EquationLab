@@ -26,8 +26,33 @@ let shippedMathDescriptor = bundledMathDescriptor()
 struct Face: Decodable { let font: String; let style: Int; let characters: [Int]; let fallbackFonts: [String]? }
 struct OutlineCommand: Decodable { let op: String; let values: [Double] }
 struct VectorClip: Decodable { let matrix: [Double]; let rect: [Double] }
-struct VectorOutline: Decodable { let matrix: [Double]; let commands: [OutlineCommand]; let fill: String; let stroke: String; let strokeWidth: Double; let clips: [VectorClip]?; let lineCap: String?; let lineJoin: String? }
+struct VectorGlyph: Decodable { let postscript: String; let glyphId: Int; let code: Int; let syntheticItalic: Bool? }
+struct VectorOutline: Decodable { let matrix: [Double]; let commands: [OutlineCommand]; let fill: String; let stroke: String; let strokeWidth: Double; let clips: [VectorClip]?; let lineCap: String?; let lineJoin: String?; let glyph: VectorGlyph? }
 struct Request: Decodable { let faces: [Face]?; let vector: [VectorOutline]?; let viewBox: [Double]?; let png: String?; let width: Double?; let height: Double?; let format: String?; let scale: Double?; let storedPreview: String?; let compactStoredPreview: Bool? }
+private func isTrueTypeFont(_ font: CTFont) -> Bool {
+    guard CTFontCopyTable(font, CTFontTableTag(kCTFontTableGlyf), []) != nil else { return false }
+    if CTFontCopyTable(font, CTFontTableTag(kCTFontTableCFF), []) != nil { return false }
+    if CTFontCopyTable(font, CTFontTableTag(kCTFontTableCFF2), []) != nil { return false }
+    if CTFontCopyTable(font, CTFontTableTag(kCTFontTableFvar), []) != nil { return false }
+    if CTFontGetSymbolicTraits(font).contains(.traitColorGlyphs) { return false }
+    return true
+}
+private func validGlyphPostscript(_ name: String) -> Bool {
+    guard !name.isEmpty, name.count <= 128, !name.hasPrefix(".") else { return false }
+    guard name.utf8.allSatisfy({ $0 >= 0x21 && $0 <= 0x7E && $0 != 0x2F && $0 != 0x5C && $0 != 0x3A }) else { return false }
+    let lower = name.lowercased()
+    guard !lower.contains("lastresort"), lower != "stixtwomath-regular" else { return false }
+    return true
+}
+private func resolveTrueTypeFont(_ postscript: String, cache: inout [String: CTFont?]) -> CTFont? {
+    if let cached = cache[postscript] { return cached }
+    guard validGlyphPostscript(postscript) else { cache[postscript] = nil; return nil }
+    let font = CTFontCreateWithName(postscript as CFString, 1000, nil)
+    let matched = (CTFontCopyPostScriptName(font) as String) == postscript && isTrueTypeFont(font)
+    let resolved: CTFont? = matched ? font : nil
+    cache[postscript] = resolved
+    return resolved
+}
 func vectorPDF(_ request: Request) throws -> Data {
     func invalid() -> NSError { NSError(domain: "EquationFont", code: 9, userInfo: [NSLocalizedDescriptionKey: "Invalid vector PDF geometry"]) }
     guard request.faces == nil, request.png == nil, let vector = request.vector, !vector.isEmpty, vector.count <= 50000,
@@ -37,50 +62,86 @@ func vectorPDF(_ request: Request) throws -> Data {
     let info = [kCGPDFContextCreator: "Equation Lab Vector Preview v1"] as CFDictionary
     guard let consumer = CGDataConsumer(data: pdf as CFMutableData), let context = CGContext(consumer: consumer, mediaBox: &box, info) else { throw invalid() }
     context.beginPDFPage(nil)
-    context.translateBy(x: 0, y: height); context.scaleBy(x: width / v[2], y: -height / v[3]); context.translateBy(x: -v[0], y: -v[1])
-    try drawVectors(vector, context)
+    let sx = width / v[2], sy = -height / v[3]
+    let viewTransform = CGAffineTransform(a: sx, b: 0, c: 0, d: sy, tx: -v[0] * sx, ty: height - v[1] * sy)
+    try drawVectors(vector, context, viewTransform: viewTransform, allowTextGlyphs: true)
     context.endPDFPage(); context.closePDF(); return pdf as Data
 }
-func drawVectors(_ vector: [VectorOutline], _ context: CGContext) throws {
+func drawVectors(_ vector: [VectorOutline], _ context: CGContext, viewTransform: CGAffineTransform, allowTextGlyphs: Bool) throws {
     func invalid() -> NSError { NSError(domain: "EquationFont", code: 9, userInfo: [NSLocalizedDescriptionKey: "Invalid vector geometry"]) }
     func color(_ value: String) throws -> CGColor? {
         if value == "none" { return nil }
         guard value.count == 7, value.first == "#", let rgb = UInt32(value.dropFirst(), radix: 16) else { throw invalid() }
         return CGColor(colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, components: [CGFloat((rgb >> 16) & 255) / 255, CGFloat((rgb >> 8) & 255) / 255, CGFloat(rgb & 255) / 255, 1])
     }
+    var fontCache: [String: CTFont?] = [:]
     for outline in vector {
         let m = outline.matrix
         guard m.count == 6, m.allSatisfy(\.isFinite), outline.commands.count <= 200000, outline.strokeWidth.isFinite, outline.strokeWidth >= 0 else { throw invalid() }
-        let path = CGMutablePath()
-        for command in outline.commands {
-            let p = command.values
-            guard p.allSatisfy(\.isFinite) else { throw invalid() }
-            switch (command.op, p.count) {
-            case ("M", 2): path.move(to: CGPoint(x: p[0], y: p[1]))
-            case ("L", 2): path.addLine(to: CGPoint(x: p[0], y: p[1]))
-            case ("Q", 4): path.addQuadCurve(to: CGPoint(x: p[2], y: p[3]), control: CGPoint(x: p[0], y: p[1]))
-            case ("C", 6): path.addCurve(to: CGPoint(x: p[4], y: p[5]), control1: CGPoint(x: p[0], y: p[1]), control2: CGPoint(x: p[2], y: p[3]))
-            case ("Z", 0): path.closeSubpath()
-            default: throw invalid()
+        let fill = try color(outline.fill), stroke = try color(outline.stroke)
+        var resolvedGlyph: (CTFont, CGGlyph, CGAffineTransform)?
+        if let glyphInfo = outline.glyph {
+            guard let scalar = UnicodeScalar(glyphInfo.code), glyphInfo.code > 0,
+                  glyphInfo.glyphId >= 1, glyphInfo.glyphId <= Int(UInt16.max),
+                  fill != nil, stroke == nil || outline.strokeWidth == 0,
+                  let baseFont = resolveTrueTypeFont(glyphInfo.postscript, cache: &fontCache),
+                  glyphInfo.glyphId < CTFontGetGlyphCount(baseFont),
+                  glyphForText(String(scalar), baseFont) == CGGlyph(glyphInfo.glyphId) else { throw invalid() }
+            let sx = Double(viewTransform.a), sy = Double(viewTransform.d)
+            let a0 = sx * m[0], b0 = sy * m[1], c0 = sx * m[2], d0 = sy * m[3]
+            let det = a0 * d0 - b0 * c0
+            let fontSize = 1000.0 * hypot(c0, d0)
+            guard det > 0, fontSize.isFinite, fontSize >= 0.5, fontSize <= 2000 else { throw invalid() }
+            if allowTextGlyphs {
+                let shear = glyphInfo.syntheticItalic == true ? 0.2 : 0.0
+                let a = sx * m[0], b = sy * m[1]
+                let c = sx * (m[0] * shear + m[2]), d = sy * (m[1] * shear + m[3])
+                let tx = sx * m[4] + Double(viewTransform.tx), ty = sy * m[5] + Double(viewTransform.ty)
+                let invScale = 1000.0 / fontSize
+                let textCTM = CGAffineTransform(a: a * invScale, b: b * invScale, c: c * invScale, d: d * invScale, tx: tx, ty: ty)
+                let sizedFont = CTFontCreateCopyWithAttributes(baseFont, CGFloat(fontSize), nil, nil)
+                resolvedGlyph = (sizedFont, CGGlyph(glyphInfo.glyphId), textCTM)
             }
         }
-        let fill = try color(outline.fill), stroke = try color(outline.stroke)
         context.saveGState()
         guard (outline.clips?.count ?? 0) <= 64 else { throw invalid() }
         for clip in outline.clips ?? [] {
             let c = clip.matrix, r = clip.rect
             guard c.count == 6, r.count == 4, (c + r).allSatisfy(\.isFinite), r[2] > 0, r[3] > 0 else { throw invalid() }
-            var transform = CGAffineTransform(a: c[0], b: c[1], c: c[2], d: c[3], tx: c[4], ty: c[5])
+            var transform = CGAffineTransform(a: c[0], b: c[1], c: c[2], d: c[3], tx: c[4], ty: c[5]).concatenating(viewTransform)
             context.addPath(CGPath(rect: CGRect(x: r[0], y: r[1], width: r[2], height: r[3]), transform: &transform)); context.clip()
         }
-        context.concatenate(CGAffineTransform(a: m[0], b: m[1], c: m[2], d: m[3], tx: m[4], ty: m[5])); context.addPath(path)
-        if let fill { context.setFillColor(fill) }
-        if let stroke { context.setStrokeColor(stroke); context.setLineWidth(outline.strokeWidth)
-            switch outline.lineCap ?? "butt" { case "butt": context.setLineCap(.butt); case "round": context.setLineCap(.round); case "square": context.setLineCap(.square); default: throw invalid() }
-            switch outline.lineJoin ?? "miter" { case "miter": context.setLineJoin(.miter); case "round": context.setLineJoin(.round); case "bevel": context.setLineJoin(.bevel); default: throw invalid() }
+        if let (sizedFont, glyphId, textCTM) = resolvedGlyph, let fill {
+            context.concatenate(textCTM)
+            context.textMatrix = .identity
+            context.setFillColor(fill)
+            var glyph = glyphId
+            var origin = CGPoint.zero
+            CTFontDrawGlyphs(sizedFont, &glyph, &origin, 1, context)
+        } else {
+            let path = CGMutablePath()
+            for command in outline.commands {
+                let p = command.values
+                guard p.allSatisfy(\.isFinite) else { throw invalid() }
+                switch (command.op, p.count) {
+                case ("M", 2): path.move(to: CGPoint(x: p[0], y: p[1]))
+                case ("L", 2): path.addLine(to: CGPoint(x: p[0], y: p[1]))
+                case ("Q", 4): path.addQuadCurve(to: CGPoint(x: p[2], y: p[3]), control: CGPoint(x: p[0], y: p[1]))
+                case ("C", 6): path.addCurve(to: CGPoint(x: p[4], y: p[5]), control1: CGPoint(x: p[0], y: p[1]), control2: CGPoint(x: p[2], y: p[3]))
+                case ("Z", 0): path.closeSubpath()
+                default: throw invalid()
+                }
+            }
+            context.concatenate(viewTransform)
+            context.concatenate(CGAffineTransform(a: m[0], b: m[1], c: m[2], d: m[3], tx: m[4], ty: m[5])); context.addPath(path)
+            if let fill { context.setFillColor(fill) }
+            if let stroke { context.setStrokeColor(stroke); context.setLineWidth(outline.strokeWidth)
+                switch outline.lineCap ?? "butt" { case "butt": context.setLineCap(.butt); case "round": context.setLineCap(.round); case "square": context.setLineCap(.square); default: throw invalid() }
+                switch outline.lineJoin ?? "miter" { case "miter": context.setLineJoin(.miter); case "round": context.setLineJoin(.round); case "bevel": context.setLineJoin(.bevel); default: throw invalid() }
+            }
+            if fill != nil { context.drawPath(using: stroke != nil && outline.strokeWidth > 0 ? .fillStroke : .fill) }
+            else if stroke != nil && outline.strokeWidth > 0 { context.strokePath() }
         }
-        if fill != nil { context.drawPath(using: stroke != nil && outline.strokeWidth > 0 ? .fillStroke : .fill) }
-        else if stroke != nil && outline.strokeWidth > 0 { context.strokePath() }
         context.restoreGState()
     }
 }
@@ -94,8 +155,9 @@ func vectorPNG(_ request: Request) throws -> Data {
           let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
           let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw NSError(domain: "EquationFont", code: 11) }
     context.setAllowsAntialiasing(true); context.setShouldAntialias(true)
-    context.translateBy(x: 0, y: Double(h)); context.scaleBy(x: width * scale / v[2], y: -height * scale / v[3]); context.translateBy(x: -v[0], y: -v[1])
-    try drawVectors(vector, context)
+    let sx = width * scale / v[2], sy = -height * scale / v[3]
+    let viewTransform = CGAffineTransform(a: sx, b: 0, c: 0, d: sy, tx: -v[0] * sx, ty: Double(h) - v[1] * sy)
+    try drawVectors(vector, context, viewTransform: viewTransform, allowTextGlyphs: false)
     guard let image = context.makeImage() else { throw NSError(domain: "EquationFont", code: 12) }
     return try encodePNG(image)
 }
@@ -252,6 +314,7 @@ func process(_ bytes: Data) throws -> [String: Any] {
         return ["pdf": (pdf as Data).base64EncodedString()]
     }
     guard let faces = request.faces, faces.count <= 64, bytes.count <= 500_000 else { throw NSError(domain: "EquationFont", code: 2) }
+    var trueTypeCache: [String: CTFont?] = [:]
     var result: [[String: Any]] = []
     for face in faces {
         let base = namedFont(face.font)
@@ -305,7 +368,29 @@ func process(_ bytes: Data) throws -> [String: Any] {
                 outline = combined
             }
             let rect = outline?.boundingBoxOfPath ?? .zero
-            glyphs[String(code)] = ["advance": advance.width, "height": max(0, rect.maxY), "depth": max(0, -rect.minY), "left": rect.minX, "right": rect.maxX, "path": outline.map(pathData) ?? ""]
+            let pathString = outline.map(pathData) ?? ""
+            let glyphPostscript = CTFontCopyPostScriptName(font) as String
+            let trueType: Bool
+            if !syntheticBold, !pathString.isEmpty, glyph > 0,
+               let resolved = resolveTrueTypeFont(glyphPostscript, cache: &trueTypeCache),
+               Int(glyph) < CTFontGetGlyphCount(resolved),
+               glyphForText(text, resolved) == glyph {
+                trueType = true
+            } else {
+                trueType = false
+            }
+            glyphs[String(code)] = [
+                "advance": advance.width,
+                "height": max(0, rect.maxY),
+                "depth": max(0, -rect.minY),
+                "left": rect.minX,
+                "right": rect.maxX,
+                "path": pathString,
+                "postscript": glyphPostscript,
+                "glyphId": Int(glyph),
+                "trueType": trueType,
+                "syntheticItalic": syntheticItalic
+            ]
         }
         let font = preferred.first ?? usedFont ?? metricsFont
         result.append(["font": face.font, "style": face.style, "postscript": CTFontCopyPostScriptName(font) as String, "syntheticItalic": usesSyntheticItalic, "syntheticBold": usesSyntheticBold, "glyphs": glyphs, "metrics": ["ascent": CTFontGetAscent(font), "descent": CTFontGetDescent(font), "xHeight": CTFontGetXHeight(font), "capHeight": CTFontGetCapHeight(font)]])
