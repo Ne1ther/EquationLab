@@ -428,3 +428,24 @@ struct EquationLabSkillInstallation: Sendable {
         try (resources.path + "\n").write(to: directory.appendingPathComponent(appPointer), atomically: true, encoding: .utf8)
     }
 }
+
+enum SkillToolbarBadgeState: Equatable, Sendable {
+    case none
+    case updateAvailable
+    case conflict
+
+    init(shared: EquationLabSkillInstallation.Existing?) {
+        switch shared {
+        case .upgrade, .relink:
+            self = .updateAvailable
+        case .conflict:
+            self = .conflict
+        case .available, .current, .linked, .unverifiedLink, .none:
+            self = .none
+        }
+    }
+
+    init(snapshot: EquationLabSkillInstallation.StatusSnapshot?) {
+        self.init(shared: snapshot?.shared)
+    }
+}

@@ -1,6 +1,8 @@
-# Live Word operations
+# Live Word & PowerPoint operations
 
-Use a live Word workflow when inserting at a cursor, working with unsaved edits, setting a chapter or section at a position, inserting a REF in existing prose, or recalculating Word fields. The Word integration needs a running Equation Lab installation with the Word add-in enabled. Choose the intended document by its actual title and location. If multiple open documents have the same name, compare their locations and the surrounding paragraph.
+Use a live host workflow when inserting at a cursor or slide, working with unsaved edits, setting a chapter or section at a position, inserting a REF in existing prose, or recalculating Word fields. The integration needs a running Equation Lab installation with the Word or PowerPoint add-in enabled. Choose the intended document or presentation by its actual title and location.
+
+## Word
 
 | Goal | Word / Equation Lab operation |
 | --- | --- |
@@ -14,8 +16,16 @@ Use a live Word workflow when inserting at a cursor, working with unsaved edits,
 
 For an exact insertion inside existing prose, find the anchor in the intended Word document and verify the surrounding text. If Find highlights the anchor, collapse the selection to the requested side or place the cursor between the specified characters. Check that Word shows a caret with no selected text, then use the Equation Lab Ribbon's inline formula command. Verify the formula and adjacent prose in the same paragraph after Word confirms the insertion. The App's menu for inserting after an existing equation works at the paragraph boundary.
 
-Use the localized labels available on the current App and Word host. Work from one verified active equation at a time. On a large document, continue with the current editable equation while the rest of the list loads. Wait for complete matching number metadata before changing numbering or addressing another row, and use sidebar search after the list is ready.
+## PowerPoint
 
-If the App indicates that a save is pending or unconfirmed, inspect the Word result before reissuing the command. A Word object update and saving the whole DOCX to disk are different events. When the user wants a deliverable on disk, save the intended Word document and inspect or reopen that saved file. For changes to several existing equations, use one saved-file `edit-batch` or a numbering or typography plan whenever the user's destination allows a copy. Group related changes, then open the result in Word once for visual checks and field updates. [Saved DOCX commands](saved-docx.md)
+| Goal | PowerPoint / Equation Lab operation |
+| --- | --- |
+| Edit an existing slide equation | Double-click the MathType OLE object on the slide (or pick it from the active presentation sidebar list) to open it in Equation Lab, then use **Update Equation** and wait for PowerPoint confirmation. |
+| Insert a new equation on the current slide | Use the PowerPoint ribbon's **Insert Equation** command (or the App's top-bar PowerPoint insert action) to place a new editable MathType object on the active slide. |
+| Refresh the slide equation list | Save or switch presentations in PowerPoint, then trigger **Refresh** in Equation Lab's sidebar to re-read slide order and embedded equations. |
 
-The local Word service coordinates Word-owned sessions. Use the Ribbon/editor for live editing and use the saved-file CLI for headless work. A host without Word can still generate editable documents, inspect native formula bytes, and produce verified copies.
+## Coordination rules
+
+Use the localized labels available on the current App and Office host. Work from one verified active equation at a time. On a large document, continue with the current editable equation while the rest of the list loads; wait for complete matching number metadata before changing numbering or addressing another row.
+
+If the App indicates that a save is pending or unconfirmed, inspect Word or PowerPoint before reissuing the command. An OLE object update and saving the whole `.docx`/`.pptx` to disk are different events. When the user wants a deliverable on disk, save the host file and inspect or reopen that saved copy. For changes to several existing DOCX equations, prefer one saved-file `edit-batch`, `typography`, or `numbering` run whenever a copy is acceptable, then open the result in Word once for visual checks and field updates. [Saved DOCX & PPTX commands](saved-docx.md)

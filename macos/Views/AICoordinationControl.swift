@@ -88,10 +88,121 @@ final class PopoverActionHandoff: ObservableObject {
     }
 }
 
+/// Lightweight background monitor for the toolbar AI Skill badge and one-click update.
+/// Always uses `verifySymlinkTarget: false` to stay fast and avoid macOS TCC prompts.
+@MainActor
+final class SkillToolbarStatusMonitor: ObservableObject {
+    typealias InstallerProvider = @Sendable () -> EquationLabSkillInstallation?
+
+    enum UpdateFeedback: Equatable {
+        case none
+        case updated
+        case conflict
+        case failed
+    }
+
+    @Published private(set) var badgeState: SkillToolbarBadgeState = .none
+    @Published private(set) var sharedStatus: EquationLabSkillInstallation.Existing? = nil
+    @Published private(set) var isUpdating = false
+    @Published private(set) var feedback: UpdateFeedback = .none
+
+    private let installerProvider: InstallerProvider
+    private var refreshGeneration = 0
+    private var refreshTask: Task<Void, Never>?
+    private var updateTask: Task<Void, Never>?
+
+    init(installerProvider: @escaping InstallerProvider = { EquationLabSkillInstallation.bundled }) {
+        self.installerProvider = installerProvider
+    }
+
+    func refresh() {
+        guard !isUpdating else { return }
+        refreshTask?.cancel()
+        refreshTask = Task { @MainActor [weak self] in
+            await self?.refreshNow()
+        }
+    }
+
+    func refreshNow() async {
+        guard !isUpdating else { return }
+        refreshGeneration += 1
+        let generation = refreshGeneration
+        let provider = installerProvider
+        let snapshot = await Task.detached(priority: .utility) {
+            provider()?.statusSnapshot(verifySymlinkTarget: false)
+        }.value
+        guard !Task.isCancelled, generation == refreshGeneration, !isUpdating else { return }
+        apply(snapshot)
+    }
+
+    func triggerUpdate() {
+        guard !isUpdating else { return }
+        updateTask = Task { @MainActor [weak self] in
+            await self?.updateSharedSkill()
+        }
+    }
+
+    func updateSharedSkill() async {
+        guard !isUpdating else { return }
+        isUpdating = true
+        feedback = .none
+        refreshTask?.cancel()
+        refreshTask = nil
+        refreshGeneration += 1
+        let provider = installerProvider
+        let outcome: (Result<Void, Error>, EquationLabSkillInstallation.StatusSnapshot?) =
+            await Task.detached(priority: .userInitiated) {
+                guard let installer = provider() else {
+                    return (.failure(CocoaError(.fileReadNoSuchFile)), nil)
+                }
+                let result: Result<Void, Error>
+                do {
+                    try installer.install(in: installer.sharedDirectory)
+                    result = .success(())
+                } catch {
+                    result = .failure(error)
+                }
+                let snapshot = installer.statusSnapshot(verifySymlinkTarget: false)
+                return (result, snapshot)
+            }.value
+        isUpdating = false
+        updateTask = nil
+        apply(outcome.1)
+        switch outcome.0 {
+        case .success:
+            feedback = badgeState == .conflict ? .conflict : .updated
+        case .failure(is EquationLabSkillInstallation.Conflict):
+            feedback = .conflict
+        case .failure:
+            feedback = .failed
+        }
+    }
+
+    func clearFeedback() {
+        feedback = .none
+    }
+
+    func cancelRefresh() {
+        refreshTask?.cancel()
+        refreshTask = nil
+    }
+
+    private func apply(_ snapshot: EquationLabSkillInstallation.StatusSnapshot?) {
+        let nextBadge = SkillToolbarBadgeState(snapshot: snapshot)
+        sharedStatus = snapshot?.shared
+        badgeState = nextBadge
+        if nextBadge != .none && feedback == .updated {
+            feedback = .none
+        }
+    }
+}
+
 struct AICoordinationControl: View {
     let english: Bool
+    @ObservedObject var skillStatus: SkillToolbarStatusMonitor
     let openSkillSetup: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showingPanel = false
     @State private var copied = false
     @State private var sweep = 0
@@ -99,10 +210,36 @@ struct AICoordinationControl: View {
 
     private var spectrum: [Color] { [.cyan, .blue, .purple, .pink, .orange] }
 
+    private var tooltipText: String {
+        switch skillStatus.badgeState {
+        case .updateAvailable:
+            label("Equation Lab Skill 有新版本可更新", "Equation Lab Skill update available")
+        case .conflict:
+            label("共享 Skill 存在自定义修改", "Shared Skill has custom changes")
+        case .none:
+            label("使用 Equation Lab Skill", "Use Equation Lab Skill")
+        }
+    }
+
+    private var accessibilityText: String {
+        switch skillStatus.badgeState {
+        case .updateAvailable:
+            label("AI 技能，有新版本可更新", "AI Skills, update available")
+        case .conflict:
+            label("AI 技能，共享 Skill 存在自定义修改", "AI Skills, shared Skill has custom changes")
+        case .none:
+            label("AI 技能", "AI Skills")
+        }
+    }
+
     var body: some View {
         Button {
             copied = false
-            if !showingPanel { handoff.cancel() }
+            if !showingPanel {
+                handoff.cancel()
+                skillStatus.clearFeedback()
+                skillStatus.refresh()
+            }
             showingPanel.toggle()
             if showingPanel && !reduceMotion { sweep += 1 }
         } label: {
@@ -116,8 +253,22 @@ struct AICoordinationControl: View {
             .fixedSize()
         }
         .buttonStyle(WorkbenchButtonStyle(tint: .purple, selected: showingPanel, horizontalPadding: 5))
-        .help(label("使用 Equation Lab Skill", "Use Equation Lab Skill"))
-        .accessibilityLabel(label("AI 技能", "AI Skills"))
+        .overlay(alignment: .topTrailing) {
+            if skillStatus.badgeState != .none {
+                Circle()
+                    .fill(skillStatus.badgeState == .updateAvailable ? Color.blue : Color.orange)
+                    .frame(width: 6, height: 6)
+                    .overlay {
+                        Circle()
+                            .strokeBorder(colorScheme == .dark ? Color.black.opacity(0.7) : Color.white.opacity(0.95), lineWidth: 1)
+                    }
+                    .offset(x: -1.5, y: 1.5)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .help(tooltipText)
+        .accessibilityLabel(accessibilityText)
         .popover(isPresented: $showingPanel, arrowEdge: .bottom) { panel }
         .onDisappear { handoff.cancel() }
         .task {
@@ -149,10 +300,20 @@ struct AICoordinationControl: View {
     private var panel: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Equation Lab Skill").font(.headline)
-            Text(label("让 AI 检查 Word 公式、编号和交叉引用，或把批量修改另存为副本。",
-                       "Ask your AI to check Word equations, numbering, and references, or save batch edits to a copy."))
+            Text(label("让 AI 检查 Word / PowerPoint 公式、编号和交叉引用，或把批量修改另存为副本。",
+                       "Ask your AI to check Word and PowerPoint equations, numbering, and references, or save batch edits to a copy."))
                 .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            if skillStatus.badgeState == .updateAvailable {
+                updateBanner
+            } else if skillStatus.badgeState == .conflict {
+                conflictBanner
+            }
+
+            if skillStatus.feedback != .none && !(skillStatus.feedback == .conflict && skillStatus.badgeState == .conflict) {
+                feedbackRow
+            }
 
             HStack {
                 Button {
@@ -172,9 +333,108 @@ struct AICoordinationControl: View {
             }
         }
         .padding(16)
-        .frame(width: 330, alignment: .leading)
+        .frame(width: 340, alignment: .leading)
         .onAppear { handoff.popoverDidAppear() }
         .onDisappear { handoff.popoverDidDisappear() }
+    }
+
+    private var updateBanner: some View {
+        let message = skillStatus.sharedStatus == .relink
+            ? label("App 位置已变化，更新后即可恢复所有已链接客户端。",
+                    "The app moved. Update to reconnect linked AI clients.")
+            : label("共享 Skill 有新版本，更新后将自动同步到已链接客户端。",
+                    "A Skill update is available and will apply to all linked clients.")
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .foregroundStyle(.blue)
+                    .font(.system(size: 13))
+                    .padding(.top, 1)
+                    .accessibilityHidden(true)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer(minLength: 0)
+                Button {
+                    skillStatus.triggerUpdate()
+                } label: {
+                    HStack(spacing: 5) {
+                        if skillStatus.isUpdating {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text(skillStatus.isUpdating
+                             ? label("正在更新…", "Updating…")
+                             : label("更新 Skill", "Update Skill"))
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.blue)
+                .controlSize(.small)
+                .disabled(skillStatus.isUpdating)
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.blue.opacity(colorScheme == .dark ? 0.14 : 0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.blue.opacity(colorScheme == .dark ? 0.28 : 0.18), lineWidth: 0.75)
+        )
+    }
+
+    private var conflictBanner: some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .font(.system(size: 13))
+                .padding(.top, 1)
+                .accessibilityHidden(true)
+            Text(label("共享 Skill 存在自定义修改，未自动覆盖。请打开「设置与检测 Skill…」导出新版本对比。",
+                       "Shared Skill has custom changes and was preserved. Open Set Up and Check Skill… to export and compare."))
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.09))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.orange.opacity(colorScheme == .dark ? 0.30 : 0.20), lineWidth: 0.75)
+        )
+    }
+
+    @ViewBuilder
+    private var feedbackRow: some View {
+        switch skillStatus.feedback {
+        case .none:
+            EmptyView()
+        case .updated:
+            Label(label("共享 Skill 已更新，已链接客户端同步生效。", "Shared Skill updated for all linked clients."),
+                  systemImage: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.green)
+                .fixedSize(horizontal: false, vertical: true)
+        case .conflict:
+            Label(label("检测到自定义修改，未覆盖现有 Skill。", "Custom changes detected; existing Skill was preserved."),
+                  systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        case .failed:
+            Label(label("更新失败，请检查 ~/.agents/skills 的写入权限。", "Update failed. Check write access to ~/.agents/skills."),
+                  systemImage: "exclamationmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func label(_ zh: String, _ en: String) -> String { english ? en : zh }

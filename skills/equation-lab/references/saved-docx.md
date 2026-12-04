@@ -1,21 +1,36 @@
-# Saved DOCX commands
+# Saved DOCX & PPTX commands
 
 Set `eq` to the absolute path of `scripts/run` inside this Skill. For a Skill installed or exported from the macOS App, it uses the App's bundled Node runtime. If the App moves, install or export the Skill again. From the source checkout the launcher can use the checkout's Node 24 dependencies.
 
 ```sh
 eq="$HOME/.agents/skills/equation-lab/scripts/run"
 sh "$eq" inspect "$input"
+sh "$eq" inspect "$input" --summary
+sh "$eq" inspect "$input" --offset 0 --limit 25
+sh "$eq" inspect "$input" --errors-only
 sh "$eq" inspect "$input" 12
 sh "$eq" cli audit "$input" > "$audit"
 sh "$eq" cli references "$input" '2.7'
 sh "$eq" cli read-preset "$input"
 ```
 
-The compact inventory uses zero-based indices. `inspect INPUT INDEX` adds the selected row's character offsets, native typography and ruler tabs. It scans the saved package once in that invocation. `audit` lists equation targets, bookmarks, cached REF/PAGEREF text, and structural findings. `references` searches referenceable numbered targets by cached number, bookmark, or one-based equation display index. Use the audit's `coverage.parts` when reporting which document stories were inspected.
+The compact inventory uses zero-based indices. On long documents, start with `--summary` (returns `sourceSha256`, `numberFormat`, `equationCount`, `errorCount`, and per-`part` counts without dumping all rows), then page with `--offset N --limit N` or filter broken items with `--errors-only` (which add `totalCount` and `returnedCount`). `inspect INPUT INDEX` returns one equation's character offsets, native typography, and ruler tabs. `audit` lists equation targets, bookmarks, cached REF/PAGEREF text, and structural findings. `references` searches referenceable numbered targets by cached number, bookmark, or one-based equation display index.
+
+## Inspect saved PowerPoint (`.pptx`) files
+
+```sh
+sh "$eq" inspect-pptx "$deck"
+sh "$eq" inspect-pptx "$deck" --summary
+sh "$eq" inspect-pptx "$deck" --slide 3
+sh "$eq" inspect-pptx "$deck" --offset 0 --limit 20 --errors-only
+sh "$eq" inspect-pptx "$deck" 4
+```
+
+`inspect-pptx` reads embedded MathType OLE objects in presentation slide order (ignoring `mc:Fallback` duplicates) and returns `sourceSha256`, `slideCount`, `equationCount`, and compact rows (`index`, `slideNumber`, `slideOrdinal`, `shapeId`, `shapeName`, `part`, `progId`, `latex`, `nativeSha256`, `readOnly`, `error`). Pass an `INDEX` for one equation's full metadata. Saved `.pptx` support is read-only; to insert or edit slide equations, use [Live Word & PowerPoint operations](live-word.md).
 
 ## Generate new editable equations
 
-Create a standalone fragment with real embedded MathType equation objects. The following spec generates an inline formula and a numbered fraction, then adds a Word REF to the numbered formula in the new document.
+Create a standalone DOCX fragment with real embedded MathType equation objects. The following spec generates an inline formula and a numbered fraction, then adds a Word REF to the numbered formula in the new document.
 
 ```json
 {
@@ -36,7 +51,7 @@ sh "$eq" create "$spec" "$new_docx"
 sh "$eq" cli audit "$new_docx"
 ```
 
-`layout.mode` accepts `inline`, `display`, `numbered-left`, and `numbered-right`. Each new equation can also carry `typography` and `ruler`. A numbered standalone document initializes its own counter context. For insertion in existing Word prose, find and verify the exact range in the destination, then use the Ribbon flow with the destination's counters. [Live Word operations](live-word.md)
+`layout.mode` accepts `inline`, `display`, `numbered-left`, and `numbered-right`. Each new equation can also carry `typography` and `ruler`. A numbered standalone document initializes its own counter context. For insertion in existing Word prose, find and verify the exact range in the destination, then use the Ribbon flow with the destination's counters. [Live Word & PowerPoint operations](live-word.md)
 
 Each `references[].target` is a zero-based index into `equations`. In the example, `1` targets the second equation. The `references` query command also accepts the one-based display ordinal when searching a saved document.
 
@@ -70,9 +85,32 @@ sh "$eq" cli edit-batch "$input" "$edits" "$new_docx"
 sh "$eq" inspect "$new_docx"
 ```
 
-When only a specific character needs to change, prefer `replacements` to preserve the equation's structure and local choices. If a structural rebuild reports an unsupported formula, retain the original and try a narrower supported operation or the live Word route. The command also accepts a bare edits array for an already pinned source snapshot. Use the object form for ordinary file workflows.
+When only a specific character needs to change, prefer `replacements` to preserve the equation's structure and local choices. If a structural rebuild reports an unsupported formula, retain the original and try a narrower supported operation or the live Word route. The command also accepts a bare edits array for an already pinned source snapshot; use the object form for ordinary file workflows.
 
 ## Number formats, styles, spacing and layout
+
+Prefer the single-process `typography` and `numbering` transactions: they run preflight and apply in one Node process (reusing in-process preview renders for `typography`), require `sourceSha256` in `SPEC.json`, refuse to overwrite the input, and abort before writing if any target is `skipped` unless `"allowSkipped": true` is explicitly set.
+
+```sh
+sh "$eq" numbering "$input" "$number_spec" "$new_numbered"
+sh "$eq" typography "$new_numbered" "$style_spec" "$new_styled"
+```
+
+Example transaction specs:
+
+```json
+{"sourceSha256":"<hash from inspect>","scope":"selected","indices":[0,12],"numberFormat":"(#C1-#E1)","updateFuture":false}
+```
+
+```json
+{"sourceSha256":"<hash from inspect>","indices":[0,12],"typography":{"fullSize":12,"sizes":{"1":{"unit":"%","value":65}}},"allowSkipped":false}
+```
+
+```json
+{"sourceSha256":"<hash from inspect>","indices":[],"preset":{"name":"Thesis formulas","scope":"new-equations","typography":{"fullSize":12}}}
+```
+
+When you need to inspect a dry-run plan file first before writing, the two-step CLI commands remain available:
 
 ```sh
 sh "$eq" cli plan-numbering "$input" "$number_options" "$number_plan"
@@ -81,23 +119,9 @@ sh "$eq" cli plan-typography "$new_numbered" "$style_options" "$style_plan"
 sh "$eq" cli apply-typography "$new_numbered" "$style_plan" "$new_styled"
 ```
 
-Examples of option files:
+Number scopes are `current` with `index`, `selected` with `indices`, `all` for eligible existing numbers, and `future` for only the default. Counters use `#C` for chapter, `#S` for section and `#E` for equation. A format suffix is `1`, `A`, `a`, `I`, or `i`. Every format requires an equation counter. An existing legacy number without a bounded reference bookmark can be limited to a separator or bracket change; check the per-target report.
 
-```json
-{"scope":"selected","indices":[0,12],"numberFormat":"(#C1-#E1)","updateFuture":false}
-```
-
-```json
-{"indices":[0,12],"typography":{"fullSize":12,"sizes":{"1":{"unit":"%","value":65}}}}
-```
-
-```json
-{"indices":[],"preset":{"name":"Thesis formulas","scope":"new-equations","typography":{"fullSize":12}}}
-```
-
-Number scopes are `current` with `index`, `selected` with `indices`, `all` for eligible existing numbers, and `future` for only the default. Counters use `#C` for chapter, `#S` for section and `#E` for equation. A format suffix is `1`, `A`, `a`, `I`, or `i`. Every format requires an equation counter. An existing legacy number without a bounded reference bookmark can be limited to a separator or bracket change; use the actual per-target report.
-
-`sh "$eq" catalog` returns the native spacing and extra-size indices, units and candidate font names. Choose a concrete setting from the catalog and selected equation rather than guessing. Use `typography.spaces` for formula internals, for example `{"spaces":{"16":{"unit":"%","value":100}}}` uses the operator spacing factor. Some native settings preserve intent without exact preview parity across hosts. Word paragraph spacing, indentation, and line spacing belong to Word's paragraph/style controls.
+`sh "$eq" catalog` returns the native spacing and extra-size indices, units and candidate font names. Choose a concrete setting from the catalog and selected equation rather than guessing. Use `typography.spaces` for formula internals, for example `{"spaces":{"16":{"unit":"%","value":100}}}` uses the operator spacing factor. Word paragraph spacing, indentation, and line spacing belong to Word's paragraph/style controls.
 
 For a left/right/centered position change of selected existing body formulas, plan the indices from an inventory on the same saved version:
 
@@ -109,8 +133,14 @@ For a left/right/centered position change of selected existing body formulas, pl
 sh "$eq" arrange-copy "$input" "$arrangement" "$new_layout"
 ```
 
-The helper checks the source package hash, copies to an unused filename, and validates existing bookmarks, reference resolution and Native hashes after rearrangement. Use a simple paragraph with one standalone formula. The core engine can reject mixed prose, protected, tracked, ambiguous or custom layouts. Use the authorized Word flow for those targets. This operation changes positioning and bounded numbering markup. To set the document-wide future format, make a separate `future` numbering plan.
+The helper checks the source package hash, copies to an unused filename, and validates existing bookmarks, reference resolution and Native hashes after rearrangement. Use a simple paragraph with one standalone formula; the engine rejects mixed prose, protected, tracked, ambiguous or custom layouts. To set the document-wide future format, make a separate `future` numbering transaction or plan.
 
 ## Check the saved output
 
-Inspect the resulting copy and run one audit to compare reference targets and state. Review changed, unchanged and skipped targets of batch plans. A successful native hash or preview check establishes package-level behavior. Open the result in Word and use Update Numbers when the task involves recalculation or actual display. Check whether Word saved the expected formula and REF results before reporting host validation.
+Inspect the resulting copy and run one audit to compare reference targets and state. Review changed, unchanged and skipped targets. A successful native hash or preview check establishes package-level behavior; open the result in Word and use **Update Numbers** when recalculation or actual display matters.
+
+## Known engine boundaries
+
+- Chapter/section breaks reset the equation counter by default (`resetEquation: true`); pass `"resetEquation": false` explicitly only when a document keeps continuous equation numbering across chapters.
+- Equation previews use TrueType font-backed vector PDF glyphs (`3A`), while some exotic MathType native settings preserve bytes without exact visual preview parity across hosts.
+- Word for Mac local **Save as PDF** rasterizes VML equation objects; when pure vector PDF output is required, export via Microsoft cloud PDF conversion or Word on Windows.

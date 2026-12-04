@@ -569,6 +569,103 @@ final class EquationLabSkillInstallationTests: XCTestCase {
         XCTAssertFalse(handoff.hasPendingAction)
     }
 
+    func testToolbarBadgeStateMappingCoversAllExistingStates() {
+        XCTAssertEqual(SkillToolbarBadgeState(shared: nil), .none)
+        XCTAssertEqual(SkillToolbarBadgeState(shared: .available), .none)
+        XCTAssertEqual(SkillToolbarBadgeState(shared: .current), .none)
+        XCTAssertEqual(SkillToolbarBadgeState(shared: .linked), .none)
+        XCTAssertEqual(SkillToolbarBadgeState(shared: .unverifiedLink), .none)
+        XCTAssertEqual(SkillToolbarBadgeState(shared: .upgrade), .updateAvailable)
+        XCTAssertEqual(SkillToolbarBadgeState(shared: .relink), .updateAvailable)
+        XCTAssertEqual(SkillToolbarBadgeState(shared: .conflict), .conflict)
+
+        let snapshot = EquationLabSkillInstallation.StatusSnapshot(shared: .upgrade, clients: [:])
+        XCTAssertEqual(SkillToolbarBadgeState(snapshot: snapshot), .updateAvailable)
+        XCTAssertEqual(SkillToolbarBadgeState(snapshot: nil), .none)
+    }
+
+    @MainActor
+    func testToolbarStatusMonitorDetectsUpdateConvergesAndPreservesConflicts() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let resources = directory.appendingPathComponent("Equation Lab.app/Contents/Resources", isDirectory: true)
+        let installer = EquationLabSkillInstallation(resources: resources, userHome: directory.appendingPathComponent("Test Home", isDirectory: true))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for path in ["skills/equation-lab/scripts", "runtime/bin", "engine/src"] {
+            try FileManager.default.createDirectory(at: resources.appendingPathComponent(path), withIntermediateDirectories: true)
+        }
+        try fixtureSkill.write(to: installer.source.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        try "#!/bin/sh\n".write(to: installer.source.appendingPathComponent("scripts/run"), atomically: true, encoding: .utf8)
+        try Data().write(to: resources.appendingPathComponent("engine/src/cli.mjs"))
+        let executable = resources.appendingPathComponent("runtime/bin/node")
+        try Data("#!/bin/sh\n".utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+        let monitor = SkillToolbarStatusMonitor { installer }
+
+        // 1. Uninstalled user sees no badge at all.
+        await monitor.refreshNow()
+        XCTAssertEqual(monitor.sharedStatus, .available)
+        XCTAssertEqual(monitor.badgeState, .none)
+
+        // 2. Installed + linked client sees no badge.
+        let claude = try installer.link(.claude)
+        await monitor.refreshNow()
+        XCTAssertEqual(monitor.sharedStatus, .current)
+        XCTAssertEqual(monitor.badgeState, .none)
+
+        // 3. Bundled Skill update triggers .updateAvailable; one-click update converges to .none.
+        let updatedSkill = fixtureSkill + "\nUpdated toolbar payload\n"
+        try updatedSkill.write(to: installer.source.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        await monitor.refreshNow()
+        XCTAssertEqual(monitor.sharedStatus, .upgrade)
+        XCTAssertEqual(monitor.badgeState, .updateAvailable)
+
+        await monitor.updateSharedSkill()
+        XCTAssertFalse(monitor.isUpdating)
+        XCTAssertEqual(monitor.sharedStatus, .current)
+        XCTAssertEqual(monitor.badgeState, .none)
+        XCTAssertEqual(monitor.feedback, .updated)
+        XCTAssertEqual(try String(contentsOf: claude.appendingPathComponent("SKILL.md"), encoding: .utf8), updatedSkill)
+
+        // 4. App relocation (.relink) triggers .updateAvailable and converges after update.
+        let pointer = installer.sharedDestination.appendingPathComponent(".equation-lab-resources")
+        try "/old/Equation Lab.app/Contents/Resources\n".write(to: pointer, atomically: true, encoding: .utf8)
+        await monitor.refreshNow()
+        XCTAssertEqual(monitor.sharedStatus, .relink)
+        XCTAssertEqual(monitor.badgeState, .updateAvailable)
+        XCTAssertEqual(monitor.feedback, .none)
+
+        await monitor.updateSharedSkill()
+        XCTAssertEqual(monitor.sharedStatus, .current)
+        XCTAssertEqual(monitor.badgeState, .none)
+        XCTAssertEqual(monitor.feedback, .updated)
+
+        // 5. User customization triggers .conflict and update never overwrites user edits.
+        let sharedManifest = installer.sharedDestination.appendingPathComponent("SKILL.md")
+        try "Custom user edits".write(to: sharedManifest, atomically: true, encoding: .utf8)
+        await monitor.refreshNow()
+        XCTAssertEqual(monitor.sharedStatus, .conflict)
+        XCTAssertEqual(monitor.badgeState, .conflict)
+
+        await monitor.updateSharedSkill()
+        XCTAssertEqual(monitor.badgeState, .conflict)
+        XCTAssertEqual(monitor.feedback, .conflict)
+        XCTAssertEqual(try String(contentsOf: sharedManifest, encoding: .utf8), "Custom user edits")
+
+        // 6. TCC-sensitive manual symlink stays .unverifiedLink -> .none without following into Documents.
+        let files = FileManager.default
+        let docsSkill = installer.userHome.appendingPathComponent("Documents/MySkill/equation-lab", isDirectory: true)
+        try files.createDirectory(at: docsSkill.appendingPathComponent("scripts", isDirectory: true), withIntermediateDirectories: true)
+        try fixtureSkill.write(to: docsSkill.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        try "#!/bin/sh\n".write(to: docsSkill.appendingPathComponent("scripts/run"), atomically: true, encoding: .utf8)
+        try files.removeItem(at: installer.sharedDestination)
+        try files.createSymbolicLink(at: installer.sharedDestination, withDestinationURL: docsSkill)
+
+        await monitor.refreshNow()
+        XCTAssertEqual(monitor.sharedStatus, .unverifiedLink)
+        XCTAssertEqual(monitor.badgeState, .none)
+    }
+
     private func withFixture(_ work: (EquationLabSkillInstallation) throws -> Void) throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let resources = directory.appendingPathComponent("Equation Lab.app/Contents/Resources", isDirectory: true)

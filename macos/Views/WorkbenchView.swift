@@ -7,6 +7,7 @@ struct WorkbenchView: View {
     @State private var columns: NavigationSplitViewVisibility = .all
     @State private var showsSkillFirst = false
     @State private var preferredOfficeHost: OfficeHostProduct? = nil
+    @StateObject private var skillStatus = SkillToolbarStatusMonitor()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -63,7 +64,7 @@ struct WorkbenchView: View {
                     bridge.showOfficePlugins = true
                 }
                 .equatable()
-                AICoordinationControl(english: bridge.language.usesEnglish) {
+                AICoordinationControl(english: bridge.language.usesEnglish, skillStatus: skillStatus) {
                     showsSkillFirst = true
                     preferredOfficeHost = nil
                     bridge.showOfficePlugins = true
@@ -100,8 +101,18 @@ struct WorkbenchView: View {
         .sheet(isPresented: $bridge.showOfficePlugins, onDismiss: {
             showsSkillFirst = false
             preferredOfficeHost = nil
+            skillStatus.refresh()
         }) {
             OfficePluginSheet(bridge: bridge, showsSkillFirst: showsSkillFirst, preferredHost: preferredOfficeHost)
+        }
+        .task {
+            await skillStatus.refreshNow()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            skillStatus.refresh()
+        }
+        .onDisappear {
+            skillStatus.cancelRefresh()
         }
         .sheet(isPresented: $bridge.showDocumentTools) { DocumentToolsSheet(bridge: bridge) }
         .sheet(isPresented: $bridge.showMatrixBuilder) { MatrixBuilder(bridge: bridge) }
