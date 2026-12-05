@@ -1413,27 +1413,34 @@ $('word-preview').append($('desktop-font-preview'));
 document.querySelector('.editor-card').prepend($('source-panel'));
 $('latex-details').querySelector('.preview-panel-header').append($('copy-latex'));
 $('copy-latex').setAttribute('aria-label','复制 LaTeX');
-function syncPreviewBackdrop(nextBackdrop){
+function syncPreviewBackdrop(nextBackdrop,persist=false){
  const paper=$('desktop-font-preview'),toggle=$('preview-backdrop-toggle');
  if(!paper||!toggle)return;
  if(nextBackdrop==='dark'||nextBackdrop==='light'){
   paper.dataset.backdrop=nextBackdrop;
-  paper.style.setProperty('--word-preview-paper',nextBackdrop==='dark'?'#0f172a':'#ffffff');
+  paper.style.setProperty('--word-preview-paper',nextBackdrop==='dark'?'#1b1e24':'#ffffff');
+  if(persist){try{localStorage.setItem('equationlab.preview-backdrop',nextBackdrop);}catch{}}
  }
  const dark=paper.dataset.backdrop==='dark';
  toggle.setAttribute('aria-pressed',dark?'true':'false');
  const english=!!window.workbenchEnglish;
  const label=toggle.querySelector('.preview-backdrop-label');
  if(label)label.textContent=dark?(english?'Dark':'深底'):(english?'Light':'浅底');
- const tip=english?'Toggle preview backdrop (preview only; exported equation stays transparent)':'切换预览底色（仅预览对照，写回仍为透明背景）';
+ const tip=english
+  ?'Toggle preview backdrop (preview only; dark ink auto-adapts on dark backdrop; exported equation keeps original colors and transparent background)'
+  :'切换预览底色（仅用于预览对照，深底自动适配深色字显示；导出与写回仍保持公式原色和透明背景）';
  toggle.title=tip;
  toggle.setAttribute('aria-label',tip);
 }
 window.syncPreviewBackdropControl=()=>syncPreviewBackdrop();
+try{
+ const savedBackdrop=localStorage.getItem('equationlab.preview-backdrop');
+ if(savedBackdrop==='dark'||savedBackdrop==='light')syncPreviewBackdrop(savedBackdrop);
+}catch{}
 $('preview-backdrop-toggle')?.addEventListener('click',event=>{
  event.stopPropagation();
  const paper=$('desktop-font-preview');
- syncPreviewBackdrop(paper?.dataset.backdrop==='dark'?'light':'dark');
+ syncPreviewBackdrop(paper?.dataset.backdrop==='dark'?'light':'dark',true);
 });
 $('word-preview-zoom').addEventListener('click',event=>event.stopPropagation());
 $('word-preview-zoom').addEventListener('change',event=>document.documentElement.style.setProperty('--word-preview-scale',event.target.value));

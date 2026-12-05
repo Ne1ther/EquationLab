@@ -18,8 +18,8 @@ struct PowerPointHostInstallation {
         )
     }
 
-    static func detect(preferredURL: URL? = nil) -> PowerPointHostInstallation? {
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
+    static func detect(preferredURL: URL? = nil, runningBundleURLs: [URL]? = nil) -> PowerPointHostInstallation? {
+        let running = runningBundleURLs ?? NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
             .compactMap(\.bundleURL)
         let registered = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier)
         let candidates = running + [preferredURL, registered].compactMap { $0 }
@@ -33,11 +33,32 @@ extension DesktopBridge {
         let preferred = UserDefaults.standard.string(forKey: "EquationLab.PowerPointApplicationPath")
             .map { URL(fileURLWithPath: $0) }
         let host = PowerPointHostInstallation.detect(preferredURL: preferred)
-        powerPointApplicationPath = host?.applicationURL.path ?? ""
-        powerPointApplicationVersion = host?.version ?? ""
-        powerPointRegistryInstalled = FileManager.default.fileExists(
-            atPath: PowerPointHostInstallation.registryPath
-        )
+        let registryInstalled = FileManager.default.fileExists(atPath: PowerPointHostInstallation.registryPath)
+        return applyPowerPointHostInstallation(host, registryInstalled: registryInstalled)
+    }
+
+    func refreshPowerPointApplicationAsync(completion: @escaping @MainActor (Bool) -> Void) {
+        let preferred = UserDefaults.standard.string(forKey: "EquationLab.PowerPointApplicationPath")
+            .map { URL(fileURLWithPath: $0) }
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: PowerPointHostInstallation.bundleIdentifier)
+            .compactMap(\.bundleURL)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let host = PowerPointHostInstallation.detect(preferredURL: preferred, runningBundleURLs: running)
+            let registryInstalled = FileManager.default.fileExists(atPath: PowerPointHostInstallation.registryPath)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                completion(self.applyPowerPointHostInstallation(host, registryInstalled: registryInstalled))
+            }
+        }
+    }
+
+    @discardableResult
+    private func applyPowerPointHostInstallation(_ host: PowerPointHostInstallation?, registryInstalled: Bool) -> Bool {
+        let nextPath = host?.applicationURL.path ?? ""
+        let nextVersion = host?.version ?? ""
+        if powerPointApplicationPath != nextPath { powerPointApplicationPath = nextPath }
+        if powerPointApplicationVersion != nextVersion { powerPointApplicationVersion = nextVersion }
+        if powerPointRegistryInstalled != registryInstalled { powerPointRegistryInstalled = registryInstalled }
         return host != nil
     }
 

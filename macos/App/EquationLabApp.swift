@@ -22,6 +22,7 @@ struct EquationLabApp: App {
                 .environment(\.locale, bridge.language.locale)
                 .onAppear {
                     delegate.connect(bridge: bridge, updater: updater)
+                    bridge.applyInterfaceAppearance()
                     bridge.ensureNativeService()
                     bridge.verifyWordPlugin()
                     bridge.verifyPowerPointPlugin()
@@ -127,6 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        NSApp.appearance = (bridge?.appearance ?? InterfaceAppearance.load()).nsAppearance
     }
     func applicationDidBecomeActive(_ notification: Notification) {
         bridge?.recordApplicationFocus(true)

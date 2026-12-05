@@ -2,42 +2,58 @@
 (()=>{
  function decodedPreviewSwap(image,visibility,makeImage=()=>new Image()){
   let generation=0,displayed='';
-  function paperColor(next){
+  function analyzePreviewInk(next){
    try{
     const canvas=document.createElement('canvas');
-    canvas.width=Math.min(96,next.naturalWidth);canvas.height=Math.min(48,next.naturalHeight);
+    const maxSide=96;
+    const width=Math.max(1,next.naturalWidth||1),height=Math.max(1,next.naturalHeight||1);
+    const scale=Math.min(1,maxSide/Math.max(width,height));
+    canvas.width=Math.max(1,Math.round(width*scale));
+    canvas.height=Math.max(1,Math.round(height*scale));
     const context=canvas.getContext('2d',{willReadFrequently:true});
+    if(!context)return {paper:'#fff',darkInk:true};
     context.drawImage(next,0,0,canvas.width,canvas.height);
     const pixels=context.getImageData(0,0,canvas.width,canvas.height).data;
     let covered=0,light=0,dark=0,transparent=false;
+    let luminanceSum=0,inkWeight=0;
     for(let i=0;i<pixels.length;i+=4){
      const alpha=pixels[i+3];
      if(alpha<249)transparent=true;
      if(alpha<8)continue;
-     const value=(2126*pixels[i]+7152*pixels[i+1]+722*pixels[i+2])/10000;
+     const r=pixels[i],g=pixels[i+1],b=pixels[i+2];
+     const value=(2126*r+7152*g+722*b)/10000;
      covered+=alpha;
      if(value>=170)light+=alpha;
      if(value<=80)dark+=alpha;
+     if(alpha>32){
+      luminanceSum+=((0.2126*r+0.7152*g+0.0722*b)/255)*alpha;
+      inkWeight+=alpha;
+     }
     }
     // Opaque pictures already carry their own backdrop. A tiny opaque mark
     // still needs contrasting paper so its boundary can be seen.
+    let paper='#fff';
     if((transparent||next.naturalWidth*next.naturalHeight<=16)&&light*8>covered){
-     return dark*8>covered?'#777':'#25272a';
+     paper=dark*8>covered?'#777':'#25272a';
     }
+    const darkInk=inkWeight>0?(luminanceSum/inkWeight)<0.45:true;
+    return {paper,darkInk};
    }catch{/* The image is still valid when pixel sampling is unavailable. */}
-   return '#fff';
+   return {paper:'#fff',darkInk:true};
   }
   return async (url,stillCurrent=()=>true)=>{
    if(!stillCurrent())return false;
    const current=++generation;
-   if(!url){displayed='';image.removeAttribute('src');visibility(false);return false;}
+   if(!url){displayed='';image.removeAttribute('src');if(image.parentElement?.dataset)delete image.parentElement.dataset.darkInk;visibility(false);return false;}
    if(url===displayed){visibility(true);return true;}
    const next=makeImage();next.decoding='async';next.src=url;
    try{await next.decode();if(next.naturalWidth===0||next.naturalHeight===0)throw Error('Invalid image dimensions');}
-   catch{if(current===generation&&stillCurrent()){displayed='';image.removeAttribute('src');visibility(false);}return false;}
+   catch{if(current===generation&&stillCurrent()){displayed='';image.removeAttribute('src');if(image.parentElement?.dataset)delete image.parentElement.dataset.darkInk;visibility(false);}return false;}
    if(current!==generation||!stillCurrent())return false;
+   const {paper,darkInk}=analyzePreviewInk(next);
    image.style.setProperty('--word-preview-natural-width',next.naturalWidth+'px');
-   if(!image.parentElement?.dataset?.backdrop)image.parentElement?.style.setProperty('--word-preview-paper',paperColor(next));
+   if(image.parentElement?.dataset)image.parentElement.dataset.darkInk=darkInk?'true':'false';
+   if(!image.parentElement?.dataset?.backdrop)image.parentElement?.style.setProperty('--word-preview-paper',paper);
    image.src=url;displayed=url;visibility(true);return true;
   };
  }

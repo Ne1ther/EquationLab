@@ -9,14 +9,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.1"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.2"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-2f3437?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Office-Word%20%2B%20Optional%20PowerPoint-1f6feb?style=flat-square" alt="Word and optional PowerPoint for Mac">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.8.1/Equation-Lab-0.8.1.pkg"><strong>⬇ Download v0.8.1 Installer (build 119)</strong></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.8.2/Equation-Lab-0.8.2.pkg"><strong>⬇ Download v0.8.2 Installer (build 120)</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4">▶ 29s Walkthrough</a>
   &nbsp;·&nbsp;
@@ -30,7 +30,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/preview/workbench-0.7.4.png" alt="Equation Lab workbench showing the Word equation list, editor preview, and numbering settings" width="100%">
+  <img src="docs/preview/workbench-0.8.2.png" alt="Equation Lab 0.8.2 dark-mode workbench showing duotone component icons, smart charcoal dark-backdrop preview, three-way appearance menu, and live 30-equation sidebar" width="100%">
 </p>
 
 > [!NOTE]
@@ -46,7 +46,7 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
   <tr>
     <td width="50%" valign="top">
       <strong>In-place Word editing &amp; optional PowerPoint plugin</strong><br><br>
-      Use the <strong>Equation Lab</strong> ribbon in Word to insert inline, centered, or left/right-numbered equations, or <strong>double-click an existing MathType equation</strong> to edit in place — with equation padding, superscript alignment, and STIX Two Math stretched delimiters aligned to Windows MathType 7.8. You can also opt in to the <strong>PowerPoint plugin</strong> from the <strong>Office Plugins</strong> panel for dark-slide transparent equations, automatic discovery of open <code>.pptx</code> decks with a slide-by-slide formula list, double-click editing, and ribbon insertion.<br><br>
+      Use the <strong>Equation Lab</strong> ribbon in Word to insert inline, centered, or left/right-numbered equations, or <strong>double-click an existing MathType equation</strong> to edit in place — with equation padding, superscript alignment, and STIX Two Math stretched delimiters aligned to Windows MathType 7.8, plus System / Light / Dark appearance switching and smart dark-ink adaptation on the charcoal preview backdrop. You can also opt in to the <strong>PowerPoint plugin</strong> from the <strong>Office Plugins</strong> panel for dark-slide transparent equations, automatic discovery of open <code>.pptx</code> decks with a slide-by-slide formula list, double-click editing, and ribbon insertion.<br><br>
       <a href="docs/features.md">Editor guide</a> · <a href="docs/draft-recovery.md">Draft recovery</a>
     </td>
     <td width="50%" valign="top">
@@ -61,8 +61,8 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
       <a href="docs/document-tools.md">Document tools guide</a>
     </td>
     <td width="50%" valign="top">
-      <strong>Local AI Skill for saved <code>.docx</code> files</strong><br><br>
-      Open <strong>AI → Install or Export Skill…</strong> in the toolbar to install to <code>~/.agents/skills/equation-lab</code>. Let Codex, Claude Code, Antigravity, DeepSeek Harness, WorkBuddy, or other agents inspect equations, verify numbers and references, generate editable equations, or batch-edit into a new copy.<br><br>
+      <strong>Local AI Skill for saved <code>.docx</code> &amp; <code>.pptx</code> files</strong><br><br>
+      Open <strong>AI → Install or Export Skill…</strong> in the toolbar to install to <code>~/.agents/skills/equation-lab</code>; the toolbar <code>AI</code> button also checks for Skill updates automatically and lets you sync in place in one click. Let Codex, Claude Code, Antigravity, DeepSeek Harness, WorkBuddy, or other agents inspect Word equations (with summary/filter flags for long documents), inventory PowerPoint equations via <code>inspect-pptx</code>, verify numbers and references, or run fast single-process batch styling into a new copy.<br><br>
       <a href="skills/equation-lab/SKILL.md">Skill guide</a> · <a href="skills/equation-lab/references/installing.md">Client setup</a>
     </td>
   </tr>
@@ -70,7 +70,24 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
 
 ---
 
+## Side-by-side layout comparison (Word OMML vs MathType vs Equation Lab)
+
+<p align="center">
+  <a href="docs/preview/word-comparison-0.8.2.png"><img src="docs/preview/word-comparison-0.8.2.png" alt="Same-document 12 pt comparison: Word native OMML (Cambria Math) vs Windows MathType 7.8 (WMF+OLE) vs Equation Lab v0.8.2" width="100%"></a><br>
+  <sub>Same-document 12 pt capture: Word native OMML (Cambria Math) on the left, Windows MathType 7.8 (WMF+OLE) in the middle, and Equation Lab v0.8.2 on the right</sub>
+</p>
+
+- Word’s built-in equations use **Cambria Math** (heavier, more modern strokes), while original MathType and Equation Lab follow classic **Times New Roman + Symbol / STIX Two Math** proportions. Both write standard `Equation.DSMT4` native OLE objects, so files sent to Windows MathType can be double-clicked and edited as usual.
+- To be upfront, small spacing details and rendering pipelines still differ from original MathType — it is not a pixel-for-pixel clone. Also, Word for Mac’s local “Save as PDF” rasterizes OLE equation objects; if your final submission needs pure vector PDFs, export through Microsoft’s cloud service or Windows Word instead.
+
+---
+
 ## Screenshots & walkthrough
+
+<p align="center">
+  <a href="docs/preview/workbench-light-0.8.2.png"><img src="docs/preview/workbench-light-0.8.2.png" alt="Equation Lab 0.8.2 light-mode workbench" width="100%"></a><br>
+  <sub><strong>Light-mode workbench</strong> · System / Light / Dark appearance with light and smart charcoal dark-backdrop preview</sub>
+</p>
 
 <table>
   <tr>
@@ -86,7 +103,7 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
 </table>
 
 <p align="center">
-  <a href="docs/preview/README.md">More screenshots (template library, symbol picker, 30-equation sample) →</a>
+  <a href="docs/preview/README.md">More screenshots (dark &amp; light workbench, layout comparison, template library, symbol picker, 30-equation sample) →</a>
 </p>
 
 ---
@@ -94,7 +111,7 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
 ## Quick start
 
 1. Save your open documents and quit both **Word** and **Equation Lab**.
-2. Download `Equation-Lab-0.8.1.pkg` from [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) (verify against `SHA256SUMS.txt`) and run the installer.
+2. Download `Equation-Lab-0.8.2.pkg` from [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) (verify against `SHA256SUMS.txt`) and run the installer.
 3. Open **Equation Lab** first, grant Office folder access if prompted, and run **Install / Update Word plugin**.
 4. Reopen **Word** to use the **Equation Lab** ribbon at the top, or double-click an existing MathType equation. To also enable **PowerPoint**, open the **Office Plugins** panel in the top-right toolbar and review its permissions and risks first (see [Install &amp; Troubleshooting](docs/install.md)).
 
@@ -105,7 +122,7 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
 
 ## Using the local AI Skill
 
-Choose **AI → Install or Export Skill…** in the toolbar and click **Install Shared Skill** to install into `~/.agents/skills/equation-lab`. Best for **saved `.docx` files** written out to a new copy; use the Word plugin when inserting at the cursor or working on an unsaved document.
+Choose **AI → Install or Export Skill…** in the toolbar and click **Install Shared Skill** to install into `~/.agents/skills/equation-lab`. After app upgrades, the toolbar **AI** button quietly detects when your installed Skill is out of date, shows a blue badge, and lets you sync in place with one click. Best for **saved `.docx` files** (including fast single-process batch styling and `inspect --summary/--offset/--limit/--errors-only` for large documents) written out to a new copy, as well as `inspect-pptx` for inventorying PowerPoint equations; use the Word plugin when inserting at the cursor or working on an unsaved document.
 
 | Client | Setup | How to invoke |
 | --- | --- | --- |

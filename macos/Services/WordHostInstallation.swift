@@ -13,10 +13,10 @@ struct WordHostInstallation {
             version: bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
     }
 
-    static func detect(preferredURL: URL? = nil) -> WordHostInstallation? {
+    static func detect(preferredURL: URL? = nil, runningBundleURLs: [URL]? = nil) -> WordHostInstallation? {
         // Resolve by application identity, including Word outside /Applications.
         // Prefer the actual host when Word is running, then an explicit choice.
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word")
+        let running = runningBundleURLs ?? NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word")
             .compactMap(\.bundleURL)
         let registered = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.microsoft.Word")
         let candidates = running + [preferredURL, registered].compactMap { $0 }
@@ -63,13 +63,55 @@ extension DesktopBridge {
         continueWordPluginInstallationAfterOfficeAccess()
     }
 
+    func restoreWordOfficeAccessAsync(completion: @escaping @MainActor () -> Void) {
+        guard wordOfficeAccessURL == nil,
+              let data = UserDefaults.standard.data(forKey: "EquationLab.WordOfficeBookmark") else {
+            completion()
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var stale = false
+            let resolved = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope],
+                                    relativeTo: nil, bookmarkDataIsStale: &stale)
+            let validURL = stale ? nil : resolved
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.wordOfficeAccessURL == nil, let url = validURL {
+                    _ = url.startAccessingSecurityScopedResource()
+                    self.wordOfficeAccessURL = url
+                }
+                completion()
+            }
+        }
+    }
+
     @discardableResult
     func refreshWordApplication() -> Bool {
         let preferred = UserDefaults.standard.string(forKey: "EquationLab.WordApplicationPath")
             .map { URL(fileURLWithPath: $0) }
-        let host = WordHostInstallation.detect(preferredURL: preferred)
-        wordApplicationPath = host?.applicationURL.path ?? ""
-        wordApplicationVersion = host?.version ?? ""
+        return applyWordHostInstallation(WordHostInstallation.detect(preferredURL: preferred))
+    }
+
+    func refreshWordApplicationAsync(completion: @escaping @MainActor (Bool) -> Void) {
+        let preferred = UserDefaults.standard.string(forKey: "EquationLab.WordApplicationPath")
+            .map { URL(fileURLWithPath: $0) }
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word")
+            .compactMap(\.bundleURL)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let host = WordHostInstallation.detect(preferredURL: preferred, runningBundleURLs: running)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                completion(self.applyWordHostInstallation(host))
+            }
+        }
+    }
+
+    @discardableResult
+    private func applyWordHostInstallation(_ host: WordHostInstallation?) -> Bool {
+        let nextPath = host?.applicationURL.path ?? ""
+        let nextVersion = host?.version ?? ""
+        if wordApplicationPath != nextPath { wordApplicationPath = nextPath }
+        if wordApplicationVersion != nextVersion { wordApplicationVersion = nextVersion }
         return host != nil
     }
 

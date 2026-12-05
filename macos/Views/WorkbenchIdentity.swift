@@ -152,6 +152,17 @@ struct OfficeHostStackControl: View, Equatable {
         }
     }
 
+    private func collapseImmediately() {
+        collapseTask?.cancel()
+        collapseTask = nil
+        guard isExpanded else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            isExpanded = false
+        }
+    }
+
     private func handleContainerHover(_ hovering: Bool) {
         if hovering {
             setExpanded(true)
@@ -216,7 +227,7 @@ struct OfficeHostStackControl: View, Equatable {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
         Button {
-            setExpanded(false)
+            collapseImmediately()
             onSelectHost(state.primaryHost)
         } label: {
             ZStack {
@@ -272,5 +283,57 @@ struct InterfaceLanguageMenu: View {
         .modifier(WorkbenchMenuSurface()).fixedSize()
         .help(bridge.t("界面语言"))
         .accessibilityLabel(bridge.t("界面语言"))
+    }
+}
+
+struct InterfaceAppearanceMenu: View {
+    @ObservedObject var appearanceState: InterfaceAppearanceState
+    let language: InterfaceLanguage
+
+    private var current: InterfaceAppearance { appearanceState.selection }
+
+    private var iconTint: Color {
+        switch current {
+        case .system: .secondary
+        case .light: .orange
+        case .dark: .indigo
+        }
+    }
+
+    private var tooltipText: String {
+        let mode = language.text(current.titleKey)
+        return language.usesEnglish ? "Appearance: \(mode)" : "外观：\(mode)"
+    }
+
+    var body: some View {
+        Menu {
+            appearanceButton(.system)
+            appearanceButton(.light)
+            appearanceButton(.dark)
+        } label: {
+            Image(systemName: current.iconName)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(iconTint)
+                .frame(width: 18, height: 18)
+        }
+        .menuStyle(.borderlessButton)
+        .modifier(WorkbenchMenuSurface())
+        .fixedSize()
+        .help(tooltipText)
+        .accessibilityLabel(language.text("外观"))
+        .accessibilityValue(language.text(current.titleKey))
+    }
+
+    @ViewBuilder
+    private func appearanceButton(_ option: InterfaceAppearance) -> some View {
+        Button {
+            appearanceState.selection = option
+        } label: {
+            if current == option {
+                Label(language.text(option.titleKey), systemImage: "checkmark")
+            } else {
+                Text(language.text(option.titleKey))
+            }
+        }
     }
 }

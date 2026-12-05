@@ -9,14 +9,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.1"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.2"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-2f3437?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Office-Word%20%2B%20Optional%20PowerPoint-1f6feb?style=flat-square" alt="Word and optional PowerPoint for Mac">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.8.1/Equation-Lab-0.8.1.pkg"><strong>⬇ 下载 v0.8.1 安装包（build 119）</strong></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.8.2/Equation-Lab-0.8.2.pkg"><strong>⬇ 下载 v0.8.2 安装包（build 120）</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4">▶ 29 秒演示</a>
   &nbsp;·&nbsp;
@@ -30,7 +30,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/preview/workbench-0.7.4.png" alt="Equation Lab 工作台，显示 Word 公式列表、编辑预览和编号设置" width="100%">
+  <img src="docs/preview/workbench-0.8.2.png" alt="Equation Lab 0.8.2 深色模式工作台，显示新版双色组件库图标、智能深炭底排版预览、三态外观切换与 30 公式实时侧栏" width="100%">
 </p>
 
 > [!NOTE]
@@ -46,7 +46,7 @@
   <tr>
     <td width="50%" valign="top">
       <strong>Word 原地编辑 &amp; 可选 PowerPoint 插件</strong><br><br>
-      在 Word 顶部 <strong>Equation Lab</strong> 功能区插入行内、居中或左右编号公式，或直接<strong>双击已有 MathType 公式</strong>写回原位；排版边界留白、上标位置与 STIX Two Math 可拉伸定界符已向 Windows MathType 7.8 对齐。也可在 <strong>Office 插件</strong> 面板按需安装可选 <strong>PowerPoint 插件</strong>，支持深色幻灯片透明公式、自动发现已打开的 <code>.pptx</code> 并列出全幻灯片公式目录、双击编辑与顶栏新建。<br><br>
+      在 Word 顶部 <strong>Equation Lab</strong> 功能区插入行内、居中或左右编号公式，或直接<strong>双击已有 MathType 公式</strong>写回原位；排版边界留白、上标位置与 STIX Two Math 可拉伸定界符已向 Windows MathType 7.8 对齐，支持跟随系统 / 浅色 / 深色三态外观与预览深炭底智能暗墨适配。也可在 <strong>Office 插件</strong> 面板按需安装可选 <strong>PowerPoint 插件</strong>，支持深色幻灯片透明公式、自动发现已打开的 <code>.pptx</code> 并列出全幻灯片公式目录、双击编辑与顶栏新建。<br><br>
       <a href="docs/features.md">编辑与样式说明</a> · <a href="docs/draft-recovery.md">草稿恢复说明</a>
     </td>
     <td width="50%" valign="top">
@@ -62,7 +62,7 @@
     </td>
     <td width="50%" valign="top">
       <strong>本地 AI Skill 批处理文档</strong><br><br>
-      从工具栏 <strong>AI → 安装或导出 Skill…</strong> 一键安装到共享目录 <code>~/.agents/skills/equation-lab</code>，即可在 Codex、Claude Code、Antigravity、DeepSeek Harness、WorkBuddy 等客户端里，对已保存的 <code>.docx</code> 盘点公式、核对编号引用或批量改样式并输出新副本。<br><br>
+      从工具栏 <strong>AI → 安装或导出 Skill…</strong> 一键安装到共享目录 <code>~/.agents/skills/equation-lab</code>，顶部 <code>AI</code> 按钮也会自动检测 Skill 更新并支持一键原地同步。在 Codex、Claude Code、Antigravity、DeepSeek Harness、WorkBuddy 等客户端里，可对已保存的 <code>.docx</code> 盘点公式、核对编号引用、用单进程快速批量改样式或对长文档做摘要与筛选，也支持用 <code>inspect-pptx</code> 盘点 PPT 里的公式。<br><br>
       <a href="skills/equation-lab/SKILL.md">Skill 说明</a> · <a href="skills/equation-lab/references/installing.md">客户端配置</a>
     </td>
   </tr>
@@ -70,7 +70,24 @@
 
 ---
 
+## 排版效果实拍对比（Word 原生公式 vs 原版 MathType vs Equation Lab）
+
+<p align="center">
+  <a href="docs/preview/word-comparison-0.8.2.png"><img src="docs/preview/word-comparison-0.8.2.png" alt="同文档 12 pt 真机三方对比：Word 原生公式 OMML (Cambria Math) vs Windows 原版 MathType 7.8 (WMF+OLE) vs Equation Lab v0.8.2" width="100%"></a><br>
+  <sub>同文档 12 pt 实拍：左为 Word 原生公式（OMML · Cambria Math），中为 Windows 原版 MathType 7.8（WMF+OLE），右为 Equation Lab v0.8.2</sub>
+</p>
+
+- Word 自带公式走 **Cambria Math**，字重更粗、偏现代风格；原版 MathType 与 Equation Lab 遵循传统论文常见的 **Times New Roman + Symbol / STIX Two Math** 比例，底层写入的都是标准 `Equation.DSMT4` 原生对象，发给 Windows MathType 双击即可接着改。
+- 说实话，Equation Lab 在细微间距和渲染机制上与原版 MathType 仍有差别，并不是逐像素完全等价；另外 Word for Mac 本地「另存为 PDF」会对 OLE 对象做光栅化，如果终稿需要纯矢量 PDF，建议改用微软云端导出或在 Windows Word 里导出。
+
+---
+
 ## 界面与演示
+
+<p align="center">
+  <a href="docs/preview/workbench-light-0.8.2.png"><img src="docs/preview/workbench-light-0.8.2.png" alt="Equation Lab 0.8.2 浅色模式工作台" width="100%"></a><br>
+  <sub><strong>浅色模式工作台</strong> · 支持跟随系统 / 浅色 / 深色三态外观，排版预览支持浅底与深炭底智能暗墨适配</sub>
+</p>
 
 <table>
   <tr>
@@ -86,7 +103,7 @@
 </table>
 
 <p align="center">
-  <a href="docs/preview/README.md">查看更多实际截图（模板库、字母库、30 公式样稿）→</a>
+  <a href="docs/preview/README.md">查看更多实际截图（深浅色工作台、实拍对比、模板库、字母库、30 公式样稿）→</a>
 </p>
 
 ---
@@ -94,7 +111,7 @@
 ## 快速上手
 
 1. 保存正在写的文档，完全退出 **Word** 和 **Equation Lab**。
-2. 从 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) 下载 `Equation-Lab-0.8.1.pkg`（可对照同版本 `SHA256SUMS.txt` 核对校验和）并双击安装。
+2. 从 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) 下载 `Equation-Lab-0.8.2.pkg`（可对照同版本 `SHA256SUMS.txt` 核对校验和）并双击安装。
 3. 先打开 **Equation Lab**，按提示授予 Office 文件夹访问权限并完成 **安装 / 更新 Word 插件**。
 4. 重新打开 **Word**，顶部即出现 **Equation Lab** 功能区，可直接插入或双击编辑已有 MathType 公式。如需搭配 **PowerPoint**，可在右上角 **Office 插件** 面板阅读权限与风险说明后按需单独开启（详见 [安装与排查](docs/install.md)）。
 
@@ -105,7 +122,7 @@
 
 ## 搭配本地 AI Skill 使用
 
-在 App 工具栏打开 **AI → 安装或导出 Skill…**，点击 **安装共享 Skill** 安装到 `~/.agents/skills/equation-lab`。适合处理**已保存的 `.docx` 文件**并另存新副本；在 Word 光标处插入或编辑未保存文档，直接用 Word 插件即可。
+在 App 工具栏打开 **AI → 安装或导出 Skill…**，点击 **安装共享 Skill** 安装到 `~/.agents/skills/equation-lab`；以后升级 App 时，顶部 `AI` 按钮会自动检测本机 Skill 是否过期，出现蓝点提示后可在气泡内一键原地同步。支持处理**已保存的 `.docx` 文件**（含单进程快速批量排版、`inspect --summary/--offset/--limit/--errors-only` 长文档摘要与筛选）并另存新副本，也支持通过 `inspect-pptx` 盘点 `.pptx` 演示文稿中的公式；在 Word 光标处插入或编辑未保存文档，直接用 Word 插件即可。
 
 | 客户端 | 接入方式 | 调用方式 |
 | --- | --- | --- |

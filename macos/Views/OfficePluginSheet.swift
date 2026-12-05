@@ -21,7 +21,7 @@ struct OfficePluginSheet: View {
         }
         .padding(26).frame(width: 620)
         .task {
-            await Task.yield()
+            try? await Task.sleep(nanoseconds: 260_000_000)
             guard !Task.isCancelled else { return }
             bridge.verifyWordPlugin()
             bridge.verifyPowerPointPlugin()

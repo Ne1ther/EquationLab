@@ -70,16 +70,27 @@ final class EquationWKWebView: WKWebView {
     @objc private func applicationBecameActive(_ notification: Notification) { refreshAfterReveal() }
 
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); syncAppearance() }
-    func syncAppearance() {
+    func syncAppearance(override appearanceOverride: NSAppearance? = nil) {
+        if appearanceOverride == nil, appearance != nil {
+            appearance = nil
+        }
+        let resolved: NSAppearance
+        if let appearanceOverride {
+            resolved = appearanceOverride
+        } else if let app = NSApp, app.appearance == nil {
+            resolved = app.effectiveAppearance
+        } else {
+            resolved = effectiveAppearance
+        }
         var colors: [String: String] = [:]
-        effectiveAppearance.performAsCurrentDrawingAppearance {
+        resolved.performAsCurrentDrawingAppearance {
             for (name, color) in [("surface", NSColor.windowBackgroundColor), ("control", .controlBackgroundColor), ("selected", .controlColor), ("label", .labelColor), ("secondary", .secondaryLabelColor), ("separator", .separatorColor)] {
                 guard let rgb = color.usingColorSpace(.sRGB) else { continue }
                 colors["--native-" + name] = "rgba(\(Int(rgb.redComponent * 255)),\(Int(rgb.greenComponent * 255)),\(Int(rgb.blueComponent * 255)),\(rgb.alphaComponent))"
             }
         }
         guard let data = try? JSONSerialization.data(withJSONObject: colors), let json = String(data: data, encoding: .utf8) else { return }
-        let appearance = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"
+        let appearance = resolved.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"
         evaluateJavaScript("""
             document.documentElement.dataset.appearance = '\(appearance)';
             for (const [key, value] of Object.entries(\(json))) document.documentElement.style.setProperty(key, value);
@@ -95,6 +106,7 @@ struct EquationWebView: NSViewRepresentable {
         bridge.prewarmEngine()
         let configuration = WKWebViewConfiguration(); configuration.userContentController.add(bridge, name: "native")
         let web = EquationWKWebView(frame: .zero, configuration: configuration)
+        web.appearance = bridge.appearance.nsAppearance
         web.recordLifecycle("created")
         web.navigationDelegate = bridge; web.setValue(false, forKey: "drawsBackground"); bridge.webView = web
         if let root = Bundle.main.resourceURL?.appendingPathComponent("web"), let file = Bundle.main.resourceURL?.appendingPathComponent("web/index.html") {
@@ -102,5 +114,11 @@ struct EquationWebView: NSViewRepresentable {
         }
         return web
     }
-    func updateNSView(_ nsView: WKWebView, context: Context) {}
+    func updateNSView(_ nsView: WKWebView, context: Context) {
+        let target = bridge.appearance.nsAppearance
+        if nsView.appearance?.name != target?.name {
+            nsView.appearance = target
+            (nsView as? EquationWKWebView)?.syncAppearance(override: target)
+        }
+    }
 }

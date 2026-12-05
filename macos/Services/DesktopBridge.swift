@@ -5,6 +5,29 @@ import UniformTypeIdentifiers
 import CoreFoundation
 
 @MainActor
+final class InspectorNavigationState: ObservableObject {
+    @Published var selectedTab: InspectorTab = .style
+}
+
+@MainActor
+final class OfficePluginPresentationState: ObservableObject {
+    @Published var isPresented = false
+    @Published var showsSkillFirst = false
+    @Published var preferredHost: OfficeHostProduct? = nil
+
+    func present(showsSkillFirst: Bool = false, preferredHost: OfficeHostProduct? = nil) {
+        if self.showsSkillFirst != showsSkillFirst { self.showsSkillFirst = showsSkillFirst }
+        if self.preferredHost != preferredHost { self.preferredHost = preferredHost }
+        if !isPresented { isPresented = true }
+    }
+
+    func resetContext() {
+        if showsSkillFirst { showsSkillFirst = false }
+        if preferredHost != nil { preferredHost = nil }
+    }
+}
+
+@MainActor
 final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate {
     weak var webView: WKWebView?
     weak var editorWindow: NSWindow?
@@ -38,6 +61,26 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             UserDefaults.standard.set(language.rawValue, forKey: "interfaceLanguage")
             syncInterfaceLanguage()
         }
+    }
+    let appearanceState = InterfaceAppearanceState()
+    var appearance: InterfaceAppearance {
+        get { appearanceState.selection }
+        set {
+            guard appearanceState.selection != newValue else { return }
+            appearanceState.selection = newValue
+        }
+    }
+    func applyInterfaceAppearance() {
+        let target = appearance.nsAppearance
+        if let app = NSApp {
+            app.appearance = target
+            for window in app.windows {
+                window.appearance = target
+                window.contentView?.appearance = target
+            }
+        }
+        webView?.appearance = target
+        (webView as? EquationWKWebView)?.syncAppearance(override: target)
     }
     func t(_ source: String) -> String { language.text(source) }
     private var menuLocalizationPending = false
@@ -73,11 +116,27 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             }
         }
     }
-    @Published var inspectorTab = InspectorTab.style
+    let inspectorNavigation = InspectorNavigationState()
+    var inspectorTab: InspectorTab {
+        get { inspectorNavigation.selectedTab }
+        set {
+            if inspectorNavigation.selectedTab != newValue {
+                inspectorNavigation.selectedTab = newValue
+            }
+        }
+    }
     @Published var fontRole = "font-3"
     @Published var showCommands = false
     @Published var showCompatibility = false
-    @Published var showOfficePlugins = false
+    let officePluginPresentation = OfficePluginPresentationState()
+    var showOfficePlugins: Bool {
+        get { officePluginPresentation.isPresented }
+        set {
+            if officePluginPresentation.isPresented != newValue {
+                officePluginPresentation.isPresented = newValue
+            }
+        }
+    }
     @Published var installationMessage = ""
     @Published var installationRunning = false
     @Published var powerPointPluginChecking = false
@@ -130,6 +189,9 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
 
     override init() {
         super.init()
+        appearanceState.onChange = { [weak self] _ in
+            self?.applyInterfaceAppearance()
+        }
         refreshRunningOfficeHosts()
     }
 
@@ -725,7 +787,10 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         }
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        editorReady = true; (webView as? EquationWKWebView)?.recordLifecycle("loaded"); (webView as? EquationWKWebView)?.syncAppearance()
+        editorReady = true
+        (webView as? EquationWKWebView)?.recordLifecycle("loaded")
+        webView.appearance = appearance.nsAppearance
+        (webView as? EquationWKWebView)?.syncAppearance(override: appearance.nsAppearance)
         syncInterfaceLanguage(); deliverWordSession()
         if refreshWordDocumentAfterLoad { refreshVisibleWordDocumentIfNeeded() }
     }
@@ -853,14 +918,19 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     func fieldBinding(_ id: String, fallback: String) -> Binding<String> {
         Binding(get: { [weak self] in
             guard let self else { return fallback }
-            return (self.state.fonts + self.state.sizes + self.state.extraSizes + self.state.spaces + self.state.layout).first { $0.id == id }?.value ?? fallback
+            if let found = self.state.fonts.first(where: { $0.id == id }) { return found.value }
+            if let found = self.state.sizes.first(where: { $0.id == id }) { return found.value }
+            if let found = self.state.extraSizes.first(where: { $0.id == id }) { return found.value }
+            if let found = self.state.spaces.first(where: { $0.id == id }) { return found.value }
+            if let found = self.state.layout.first(where: { $0.id == id }) { return found.value }
+            return fallback
         }, set: { [weak self] value in
             guard let self else { return }
             if let i = self.state.fonts.firstIndex(where: { $0.id == id }) { self.state.fonts[i].value = value }
-            if let i = self.state.sizes.firstIndex(where: { $0.id == id }) { self.state.sizes[i].value = value }
-            if let i = self.state.extraSizes.firstIndex(where: { $0.id == id }) { self.state.extraSizes[i].value = value }
-            if let i = self.state.spaces.firstIndex(where: { $0.id == id }) { self.state.spaces[i].value = value }
-            if let i = self.state.layout.firstIndex(where: { $0.id == id }) { self.state.layout[i].value = value }
+            else if let i = self.state.sizes.firstIndex(where: { $0.id == id }) { self.state.sizes[i].value = value }
+            else if let i = self.state.extraSizes.firstIndex(where: { $0.id == id }) { self.state.extraSizes[i].value = value }
+            else if let i = self.state.spaces.firstIndex(where: { $0.id == id }) { self.state.spaces[i].value = value }
+            else if let i = self.state.layout.firstIndex(where: { $0.id == id }) { self.state.layout[i].value = value }
             self.action("field", ["id": id, "value": value])
         })
     }

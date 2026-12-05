@@ -83,7 +83,14 @@ final class NativeTextInputMonitor: ObservableObject {
 struct WorkbenchCommands: Commands {
     @ObservedObject var bridge: DesktopBridge
     @ObservedObject var updater: AppUpdater
+    @ObservedObject private var appearanceState: InterfaceAppearanceState
     @ObservedObject private var textFocus = NativeTextInputMonitor.shared
+
+    init(bridge: DesktopBridge, updater: AppUpdater) {
+        self.bridge = bridge
+        self.updater = updater
+        _appearanceState = ObservedObject(wrappedValue: bridge.appearanceState)
+    }
     private var wordSessionSaveLabel: String {
         bridge.wordSessionIsInsertion ? "完成并插入" : "更新公式"
     }
@@ -172,6 +179,16 @@ struct WorkbenchCommands: Commands {
                 ForEach([50, 75, 100, 125, 150, 200, 250, 300], id: \.self) { zoom in
                     Button("\(zoom)%") { bridge.action("zoom", ["value": zoom]) }
                 }
+            }
+            Divider()
+            Menu(bridge.t("外观")) {
+                Picker(bridge.t("外观"), selection: $appearanceState.selection) {
+                    ForEach(InterfaceAppearance.allCases) { option in
+                        Text(bridge.t(option.titleKey)).tag(option)
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
             }
         }
         CommandMenu(bridge.t("插入")) {

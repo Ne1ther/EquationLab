@@ -65,11 +65,19 @@ function createElement(id,extra={}){
  return el;
 }
 
-function createHarness(){
+function createHarness({storage}={}){
  const calls=[],messages=[];
  let typographyChanged=false,typographyPatch=undefined;
  let thumbnailCalls=0,refreshListCalls=0,documentLoadCalls=0,confirmDiscard=true;
  const elements=new Map();
+ const store=new Map(Object.entries(storage??{}));
+ const localStorageMock=storage==='throw'?{
+  getItem(){throw Error('Storage unavailable');},
+  setItem(){throw Error('Storage unavailable');},
+ }:{
+  getItem(key){return store.has(key)?store.get(key):null;},
+  setItem(key,value){store.set(key,String(value));},
+ };
  const $=id=>{
   if(!elements.has(id))elements.set(id,createElement(id));
   return elements.get(id);
@@ -122,6 +130,7 @@ function createHarness(){
    },
   },
   document:documentMock,
+  localStorage:localStorageMock,
   MathfieldElement:{locale:'zh-cn'},
   performance,
   busy:false,wordNavigating:false,wordNavigationTimer:null,wordTicket:null,wordSaveQueued:false,
@@ -177,21 +186,23 @@ function createHarness(){
  vm.runInContext(code,context);
 
  return {
-  context,calls,messages,$,
+  context,calls,messages,$,store,
   setTypography:(changed,patch)=>{typographyChanged=changed;typographyPatch=patch;},
   getStats:()=>({thumbnailCalls,refreshListCalls,documentLoadCalls}),
   setConfirmDiscard:val=>{confirmDiscard=val;},
  };
 }
 
-test('Preview backdrop toggle sits left of zoom in valid panel markup and dark backdrop CSS sets #0f172a with color-scheme: dark',()=>{
+test('Preview backdrop toggle sits left of zoom in valid panel markup and dark backdrop CSS uses charcoal paper with smart dark-ink filter',()=>{
  const previews=html.match(/<div class="workbench-previews">(.*?)<\/div><\/section>/s)[1];
  const doc=new DOMParser().parseFromString('<panels>'+previews+'</panels>','application/xml');
  const header=doc.getElementById('word-preview').getElementsByTagName('div')[0];
  assert.equal(header.getAttribute('class'),'preview-panel-header');
  const children=[...header.childNodes].filter(n=>n.nodeType===1);
  assert.deepEqual(children.map(n=>n.getAttribute('id')),['word-preview-title','preview-backdrop-toggle','word-preview-zoom']);
- assert.match(css,/\.native-layout #desktop-font-preview\[data-backdrop="dark"\]\{--word-preview-paper:#0f172a;color-scheme:dark;/);
+ assert.match(css,/\.native-layout #desktop-font-preview\[data-backdrop="dark"\]\{--word-preview-paper:#1b1e24;color-scheme:dark;/);
+ assert.match(css,/\.native-layout #desktop-font-preview\[data-backdrop="dark"\]\[data-dark-ink="true"\] img\{filter:invert\(0\.92\) hue-rotate\(180deg\)\}/);
+ assert.match(css,/\.native-layout #desktop-font-preview\[data-backdrop="dark"\]\[data-dark-ink="false"\] img,\.native-layout #desktop-font-preview\[data-backdrop="light"\] img\{filter:none\}/);
 });
 
 test('PowerPoint live insertion session shows PowerPoint copy, passes nativeHost, omits layout, and skips Word workspace calls',async()=>{
@@ -310,7 +321,7 @@ test('PowerPoint live edit session uses PowerPoint copy across Chinese/English, 
  assert.equal(h.$('word-preview-title').textContent,'Word 排版预览');
 });
 
-test('Preview backdrop toggle switches --word-preview-paper, tooltip, and bilingual labels without resetting on image swap',async()=>{
+test('Preview backdrop toggle switches --word-preview-paper, tooltip, persistence, and bilingual labels without resetting on image swap',async()=>{
  const h=createHarness();
  const paper=h.$('desktop-font-preview');
  const toggle=h.$('preview-backdrop-toggle');
@@ -320,32 +331,114 @@ test('Preview backdrop toggle switches --word-preview-paper, tooltip, and biling
  const image={style:{setProperty(){}},removeAttribute(){},parentElement:paper};
  const swap=swapFactory(image,()=>{},()=>({decoding:'async',naturalWidth:80,naturalHeight:24,async decode(){}}));
 
- // Initially unset: swapPreview keeps auto paper color (#fff).
+ // Initially unset: swapPreview keeps auto paper color (#fff) and defaults darkInk=true when pixel sampling is unavailable.
  await swap('data:image/svg+xml,<svg/>');
  assert.equal(paper.style.getPropertyValue('--word-preview-paper'),'#fff');
+ assert.equal(paper.dataset.darkInk,'true');
 
- // Toggle to dark backdrop (#0f172a).
+ // Toggle to dark backdrop (#1b1e24) and persist preference.
  toggle.click();
  assert.equal(paper.dataset.backdrop,'dark');
- assert.equal(paper.style.getPropertyValue('--word-preview-paper'),'#0f172a');
+ assert.equal(paper.style.getPropertyValue('--word-preview-paper'),'#1b1e24');
+ assert.equal(h.store.get('equationlab.preview-backdrop'),'dark');
  assert.equal(toggle.getAttribute('aria-pressed'),'true');
  assert.equal(label.textContent,'深底');
- assert.equal(toggle.title,'切换预览底色（仅预览对照，写回仍为透明背景）');
+ assert.equal(toggle.title,'切换预览底色（仅用于预览对照，深底自动适配深色字显示；导出与写回仍保持公式原色和透明背景）');
 
  // Subsequent preview swap must preserve user-selected dark backdrop.
  await swap('data:image/svg+xml,<svg id="2"/>');
- assert.equal(paper.style.getPropertyValue('--word-preview-paper'),'#0f172a');
+ assert.equal(paper.style.getPropertyValue('--word-preview-paper'),'#1b1e24');
 
  // Switch to English and verify tooltip & label update.
  h.context.window.setWorkbenchLanguage('en');
  assert.equal(label.textContent,'Dark');
- assert.equal(toggle.title,'Toggle preview backdrop (preview only; exported equation stays transparent)');
- assert.equal(toggle.getAttribute('aria-label'),'Toggle preview backdrop (preview only; exported equation stays transparent)');
+ assert.equal(toggle.title,'Toggle preview backdrop (preview only; dark ink auto-adapts on dark backdrop; exported equation keeps original colors and transparent background)');
+ assert.equal(toggle.getAttribute('aria-label'),'Toggle preview backdrop (preview only; dark ink auto-adapts on dark backdrop; exported equation keeps original colors and transparent background)');
 
  // Toggle back to light backdrop (#ffffff).
  toggle.click();
  assert.equal(paper.dataset.backdrop,'light');
  assert.equal(paper.style.getPropertyValue('--word-preview-paper'),'#ffffff');
+ assert.equal(h.store.get('equationlab.preview-backdrop'),'light');
  assert.equal(toggle.getAttribute('aria-pressed'),'false');
  assert.equal(label.textContent,'Light');
+
+ // Restoring from persisted dark preference applies dark backdrop on startup, and broken storage does not throw.
+ const restored=createHarness({storage:{'equationlab.preview-backdrop':'dark'}});
+ assert.equal(restored.$('desktop-font-preview').dataset.backdrop,'dark');
+ assert.equal(restored.$('desktop-font-preview').style.getPropertyValue('--word-preview-paper'),'#1b1e24');
+ assert.equal(restored.$('preview-backdrop-toggle').getAttribute('aria-pressed'),'true');
+ assert.equal(restored.$('preview-backdrop-toggle').querySelector('.preview-backdrop-label').textContent,'深底');
+
+ const throwingStorage=createHarness({storage:'throw'});
+ assert.doesNotThrow(()=>throwingStorage.$('preview-backdrop-toggle').click());
+ assert.equal(throwingStorage.$('desktop-font-preview').dataset.backdrop,'dark');
+});
+
+test('decodedPreviewSwap classifies dark vs light ink via offscreen canvas luminance sampling',async()=>{
+ let sampledPixels=new Uint8ClampedArray();
+ let lastCanvasSize={width:0,height:0};
+ const documentMock={
+  createElement(tag){
+   assert.equal(tag,'canvas');
+   const canvas={
+    width:0,height:0,
+    getContext(kind){
+     assert.equal(kind,'2d');
+     return {
+      drawImage(){lastCanvasSize={width:canvas.width,height:canvas.height};},
+      getImageData(){return {data:sampledPixels};},
+     };
+    },
+   };
+   return canvas;
+  },
+ };
+ const swapFactory=vm.runInNewContext(
+  '('+preferences.slice(preferences.indexOf('function decodedPreviewSwap('),preferences.indexOf('\n let base='))+')',
+  {document:documentMock}
+ );
+ const paper=createElement('desktop-font-preview');
+ const image={style:{setProperty(){}},removeAttribute(){},parentElement:paper};
+ const swap=swapFactory(image,()=>{},()=>({decoding:'async',naturalWidth:400,naturalHeight:100,async decode(){}}));
+
+ // Black ink on transparent background -> darkInk="true", canvas scaled to <= 96px.
+ sampledPixels=new Uint8ClampedArray([
+  0,0,0,0,         // transparent background
+  255,255,255,16,  // faint alpha <= 32 ignored for luminance
+  0,0,0,255,       // solid black ink
+  20,20,20,220,    // dark ink
+ ]);
+ await swap('data:image/png;base64,black');
+ assert.equal(paper.dataset.darkInk,'true');
+ assert.ok(lastCanvasSize.width<=96&&lastCanvasSize.height<=96);
+
+ // Dark colored ink (deep red) -> darkInk="true" (invert + hue-rotate keeps red hue on dark backdrop).
+ sampledPixels=new Uint8ClampedArray([
+  0,0,0,0,
+  180,20,20,255,
+ ]);
+ await swap('data:image/png;base64,red');
+ assert.equal(paper.dataset.darkInk,'true');
+
+ // White / bright ink prepared for dark slides -> darkInk="false" (never inverted).
+ sampledPixels=new Uint8ClampedArray([
+  0,0,0,0,
+  255,255,255,255,
+  245,245,245,220,
+ ]);
+ await swap('data:image/png;base64,white');
+ assert.equal(paper.dataset.darkInk,'false');
+
+ // Bright yellow ink -> darkInk="false".
+ sampledPixels=new Uint8ClampedArray([
+  0,0,0,0,
+  255,235,60,255,
+ ]);
+ await swap('data:image/png;base64,yellow');
+ assert.equal(paper.dataset.darkInk,'false');
+
+ // Clearing preview removes darkInk attribute.
+ await swap(null);
+ assert.equal(paper.dataset.darkInk,undefined);
 });

@@ -289,13 +289,13 @@ struct OpenPowerPointPresentation: Decodable, Identifiable, Equatable {
     private enum CodingKeys: String, CodingKey { case identity, name, readOnly, slideCount }
 }
 
-struct EditorOption: Identifiable, Decodable {
+struct EditorOption: Identifiable, Decodable, Equatable {
     let value: String
     let label: String
     var id: String { value }
 }
 
-struct EditorField: Identifiable, Decodable {
+struct EditorField: Identifiable, Decodable, Equatable {
     let id: String
     let label: String
     var value: String
@@ -345,7 +345,10 @@ struct WorkbenchState: Decodable {
     var latex = ""
     var selected: Int? = nil
     var wordInsertionEquation: Int? = nil
-    var objects: [SidebarFormula] = []
+    var objects: [SidebarFormula] = [] {
+        didSet { hasStaleNumbers = objects.contains(where: { $0.numberStatus == "stale" }) }
+    }
+    var hasStaleNumbers = false
     private var sidebarGeneration = ""
     private var sidebarRevision = 0
     var favorites: [SidebarFormula] = []

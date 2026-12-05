@@ -32,8 +32,15 @@ struct FontFamilyPicker: NSViewRepresentable {
             view.stringValue = value
             context.coordinator.committedValue = value
         }
-        view.placeholderString = placeholder
-        view.setAccessibilityLabel(accessibilityLabel)
+        if view.isEnabled != context.environment.isEnabled {
+            view.isEnabled = context.environment.isEnabled
+        }
+        if view.placeholderString != placeholder {
+            view.placeholderString = placeholder
+        }
+        if view.accessibilityLabel() != accessibilityLabel {
+            view.setAccessibilityLabel(accessibilityLabel)
+        }
     }
     final class Coordinator: NSObject, NSComboBoxDataSource, NSComboBoxDelegate {
         var parent: FontFamilyPicker

@@ -1,5 +1,30 @@
 # 演示与实际截图 · Demo and screenshots
 
+## Equation Lab 0.8.2 · build 120
+
+![Equation Lab 0.8.2 深色模式工作台](workbench-0.8.2.png)
+
+深色模式工作台：新版 6 大双色组件库图标、Word 排版预览深炭底智能暗墨适配、顶部跟随系统 / 浅色 / 深色三态外观按钮与 30 公式实时侧栏。
+
+Dark-mode workbench: custom duotone component library icons, smart charcoal dark-backdrop preview, three-way System / Light / Dark appearance toggle, and live 30-equation sidebar.
+
+![Equation Lab 0.8.2 浅色模式工作台](workbench-light-0.8.2.png)
+
+浅色模式工作台：AppKit 原生浅色外观与编辑画布、侧栏、检查器完整联动。
+
+Light-mode workbench: native AppKit light appearance synced across the canvas, sidebar, and inspector.
+
+![同文档 12 pt 真机三方实拍对比](word-comparison-0.8.2.png)
+
+同文档 12 pt 实拍对比：左为 Word 原生公式（OMML · Cambria Math），中为 Windows 原版 MathType 7.8（WMF+OLE），右为 Equation Lab v0.8.2（Times New Roman + Symbol / STIX Two Math，底层标准 `Equation.DSMT4` 原生对象，可发给 Windows MathType 双击继续编辑）。
+
+Same-document 12 pt comparison: Word native OMML (Cambria Math) on the left, Windows MathType 7.8 (WMF+OLE) in the middle, and Equation Lab v0.8.2 on the right (standard `Equation.DSMT4` native objects editable in Windows MathType).
+
+[下载演示所用的 30 公式 Word 文档](../examples/equation-lab-30-formulas.docx) · [PDF](../examples/equation-lab-30-formulas.pdf)
+
+<details>
+<summary>旧版截图与视频 · Earlier screenshots and video</summary>
+
 ## Equation Lab 0.7.4 · build 108
 
 [![新版演示，从 Word 打开、修改并写回公式](demo-0.7.4.jpg)](https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4)
@@ -11,11 +36,6 @@
 ![Equation Lab 0.7.4 工作台与编号设置](workbench-0.7.4.png)
 
 ![Equation Lab 0.7.4 在 Word for Mac 中的功能区](word-ribbon-0.7.4.png)
-
-[下载演示所用的 30 公式 Word 文档](../examples/equation-lab-30-formulas.docx) · [PDF](../examples/equation-lab-30-formulas.pdf)
-
-<details>
-<summary>旧版截图与视频 · Earlier screenshots and video</summary>
 
 [![48 秒常用功能演示](demo-0.6.11.jpg)](https://github.com/Ne1ther/EquationLab/releases/download/v0.6.11/EquationLab-0.6.11-demo-zh.mp4)
 

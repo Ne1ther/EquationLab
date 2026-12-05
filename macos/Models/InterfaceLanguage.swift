@@ -293,7 +293,7 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "只修改字符字节，保留原生结构、样式和伴随数据。支持数字、英文字母及已确认编码的希腊字母。":"Replace character bytes while preserving native structure, styles and companion data. Supports digits, Latin letters and verified Greek encodings.",
         "正在检查原生格式…":"Checking native format…",
         "行内公式":"Inline equation", "居中 · 右侧编号":"Centered · Number on right", "居中 · 左侧编号":"Centered · Number on left",
-        "跟随系统":"System", "界面语言":"Interface language", "新建公式":"New equation", "Word 中的公式":"Equation in Word", "Word 原生公式":"Native Word equation",
+        "跟随系统":"System", "外观":"Appearance", "浅色":"Light", "深色":"Dark", "界面语言":"Interface language", "新建公式":"New equation", "Word 中的公式":"Equation in Word", "Word 原生公式":"Native Word equation",
         "搜索命令":"Search commands", "搜索命令…":"Search commands…", "搜索命令、符号或模板":"Search commands, symbols or templates", "搜索现有命令、符号与模板 (⌘K)":"Search commands, symbols and templates (⌘K)",
         "Office 插件":"Office add-in", "Word 插件":"Word add-in", "安装或管理 Microsoft Word 插件":"Install or manage the Microsoft Word add-in", "撤销":"Undo", "重做":"Redo", "取消":"Cancel", "完成":"Done", "好":"OK",
         "插入到 Word":"Insert into Word", "新建独立草稿":"New standalone draft", "打开文件副本…":"Open a file copy…",

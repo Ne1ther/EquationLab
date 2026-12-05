@@ -150,24 +150,29 @@ extension DesktopBridge {
     }
 
     func verifyPowerPointPlugin(showResult: Bool = false) {
-        // Always refresh installed app/registry info even while Word verify is in flight.
-        restoreWordOfficeAccess()
-        guard refreshPowerPointApplication() else {
-            powerPointPluginConnected = false
-            powerPointPluginPhase = ""
-            nativePowerPointStatus = "没有找到桌面版 Microsoft PowerPoint。请安装 PowerPoint，或选择它的实际位置。"
-            if showResult { installationMessage = nativePowerPointStatus }
-            return
-        }
         guard !powerPointPluginChecking else { return }
         let pptPID = NSRunningApplication.runningApplications(withBundleIdentifier: PowerPointHostInstallation.bundleIdentifier).first?.processIdentifier
         if !showResult, let previous = lastPowerPointPluginVerification,
            previous.pptPID == pptPID, Date().timeIntervalSince(previous.date) < 30 { return }
         lastPowerPointPluginVerification = (Date(), pptPID)
-        performPowerPointInstallation([
-            "schema": "equationlab.ppt-plugin-request.v1",
-            "action": "verify"
-        ], readOnlyVerify: true, showResult: showResult)
+        restoreWordOfficeAccessAsync { [weak self] in
+            guard let self, !self.powerPointPluginChecking else { return }
+            self.refreshPowerPointApplicationAsync { [weak self] found in
+                guard let self, !self.powerPointPluginChecking else { return }
+                guard found else {
+                    if self.powerPointPluginConnected { self.powerPointPluginConnected = false }
+                    if !self.powerPointPluginPhase.isEmpty { self.powerPointPluginPhase = "" }
+                    let missing = "没有找到桌面版 Microsoft PowerPoint。请安装 PowerPoint，或选择它的实际位置。"
+                    if self.nativePowerPointStatus != missing { self.nativePowerPointStatus = missing }
+                    if showResult { self.installationMessage = missing }
+                    return
+                }
+                self.performPowerPointInstallation([
+                    "schema": "equationlab.ppt-plugin-request.v1",
+                    "action": "verify"
+                ], readOnlyVerify: true, showResult: showResult)
+            }
+        }
     }
 
     func installPowerPointPlugin() {

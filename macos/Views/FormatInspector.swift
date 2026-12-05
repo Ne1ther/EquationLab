@@ -11,7 +11,7 @@ enum DocumentToolAvailability: Equatable {
         else if state.busy { self = .busy }
         else if state.wordDocumentLoadFailed || (state.documentPath.isEmpty && state.wordDocumentReadState == .failed) { self = .loadFailed }
         else if state.documentPath.isEmpty { self = .noDocument }
-        else if state.objects.contains(where: { $0.numberStatus == "stale" }) { self = .staleNumbers }
+        else if state.hasStaleNumbers { self = .staleNumbers }
         else { self = .ready }
     }
 
@@ -41,37 +41,64 @@ enum DocumentToolAvailability: Equatable {
 
 struct FormatInspector: View {
     @ObservedObject var bridge: DesktopBridge
+    @ObservedObject private var navigation: InspectorNavigationState
+    @State private var mountedTabs: Set<InspectorTab> = [.style]
     @State private var showAllFonts = false
     @State private var showExtraSizes = false
     private let documentToolsAnchor = "document-tools"
     private var english: Bool { bridge.language.usesEnglish }
     private func label(_ zh: String, _ en: String) -> String { english ? en : zh }
 
+    init(bridge: DesktopBridge) {
+        self.bridge = bridge
+        _navigation = ObservedObject(wrappedValue: bridge.inspectorNavigation)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            Picker(bridge.t("检查器"), selection: $bridge.inspectorTab) {
+            Picker(bridge.t("检查器"), selection: $navigation.selectedTab) {
                 ForEach(InspectorTab.allCases) { Text(bridge.t($0.rawValue)).tag($0) }
             }.pickerStyle(.segmented).labelsHidden().padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 10)
             Divider()
             ScrollViewReader { scroll in
                 VStack(spacing: 0) {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 18) {
-                            switch bridge.inspectorTab {
-                            case .style: styleSections
-                            case .spacing: spacingSections
-                            case .document: documentSections
+                    ZStack(alignment: .topLeading) {
+                        if mountedTabs.contains(.style) || navigation.selectedTab == .style {
+                            tabContainer(for: .style) {
+                                ScrollView {
+                                    VStack(alignment: .leading, spacing: 18) {
+                                        styleSections
+                                    }.padding(18)
+                                }
                             }
-                        }.padding(18)
+                        }
+                        if mountedTabs.contains(.spacing) || navigation.selectedTab == .spacing {
+                            tabContainer(for: .spacing) {
+                                ScrollView {
+                                    LazyVStack(alignment: .leading, spacing: 18) {
+                                        spacingSections
+                                    }.padding(18)
+                                }
+                            }
+                        }
+                        if mountedTabs.contains(.document) || navigation.selectedTab == .document {
+                            tabContainer(for: .document) {
+                                ScrollView {
+                                    VStack(alignment: .leading, spacing: 18) {
+                                        documentSections
+                                    }.padding(18)
+                                }
+                            }
+                        }
                     }
-                    .id(bridge.inspectorTab)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     HStack(spacing: 8) {
                         Button {
-                            if bridge.inspectorTab == .document {
+                            if navigation.selectedTab == .document {
                                 scroll.scrollTo(documentToolsAnchor, anchor: .top)
                             } else {
-                                bridge.inspectorTab = .document
+                                navigation.selectedTab = .document
                             }
                         } label: {
                             Label(label("文档工具", "Document tools"), systemImage: "doc.text.magnifyingglass")
@@ -89,6 +116,32 @@ struct FormatInspector: View {
             }
         }
         .background(.regularMaterial)
+        .onAppear { mountedTabs.insert(navigation.selectedTab) }
+        .onChange(of: navigation.selectedTab) { _, tab in
+            mountedTabs.insert(tab)
+            // If an input inside the previously visible tab held focus, clear
+            // its field editor after the hidden tab disables so it cannot steal
+            // keystrokes or Tab navigation.
+            DispatchQueue.main.async {
+                if let text = NSApp?.keyWindow?.firstResponder as? NSText,
+                   text.isFieldEditor,
+                   let control = text.delegate as? NSControl,
+                   !control.isEnabled {
+                    control.window?.makeFirstResponder(nil)
+                }
+            }
+        }
+    }
+
+    private func tabContainer<Content: View>(for tab: InspectorTab, @ViewBuilder content: () -> Content) -> some View {
+        let isSelected = navigation.selectedTab == tab
+        return content()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .opacity(isSelected ? 1 : 0)
+            .allowsHitTesting(isSelected)
+            .accessibilityHidden(!isSelected)
+            .disabled(!isSelected)
+            .zIndex(isSelected ? 1 : 0)
     }
 
     private var presetMenu: some View {
@@ -111,21 +164,21 @@ struct FormatInspector: View {
                     ForEach(bridge.state.fonts) { Text(bridge.t($0.label)).tag($0.id) }
                 }.controlSize(.small)
                 if let field = bridge.state.fonts.first(where: { $0.id == bridge.fontRole }) ?? bridge.state.fonts.first {
-                    FontEditorRow(bridge: bridge, field: field, showLabel: false)
+                    FontEditorRow(bridge: bridge, field: field, language: bridge.language, showLabel: false).equatable()
                 }
                 InspectorDisclosure("全部 \(bridge.state.fonts.count) 类字体", isExpanded: $showAllFonts) {
-                    VStack(spacing: 14) {
-                        ForEach(bridge.state.fonts) { FontEditorRow(bridge: bridge, field: $0, showLabel: true) }
+                    LazyVStack(spacing: 14) {
+                        ForEach(bridge.state.fonts) { FontEditorRow(bridge: bridge, field: $0, language: bridge.language, showLabel: true).equatable() }
                     }.padding(.top, 10)
                 }.font(.caption)
                 Text(bridge.t("每类字体与字形写入原生公式设置。")).font(.caption2).foregroundStyle(.secondary)
             }
             Divider()
             InspectorSection("标准字号") {
-                ForEach(bridge.state.sizes) { DimensionEditorRow(bridge: bridge, field: $0) }
+                ForEach(bridge.state.sizes) { DimensionEditorRow(bridge: bridge, field: $0, language: bridge.language).equatable() }
                 InspectorDisclosure("额外字号", isExpanded: $showExtraSizes) {
                     VStack(spacing: 8) {
-                        ForEach(bridge.state.extraSizes) { DimensionEditorRow(bridge: bridge, field: $0) }
+                        ForEach(bridge.state.extraSizes) { DimensionEditorRow(bridge: bridge, field: $0, language: bridge.language).equatable() }
                     }.padding(.top, 8)
                 }.font(.caption)
             }
@@ -134,9 +187,9 @@ struct FormatInspector: View {
 
     private var spacingSections: some View {
         Group {
-            InspectorSection("原生间距") {
+            InspectorSection("原生间距", lazy: true) {
                 Text(bridge.t("30 项原版间距可分别定义；预览尚未完全复现所有间距。")).font(.caption).foregroundStyle(.secondary)
-                ForEach(bridge.state.spaces) { DimensionEditorRow(bridge: bridge, field: $0) }
+                ForEach(bridge.state.spaces) { DimensionEditorRow(bridge: bridge, field: $0, language: bridge.language).equatable() }
             }
             Divider()
             InspectorSection("矩阵与多行") {
@@ -278,9 +331,9 @@ private struct InspectorDisclosure<Content: View>: View {
     @EnvironmentObject private var bridge: DesktopBridge
     let title: String
     @Binding var isExpanded: Bool
-    let content: Content
-    init(_ title: String, isExpanded: Binding<Bool>, @ViewBuilder content: () -> Content) {
-        self.title = title; _isExpanded = isExpanded; self.content = content()
+    @ViewBuilder let content: () -> Content
+    init(_ title: String, isExpanded: Binding<Bool>, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title; _isExpanded = isExpanded; self.content = content
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -295,7 +348,7 @@ private struct InspectorDisclosure<Content: View>: View {
             .accessibilityLabel(bridge.t(title))
             .accessibilityValue(bridge.language.usesEnglish ? (isExpanded ? "Expanded" : "Collapsed") : (isExpanded ? "已展开" : "已折叠"))
             .accessibilityHint(bridge.t("展开或折叠设置"))
-            if isExpanded { content }
+            if isExpanded { content() }
         }
     }
 }
@@ -304,28 +357,48 @@ private struct InspectorSection<Content: View>: View {
     @EnvironmentObject private var bridge: DesktopBridge
     let title: String
     let icon: String?
+    let lazy: Bool
     @ViewBuilder var content: Content
-    init(_ title: String, icon: String? = nil, @ViewBuilder content: () -> Content) {
+    init(_ title: String, icon: String? = nil, lazy: Bool = false, @ViewBuilder content: () -> Content) {
         self.title = title
         self.icon = icon
+        self.lazy = lazy
         self.content = content()
     }
+    private var header: some View {
+        Label { Text(bridge.t(title)) } icon: {
+            Image(systemName: icon ?? (title.contains("字体") ? "textformat" : title.contains("字号") ? "textformat.size" : title.contains("Word") ? "doc.text" : title.contains("复制") ? "square.and.arrow.up" : title.contains("矩阵") ? "square.grid.2x2" : "arrow.left.and.right"))
+                .symbolRenderingMode(.hierarchical).foregroundStyle(.tint)
+        }.font(.system(size: 12, weight: .semibold))
+    }
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label { Text(bridge.t(title)) } icon: {
-                Image(systemName: icon ?? (title.contains("字体") ? "textformat" : title.contains("字号") ? "textformat.size" : title.contains("Word") ? "doc.text" : title.contains("复制") ? "square.and.arrow.up" : title.contains("矩阵") ? "square.grid.2x2" : "arrow.left.and.right"))
-                    .symbolRenderingMode(.hierarchical).foregroundStyle(.tint)
-            }.font(.system(size: 12, weight: .semibold))
-            content
-        }.frame(maxWidth: .infinity, alignment: .leading)
+        if lazy {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                header
+                content
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                header
+                content
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 
-private struct FontEditorRow: View {
-    private static let samples = NSCache<NSString, NSFont>()
-    @ObservedObject var bridge: DesktopBridge
+private struct FontEditorRow: View, Equatable {
+    private static let samples: NSCache<NSString, NSFont> = {
+        let cache = NSCache<NSString, NSFont>()
+        cache.countLimit = 128
+        return cache
+    }()
+    let bridge: DesktopBridge
     let field: EditorField
+    let language: InterfaceLanguage
     var showLabel: Bool
+    static func == (lhs: FontEditorRow, rhs: FontEditorRow) -> Bool {
+        lhs.field == rhs.field && lhs.language == rhs.language && lhs.showLabel == rhs.showLabel
+    }
     private var sampleFont: Font {
         let key = "\(field.value)\u{0}\(field.style)" as NSString
         if let font = Self.samples.object(forKey: key) { return Font(font) }
@@ -334,42 +407,45 @@ private struct FontEditorRow: View {
         let traits = CTFontSymbolicTraits(rawValue: (style & 1 != 0 ? CTFontSymbolicTraits.traitBold.rawValue : 0)
             | (style & 2 != 0 ? CTFontSymbolicTraits.traitItalic.rawValue : 0))
         let chosen = CTFontCreateCopyWithSymbolicTraits(base, 18, nil, traits, [.traitBold, .traitItalic]) ?? base
-        Self.samples.countLimit = 128
         Self.samples.setObject(chosen as NSFont, forKey: key)
         return Font(chosen as NSFont)
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            if showLabel { Text(bridge.t(field.label)).font(.caption).foregroundStyle(.secondary) }
-            FontFamilyPicker(value: bridge.fieldBinding(field.id, fallback: field.value), placeholder: bridge.t("选择字体或输入名称搜索"), accessibilityLabel: bridge.t(field.label) + " · " + bridge.t("字体名称"))
+            if showLabel { Text(language.text(field.label)).font(.caption).foregroundStyle(.secondary) }
+            FontFamilyPicker(value: bridge.fieldBinding(field.id, fallback: field.value), placeholder: language.text("选择字体或输入名称搜索"), accessibilityLabel: language.text(field.label) + " · " + language.text("字体名称"))
                 .frame(height: 28)
-            Picker(bridge.t("样式"), selection: Binding(get: { field.style }, set: { bridge.action("fontStyle", ["id": field.id, "value": $0]) })) {
+            Picker(language.text("样式"), selection: Binding(get: { field.style }, set: { bridge.action("fontStyle", ["id": field.id, "value": $0]) })) {
                 ForEach([("0", "正体"), ("1", "粗体"), ("2", "斜体"), ("3", "粗斜体")], id: \.0) { value, title in
-                    Text(bridge.t(title)).tag(value)
+                    Text(language.text(title)).tag(value)
                 }
             }.pickerStyle(.segmented).labelsHidden().controlSize(.small)
             Text("Aa Bb  αβ  123").font(sampleFont).frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
                 .padding(.horizontal, 9).background(.background, in: RoundedRectangle(cornerRadius: 6))
-                .accessibilityLabel(bridge.t("字体预览"))
-                .accessibilityValue(field.value + " · " + bridge.t(["正体", "粗体", "斜体", "粗斜体"][(Int(field.style) ?? 0) & 3]))
+                .accessibilityLabel(language.text("字体预览"))
+                .accessibilityValue(field.value + " · " + language.text(["正体", "粗体", "斜体", "粗斜体"][(Int(field.style) ?? 0) & 3]))
         }.disabled(field.disabled)
     }
 }
 
-private struct DimensionEditorRow: View {
-    @ObservedObject var bridge: DesktopBridge
+private struct DimensionEditorRow: View, Equatable {
+    let bridge: DesktopBridge
     let field: EditorField
+    let language: InterfaceLanguage
+    static func == (lhs: DimensionEditorRow, rhs: DimensionEditorRow) -> Bool {
+        lhs.field == rhs.field && lhs.language == rhs.language
+    }
     var body: some View {
         HStack(spacing: 7) {
-            Text(bridge.t(field.label)).font(.system(size: 11)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-            TextField(bridge.t("数值"), text: bridge.fieldBinding(field.id, fallback: field.value))
+            Text(language.text(field.label)).font(.system(size: 11)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            TextField(language.text("数值"), text: bridge.fieldBinding(field.id, fallback: field.value))
                 .textFieldStyle(.roundedBorder).frame(width: 64).multilineTextAlignment(.trailing)
                 .font(.system(size: 11.5, design: .rounded)).monospacedDigit()
-                .accessibilityLabel(bridge.t("\(field.label)数值"))
-            Picker(bridge.t("单位"), selection: Binding(get: { field.unit }, set: { bridge.action("unit", ["id": field.id, "value": $0]) })) {
+                .accessibilityLabel(language.text("\(field.label)数值"))
+            Picker(language.text("单位"), selection: Binding(get: { field.unit }, set: { bridge.action("unit", ["id": field.id, "value": $0]) })) {
                 ForEach(field.units, id: \.self) { Text($0).tag($0) }
             }.labelsHidden().frame(width: 57).controlSize(.small)
-                .accessibilityLabel(bridge.t("\(field.label)单位"))
+                .accessibilityLabel(language.text("\(field.label)单位"))
         }.disabled(field.disabled)
     }
 }

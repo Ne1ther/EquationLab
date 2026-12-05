@@ -8,6 +8,7 @@ struct NumberingFormatEditor: View {
     @State private var preview = ""
     @State private var invalid = false
     @State private var requestID = UUID()
+    @State private var lastPreviewKey = ""
 
     private let presets = [
         ("(#E1)", "(1)"), ("(#C1.#E1)", "(1.1)"),
@@ -178,7 +179,11 @@ struct NumberingFormatEditor: View {
                 .font(.caption2).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .onAppear { draft = field.value.isEmpty ? "(#E1)" : field.value; refreshPreview() }
+        .onAppear {
+            let initial = field.value.isEmpty ? "(#E1)" : field.value
+            if draft != initial { draft = initial }
+            refreshPreview()
+        }
         .onChange(of: field.value) { _, value in let next = value.isEmpty ? "(#E1)" : value; if next != draft { draft = next } }
         .onChange(of: previewKey) { _, _ in refreshPreview() }
     }
@@ -390,6 +395,9 @@ struct NumberingFormatEditor: View {
     }
 
     private func refreshPreview() {
+        let key = previewKey
+        guard key != lastPreviewKey else { return }
+        lastPreviewKey = key
         let current = UUID(); requestID = current
         preview = ""; invalid = false
         bridge.previewNumbering(draft, chapter: chapter, section: section, equation: equation) { value in

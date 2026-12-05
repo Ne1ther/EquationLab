@@ -216,19 +216,25 @@ extension DesktopBridge {
         if !showResult, let previous = lastWordPluginVerification,
            previous.wordPID == wordPID, Date().timeIntervalSince(previous.date) < 30 { return }
         lastWordPluginVerification = (Date(), wordPID)
-        restoreWordOfficeAccess()
-        guard refreshWordApplication() else {
-            wordPluginDiagnosticInput = ["installation": ["phase": "failed", "error": ["code": "WORD_NOT_FOUND"]]]
-            wordPluginConnected = false
-            wordPluginPhase = ""
-            wordPluginNeedsUpdate = false
-            nativeWordStatus = "没有找到桌面版 Microsoft Word。请安装 Word，或选择它的实际位置。"
-            if showResult { installationMessage = nativeWordStatus }
-            return
+        restoreWordOfficeAccessAsync { [weak self] in
+            guard let self, !self.installationRunning else { return }
+            self.refreshWordApplicationAsync { [weak self] found in
+                guard let self, !self.installationRunning else { return }
+                guard found else {
+                    self.wordPluginDiagnosticInput = ["installation": ["phase": "failed", "error": ["code": "WORD_NOT_FOUND"]]]
+                    if self.wordPluginConnected { self.wordPluginConnected = false }
+                    if !self.wordPluginPhase.isEmpty { self.wordPluginPhase = "" }
+                    if self.wordPluginNeedsUpdate { self.wordPluginNeedsUpdate = false }
+                    let missing = "没有找到桌面版 Microsoft Word。请安装 Word，或选择它的实际位置。"
+                    if self.nativeWordStatus != missing { self.nativeWordStatus = missing }
+                    if showResult { self.installationMessage = missing }
+                    return
+                }
+                self.performNativeInstallation([
+                    "schema": "equationlab.word-plugin-request.v1", "action": "verify", "installationScope": "user"
+                ], showResult: showResult)
+            }
         }
-        performNativeInstallation([
-            "schema": "equationlab.word-plugin-request.v1", "action": "verify", "installationScope": "user"
-        ], showResult: showResult)
     }
 
     func uninstallWordPluginManually() {

@@ -5,8 +5,6 @@ struct WorkbenchView: View {
     @ObservedObject var bridge: DesktopBridge
     @ObservedObject var updater: AppUpdater
     @State private var columns: NavigationSplitViewVisibility = .all
-    @State private var showsSkillFirst = false
-    @State private var preferredOfficeHost: OfficeHostProduct? = nil
     @StateObject private var skillStatus = SkillToolbarStatusMonitor()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -59,17 +57,14 @@ struct WorkbenchView: View {
                 .help(bridge.t("搜索现有命令、符号与模板 (⌘K)"))
                 .accessibilityLabel(bridge.t("搜索命令"))
                 OfficeHostStackControl(state: bridge.officeHostStackState) { host in
-                    showsSkillFirst = false
-                    preferredOfficeHost = host
-                    bridge.showOfficePlugins = true
+                    bridge.officePluginPresentation.present(showsSkillFirst: false, preferredHost: host)
                 }
                 .equatable()
                 AICoordinationControl(english: bridge.language.usesEnglish, skillStatus: skillStatus) {
-                    showsSkillFirst = true
-                    preferredOfficeHost = nil
-                    bridge.showOfficePlugins = true
+                    bridge.officePluginPresentation.present(showsSkillFirst: true, preferredHost: nil)
                 }
                 InterfaceLanguageMenu(bridge: bridge)
+                InterfaceAppearanceMenu(appearanceState: bridge.appearanceState, language: bridge.language)
                 if !bridge.wordSessionActive {
                     Button {
                         if bridge.state.canSaveEdit { bridge.action("click", ["id": "save-edit"]) }
@@ -98,13 +93,9 @@ struct WorkbenchView: View {
         }) { CommandSearch(bridge: bridge) }
         .sheet(isPresented: $bridge.showCompatibility) { CompatibilitySheet(bridge: bridge) }
         .sheet(isPresented: $updater.showPanel) { AppUpdateSheet(updater: updater, bridge: bridge) }
-        .sheet(isPresented: $bridge.showOfficePlugins, onDismiss: {
-            showsSkillFirst = false
-            preferredOfficeHost = nil
+        .modifier(OfficePluginSheetPresenter(bridge: bridge, presentation: bridge.officePluginPresentation) {
             skillStatus.refresh()
-        }) {
-            OfficePluginSheet(bridge: bridge, showsSkillFirst: showsSkillFirst, preferredHost: preferredOfficeHost)
-        }
+        })
         .task {
             await skillStatus.refreshNow()
         }
@@ -153,6 +144,25 @@ struct WorkbenchView: View {
             }
     }
 
+}
+
+private struct OfficePluginSheetPresenter: ViewModifier {
+    let bridge: DesktopBridge
+    @ObservedObject var presentation: OfficePluginPresentationState
+    let onDismiss: () -> Void
+
+    func body(content: Content) -> some View {
+        content.sheet(isPresented: $presentation.isPresented, onDismiss: {
+            presentation.resetContext()
+            onDismiss()
+        }) {
+            OfficePluginSheet(
+                bridge: bridge,
+                showsSkillFirst: presentation.showsSkillFirst,
+                preferredHost: presentation.preferredHost
+            )
+        }
+    }
 }
 
 struct WorkbenchStatusBar: View {

@@ -1,5 +1,17 @@
 # 版本记录
 
+## 0.8.2 · build120
+
+- **大文档加载、批量排版与界面零卡顿优化**。Word 100 公式缩略图加载约快 4×，PowerPoint 缩略图改为首屏 8 张按需懒加载；批量改字号/样式复用字体表并复写预检阶段已生成的预览，耗时约降为原来的 1/1.7；单条写回确认改为文件事件唤醒（ACK 感知约 1 ms），Swift 管道接收大响应优化为线性时间；右侧栏 `样式 | 排版 | 文档` 切换、顶部外观菜单与 Office 插件窗口完成状态解耦与惰性挂载，长文档下切换与弹层不再牵连侧栏重绘。
+- **三态外观主题与 Word 预览「深底」智能暗墨适配**。支持在工具栏和 `显示 → 外观` 菜单切换**跟随系统 / 浅色 / 深色**，原生壳、弹窗与公式画布同步生效；Word 排版预览「深底」升级为深炭底 `#1b1e24`，自动采样墨水亮度——普通黑字和深色公式在深底上柔白反色且保留彩色色相，专门为深色 PPT 写的白色/浅色公式直接原色呈现，导出与写回始终保持公式原色和透明背景。
+- **AI Skill 精简增强与工具栏自动检测更新**。`SKILL.md` 精简至 32 行，新增 `inspect-pptx` 盘点 PowerPoint 公式、`typography` / `numbering` 单进程快速批量执行，以及 `inspect --summary/--offset/--limit/--errors-only` 长文档摘要与筛选；顶部 `AI` 按钮后台静默检测本机已安装 Skill 是否落后于当前版本，有更新时显示蓝点并在气泡内一键原地同步。
+
+- **Large-document performance and zero-lag UI switching.** Word 100-equation thumbnail loading is ~4x faster and PowerPoint thumbnails load lazily beyond the first 8 slides; batch typography changes reuse font tables and preflight previews (~1.7x faster); live save acknowledgements switch to event-driven wakeups (~1 ms) and Swift pipe reads scale in O(N); decoupled inspector tabs, appearance menu, and Office plugin sheet prevent full-sidebar redraws on long documents.
+- **System / Light / Dark appearance and smart dark-backdrop preview.** Switch between **System**, **Light**, and **Dark** from the toolbar or **View → Appearance** with instant sync across native chrome, sheets, and the equation canvas. The preview dark backdrop now uses charcoal `#1b1e24` with luminance sampling so ordinary dark ink stays readable while preserving hues, light slide ink stays untouched, and exported/saved equations always keep their original colors and transparent background.
+- **Streamlined AI Skill and toolbar update sync.** Trims `SKILL.md` to 32 lines, adds `inspect-pptx` for PowerPoint decks, single-process batch `typography`/`numbering`, and `inspect --summary/--offset/--limit/--errors-only` for large files. The toolbar **AI** button quietly checks whether your installed Skill is behind the bundled version, shows a blue badge when an update is available, and syncs in place in one click.
+
+[下载 0.8.2 · Download 0.8.2](https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.2)
+
 ## 0.8.1 · build119
 
 - **修复 Word 顶栏章节分节符编号重置（#7）**。通过 Word 顶栏插入章节分节符时，会自动附带 `MTEqn` 重置标记，使新章节后的公式序号正确从 `.1` 重新起号（如第 2 章从 `2.1` 开始）。
