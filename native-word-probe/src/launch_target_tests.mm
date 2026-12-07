@@ -4,7 +4,7 @@
 #include <iostream>
 #include <stdexcept>
 
-namespace { NSDictionary* fixtureDocumentContext; BOOL fixtureSelectionPending=NO; NSDictionary* fixtureActivationAnchor; NSDictionary* fixturePreCapturedActivation; BOOL emulateDeferredReopen=NO; NSString* reopenedDocumentIdentity=@"process:77"; std::uint64_t fixtureLiveOwner=0; }
+namespace { NSDictionary* fixtureDocumentContext; BOOL fixtureSelectionPending=NO; NSDictionary* fixtureActivationAnchor; NSDictionary* fixturePreCapturedActivation; BOOL emulateDeferredReopen=NO; NSString* reopenedDocumentIdentity=@"process:77"; std::uint64_t fixtureLiveOwner=0; bridge_probe::EditCommitResult fixtureCommitOutcome{}; BOOL fixtureUseCustomCommit=NO; }
 void EquationLabDiscardDocumentParts(){}
 // This launcher fixture owns edit sessions only. The document request manager
 // also checks insertion ownership; insertion lifecycle has its own runner.
@@ -43,6 +43,18 @@ HResult completeEdit(std::uint64_t session,const std::uint8_t*,std::size_t,bool,
         [transport openState:fresh];
     }
     return Ok;
+}
+EditCommitResult commitEdit(std::uint64_t session,const std::uint8_t*,std::size_t,const std::uint8_t*,std::size_t,SizeL,bool reopen,void(*afterCommit)(void*),void* afterCommitContext){
+    EditCommitResult out=fixtureUseCustomCommit?fixtureCommitOutcome:EditCommitResult{};
+    if(out.commitResult==Ok){
+        [transport cleanup:session];
+        if(afterCommit)afterCommit(afterCommitContext);
+        if(reopen&&emulateDeferredReopen&&out.reopenResult==Ok){
+            ProbeEditState* fresh=[ProbeEditState new];fresh.sessionId=session+1000;fresh.activation=++transport.activation;fresh.ownerIdentity=fixtureLiveOwner;fresh.ticket=[@"e" stringByPaddingToLength:64 withString:@"e" startingAtIndex:0];
+            fresh.documentContext=@{@"identity":reopenedDocumentIdentity,@"snapshot":@772,@"index":@12};transport.edits[@(fresh.sessionId)]=fresh;
+        }
+    }
+    return out;
 }
 HResult setSessionPreview(std::uint64_t,const std::uint8_t*,std::size_t,SizeL){return Unexpected;}
 }
@@ -118,6 +130,53 @@ HResult setSessionPreview(std::uint64_t,const std::uint8_t*,std::size_t,SizeL){r
 @implementation NumberingReceiptTestTransport
 - (ProbeJsonRequest*)request:(NSString*)path body:(NSDictionary*)body reply:(ProbeReply)reply {
     (void)reply;if([path isEqual:@"/api/native-ack"])self.receipt=body;return nil;
+}
+@end
+
+@interface RebindTestTransport : ProbeEditorTransport
+@property(nonatomic,strong) NSMutableArray<NSDictionary*>* rebindBodies;
+@property(nonatomic,strong) NSDictionary* pollReply;
+@property(nonatomic) BOOL failNextRebind;
+@property(nonatomic) NSInteger failNextRebindHttpCode;
+@end
+@implementation RebindTestTransport
+- (instancetype)init {if((self=[super init])){_rebindBodies=[NSMutableArray array];}return self;}
+- (ProbeJsonRequest*)request:(NSString*)path body:(NSDictionary*)body reply:(ProbeReply)reply {
+    if([path isEqual:@"/api/native-rebind"]){
+        [self.rebindBodies addObject:body];
+        if(self.failNextRebind){
+            self.failNextRebind=NO;
+            NSInteger code=self.failNextRebindHttpCode?:400;
+            self.failNextRebindHttpCode=0;
+            reply(nil,[NSError errorWithDomain:@"NativeEquationHTTP" code:code userInfo:nil]);
+        }else{
+            reply(@{@"ok":@YES},nil);
+        }
+        return nil;
+    }
+    if([path isEqual:@"/api/native-poll"]&&self.pollReply){
+        NSDictionary* payload=self.pollReply;self.pollReply=nil;
+        reply(payload,nil);
+        return nil;
+    }
+    return nil;
+}
+@end
+
+@interface CommitOutcomeTestTransport : ProbeEditorTransport
+@property(nonatomic,strong) NSDictionary* pollReply;
+@property(nonatomic,strong) NSMutableArray<NSDictionary*>* ackBodies;
+@end
+@implementation CommitOutcomeTestTransport
+- (instancetype)init {if((self=[super init])){_ackBodies=[NSMutableArray array];}return self;}
+- (ProbeJsonRequest*)request:(NSString*)path body:(NSDictionary*)body reply:(ProbeReply)reply {
+    if([path isEqual:@"/api/native-ack"]){[self.ackBodies addObject:body];return nil;}
+    if([path isEqual:@"/api/native-poll"]&&self.pollReply){
+        NSDictionary* payload=self.pollReply;self.pollReply=nil;
+        reply(payload,nil);
+        return nil;
+    }
+    return nil;
 }
 @end
 
@@ -560,6 +619,154 @@ void runSelectionSnapshotCases(){
     fixtureDocumentContext=nil;fixtureSelectionPending=NO;documentCapturedAt=nil;
     transport=savedTransport;
 }
+NSString* minimalSinglePagePdfBase64(){
+    const char* objects[]={
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 72 36] /Resources << >> /Contents 4 0 R >>",
+        "<< /Length 23 >>\nstream\n0 0 0 RG 4 4 64 28 re S\nendstream"
+    };
+    std::string pdf="%PDF-1.4\n";
+    std::vector<std::size_t> offsets;
+    for(std::size_t i=0;i<4;++i){
+        offsets.push_back(pdf.size());
+        pdf+=std::to_string(i+1)+" 0 obj\n"+objects[i]+"\nendobj\n";
+    }
+    const std::size_t xref=pdf.size();
+    pdf+="xref\n0 5\n0000000000 65535 f \n";
+    for(auto off:offsets){
+        char line[32];std::snprintf(line,sizeof(line),"%010zu 00000 n \n",off);pdf+=line;
+    }
+    pdf+="trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n"+std::to_string(xref)+"\n%%EOF\n";
+    return [[NSData dataWithBytes:pdf.data() length:pdf.size()] base64EncodedStringWithOptions:0];
+}
+void runCommitOutcomeAndReopenReceiptCases(){
+    ProbeEditorTransport* saved=transport;
+    std::uint8_t rawNative[29]={28};rawNative[8]=1;rawNative[28]=0x5a;
+    NSString* nativeB64=[[NSData dataWithBytes:rawNative length:sizeof(rawNative)] base64EncodedStringWithOptions:0];
+    NSString* pdfB64=minimalSinglePagePdfBase64();
+    NSDictionary* completePayload=@{@"state":@"complete",@"native":nativeB64,@"pdf":pdfB64,@"width":@2540,@"height":@1270};
+    auto runPollCase=[&](std::uint64_t sid,BOOL reopen,bridge_probe::EditCommitResult outcome){
+        CommitOutcomeTestTransport* client=[CommitOutcomeTestTransport new];transport=client;
+        lastError=0;fixtureUseCustomCommit=YES;fixtureCommitOutcome=outcome;
+        ProbeEditState* st=[ProbeEditState new];
+        st.sessionId=sid;st.ownerIdentity=99;st.activation=++client.activation;
+        st.ticket=[@"c" stringByPaddingToLength:64 withString:@"c" startingAtIndex:0];
+        st.expires=[NSDate dateWithTimeIntervalSinceNow:60];
+        st.reopenRequested=reopen;
+        client.edits[@(sid)]=st;
+        client.pollReply=completePayload;
+        [client poll:st];
+        fixtureUseCustomCommit=NO;
+        return client;
+    };
+    // Case 1: Clean rollback failure -> definite ok:false without uncertain.
+    {
+        bridge_probe::EditCommitResult failClean{};failClean.commitResult=bridge_probe::Unexpected;failClean.rolledBack=true;failClean.uncertain=false;
+        CommitOutcomeTestTransport* client=runPollCase(95001,NO,failClean);
+        check(client.ackBodies.count==1&&![client.ackBodies[0][@"ok"] boolValue]&&!client.ackBodies[0][@"uncertain"],"clean rollback failure must ack definite ok:false");
+        check(!client.edits[@95001]&&lastError==ApplyFailure,"clean rollback failure did not retire session or record ApplyFailure");
+    }
+    // Case 2: Uncertain failure (host notified / storage touched) -> ok:false + uncertain:true.
+    {
+        bridge_probe::EditCommitResult failUncertain{};failUncertain.commitResult=bridge_probe::Unexpected;failUncertain.hostNotified=true;failUncertain.uncertain=true;
+        CommitOutcomeTestTransport* client=runPollCase(95002,NO,failUncertain);
+        check(client.ackBodies.count==1&&![client.ackBodies[0][@"ok"] boolValue]&&[client.ackBodies[0][@"uncertain"] boolValue],"uncertain save failure must ack ok:false with uncertain:true");
+        check(!client.edits[@95002]&&lastError==ApplyFailure,"uncertain save failure did not retire session");
+    }
+    // Case 3 (P1-3): Reopen DoVerb failure after committed save -> ack MUST remain ok:true!
+    {
+        bridge_probe::EditCommitResult commitOkReopenFail{};commitOkReopenFail.commitResult=bridge_probe::Ok;commitOkReopenFail.reopenResult=bridge_probe::Unexpected;
+        CommitOutcomeTestTransport* client=runPollCase(95003,YES,commitOkReopenFail);
+        check(client.ackBodies.count==1&&[client.ackBodies[0][@"ok"] boolValue]&&!client.ackBodies[0][@"uncertain"],"reopen failure must NOT overwrite previous committed save receipt with ok:false");
+        check(!client.edits[@95003]&&lastError==LaunchFailure,"reopen failure should record independent LaunchFailure without touching committed ack");
+    }
+    // Case 4: Background save uncertain failure -> ackBackgroundUncertain.
+    {
+        CommitOutcomeTestTransport* client=[CommitOutcomeTestTransport new];transport=client;
+        fixtureUseCustomCommit=YES;
+        fixtureCommitOutcome={};fixtureCommitOutcome.commitResult=bridge_probe::Unexpected;fixtureCommitOutcome.hostNotified=true;fixtureCommitOutcome.uncertain=true;
+        NSData* nativeData=[NSData dataWithBytes:rawNative length:sizeof(rawNative)];
+        NSData* pdfData=[[NSData alloc] initWithBase64EncodedString:pdfB64 options:0];
+        ProbeBackgroundSave* save=[ProbeBackgroundSave new];
+        save.claimed=YES;save.ticket=[@"b" stringByPaddingToLength:64 withString:@"b" startingAtIndex:0];save.session=@"95004";
+        save.native=nativeData;save.pdf=pdfData;save.extent={2540,1270};save.index=0;
+        save.expectedDigest=nativeDigest(nativeData);save.binding=@{@"identity":@"doc:1",@"snapshot":@10,@"index":@0};
+        client.backgroundSave=save;
+        check([client applyBackground:95004 native:nativeData],"background save did not execute");
+        fixtureUseCustomCommit=NO;
+        check(client.ackBodies.count==1&&![client.ackBodies[0][@"ok"] boolValue]&&[client.ackBodies[0][@"uncertain"] boolValue],"background save uncertain failure must send uncertain ack");
+    }
+    transport=saved;
+}
+void runWordRebindRecoveryCases(){
+    ProbeEditorTransport* saved=transport;
+    RebindTestTransport* client=[RebindTestTransport new];transport=client;
+    client.numberingSupportRegistered=YES;client.numberingContextSupportRegistered=YES;client.numberingExistingSupportRegistered=YES;
+    std::uint8_t bytes[29]={28};bytes[8]=1;bytes[28]=0x77;NSData* native=[NSData dataWithBytes:bytes length:sizeof(bytes)];
+    fixtureLiveOwner=501;
+
+    // 1. Timeout fallback retains activationBinding for later rebind, and rebindDocument succeeds on matching capture.
+    ProbeEditState* st=[ProbeEditState new];
+    st.sessionId=96001;st.ownerIdentity=501;st.openNative=native;st.openDigest=nativeDigest(native);
+    st.activation=++client.activation;st.expires=[NSDate dateWithTimeIntervalSinceNow:60];
+    st.activationBinding=@{@"identity":@"process:50",@"snapshot":@500,@"index":@3};
+    st.retainedOwnerOnly=YES;st.retainedActivationBinding=st.activationBinding;st.activationBinding=nil;
+    st.ticket=[@"a" stringByPaddingToLength:64 withString:@"a" startingAtIndex:0];
+    client.edits[@96001]=st;
+
+    client.pollReply=@{@"state":@"editing",@"rebindDocument":@YES};
+    [client poll:st];
+    check(st.rebindingDocument&&st.awaitingDocument&&client.captureRequest!=nil,"rebindDocument poll flag did not trigger document capture");
+    std::int32_t token=MathTypeBridgeTakeDocumentCaptureRequest();
+    check(token>0&&MathTypeBridgeDocumentCaptureIsEnrichment()==0&&MathTypeBridgeDocumentCaptureSnapshot()==500&&MathTypeBridgeDocumentCaptureIndex()==4,"rebind capture request lost retained anchor or set enrichment flag");
+    client.testDocumentContext=@{@"identity":@"process:50",@"snapshot":@501,@"index":@3,@"captureToken":@(token),@"name":@"paper.docx",@"ooxml":@"<rebound-doc/>"};
+    EquationLabDocumentContextDidCapture();
+    check(MathTypeBridgeFinishDocumentCaptureRequest()==0,"rebind capture did not complete cleanly");
+    check(client.rebindBodies.count==1&&!client.rebindBodies[0][@"document"][@"captureToken"]&&[client.rebindBodies[0][@"numberingSupport"] boolValue],"rebind request omitted capabilities or leaked captureToken");
+    check(!st.retainedOwnerOnly&&!st.rebindingDocument&&[st.bindingContext[@"identity"] isEqual:@"process:50"]&&[st.bindingContext[@"snapshot"] isEqual:@501],"successful rebind did not upgrade active session out of single-equation mode");
+    [client cleanup:96001];
+
+    // 2. Saved docx-base64 rejected with 400 triggers live-XML retry once without cancelling session.
+    client.rebindBodies=[NSMutableArray array];
+    fixtureLiveOwner=502;
+    ProbeEditState* st2=[ProbeEditState new];
+    st2.sessionId=96002;st2.ownerIdentity=502;st2.openNative=native;st2.openDigest=nativeDigest(native);
+    st2.activation=++client.activation;st2.expires=[NSDate dateWithTimeIntervalSinceNow:60];
+    st2.retainedOwnerOnly=YES;st2.ticket=[@"b" stringByPaddingToLength:64 withString:@"b" startingAtIndex:0];
+    client.edits[@96002]=st2;
+    [client startDocumentRebind:st2];
+    token=MathTypeBridgeTakeDocumentCaptureRequest();
+    client.failNextRebind=YES;client.failNextRebindHttpCode=400;
+    client.testDocumentContext=@{@"identity":@"process:51",@"snapshot":@600,@"index":@1,@"encoding":@"docx-base64",@"captureToken":@(token),@"name":@"unsaved.docx",@"ooxml":@"UEs="};
+    EquationLabDocumentContextDidCapture();
+    check(MathTypeBridgeFinishDocumentCaptureRequest()==0,"saved-package rebind submit failed");
+    check(st2.retainedOwnerOnly&&st2.retryingLiveCapture&&st2.awaitingDocument,"400 on saved docx-base64 rebind did not arm live-XML retry");
+    token=MathTypeBridgeTakeDocumentCaptureRequest();
+    check(token>0&&MathTypeBridgeDocumentCaptureRequiresLiveXML()==1,"live-XML rebind retry did not set RequiresLiveXML");
+    client.testDocumentContext=@{@"identity":@"process:51",@"snapshot":@601,@"index":@1,@"captureToken":@(token),@"name":@"unsaved.docx",@"ooxml":@"<live-xml/>"};
+    EquationLabDocumentContextDidCapture();
+    check(MathTypeBridgeFinishDocumentCaptureRequest()==0,"live-XML rebind retry did not succeed");
+    check(!st2.retainedOwnerOnly&&[st2.bindingContext[@"snapshot"] isEqual:@601],"live-XML rebind retry did not upgrade session");
+    [client cleanup:96002];
+
+    // 3. Rebind failure/timeout preserves active single-equation session and keeps lastCaptureState == CaptureReady (no VBA MsgBox).
+    client.rebindBodies=[NSMutableArray array];
+    fixtureLiveOwner=503;
+    ProbeEditState* st3=[ProbeEditState new];
+    st3.sessionId=96003;st3.ownerIdentity=503;st3.openNative=native;st3.openDigest=nativeDigest(native);
+    st3.activation=++client.activation;st3.expires=[NSDate dateWithTimeIntervalSinceNow:60];
+    st3.retainedOwnerOnly=YES;st3.ticket=[@"c" stringByPaddingToLength:64 withString:@"c" startingAtIndex:0];
+    client.edits[@96003]=st3;
+    [client startDocumentRebind:st3];
+    st3.documentDeadline=[NSDate dateWithTimeIntervalSinceNow:-1];
+    check([client takeCaptureRequest]==0,"expired rebind request should not be claimed");
+    check([client active:st3]&&st3.retainedOwnerOnly&&!st3.rebindingDocument&&lastCaptureState==CaptureReady,"rebind timeout cancelled active session or raised modal capture state");
+    check(client.rebindBodies.count==1&&[client.rebindBodies[0][@"failed"] boolValue],"rebind timeout did not notify service");
+    [client cleanup:96003];
+
+    client.testDocumentContext=nil;fixtureLiveOwner=0;transport=saved;
+}
 }
 int main(){@autoreleasepool{
     try {
@@ -605,6 +812,8 @@ int main(){@autoreleasepool{
         runSavedCaptureRetryCases();
         runRetainedOwnerCases();
         runSelectionSnapshotCases();
+        runCommitOutcomeAndReopenReceiptCases();
+        runWordRebindRecoveryCases();
         EnrichmentTestTransport* enrichment=[EnrichmentTestTransport new];ProbeEditState* partial=[ProbeEditState new];
         partial.sessionId=99001;partial.ownerIdentity=77;partial.openDigest=@"native-sha";partial.ticket=[@"d" stringByPaddingToLength:64 withString:@"d" startingAtIndex:0];
         partial.documentContext=@{@"scope":@"selection",@"count":@112,@"index":@25,@"identity":@"live:42",@"snapshot":@900,@"ooxml":@"fragment"};

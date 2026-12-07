@@ -377,6 +377,9 @@ struct WorkbenchState: Decodable {
     var wordDocumentUnavailable = false
     var wordDocumentLoading = false
     var wordDocumentLoadFailed = false
+    var wordDocumentContextMissing = false
+    var wordDocumentRebinding = false
+    var wordDocumentRebindFailed = false
     var wordDocumentReadState: WordDocumentReadState? = nil
     var wordCatalogAvailable = false
     var wordDocumentTotal = 0
@@ -450,6 +453,9 @@ struct WorkbenchState: Decodable {
         }
         if let v = try value("wordDocumentLoading", Bool.self) { wordDocumentLoading = v }
         if let v = try value("wordDocumentLoadFailed", Bool.self) { wordDocumentLoadFailed = v }
+        if let v = try value("wordDocumentContextMissing", Bool.self) { wordDocumentContextMissing = v }
+        if let v = try value("wordDocumentRebinding", Bool.self) { wordDocumentRebinding = v }
+        if let v = try value("wordDocumentRebindFailed", Bool.self) { wordDocumentRebindFailed = v }
         if payload["wordDocumentReadState"] is NSNull { wordDocumentReadState = nil }
         else if let v = try value("wordDocumentReadState", WordDocumentReadState.self) { wordDocumentReadState = v }
         if let v = try value("wordCatalogAvailable", Bool.self) { wordCatalogAvailable = v }

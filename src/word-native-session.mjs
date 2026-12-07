@@ -103,7 +103,7 @@ async function snapshot(value,signal){
  return {...cached,bytes:Buffer.from(cached.bytes)};
 }
 let sequence=Promise.resolve(),queued=0;
-const operations=new Set(['native-open','native-insert-open','native-insert-verify','native-poll','native-read','native-complete','native-cancel','native-ack','native-status','native-navigate','native-enrich','native-enrich-request','native-catalogue-part']);
+const operations=new Set(['native-open','native-insert-open','native-insert-verify','native-poll','native-read','native-complete','native-cancel','native-ack','native-status','native-navigate','native-enrich','native-enrich-request','native-catalogue-part','native-rebind','native-rebind-request']);
 const ACK_CONFIRMATION_TIMEOUT=60_000;
 const INSERTION_TARGET_CHECK_TIMEOUT=5_000;
 
@@ -126,8 +126,9 @@ function request(operation,body){
  for(const key of ['document','target','layout','numbering'])if(body[key]&&typeof body[key]==='object'&&!Array.isArray(body[key]))body[key]={...body[key]};
  if(body.document?.insertionAfter&&typeof body.document.insertionAfter==='object')body.document.insertionAfter={...body.document.insertionAfter};
  if(body.numbering?.context&&typeof body.numbering.context==='object')body.numbering.context={...body.numbering.context};
- const allowed=operation==='native-open'?['session','native','acknowledgement','host','numberingSupport','numberingContextSupport','numberingExistingSupport','document']:operation==='native-insert-open'?['session','acknowledgement','host','numberingContextSupport','insertionTargetCheckSupport','document','layout']:operation==='native-complete'?['ticket','session','native','pdf','width','height','target','docx','numbering']:operation==='native-enrich'?['ticket','session','document','initialSnapshot','failed']:operation==='native-catalogue-part'?['ticket','session','initialSnapshot','snapshot','ordinal','ooxml','encoding']:operation==='native-enrich-request'?['ticket','session','catalogueCount']:operation==='native-status'?['ticket','session','waitForAck']:operation==='native-ack'?['ticket','session','ok','uncertain','numberingLocal']:operation==='native-navigate'?['ticket','index']:operation==='native-poll'?['ticket','session','insertionReplay','insertionTargetCheck']:['ticket','session'];
+ const allowed=operation==='native-open'?['session','native','acknowledgement','host','numberingSupport','numberingContextSupport','numberingExistingSupport','document']:operation==='native-insert-open'?['session','acknowledgement','host','numberingContextSupport','insertionTargetCheckSupport','document','layout']:operation==='native-complete'?['ticket','session','native','pdf','width','height','target','docx','numbering']:operation==='native-enrich'?['ticket','session','document','initialSnapshot','failed']:operation==='native-rebind'?['ticket','session','document','failed','reason','numberingSupport','numberingContextSupport','numberingExistingSupport']:operation==='native-rebind-request'?['ticket','session','start']:operation==='native-catalogue-part'?['ticket','session','initialSnapshot','snapshot','ordinal','ooxml','encoding']:operation==='native-enrich-request'?['ticket','session','catalogueCount']:operation==='native-status'?['ticket','session','waitForAck']:operation==='native-ack'?['ticket','session','ok','uncertain','numberingLocal','reason']:operation==='native-navigate'?['ticket','index']:operation==='native-poll'?['ticket','session','insertionReplay','insertionTargetCheck']:['ticket','session'];
  if(Object.keys(body).some(key=>!allowed.includes(key)))throw Error('Invalid native session request fields');
+ if(Object.hasOwn(body,'start')&&body.start!==true)throw Error('Invalid Word document rebind request');
  if(Object.hasOwn(body,'waitForAck')&&body.waitForAck!==true)throw Error('Invalid native receipt wait');
  if(body.host!==undefined&&!['word','powerpoint'].includes(body.host))throw Error('Invalid native session host');
  if(Object.hasOwn(body,'insertionReplay')&&(body.insertionReplay!==true||body.session===undefined))throw Error('Invalid Word insertion delivery request');
@@ -197,6 +198,9 @@ async function removeStage(entry){
 function stopEnrichment(entry){
  entry.enrichment?.abort();
  entry.enrichment=null;
+ entry.rebind?.abort();
+ entry.rebind=null;
+ entry.rebindRequested=false;
  stopCataloguePreview(entry);
 }
 function stopCataloguePreview(entry){
@@ -302,7 +306,7 @@ async function stage(entry){
 
 function powerPointDocumentMetadata(value){
  if(value===undefined)return null;
- const allowed=new Set(['name','identity','requestId']);
+ const allowed=new Set(['name','identity','requestId','slideId','slideIndex','shapeId','slideWidthPt100','slideHeightPt100','activationMatch']);
  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!allowed.has(k)))throw Error('PowerPoint sessions do not accept Word document or numbering options');
  const out={};
  if(value.name!==undefined){
@@ -317,6 +321,30 @@ function powerPointDocumentMetadata(value){
  if(value.requestId!==undefined){
   if(typeof value.requestId!=='string'||!/^[0-9a-f]{64}$/.test(value.requestId))throw Error('Invalid PowerPoint activation request id');
   out.requestId=value.requestId;
+ }
+ if(value.slideId!==undefined){
+  if(!Number.isSafeInteger(value.slideId)||value.slideId<1||value.slideId>2147483647)throw Error('Invalid PowerPoint slide id');
+  out.slideId=value.slideId;
+ }
+ if(value.slideIndex!==undefined){
+  if(!Number.isSafeInteger(value.slideIndex)||value.slideIndex<1||value.slideIndex>100000)throw Error('Invalid PowerPoint slide index');
+  out.slideIndex=value.slideIndex;
+ }
+ if(value.shapeId!==undefined){
+  if(!Number.isSafeInteger(value.shapeId)||value.shapeId<1||value.shapeId>2147483647)throw Error('Invalid PowerPoint shape id');
+  out.shapeId=value.shapeId;
+ }
+ if(value.slideWidthPt100!==undefined){
+  if(!Number.isSafeInteger(value.slideWidthPt100)||value.slideWidthPt100<100||value.slideWidthPt100>10000000)throw Error('Invalid PowerPoint slide width');
+  out.slideWidthPt100=value.slideWidthPt100;
+ }
+ if(value.slideHeightPt100!==undefined){
+  if(!Number.isSafeInteger(value.slideHeightPt100)||value.slideHeightPt100<100||value.slideHeightPt100>10000000)throw Error('Invalid PowerPoint slide height');
+  out.slideHeightPt100=value.slideHeightPt100;
+ }
+ if(value.activationMatch!==undefined){
+  if(!['verified','fuzzy','sha-mismatch','unverified'].includes(value.activationMatch))throw Error('Invalid PowerPoint activation verification state');
+  out.activationMatch=value.activationMatch;
  }
  return Object.keys(out).length?out:null;
 }
@@ -505,9 +533,64 @@ async function enrichDocument(body){
  * Existing-formula edits stage/replace only Equation Native; insertion sessions
  * return one checked DOCX fragment for the native Word core to insert at its live range.
  */
+async function rebindDocument(body){
+ const job=await serial(async()=>{
+  await expire();
+  const entry=current(body);
+  editing(entry);
+  if(entry.host==='powerpoint'||entry.insertion||body.session!==entry.session)throw Error('Word document rebind is only valid for an active Word equation edit');
+  if(entry.document)throw Error('Word session already has document context');
+  if(body.failed===true&&body.document===undefined){
+   const reason=typeof body.reason==='string'&&/^[a-z0-9][a-z0-9_-]{0,63}$/.test(body.reason)?body.reason:'capture-failed';
+   entry.rebind?.abort();entry.rebind=null;entry.rebindRequested=false;entry.rebindState='failed';entry.rebindReason=reason;
+   return null;
+  }
+  if(entry.rebind)throw Error('Word document rebind is already in progress');
+  if(body.failed!==undefined||!body.document||!body.document.identity||body.document.snapshot===undefined)throw Error('Word document rebind requires a verified document identity and snapshot');
+  if(body.numberingSupport!==undefined&&body.numberingSupport!==true)throw Error('Invalid native numbering capability');
+  if(body.numberingContextSupport!==undefined&&(body.numberingContextSupport!==true||!body.numberingSupport))throw Error('Invalid native numbering context capability');
+  if(body.numberingExistingSupport!==undefined&&(body.numberingExistingSupport!==true||!body.numberingSupport))throw Error('Invalid native existing numbering capability');
+  const controller=new AbortController();
+  entry.rebind=controller;
+  // Cryptographically verify the captured document's active equation against
+  // the session's opening Native bytes before attaching document context.
+  const bound=documentContext(body.document,entry.native,false,controller.signal);
+  void bound.catch(()=>{});
+  return {entry,controller,bound,savedPackage:body.document.encoding==='docx-base64',numberingSupport:body.numberingSupport===true,numberingContextSupport:body.numberingContextSupport===true,numberingExistingSupport:body.numberingExistingSupport===true};
+ });
+ if(!job)return {ok:true};
+ const {entry,controller}=job;
+ let bound;
+ try{
+  bound=await job.bound;
+  return await serial(async()=>{
+   if(current(body)!==entry||entry.state!=='editing'||entry.document!==null||entry.rebind!==controller)throw Error('Word document rebind request is no longer current');
+   await stage(entry);
+   bound.path=join(entry.directory,'document-rebound.docx');
+   await writeFile(bound.path,bound.bytes,{mode:0o600,flag:'wx'});
+   bound.bytes.fill(0);
+   entry.document=bound;
+   if(job.numberingSupport)entry.numberingSupport=true;
+   if(job.numberingContextSupport&&entry.numberingSupport)entry.numberingContextSupport=true;
+   if(job.numberingExistingSupport&&entry.numberingSupport)entry.numberingExistingSupport=true;
+   entry.rebindRequested=false;entry.rebindState=null;entry.rebindReason=null;
+   return {ok:true,documentContext:contextStatus(bound)};
+  });
+ }catch(error){
+  if(!controller.signal.aborted&&!job.savedPackage){
+   entry.rebindRequested=false;entry.rebindState='failed';entry.rebindReason='mismatch';
+  }
+  throw error;
+ }finally{
+  bound?.bytes.fill(0);
+  if(entry.rebind===controller)entry.rebind=null;
+ }
+}
+
 export async function nativeSessionOperation(path,body){
  const operation=typeof path==='string'?path.replace(/^\/api\//,''):path;body=request(operation,body);
  if(operation==='native-enrich')return enrichDocument(body);
+ if(operation==='native-rebind')return rebindDocument(body);
  if(operation==='native-catalogue-part')return previewCataloguePart(body);
  if(operation==='native-status'&&body.waitForAck){
   // Register and check atomically, then release the queue so poll/ack can run.
@@ -545,7 +628,9 @@ export async function nativeSessionOperation(path,body){
    if(!receipt||body.session!==undefined&&body.session!==receipt.session)throw Error('Unknown or expired native receipt');
    if(operation==='native-ack'){
     const hasUncertain=Object.hasOwn(body,'uncertain');
+    const hasReason=Object.hasOwn(body,'reason');
     if(body.session!==receipt.session||typeof body.ok!=='boolean'||hasUncertain&&(body.uncertain!==true||body.ok!==false))throw Error('Invalid native acknowledgement');
+    if(hasReason&&(body.ok!==false||hasUncertain||typeof body.reason!=='string'||!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(body.reason)))throw Error('Invalid native acknowledgement');
     if(Object.hasOwn(body,'numberingLocal')&&(body.numberingLocal!==true||!body.ok||!receipt.localNumberingAllowed))throw Error('Invalid native numbering acknowledgement');
     if(hasUncertain){
      if(!['delivered','unconfirmed','committed','failed'].includes(receipt.state))throw Error('Invalid native acknowledgement');
@@ -555,12 +640,13 @@ export async function nativeSessionOperation(path,body){
      const next=body.ok?'committed':'failed';
      if(['committed','failed'].includes(receipt.state)&&receipt.state!==next)throw Error('Conflicting native acknowledgement');
      if(body.numberingLocal===true&&receipt.state!==next)receipt.change.numberingLocal=true;
+     if(next==='failed'&&hasReason&&!receipt.reason)receipt.reason=body.reason;
      finalizeReceipt(receipt,next,Date.now());
     }
     const replay=sessions.get(body.ticket);
     if(replay?.insertionReplay)await discard(replay);
    }
-   return {state:receipt.state,...operation==='native-status'&&receipt.state==='committed'&&receipt.change?{change:receipt.change}:{}};
+   return {state:receipt.state,...operation==='native-status'&&receipt.state==='committed'&&receipt.change?{change:receipt.change}:{},...operation==='native-status'&&receipt.state==='failed'&&receipt.reason?{reason:receipt.reason}:{}};
   }
   if(operation==='native-open'||operation==='native-insert-open'){
    if(sessions.size>=MAX_SESSIONS)throw Error('Too many native editing sessions');
@@ -611,7 +697,8 @@ export async function nativeSessionOperation(path,body){
      }
     }
     const verifyInsertionTarget=body.session===entry.session?entry.insertionTargetCheck?.nonce:null;
-    return {state:'editing',...verifyInsertionTarget?{verifyInsertionTarget}:{},...entry.documentRequested?{loadDocument:true,...entry.catalogueRequested?{cataloguePreview:true,catalogueEncoding:'deflate-base64'}:{}}:{}};
+    const rebindDocument=entry.rebindRequested===true&&!entry.document&&entry.host!=='powerpoint'&&!entry.insertion;
+    return {state:'editing',...verifyInsertionTarget?{verifyInsertionTarget}:{},...rebindDocument?{rebindDocument:true}:{},...entry.documentRequested?{loadDocument:true,...entry.catalogueRequested?{cataloguePreview:true,catalogueEncoding:'deflate-base64'}:{}}:{}};
    }
    const receipt=receipts.get(body.ticket);
    if(entry.state==='complete'&&body.insertionReplay){
@@ -636,6 +723,19 @@ export async function nativeSessionOperation(path,body){
    return result;
   }
   editing(entry);
+  if(operation==='native-rebind-request'){
+   if(entry.host==='powerpoint'||entry.insertion)throw Error('Word document rebind is only valid for an active Word equation edit');
+   if(entry.document)return {state:'available',documentContext:contextStatus(entry.document)};
+   const now=Date.now();
+   if(body.start===true){
+    entry.rebindRequested=true;entry.rebindState='pending';entry.rebindReason=null;entry.rebindDeadline=now+12_000;
+   }else if(entry.rebindState==='pending'&&entry.rebindDeadline&&now>=entry.rebindDeadline){
+    entry.rebindRequested=false;entry.rebindState='failed';entry.rebindReason='timeout';
+   }else if(!entry.rebindState){
+    entry.rebindRequested=true;entry.rebindState='pending';entry.rebindReason=null;entry.rebindDeadline=now+12_000;
+   }
+   return {state:entry.rebindState,...entry.rebindReason?{reason:entry.rebindReason}:{}};
+  }
   if(operation==='native-enrich-request'){
    if(body.catalogueCount!==undefined&&(!Number.isSafeInteger(body.catalogueCount)||body.catalogueCount<0||body.catalogueCount>MAX_CATALOGUE_ROWS))throw Error('Invalid Word catalogue row count');
    if(entry.document?.partial&&entry.document.loadState==='pending')entry.documentRequested=true;

@@ -99,6 +99,7 @@ const server = http.createServer(async (req, res) => {
     if (req.url === '/api/native-insert-open') result = await nativeSessionOperation('native-insert-open', body);
     else if (req.url === '/api/native-open') result = await nativeSessionOperation('native-open', body);
     else if (req.url === '/api/native-poll') result = await nativeSessionOperation('native-poll', body);
+    else if (req.url === '/api/native-read') result = await nativeSessionOperation('native-read', body);
     else if (req.url === '/api/native-ack') result = await nativeSessionOperation('native-ack', body);
     else if (req.url === '/api/native-cancel') result = await nativeSessionOperation('native-cancel', body);
     else if (req.url.startsWith('/api/ppt-')) result = await pptWorkspace.handle(req.url.slice(5), body);

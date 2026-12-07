@@ -88,6 +88,7 @@ function serializeObjects(objects,thumbnailCache){
  return objects.map(o=>({
   index:o.index,
   slideIndex:o.slideIndex,
+  slideId:o.slideId??null,
   slideOrdinal:o.slideOrdinal,
   slideEquationCount:o.slideEquationCount,
   shapeId:o.shapeId,
@@ -272,10 +273,12 @@ export function createPptWorkspace({
    requestId:command.requestId,
    kind:command.kind,
    identity:command.identity,
+   slideId:command.slideId??0,
    slideIndex:command.slideIndex,
    shapeId:command.shapeId,
    shapeName:command.shapeName,
    nativeSha256:command.nativeSha256,
+   expectedNativeSha256:command.expectedNativeSha256??command.nativeSha256,
   };
  }
 
@@ -523,12 +526,18 @@ export function createPptWorkspace({
   if(!Number.isSafeInteger(slideIndex)||slideIndex<1||slideIndex>100000){
    throw protocolError('Invalid slide index');
   }
+  const slideId=body.slideId===undefined||body.slideId===null?0:body.slideId;
+  if(!Number.isSafeInteger(slideId)||slideId<0||slideId>2147483647){
+   throw protocolError('Invalid slide id');
+  }
   const shapeId=body.shapeId===undefined||body.shapeId===null?0:body.shapeId;
   if(!Number.isSafeInteger(shapeId)||shapeId<0){
    throw protocolError('Invalid shape id');
   }
   const shapeName=typeof body.shapeName==='string'?body.shapeName.slice(0,256):'';
-  const nativeSha256=typeof body.nativeSha256==='string'&&idPattern.test(body.nativeSha256)?body.nativeSha256:'';
+  const expectedNativeSha256=typeof body.expectedNativeSha256==='string'&&idPattern.test(body.expectedNativeSha256)
+   ?body.expectedNativeSha256
+   :(typeof body.nativeSha256==='string'&&idPattern.test(body.nativeSha256)?body.nativeSha256:'');
   if(!isConnected())throw protocolError('PowerPoint workspace is not connected',409);
   if(!presentations.some(p=>p.identity===identity)){
    throw protocolError('Requested PowerPoint presentation is not open',409);
@@ -536,10 +545,12 @@ export function createPptWorkspace({
   return enqueueCommand({
    kind:'activate-equation',
    identity,
+   slideId,
    slideIndex,
    shapeId,
    shapeName,
-   nativeSha256,
+   nativeSha256:expectedNativeSha256,
+   expectedNativeSha256,
   },Math.min(commandTtlMs,20_000));
  }
 

@@ -326,7 +326,11 @@ struct NumberingFormatEditor: View {
                         .font(.caption2).foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                     if let action = documentTools.refreshAction {
-                        Button(documentTools == .loadFailed ? label("重试载入", "Retry loading") : label("刷新文档快照", "Refresh snapshot")) {
+                        Button(documentTools == .contextMissing
+                            ? label("重新读取所属文档", "Read Document")
+                            : documentTools == .loadFailed
+                            ? label("重试载入", "Retry loading")
+                            : label("刷新文档快照", "Refresh snapshot")) {
                             bridge.invoke(action)
                         }
                         .controlSize(.mini)

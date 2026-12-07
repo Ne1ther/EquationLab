@@ -294,7 +294,7 @@ struct FormulaSidebar: View {
             if !isPowerPointDocument && (wordListLoading || listComplete) {
                 wordListProgress(availableCount: availableCount, totalCount: totalCount, complete: listComplete)
                     .id(currentSelectionDocumentKey)
-            } else if !showingFavorites && !isPowerPointDocument && !allItems.isEmpty {
+            } else if !showingFavorites && !isPowerPointDocument && (!allItems.isEmpty || bridge.state.wordDocumentContextMissing) {
                 freshnessBanner(allItems: allItems, hasStaleNumbers: hasStaleNumbers)
             }
             if !allItems.isEmpty || isFiltering {
@@ -709,7 +709,40 @@ struct FormulaSidebar: View {
     @ViewBuilder
     private func freshnessBanner(allItems: [SidebarFormula], hasStaleNumbers: Bool) -> some View {
         let pendingCount = allItems.lazy.filter { $0.numberStatus == "pending" }.count
-        if bridge.state.wordDocumentLoadFailed {
+        if bridge.state.wordDocumentContextMissing {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "link.badge.plus")
+                        .font(.caption).foregroundStyle(.orange).padding(.top, 1)
+                    Text(bridge.state.wordDocumentRebinding
+                        ? label("正在重新读取此公式所属文档… 当前草稿已保留。", "Reading the Word document for this equation… Your draft is kept.")
+                        : bridge.state.wordDocumentRebindFailed
+                        ? label("未能绑定所属文档，已保持单公式模式且保留当前草稿。", "Could not verify the Word document; kept single-equation mode and your draft.")
+                        : label("未读取此公式所属文档，当前仅编辑单条公式；重新读取不会丢失草稿。", "Document context was not captured; editing this equation only. Re-reading keeps your draft."))
+                        .font(.caption).foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack {
+                    Spacer()
+                    Button(bridge.state.wordDocumentRebinding
+                        ? label("正在读取…", "Reading…")
+                        : label("重新读取所属文档", "Read Document")) {
+                        bridge.invoke("nativeRebindWordDocument")
+                    }
+                    .controlSize(.mini)
+                    .disabled(!canRefreshWorkspace || bridge.state.wordDocumentRebinding)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(Color.orange.opacity(0.22), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+            .padding(.horizontal, 14).padding(.bottom, 8)
+        } else if bridge.state.wordDocumentLoadFailed {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")

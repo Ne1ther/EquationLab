@@ -23,6 +23,7 @@ using ppt_bridge::PendingInsertPayload;
 namespace {
 constexpr NSUInteger MaxBlob = 16 * 1024 * 1024;
 constexpr NSUInteger MaxResponse = 46 * 1024 * 1024;
+constexpr std::uint64_t MaxSnapshotBytes = 64ULL * 1024ULL * 1024ULL;
 constexpr NSTimeInterval PollInterval = 0.15;
 constexpr NSTimeInterval SessionTTL = 20.0 * 60.0;
 constexpr NSUInteger MaxWakeRetries = 8;
@@ -152,6 +153,20 @@ std::string groupContainerDirectory() {
     return std::string(user->pw_dir) + "/Library/Group Containers/UBF8T346G9.Office/EquationLabPpt";
 }
 
+std::string sha256Bytes(const std::uint8_t* bytes, std::size_t size) {
+    if (!bytes || size == 0) return {};
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(bytes, static_cast<CC_LONG>(size), digest);
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (unsigned char b : digest) {
+        out.push_back(hex[b >> 4]);
+        out.push_back(hex[b & 0xf]);
+    }
+    return out;
+}
+
 std::string sha256File(const std::string& path) {
     if (path.empty()) return {};
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -191,6 +206,7 @@ typedef void (^ELPptReply)(NSDictionary*, NSError*);
 @property(nonatomic) BOOL longPoll;
 - (instancetype)initWithPath:(NSString*)path body:(NSDictionary*)body completion:(ELPptReply)completion;
 - (instancetype)initWithPath:(NSString*)path body:(NSDictionary*)body longPoll:(BOOL)longPoll completion:(ELPptReply)completion;
+- (instancetype)initWithPath:(NSString*)path jsonBody:(NSData*)jsonBody longPoll:(BOOL)longPoll completion:(ELPptReply)completion;
 - (void)cancel;
 @end
 
@@ -266,6 +282,10 @@ didReceiveResponse:(NSURLResponse*)response
     return [self initWithPath:path body:body longPoll:NO completion:completion];
 }
 - (instancetype)initWithPath:(NSString*)path body:(NSDictionary*)body longPoll:(BOOL)longPoll completion:(ELPptReply)completion {
+    NSData* jsonBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    return [self initWithPath:path jsonBody:jsonBody longPoll:longPoll completion:completion];
+}
+- (instancetype)initWithPath:(NSString*)path jsonBody:(NSData*)jsonBody longPoll:(BOOL)longPoll completion:(ELPptReply)completion {
     if ((self = [super init])) {
         _response = [NSMutableData data];
         _completion = [completion copy];
@@ -274,7 +294,7 @@ didReceiveResponse:(NSURLResponse*)response
         NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlString]];
         req.HTTPMethod = @"POST";
         [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-        req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+        req.HTTPBody = jsonBody;
         ELPptHttpClient* client = [ELPptHttpClient shared];
         NSURLSession* targetSession = longPoll ? client.longPollSession : client.session;
         NSMutableDictionary* table = longPoll ? client.longPollRequests : client.requests;
@@ -337,6 +357,15 @@ didReceiveResponse:(NSURLResponse*)response
 @property(nonatomic, strong) NSString* ticket;
 @property(nonatomic, strong) NSString* launchURL;
 @property(nonatomic, strong) NSData* initialNative;
+@property(nonatomic, strong) NSString* documentIdentity;
+@property(nonatomic, strong) NSString* documentName;
+@property(nonatomic, strong) NSString* activationRequestId;
+@property(nonatomic, strong) NSString* activationMatch;
+@property(nonatomic) std::int64_t slideId;
+@property(nonatomic) std::int64_t slideIndex;
+@property(nonatomic) std::int64_t shapeId;
+@property(nonatomic) std::int32_t slideWidthPt100;
+@property(nonatomic) std::int32_t slideHeightPt100;
 @property(nonatomic, strong) ELPptJsonRequest* activeRequest;
 @property(nonatomic, strong) NSDate* expiresAt;
 @property(nonatomic) NSUInteger wakeRetries;
@@ -352,25 +381,122 @@ namespace {
 
 ELPptSessionController* activeSession = nil;
 
+struct PptInsertTarget {
+    std::string identity;
+    std::string name;
+    std::int64_t slideId = 0;
+    std::int64_t slideIndex = 0;
+    std::int32_t slideWidthPt100 = 0;
+    std::int32_t slideHeightPt100 = 0;
+};
+
+struct PendingActivationContext {
+    bool active = false;
+    std::string requestId;
+    std::string identity;
+    std::string name;
+    std::int64_t slideId = 0;
+    std::int64_t slideIndex = 0;
+    std::int64_t shapeId = 0;
+    std::string expectedNativeSha256;
+    bool fuzzyMatch = false;
+    CFAbsoluteTime expiresAt = 0;
+};
+PendingActivationContext pendingActivation;
+
 struct StagedInsert {
     bool active = false;
     bool consumed = false;
     std::uint64_t sessionId = 0;
     std::string ticket;
     PendingInsertPayload payload;
+    PptInsertTarget target;
     bool pumpPending = false;
     std::uint64_t pumpGeneration = 0;
     unsigned pumpAttempts = 0;
 };
 StagedInsert stagedInsert;
 
-void sendAck(NSString* ticket, std::uint64_t sessionId, bool ok) {
+bool ensureSecureDir(const std::string& dir);
+bool writeAtomicFile(const std::string& target, const std::string& content);
+std::string encodeAsciiEscaped(NSString* value);
+NSString* decodeAsciiEscaped(NSString* raw);
+NSString* workspaceNameForIdentity(NSString* identity);
+NSDictionary* activeWorkspaceDocument();
+
+PptInsertTarget consumeInsertTargetFile() {
+    PptInsertTarget target;
+    const std::string dir = groupContainerDirectory();
+    if (dir.empty()) return target;
+    const std::string path = dir + "/insert-target.txt";
+    NSString* text = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:path.c_str()]
+                                               encoding:NSUTF8StringEncoding
+                                                  error:nil];
+    unlink(path.c_str());
+    if (!text.length) return target;
+    for (NSString* rawLine in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        if (!rawLine.length) continue;
+        NSRange eq = [rawLine rangeOfString:@"="];
+        if (eq.location == NSNotFound || eq.location == 0) continue;
+        NSString* key = [rawLine substringToIndex:eq.location];
+        NSString* valText = [rawLine substringFromIndex:eq.location + 1];
+        if ([key isEqualToString:@"identity"]) {
+            NSString* decoded = decodeAsciiEscaped(valText);
+            if ([decoded hasPrefix:@"ppt:"] && decoded.UTF8String) target.identity = decoded.UTF8String;
+        } else if ([key isEqualToString:@"name"]) {
+            NSString* decoded = decodeAsciiEscaped(valText);
+            if (decoded.length && decoded.UTF8String) target.name = decoded.UTF8String;
+        } else if ([key isEqualToString:@"slideId"]) {
+            const auto parsed = valText.longLongValue;
+            if (parsed > 0 && parsed <= INT32_MAX) target.slideId = parsed;
+        } else if ([key isEqualToString:@"slideIndex"]) {
+            const auto parsed = valText.longLongValue;
+            if (parsed > 0 && parsed <= 100000) target.slideIndex = parsed;
+        } else if ([key isEqualToString:@"slideWidthPt100"]) {
+            const auto parsed = valText.longLongValue;
+            if (parsed >= 100 && parsed <= 10000000) target.slideWidthPt100 = static_cast<std::int32_t>(parsed);
+        } else if ([key isEqualToString:@"slideHeightPt100"]) {
+            const auto parsed = valText.longLongValue;
+            if (parsed >= 100 && parsed <= 10000000) target.slideHeightPt100 = static_cast<std::int32_t>(parsed);
+        }
+    }
+    return target;
+}
+
+void writePendingInsertTargetFile(std::uint64_t sessionId, const PptInsertTarget& target) {
+    const std::string dir = groupContainerDirectory();
+    if (!ensureSecureDir(dir)) return;
+    const std::string path = dir + "/pending-insert.txt";
+    std::string content;
+    content += "session=" + std::to_string(sessionId) + "\n";
+    if (!target.identity.empty()) {
+        content += "identity=" + encodeAsciiEscaped([NSString stringWithUTF8String:target.identity.c_str()]) + "\n";
+    }
+    if (!target.name.empty()) {
+        content += "name=" + encodeAsciiEscaped([NSString stringWithUTF8String:target.name.c_str()]) + "\n";
+    }
+    if (target.slideId > 0) content += "slideId=" + std::to_string(target.slideId) + "\n";
+    if (target.slideIndex > 0) content += "slideIndex=" + std::to_string(target.slideIndex) + "\n";
+    if (target.slideWidthPt100 > 0) content += "slideWidthPt100=" + std::to_string(target.slideWidthPt100) + "\n";
+    if (target.slideHeightPt100 > 0) content += "slideHeightPt100=" + std::to_string(target.slideHeightPt100) + "\n";
+    (void)writeAtomicFile(path, content);
+}
+
+void removePendingInsertTargetFile() {
+    const std::string dir = groupContainerDirectory();
+    if (!dir.empty()) unlink((dir + "/pending-insert.txt").c_str());
+}
+
+void sendAck(NSString* ticket, std::uint64_t sessionId, bool ok, bool uncertain = false, NSString* reason = nil) {
     if (!ticket.length || sessionId == 0) return;
-    NSDictionary* body = @{
+    const bool finalOk = uncertain ? false : ok;
+    NSMutableDictionary* body = [@{
         @"ticket": ticket,
         @"session": [NSString stringWithFormat:@"%llu", sessionId],
-        @"ok": @(ok)
-    };
+        @"ok": @(finalOk)
+    } mutableCopy];
+    if (uncertain) body[@"uncertain"] = @YES;
+    if (!finalOk && !uncertain && reason.length) body[@"reason"] = reason;
     (void)[[ELPptJsonRequest alloc] initWithPath:@"/api/native-ack" body:body completion:^(NSDictionary* json, NSError* error) {
         (void)json;
         if (error) os_log_error(pptLogger(), "ppt_ack failed domain=%{public}@ code=%ld", error.domain, (long)error.code);
@@ -405,6 +531,7 @@ void dispatchInsertPump(std::uint64_t generation) {
             NSString* ticket = [NSString stringWithUTF8String:stagedInsert.ticket.c_str()];
             const auto sid = stagedInsert.sessionId;
             stagedInsert = {};
+            removePendingInsertTargetFile();
             sendAck(ticket, sid, false);
             os_log_error(pptLogger(), "ppt_insert_pump exhausted retries");
         });
@@ -453,6 +580,13 @@ void handleComplete(ELPptSessionController* ctrl, NSDictionary* reply) {
         stagedInsert.payload.pdf.assign(static_cast<const std::uint8_t*>(pdfData.bytes),
                                         static_cast<const std::uint8_t*>(pdfData.bytes) + pdfData.length);
         stagedInsert.payload.extent = extent;
+        if (ctrl.documentIdentity.length && ctrl.documentIdentity.UTF8String) stagedInsert.target.identity = ctrl.documentIdentity.UTF8String;
+        if (ctrl.documentName.length && ctrl.documentName.UTF8String) stagedInsert.target.name = ctrl.documentName.UTF8String;
+        stagedInsert.target.slideId = ctrl.slideId;
+        stagedInsert.target.slideIndex = ctrl.slideIndex;
+        stagedInsert.target.slideWidthPt100 = ctrl.slideWidthPt100;
+        stagedInsert.target.slideHeightPt100 = ctrl.slideHeightPt100;
+        writePendingInsertTargetFile(sid, stagedInsert.target);
         stagedInsert.pumpPending = true;
         stagedInsert.pumpGeneration = ++nextPumpGeneration;
         const auto gen = stagedInsert.pumpGeneration;
@@ -462,13 +596,15 @@ void handleComplete(ELPptSessionController* ctrl, NSDictionary* reply) {
         return;
     }
 
-    auto hr = setSessionPreview(sid, static_cast<const std::uint8_t*>(pdfData.bytes), pdfData.length, extent);
-    if (hr == Ok) {
-        hr = completeEdit(sid, static_cast<const std::uint8_t*>(nativeData.bytes), nativeData.length, true);
-    } else {
-        completeEdit(sid, nullptr, 0, false);
-    }
-    sendAck(ticket, sid, hr == Ok);
+    const auto commitResult = commitEdit(
+        sid,
+        static_cast<const std::uint8_t*>(nativeData.bytes),
+        nativeData.length,
+        static_cast<const std::uint8_t*>(pdfData.bytes),
+        pdfData.length,
+        extent,
+        false);
+    sendAck(ticket, sid, commitResult.commitResult == Ok, commitResult.uncertain);
 }
 
 void pollSession(ELPptSessionController* ctrl) {
@@ -567,9 +703,19 @@ void openSessionRequest(ELPptSessionController* ctrl) {
     if (!ctrl.isInsert && ctrl.initialNative) {
         body[@"native"] = [ctrl.initialNative base64EncodedStringWithOptions:0];
     }
-    NSString* presentationName = activePresentationName();
-    if (presentationName.length) {
-        body[@"document"] = @{@"name": presentationName};
+    NSMutableDictionary* docMeta = [NSMutableDictionary dictionary];
+    NSString* presentationName = ctrl.documentName.length ? ctrl.documentName : activePresentationName();
+    if (presentationName.length) docMeta[@"name"] = presentationName;
+    if (ctrl.documentIdentity.length && [ctrl.documentIdentity hasPrefix:@"ppt:"]) docMeta[@"identity"] = ctrl.documentIdentity;
+    if (ctrl.activationRequestId.length == 64) docMeta[@"requestId"] = ctrl.activationRequestId;
+    if (ctrl.activationMatch.length) docMeta[@"activationMatch"] = ctrl.activationMatch;
+    if (ctrl.slideId > 0 && ctrl.slideId <= INT32_MAX) docMeta[@"slideId"] = @(ctrl.slideId);
+    if (ctrl.slideIndex > 0 && ctrl.slideIndex <= 100000) docMeta[@"slideIndex"] = @(ctrl.slideIndex);
+    if (ctrl.shapeId > 0 && ctrl.shapeId <= INT32_MAX) docMeta[@"shapeId"] = @(ctrl.shapeId);
+    if (ctrl.slideWidthPt100 >= 100 && ctrl.slideWidthPt100 <= 10000000) docMeta[@"slideWidthPt100"] = @(ctrl.slideWidthPt100);
+    if (ctrl.slideHeightPt100 >= 100 && ctrl.slideHeightPt100 <= 10000000) docMeta[@"slideHeightPt100"] = @(ctrl.slideHeightPt100);
+    if (docMeta.count) {
+        body[@"document"] = docMeta;
     }
     ctrl.activeRequest = [[ELPptJsonRequest alloc] initWithPath:path body:body completion:^(NSDictionary* json, NSError* error) {
         ctrl.activeRequest = nil;
@@ -632,6 +778,7 @@ HResult openLiveEditSession(std::uint64_t session, const std::uint8_t* bytes, st
     if (stagedInsert.active) return Conflict;
     if (activeSession && !activeSession.terminal) {
         if (!activeSession.isInsert && activeSession.sessionId == session) {
+            if (pendingActivation.active) pendingActivation = {};
             if (activeSession.launchURL.length) {
                 launchEquationLabURL([NSURL URLWithString:activeSession.launchURL], nil);
             }
@@ -653,6 +800,40 @@ HResult openLiveEditSession(std::uint64_t session, const std::uint8_t* bytes, st
     ctrl.sessionId = session;
     ctrl.initialNative = [NSData dataWithBytes:bytes length:size];
     ctrl.expiresAt = [NSDate dateWithTimeIntervalSinceNow:SessionTTL];
+    const auto nowAbs = CFAbsoluteTimeGetCurrent();
+    if (pendingActivation.active && nowAbs < pendingActivation.expiresAt) {
+        const auto activation = pendingActivation;
+        pendingActivation = {};
+        const std::string actualSha = sha256Bytes(bytes, size);
+        const bool hasExpected = activation.expectedNativeSha256.size() == 64;
+        const bool shaMismatch = hasExpected && actualSha != activation.expectedNativeSha256;
+        if (!activation.identity.empty()) {
+            ctrl.documentIdentity = [NSString stringWithUTF8String:activation.identity.c_str()];
+        }
+        if (!activation.name.empty()) {
+            ctrl.documentName = [NSString stringWithUTF8String:activation.name.c_str()];
+        }
+        if (activation.requestId.size() == 64) {
+            ctrl.activationRequestId = [NSString stringWithUTF8String:activation.requestId.c_str()];
+        }
+        ctrl.slideId = activation.slideId;
+        ctrl.slideIndex = activation.slideIndex;
+        ctrl.shapeId = activation.shapeId;
+        if (shaMismatch) ctrl.activationMatch = @"sha-mismatch";
+        else if (activation.fuzzyMatch) ctrl.activationMatch = @"fuzzy";
+        else if (hasExpected) ctrl.activationMatch = @"verified";
+        else ctrl.activationMatch = @"unverified";
+    } else {
+        if (pendingActivation.active) pendingActivation = {};
+        NSDictionary* activeDoc = activeWorkspaceDocument();
+        NSString* windowName = activePresentationName();
+        if (activeDoc && (!windowName.length || [activeDoc[@"name"] isEqualToString:windowName])) {
+            ctrl.documentIdentity = activeDoc[@"identity"];
+            ctrl.documentName = activeDoc[@"name"];
+        } else if (windowName.length) {
+            ctrl.documentName = windowName;
+        }
+    }
     activeSession = ctrl;
     openSessionRequest(ctrl);
     return Ok;
@@ -696,10 +877,21 @@ std::int32_t transportActive() {
 HResult startInsertSession() {
     if (!NSThread.isMainThread) return static_cast<HResult>(0x8001010eu);
     if ((activeSession && !activeSession.terminal) || stagedInsert.active) return Conflict;
+    const auto target = consumeInsertTargetFile();
     ELPptSessionController* ctrl = [ELPptSessionController new];
     ctrl.isInsert = YES;
     ctrl.sessionId = nextInsertSessionId();
     ctrl.expiresAt = [NSDate dateWithTimeIntervalSinceNow:SessionTTL];
+    if (!target.identity.empty()) {
+        ctrl.documentIdentity = [NSString stringWithUTF8String:target.identity.c_str()];
+    }
+    if (!target.name.empty()) {
+        ctrl.documentName = [NSString stringWithUTF8String:target.name.c_str()];
+    }
+    ctrl.slideId = target.slideId;
+    ctrl.slideIndex = target.slideIndex;
+    ctrl.slideWidthPt100 = target.slideWidthPt100;
+    ctrl.slideHeightPt100 = target.slideHeightPt100;
     activeSession = ctrl;
     openSessionRequest(ctrl);
     return Ok;
@@ -727,14 +919,23 @@ std::int32_t acknowledgeMacroPump() {
     return 1;
 }
 
-HResult finishPendingInsert(bool ok) {
+HResult finishPendingInsert(std::int32_t status) {
     if (!NSThread.isMainThread) return static_cast<HResult>(0x8001010eu);
     if (!stagedInsert.active) return NoConnection;
+    const bool ok = status > 0;
     const bool delivered = ok && stagedInsert.consumed;
+    const bool uncertain = !ok && stagedInsert.consumed;
+    NSString* reason = nil;
+    if (!delivered && !uncertain) {
+        if (status == -1) reason = @"target-presentation-closed";
+        else if (status == -2) reason = @"target-slide-missing";
+        else if (status == -3) reason = @"target-readonly";
+    }
     NSString* ticket = [NSString stringWithUTF8String:stagedInsert.ticket.c_str()];
     const auto sid = stagedInsert.sessionId;
     stagedInsert = {};
-    sendAck(ticket, sid, delivered);
+    removePendingInsertTargetFile();
+    sendAck(ticket, sid, delivered, uncertain, reason);
     return delivered ? Ok : Unexpected;
 }
 
@@ -853,6 +1054,34 @@ bool lastPublishedHasPresentations() {
     if (!lastPublishedWorkspace) return false;
     id list = lastPublishedWorkspace[@"presentations"];
     return [list isKindOfClass:NSArray.class] && ((NSArray*)list).count > 0;
+}
+
+NSString* workspaceNameForIdentity(NSString* identity) {
+    if (!identity.length || !lastPublishedWorkspace) return nil;
+    id list = lastPublishedWorkspace[@"presentations"];
+    if ([list isKindOfClass:NSArray.class]) {
+        for (id item in (NSArray*)list) {
+            if ([item isKindOfClass:NSDictionary.class] && [item[@"identity"] isEqual:identity] && [item[@"name"] isKindOfClass:NSString.class]) {
+                return item[@"name"];
+            }
+        }
+    }
+    id active = lastPublishedWorkspace[@"active"];
+    if ([active isKindOfClass:NSDictionary.class] && [active[@"identity"] isEqual:identity] && [active[@"name"] isKindOfClass:NSString.class]) {
+        return active[@"name"];
+    }
+    return nil;
+}
+
+NSDictionary* activeWorkspaceDocument() {
+    if (!lastPublishedWorkspace) return nil;
+    id active = lastPublishedWorkspace[@"active"];
+    if (![active isKindOfClass:NSDictionary.class]) return nil;
+    id ident = active[@"identity"], name = active[@"name"];
+    if ([ident isKindOfClass:NSString.class] && [ident hasPrefix:@"ppt:"] && [name isKindOfClass:NSString.class] && [name length] > 0) {
+        return active;
+    }
+    return nil;
 }
 
 struct ActiveWorkspaceCommand {
@@ -984,6 +1213,27 @@ void scheduleDebouncedWorkspacePublish(NSTimeInterval delaySec = 0.35) {
 
 void scheduleWorkspacePoll(std::uint64_t generation, NSTimeInterval delaySec);
 
+std::atomic<std::uint32_t> snapshotBgReads{0};
+
+dispatch_queue_t snapshotWorkQueue() {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("app.equationlab.mac.ppt.snapshot", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
+void postWorkspaceResultJson(NSData* jsonBody) {
+    if (!jsonBody.length) return;
+    (void)[[ELPptJsonRequest alloc] initWithPath:@"/api/ppt-workspace-result" jsonBody:jsonBody longPoll:YES completion:^(NSDictionary* json, NSError* error) {
+        (void)json;
+        if (error) {
+            os_log_error(pptLogger(), "ppt_workspace_result failed domain=%{public}@ code=%ld", error.domain, (long)error.code);
+        }
+    }];
+}
+
 void postWorkspaceResult(const std::string& requestId, bool ok, NSString* errorMsg, NSString* pptxBase64) {
     NSMutableDictionary* body = [@{
         @"hostId": [NSString stringWithUTF8String:ensureWorkspaceHostId().c_str()],
@@ -1016,8 +1266,12 @@ void dispatchWorkspaceCommandPump(std::uint64_t generation) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (!activeWorkspaceCmd.active || !activeWorkspaceCmd.pumpPending || activeWorkspaceCmd.generation != generation) return;
             const std::string reqId = activeWorkspaceCmd.requestId;
+            const std::string kind = activeWorkspaceCmd.kind;
             const std::string snap = activeWorkspaceCmd.snapshotPath;
             activeWorkspaceCmd = {};
+            if (kind == "activate-equation" && pendingActivation.active && pendingActivation.requestId == reqId) {
+                pendingActivation = {};
+            }
             if (!snap.empty()) unlink(snap.c_str());
             postWorkspaceResult(reqId, false, @"PowerPoint did not respond to workspace command", nil);
         });
@@ -1059,15 +1313,34 @@ void handleWorkspaceCommand(NSDictionary* json) {
     if (!snapshotPath.empty()) {
         cmdContent += "snapshotPath=" + encodeAsciiEscaped([NSString stringWithUTF8String:snapshotPath.c_str()]) + "\n";
     }
+    PendingActivationContext nextActivation{};
     if ([kind isEqualToString:@"activate-equation"]) {
+        NSNumber* slideId = [json[@"slideId"] isKindOfClass:NSNumber.class] ? json[@"slideId"] : @0;
         NSNumber* slideIndex = [json[@"slideIndex"] isKindOfClass:NSNumber.class] ? json[@"slideIndex"] : @0;
         NSNumber* shapeId = [json[@"shapeId"] isKindOfClass:NSNumber.class] ? json[@"shapeId"] : @0;
         NSString* shapeName = [json[@"shapeName"] isKindOfClass:NSString.class] ? json[@"shapeName"] : @"";
-        NSString* nativeSha = [json[@"nativeSha256"] isKindOfClass:NSString.class] ? json[@"nativeSha256"] : @"";
+        NSString* expectedSha = [json[@"expectedNativeSha256"] isKindOfClass:NSString.class] && ((NSString*)json[@"expectedNativeSha256"]).length
+            ? json[@"expectedNativeSha256"]
+            : ([json[@"nativeSha256"] isKindOfClass:NSString.class] ? json[@"nativeSha256"] : @"");
+        cmdContent += "slideId=" + std::to_string(slideId.longLongValue) + "\n";
         cmdContent += "slideIndex=" + std::to_string(slideIndex.longLongValue) + "\n";
         cmdContent += "shapeId=" + std::to_string(shapeId.longLongValue) + "\n";
         cmdContent += "shapeName=" + encodeAsciiEscaped(shapeName) + "\n";
-        cmdContent += "nativeSha256=" + encodeAsciiEscaped(nativeSha) + "\n";
+        cmdContent += "nativeSha256=" + encodeAsciiEscaped(expectedSha) + "\n";
+        cmdContent += "expectedNativeSha256=" + encodeAsciiEscaped(expectedSha) + "\n";
+        nextActivation.active = true;
+        nextActivation.requestId = requestId.UTF8String ? requestId.UTF8String : "";
+        nextActivation.identity = identity.UTF8String ? identity.UTF8String : "";
+        NSString* knownName = workspaceNameForIdentity(identity);
+        if (knownName.length && knownName.UTF8String) nextActivation.name = knownName.UTF8String;
+        nextActivation.slideId = slideId.longLongValue > 0 ? slideId.longLongValue : 0;
+        nextActivation.slideIndex = slideIndex.longLongValue > 0 ? slideIndex.longLongValue : 0;
+        nextActivation.shapeId = shapeId.longLongValue > 0 ? shapeId.longLongValue : 0;
+        if (expectedSha.length == 64 && expectedSha.UTF8String) {
+            nextActivation.expectedNativeSha256 = expectedSha.UTF8String;
+        }
+        nextActivation.fuzzyMatch = false;
+        nextActivation.expiresAt = CFAbsoluteTimeGetCurrent() + 20.0;
     }
 
     const std::string cmdFile = dir + "/workspace-cmd.txt";
@@ -1080,6 +1353,7 @@ void handleWorkspaceCommand(NSDictionary* json) {
         unlink(activeWorkspaceCmd.snapshotPath.c_str());
     }
     activeWorkspaceCmd = {};
+    pendingActivation = nextActivation;
     activeWorkspaceCmd.active = true;
     activeWorkspaceCmd.pumpPending = true;
     activeWorkspaceCmd.generation = ++nextPumpGeneration;
@@ -1226,6 +1500,7 @@ void stopWorkspacePolling() {
         unlink(activeWorkspaceCmd.snapshotPath.c_str());
     }
     activeWorkspaceCmd = {};
+    pendingActivation = {};
     lastPublishedWorkspace = nil;
     lastPublishedWindowSignature.clear();
     workspaceEmptyWindowRefreshes = 0;
@@ -1312,6 +1587,12 @@ std::int32_t acknowledgeWorkspaceCommand() {
     return 1;
 }
 
+std::int32_t markActivationMatch(std::int32_t matchFlags) {
+    if (!NSThread.isMainThread || !pendingActivation.active) return 0;
+    pendingActivation.fuzzyMatch = (matchFlags == 2);
+    return 1;
+}
+
 HResult finishWorkspaceCommand(std::int32_t status) {
     if (!NSThread.isMainThread) return static_cast<HResult>(0x8001010eu);
     if (!activeWorkspaceCmd.active) return NoConnection;
@@ -1326,24 +1607,100 @@ HResult finishWorkspaceCommand(std::int32_t status) {
     }
 
     if (kind == "capture-presentation") {
-        NSData* snapshotBytes = nil;
-        if (status != 0 && !snapshotPath.empty()) {
-            snapshotBytes = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:snapshotPath.c_str()]];
+        if (status == 0 || snapshotPath.empty()) {
+            if (!snapshotPath.empty()) unlink(snapshotPath.c_str());
+            postWorkspaceResult(requestId, false, @"PowerPoint failed to save presentation snapshot", nil);
+            return Unexpected;
         }
-        if (!snapshotPath.empty()) {
-            unlink(snapshotPath.c_str());
+        int fd = open(snapshotPath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        // Unlink the temporary path immediately so no file leaks even if
+        // PowerPoint exits while the background queue finishes reading fd.
+        unlink(snapshotPath.c_str());
+        if (fd < 0) {
+            postWorkspaceResult(requestId, false, @"PowerPoint failed to save presentation snapshot", nil);
+            return Unexpected;
         }
-        if (status != 0 && snapshotBytes.length > 0 && snapshotBytes.length <= 64 * 1024 * 1024) {
-            NSString* b64 = [snapshotBytes base64EncodedStringWithOptions:0];
-            postWorkspaceResult(requestId, true, nil, b64);
-            return Ok;
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+            close(fd);
+            postWorkspaceResult(requestId, false, @"PowerPoint failed to save presentation snapshot", nil);
+            return Unexpected;
         }
-        postWorkspaceResult(requestId, false, @"PowerPoint failed to save presentation snapshot", nil);
-        return Unexpected;
+        const auto fileSize = static_cast<std::uint64_t>(st.st_size);
+        if (fileSize > MaxSnapshotBytes) {
+            close(fd);
+            postWorkspaceResult(requestId, false, @"PowerPoint presentation snapshot exceeds 64 MiB limit", nil);
+            return InvalidArgument;
+        }
+        const std::size_t expectedBytes = static_cast<std::size_t>(fileSize);
+        const std::string hostId = ensureWorkspaceHostId();
+        const std::uint64_t pollGen = workspacePollGeneration;
+        dispatch_async(snapshotWorkQueue(), ^{
+            @autoreleasepool {
+                const bool onBackground = !NSThread.isMainThread;
+                NSMutableData* snapshotBytes = [NSMutableData dataWithLength:expectedBytes];
+                bool readOk = (snapshotBytes != nil);
+                std::size_t totalRead = 0;
+                auto* dst = static_cast<std::uint8_t*>(snapshotBytes.mutableBytes);
+                while (readOk && totalRead < expectedBytes) {
+                    ssize_t n = read(fd, dst + totalRead, expectedBytes - totalRead);
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        readOk = false;
+                        break;
+                    }
+                    if (n == 0) break;
+                    totalRead += static_cast<std::size_t>(n);
+                }
+                if (readOk && totalRead == expectedBytes) {
+                    std::uint8_t extra = 0;
+                    if (read(fd, &extra, 1) > 0) readOk = false;
+                }
+                close(fd);
+                if (!readOk || totalRead == 0 || totalRead != expectedBytes || totalRead > MaxSnapshotBytes) {
+                    if (snapshotBytes.length) std::memset(snapshotBytes.mutableBytes, 0, snapshotBytes.length);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (!workspacePollingActive || pollGen != workspacePollGeneration) return;
+                        postWorkspaceResult(requestId, false, @"PowerPoint failed to read presentation snapshot", nil);
+                    });
+                    return;
+                }
+                if (onBackground) snapshotBgReads.fetch_add(1);
+                NSString* b64 = [snapshotBytes base64EncodedStringWithOptions:0];
+                std::memset(snapshotBytes.mutableBytes, 0, snapshotBytes.length);
+                snapshotBytes = nil;
+                NSData* jsonBody = nil;
+                if (b64.length) {
+                    NSDictionary* payload = @{
+                        @"hostId": [NSString stringWithUTF8String:hostId.c_str()],
+                        @"requestId": [NSString stringWithUTF8String:requestId.c_str()],
+                        @"ok": @YES,
+                        @"pptxBase64": b64
+                    };
+                    jsonBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!workspacePollingActive || pollGen != workspacePollGeneration) return;
+                    if (jsonBody.length) {
+                        postWorkspaceResultJson(jsonBody);
+                    } else {
+                        postWorkspaceResult(requestId, false, @"PowerPoint failed to encode presentation snapshot", nil);
+                    }
+                });
+            }
+        });
+        return Ok;
     }
 
+    if (status == 0 && kind == "activate-equation" && pendingActivation.active && pendingActivation.requestId == requestId) {
+        pendingActivation = {};
+    }
     postWorkspaceResult(requestId, status != 0, status != 0 ? nil : @"PowerPoint could not activate equation", nil);
     return status != 0 ? Ok : Unexpected;
+}
+
+std::uint32_t snapshotBackgroundReadCount() {
+    return snapshotBgReads.load();
 }
 
 } // namespace ppt_bridge

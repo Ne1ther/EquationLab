@@ -25,6 +25,15 @@ final class WorkbenchInteractionTests: XCTestCase {
         state.busy = true
         XCTAssertEqual(DocumentToolAvailability(state: state), .busy)
         XCTAssertNil(DocumentToolAvailability(state: state).refreshAction)
+        state.busy = false
+        state.wordDocumentContextMissing = true
+        let contextMissing = DocumentToolAvailability(state: state)
+        XCTAssertEqual(contextMissing, .contextMissing)
+        XCTAssertEqual(contextMissing.refreshAction, "nativeRebindWordDocument")
+        state.wordDocumentRebinding = true
+        XCTAssertEqual(DocumentToolAvailability(state: state), .loading)
+        state.wordDocumentRebinding = false
+        state.wordDocumentContextMissing = false
         state.wordOutcomeUnknown = true
         XCTAssertEqual(DocumentToolAvailability(state: state), .unconfirmedSave)
         XCTAssertNil(DocumentToolAvailability(state: state).refreshAction)

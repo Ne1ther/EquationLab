@@ -392,3 +392,78 @@ test('P0-2: transient enrichment RPC errors retry inside the loop, preserve vali
   assert.equal(e.initial.catalogueRows,undefined,`mismatched catalogue rows must be cleared (${mismatch})`);
  }
 });
+
+test('P0-2 (host supplement): rebindWordDocument preserves active draft across mismatch failure and upgrades into enrichment on verified rebind',async()=>{
+ const rebindAndLoader=app.slice(app.indexOf('async function rebindWordDocument('),app.indexOf('async function loadWordThumbnails('));
+ const ownerSha='f'.repeat(64);
+ const makeHarness=rpcHandler=>{
+  const initial={hasDocumentContext:false,path:'single.docx',activeIndex:0,objects:[{index:0,mainDocument:true,nativeSha256:ownerSha,editorBaseline:'original',layout:{mode:'unknown'}}]};
+  const field={value:'user unsaved draft + 42'};
+  const messages=[],calls=[];
+  const context=vm.createContext({
+   window:{workbenchEnglish:false,wordSessionGeneration:0,wordDocumentWorkspace:{accepted:doc=>calls.push(['accepted',doc]),remember:doc=>calls.push(['remember',doc])}},
+   wordTicket:'a'.repeat(64),source:initial,selected:initial.objects[0],mf:field,editingRuler:[{position:50,type:1}],mode:'rebuild',
+   busy:false,wordSaveQueued:false,wordOutcomeUnknown:false,wordCommitRunning:null,wordNavigating:false,validationRunning:null,validationPending:false,valid:true,validatedFormulaKey:'old',
+   formulaKey:()=>context.source.path+':'+field.value,Date,setTimeout:fn=>{fn();},
+   native:rpcHandler,
+   loadObjectLayout:obj=>calls.push(['loadLayout',obj.layout?.mode]),
+   wordLayout:()=>({mode:'display'}),
+   renderObjects:async()=>calls.push(['render']),
+   controls:()=>calls.push(['controls']),
+   requestWorkbenchSync:()=>calls.push(['sync']),
+   loadWordThumbnails:()=>calls.push(['thumbnails']),
+   $:()=>({textContent:''}),
+   message:(text,err)=>messages.push({text,err}),
+  });
+  vm.runInContext(rebindAndLoader,context);
+  return {context,initial,field,messages,calls};
+ };
+
+ // 1. Mismatch keeps single-equation mode and preserves live user draft intact.
+ {
+  const h=makeHarness(async(action)=>{
+   assert.equal(action,'wordSessionRebind');
+   return {state:'failed',reason:'mismatch'};
+  });
+  const ok=await h.context.rebindWordDocument();
+  assert.equal(ok,false);
+  assert.equal(h.context.source,h.initial);
+  assert.equal(h.context.source.hasDocumentContext,false);
+  assert.equal(h.context.source.documentRebindFailed,true);
+  assert.equal(h.field.value,'user unsaved draft + 42','draft must never be lost on rebind failure');
+  assert.match(h.messages.at(-1).text,/保持单公式编辑模式并保留当前草稿/);
+ }
+
+ // 2. Verified rebind with partial selection snapshot preserves draft and triggers catalogue enrichment.
+ {
+  let rebindStep=0;
+  const partialRebound={
+   wordTicket:'a'.repeat(64),hasDocumentContext:true,documentLoading:true,documentIdentity:'word:88',documentSnapshot:300,
+   documentPosition:4,documentTotal:10,activeIndex:0,path:'rebound-partial.docx',
+   objects:[{index:0,mainDocument:true,nativeSha256:ownerSha,latex:'original',layout:{mode:'display'}}],
+  };
+  const fullDocument={
+   wordTicket:'a'.repeat(64),hasDocumentContext:true,documentLoading:false,documentIdentity:'word:88',documentSnapshot:301,
+   activeIndex:4,path:'rebound-full.docx',documentContext:{count:10},
+   objects:Array.from({length:10},(_,index)=>({index,mainDocument:true,nativeSha256:index===4?ownerSha:String(index).padStart(64,'0'),latex:'original',layout:{mode:'display'}})),
+  };
+  const h=makeHarness(async(action,payload)=>{
+   if(action==='wordSessionRebind'){
+    rebindStep++;
+    if(rebindStep===1){assert.equal(payload.start,true);return {state:'pending'};}
+    return {state:'available',document:partialRebound};
+   }
+   assert.equal(action,'wordSessionDocument');
+   return {state:'available',document:fullDocument};
+  });
+  const ok=await h.context.rebindWordDocument();
+  assert.equal(ok,true);
+  await h.context.source.documentReady;
+  assert.equal(h.context.source,fullDocument,'partial rebind automatically enriched into full document');
+  assert.equal(h.context.source.hasDocumentContext,true);
+  assert.equal(h.context.selected.index,4);
+  assert.equal(h.context.selected.editorBaseline,'original');
+  assert.equal(h.field.value,'user unsaved draft + 42','user draft must survive both rebind and full enrichment untouched');
+  assert.ok(h.calls.some(c=>c[0]==='accepted'&&c[1]===partialRebound));
+ }
+});

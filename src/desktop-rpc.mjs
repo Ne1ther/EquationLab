@@ -251,7 +251,7 @@ async function readWordSession(ticket,execution={},initial=false){
  const hasDocumentContext=Boolean(session.document&&!powerpoint&&session.document.path);
  const documentContext=session.documentContext??{state:hasDocumentContext?'available':'missing',reason:hasDocumentContext?'legacy-capture':'not-captured',identity:documentIdentity,snapshot:null,count:hasDocumentContext?result.objects.filter(object=>object.mainDocument===true).length:0,index:hasDocumentContext?activeIndex:null};
  if(savedCatalogue&&result.objects.length!==documentContext.count)throw Error('Word directory count changed while reading');
- return {...result,documentNumberingRevision:session.document?.numberingRevision??result.documentNumberingRevision,...insertion&&(session.document?.scope==='insertion'||powerpoint)?{objects:[]}:{},activePath:session.path,activeIndex,documentName:session.document?.name??null,documentIdentity,documentSnapshot:session.document?.snapshot??null,...powerpoint?{host:'powerpoint',...session.document?.requestId?{requestId:session.document.requestId}:{}}:{},...['selection','insertion'].includes(session.document?.scope)?{documentLoading:true,documentPosition:session.document.position,documentTotal:session.document.count}:{},...savedCatalogue?{savedCatalogue:true,documentLoading:true,documentPosition:activeIndex,documentTotal:documentContext.count}:{},...session.document?.scope==='selection'&&typeof session.catalogProof==='string'?{catalogProof:session.catalogProof,cataloguePreviewAvailable:session.cataloguePreviewAvailable===true}:{},documentContext,hasDocumentContext,wordNumberingSupported:session.numberingSupport===true,wordNumberingContextSupported:session.numberingContextSupport===true,wordNumberingExistingSupported:session.numberingExistingSupport===true&&session.acknowledgement===true,...insertion?{insertion:true,...session.layout?{insertionLayout:session.layout}:{},wordInsertionTargetCheckSupported:session.insertionTargetCheckSupport===true}:{},wordTicket:ticket};
+ return {...result,documentNumberingRevision:session.document?.numberingRevision??result.documentNumberingRevision,...insertion&&(session.document?.scope==='insertion'||powerpoint)?{objects:[]}:{},activePath:session.path,activeIndex,documentName:session.document?.name??null,documentIdentity,documentSnapshot:session.document?.snapshot??null,...powerpoint?{host:'powerpoint',...session.document?.requestId?{requestId:session.document.requestId}:{},...session.document?.activationMatch?{activationMatch:session.document.activationMatch}:{},...session.document?.slideId!==undefined?{slideId:session.document.slideId}:{},...session.document?.slideIndex!==undefined?{slideIndex:session.document.slideIndex}:{},...session.document?.shapeId!==undefined?{shapeId:session.document.shapeId}:{},...session.document?.slideWidthPt100!==undefined?{slideWidthPt100:session.document.slideWidthPt100}:{},...session.document?.slideHeightPt100!==undefined?{slideHeightPt100:session.document.slideHeightPt100}:{}}:{},...['selection','insertion'].includes(session.document?.scope)?{documentLoading:true,documentPosition:session.document.position,documentTotal:session.document.count}:{},...savedCatalogue?{savedCatalogue:true,documentLoading:true,documentPosition:activeIndex,documentTotal:documentContext.count}:{},...session.document?.scope==='selection'&&typeof session.catalogProof==='string'?{catalogProof:session.catalogProof,cataloguePreviewAvailable:session.cataloguePreviewAvailable===true}:{},documentContext,hasDocumentContext,wordNumberingSupported:session.numberingSupport===true,wordNumberingContextSupported:session.numberingContextSupport===true,wordNumberingExistingSupported:session.numberingExistingSupport===true&&session.acknowledgement===true,...insertion?{insertion:true,...session.layout?{insertionLayout:session.layout}:{},wordInsertionTargetCheckSupported:session.insertionTargetCheckSupport===true}:{},wordTicket:ticket};
 }
 
 function insertionLayout(value,retained){
@@ -397,6 +397,10 @@ export async function desktopRequest(request,execution={}) {
  if(action==='wordSessionVerifyInsertion')return wordSession('native-insert-verify',{ticket:payload.ticket});
  if(action==='wordSessionDocument'){
   const status=await wordSession('native-enrich-request',{ticket:payload.ticket,...payload.catalogueCount!==undefined?{catalogueCount:payload.catalogueCount}:{}});
+  return status.state==='available'?{state:'available',document:await readWordSession(payload.ticket,execution)}:status;
+ }
+ if(action==='wordSessionRebind'){
+  const status=await wordSession('native-rebind-request',{ticket:payload.ticket,...payload.start===true?{start:true}:{}});
   return status.state==='available'?{state:'available',document:await readWordSession(payload.ticket,execution)}:status;
  }
  if(action==='wordSessionObject'){
@@ -697,7 +701,7 @@ function writeWorkerReply(reply){
 if(await isMainModule(import.meta.url)){
  if(process.argv.includes('--stdio-worker')){
   const rendering=createRenderScheduler(warmNativeRenderer().catch(()=>process.stderr.write('Renderer warmup failed\n')));
-  const control=new Set(['wordSessionRead','wordSessionVerifyInsertion','wordSessionDocument','wordSessionObject','wordSessionCancel','wordSessionStatus','wordSessionNavigate','wordDocumentOpen','wordDocumentStatus','wordDocumentCancel','wordDocumentThumbnailCancel','wordWorkspaceStatus','pptWorkspaceStatus','pptDocumentOpen','pptDocumentThumbnails','pptEquationActivate','typography-default','numberingPreview','draftStatus','draftSave','draftClear']),inflight=new Set();
+  const control=new Set(['wordSessionRead','wordSessionVerifyInsertion','wordSessionDocument','wordSessionRebind','wordSessionObject','wordSessionCancel','wordSessionStatus','wordSessionNavigate','wordDocumentOpen','wordDocumentStatus','wordDocumentCancel','wordDocumentThumbnailCancel','wordWorkspaceStatus','pptWorkspaceStatus','pptDocumentOpen','pptDocumentThumbnails','pptEquationActivate','typography-default','numberingPreview','draftStatus','draftSave','draftClear']),inflight=new Set();
   // One app-owned process, no socket/listener. Preserve the existing one-shot
   // protocol for installers and tooling. A rejected request never poisons the
   // next request, and all writes/exports retain the same validation path.
@@ -719,7 +723,7 @@ if(await isMainModule(import.meta.url)){
     const before=performance.now();let lastYield=-Infinity,queuedMs=0;
     const checkpoint=async()=>{if(performance.now()-lastYield>=8){await new Promise(resolve=>setImmediate(resolve));lastYield=performance.now();}};
     const scheduleThumbnail=isThumbnailBatch?task=>rendering.enqueue(task,{priority:isCachedThumbnail&&!request.payload?.visible?3:2,onTiming:value=>{queuedMs+=value.queuedMs;}}):undefined;
-    const context=request.action==='wordSessionDocument'?{snapshotCheckpoint:checkpoint}:isThumbnailBatch?{snapshotCheckpoint:checkpoint,scheduleThumbnail}:undefined;
+    const context=(request.action==='wordSessionDocument'||request.action==='wordSessionRebind')?{snapshotCheckpoint:checkpoint}:isThumbnailBatch?{snapshotCheckpoint:checkpoint,scheduleThumbnail}:undefined;
     const result=await run(context);
     const totalMs=performance.now()-before;
     timing={queuedMs,executionMs:Math.max(0,totalMs-queuedMs),elapsedMs:performance.now()-start,outcome:result.ok?'fulfilled':'rejected'};

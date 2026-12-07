@@ -4,15 +4,18 @@
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fstream>
+#include <fcntl.h>
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <vector>
 
 using namespace bridge_probe;
@@ -41,6 +44,8 @@ struct ClientSite final : OleClientSite {
     Storage* storage = nullptr;
     PersistStorage* persist = nullptr;
     int saves = 0;
+    HResult forcedSaveResult = Ok;
+    bool skipPersistOnFailure = false;
 
     HResult QueryInterface(const Guid& iid, void** out) override {
         if (!out) return PointerError;
@@ -54,8 +59,10 @@ struct ClientSite final : OleClientSite {
     ULong Release() override { return --refs; }
     HResult SaveObject() override {
         ++saves;
+        if (forcedSaveResult < 0 && skipPersistOnFailure) return forcedSaveResult;
         auto hr = persist->Save(storage, 1);
         if (hr != Ok) return hr;
+        if (forcedSaveResult < 0) return forcedSaveResult;
         hr = storage->Commit(0);
         return hr == Ok ? persist->SaveCompleted(nullptr) : hr;
     }
@@ -70,6 +77,26 @@ struct ClientSite final : OleClientSite {
     HResult ShowObject() override { return Ok; }
     HResult OnShowWindow(std::int32_t) override { return Ok; }
     HResult RequestNewObjectLayout() override { return NotImplemented; }
+};
+
+struct TestViewSink final : AdviseSink {
+    ULong refs = 1;
+    int viewChanges = 0;
+    HResult QueryInterface(const Guid& iid, void** out) override {
+        if (!out) return PointerError;
+        *out = nullptr;
+        if (!equal(iid, UnknownId) && !equal(iid, oleIid(0x10f))) return NoInterface;
+        *out = this;
+        AddRef();
+        return Ok;
+    }
+    ULong AddRef() override { return ++refs; }
+    ULong Release() override { return --refs; }
+    void OnDataChange(FormatEtc*, StgMedium*) override {}
+    void OnViewChange(std::uint32_t, std::int32_t) override { ++viewChanges; }
+    void OnRename(Unknown*) override {}
+    void OnSave() override {}
+    void OnClose() override {}
 };
 
 class ForeignFactory final : public ClassFactory {
@@ -225,9 +252,13 @@ int main(int argc, char** argv) {
         auto testNotifyWs = symbol<HResult (*)()>(bridge, "ELPptTestNotifyWorkspacePublished");
         auto ackWsCmd = symbol<std::int32_t (*)()>(bridge, "ELPptAckWorkspaceCommand");
         auto testFinishWsCmd = symbol<HResult (*)(std::int32_t)>(bridge, "ELPptTestFinishWorkspaceCommand");
+        auto testMarkAct = symbol<std::int32_t (*)(std::int32_t)>(bridge, "ELPptTestMarkActivationMatch");
+        auto testLiveObjects = symbol<std::uint32_t (*)()>(bridge, "ELPptTestLiveObjectCount");
+        auto testSnapBgReads = symbol<std::uint32_t (*)()>(bridge, "ELPptTestSnapshotBackgroundReads");
         require(initShipping && testRegister && testWriteReg && testConfig && testStartInsert &&
                 testFinishInsert && testWriteReceipt && testRevoke && regState && transportActive && hasPending &&
-                widthPt100 && heightPt100 && ackPump && testStartWs && testStopWs && testNotifyWs && ackWsCmd && testFinishWsCmd,
+                widthPt100 && heightPt100 && ackPump && testStartWs && testStopWs && testNotifyWs && ackWsCmd &&
+                testFinishWsCmd && testMarkAct && testLiveObjects && testSnapBgReads,
                 "Resolve exported C symbols");
 
         if (mode == "--build-registry") {
@@ -411,9 +442,133 @@ int main(int argc, char** argv) {
             loaded->Close(1);
             site.persist->Release();
             loaded->Release();
-            storage->Release();
+            require(testLiveObjects() == 0, "Zero live equation objects after normal edit");
 
-            // 6. PowerPoint Workspace Discovery, Snapshot Capture & Equation Activation round-trip.
+            // 5c. P0-5: SaveObject failure without host notifications rolls back state, sends failed ack, and cleans up session/refs.
+            {
+                ClientSite failSite;
+                failSite.storage = storage;
+                failSite.forcedSaveResult = Unexpected;
+                failSite.skipPersistOnFailure = true;
+                OleObject* failObj = nullptr;
+                require(oleLoad(storage, OleObjectId, &failSite, reinterpret_cast<void**>(&failObj)) == Ok && failObj, "OleLoad for P0-5 clean failure");
+                require(failObj->QueryInterface(PersistStorageId, reinterpret_cast<void**>(&failSite.persist)) == Ok, "QI persist for P0-5 clean failure");
+                SizeL extBefore{};
+                require(failObj->GetExtent(1, &extBefore) == Ok, "GetExtent before failed save");
+                lastLaunchedUrl.clear();
+                require(failObj->DoVerb(0, nullptr, &failSite, 0, nullptr, nullptr) == Ok, "DoVerb for P0-5 clean failure");
+                require(pumpRunLoopUntil([]() { return !lastLaunchedUrl.empty(); }), "Receive ticket for P0-5 clean failure");
+                const std::string failTicket = extractTicket(lastLaunchedUrl);
+                NSDictionary* failComplete = postJsonSync(baseUrl + "/test-complete-edit", @{@"ticket": [NSString stringWithUTF8String:failTicket.c_str()]});
+                require([failComplete[@"ok"] boolValue], "Complete edit on server for P0-5 clean failure");
+                static ClientSite* watchedFailSite = nullptr;
+                watchedFailSite = &failSite;
+                require(pumpRunLoopUntil([]() { return watchedFailSite->saves == 1 && watchedActive() == 0; }, 5.0),
+                        "SaveObject failure ran once and retired transport");
+                watchedTicket = failTicket;
+                require(pumpRunLoopUntil([]() {
+                    NSDictionary* st = postJsonSync(watchedBaseUrl + "/test-status", @{@"ticket": [NSString stringWithUTF8String:watchedTicket.c_str()]});
+                    return [st[@"state"] isEqualToString:@"failed"];
+                }, 5.0), "P0-5 clean rollback failure acked as failed");
+                SizeL extAfter{};
+                require(failObj->GetExtent(1, &extAfter) == Ok && extAfter.width == extBefore.width && extAfter.height == extBefore.height,
+                        "P0-5 clean failure rolled back extent");
+                require(failSite.persist->IsDirty() == 1 && readStream(storage) == updatedNative,
+                        "P0-5 clean failure restored clean dirty state and preserved storage");
+                require(failObj->Close(0) == Ok && failSite.saves == 1, "P0-5 Close(0) succeeds cleanly without re-saving");
+                failSite.persist->Release();
+                failObj->Release();
+                require(failSite.refs == 1 && testLiveObjects() == 0, "P0-5 clean failure leaked zero sessions or EquationObject refs");
+            }
+
+            // 5d. P0-5: SaveObject failure AFTER notifying view sink rolls back memory, sends uncertain->unconfirmed, and leaks zero refs.
+            {
+                ClientSite notifySite;
+                notifySite.storage = storage;
+                notifySite.forcedSaveResult = Unexpected;
+                notifySite.skipPersistOnFailure = true;
+                OleObject* notifyObj = nullptr;
+                require(oleLoad(storage, OleObjectId, &notifySite, reinterpret_cast<void**>(&notifyObj)) == Ok && notifyObj, "OleLoad for P0-5 uncertain failure");
+                require(notifyObj->QueryInterface(PersistStorageId, reinterpret_cast<void**>(&notifySite.persist)) == Ok, "QI persist for P0-5 uncertain failure");
+                ViewObject2* notifyView = nullptr;
+                require(notifyObj->QueryInterface(ViewObject2Id, reinterpret_cast<void**>(&notifyView)) == Ok && notifyView, "QI IViewObject2 for P0-5 uncertain");
+                TestViewSink viewSink;
+                require(notifyView->SetAdvise(1, 0, &viewSink) == Ok, "Attach view advise sink for P0-5 uncertain");
+                lastLaunchedUrl.clear();
+                require(notifyObj->DoVerb(0, nullptr, &notifySite, 0, nullptr, nullptr) == Ok, "DoVerb for P0-5 uncertain failure");
+                require(pumpRunLoopUntil([]() { return !lastLaunchedUrl.empty(); }), "Receive ticket for P0-5 uncertain failure");
+                const std::string uncTicket = extractTicket(lastLaunchedUrl);
+                NSDictionary* uncComplete = postJsonSync(baseUrl + "/test-complete-edit", @{@"ticket": [NSString stringWithUTF8String:uncTicket.c_str()]});
+                require([uncComplete[@"ok"] boolValue], "Complete edit on server for P0-5 uncertain failure");
+                static ClientSite* watchedUncSite = nullptr;
+                watchedUncSite = &notifySite;
+                require(pumpRunLoopUntil([]() { return watchedUncSite->saves == 1 && watchedActive() == 0; }, 5.0),
+                        "SaveObject uncertain failure ran once and retired transport");
+                watchedTicket = uncTicket;
+                require(pumpRunLoopUntil([]() {
+                    NSDictionary* st = postJsonSync(watchedBaseUrl + "/test-status", @{@"ticket": [NSString stringWithUTF8String:watchedTicket.c_str()]});
+                    return [st[@"state"] isEqualToString:@"unconfirmed"];
+                }, 5.0), "P0-5 host-notified SaveObject failure acked as uncertain -> unconfirmed");
+                require(viewSink.viewChanges == 1 && notifySite.persist->IsDirty() == 1 && readStream(storage) == updatedNative,
+                        "P0-5 uncertain failure notified sink yet rolled back in-memory dirty/native state");
+                require(notifyObj->Close(0) == Ok && notifySite.saves == 1, "P0-5 Close(0) after uncertain failure succeeds cleanly");
+                notifyView->Release();
+                notifySite.persist->Release();
+                notifyObj->Release();
+                require(viewSink.refs == 1 && notifySite.refs == 1 && testLiveObjects() == 0,
+                        "P0-5 uncertain failure leaked zero sessions, sinks, or EquationObject refs");
+            }
+
+            // 5e. P0-3: Bound insert target (Presentation identity + SlideID + size) survives switch and rejects closed presentation / deleted slide cleanly.
+            {
+                const std::string targetFile = receiptDir + "/insert-target.txt";
+                std::ofstream tOut(targetFile, std::ios::binary);
+                tOut << "identity=ppt:/tmp/deck-A.pptx\n";
+                tOut << "name=deck-A.pptx\n";
+                tOut << "slideId=257\n";
+                tOut << "slideIndex=1\n";
+                tOut << "slideWidthPt100=96000\n";
+                tOut << "slideHeightPt100=54000\n";
+                tOut.close();
+                lastLaunchedUrl.clear();
+                lastPumpedMacro.clear();
+                require(testStartInsert() == Ok, "P0-3 start insert with bound target file");
+                require(![NSFileManager.defaultManager fileExistsAtPath:[NSString stringWithUTF8String:targetFile.c_str()]],
+                        "P0-3 insert-target.txt consumed immediately");
+                require(pumpRunLoopUntil([]() { return !lastLaunchedUrl.empty(); }), "P0-3 receive insert ticket");
+                const std::string boundTicket = extractTicket(lastLaunchedUrl);
+                NSDictionary* readMeta = postJsonSync(baseUrl + "/api/native-read", @{@"ticket": [NSString stringWithUTF8String:boundTicket.c_str()]});
+                NSDictionary* docMeta = readMeta[@"document"];
+                require([docMeta[@"identity"] isEqualToString:@"ppt:/tmp/deck-A.pptx"] &&
+                        [docMeta[@"name"] isEqualToString:@"deck-A.pptx"] &&
+                        [docMeta[@"slideId"] intValue] == 257 &&
+                        [docMeta[@"slideIndex"] intValue] == 1 &&
+                        [docMeta[@"slideWidthPt100"] intValue] == 96000 &&
+                        [docMeta[@"slideHeightPt100"] intValue] == 54000,
+                        "P0-3 insert session carries bound Presentation identity, SlideID, and slide size");
+                NSDictionary* compReply = postJsonSync(baseUrl + "/test-complete-insert", @{@"ticket": [NSString stringWithUTF8String:boundTicket.c_str()]});
+                require([compReply[@"ok"] boolValue], "P0-3 complete bound insert on server");
+                require(pumpRunLoopUntil([]() { return !lastPumpedMacro.empty(); }), "P0-3 pump ELPptCompletePendingInsert");
+                require(ackPump() == 1 && hasPending() == 1, "P0-3 pending insert staged");
+                NSString* pendingPath = [NSString stringWithFormat:@"%s/pending-insert.txt", receiptDir.c_str()];
+                NSString* pendingText = [NSString stringWithContentsOfFile:pendingPath encoding:NSUTF8StringEncoding error:nil];
+                require([pendingText containsString:@"identity=ppt:/tmp/deck-A.pptx"] &&
+                        [pendingText containsString:@"slideId=257"] &&
+                        [pendingText containsString:@"slideWidthPt100=96000"] &&
+                        [pendingText containsString:@"slideHeightPt100=54000"],
+                        "P0-3 pending-insert.txt preserves exact bound target even if user switched presentations");
+                // Simulate target Presentation A closed -> VBA reports -1 without calling AddOLEObject.
+                require(testFinishInsert(-1) == Unexpected, "P0-3 finish insert with closed target fails safely");
+                require(![NSFileManager.defaultManager fileExistsAtPath:pendingPath], "P0-3 pending-insert.txt cleaned on rejection");
+                watchedTicket = boundTicket;
+                require(pumpRunLoopUntil([]() {
+                    NSDictionary* st = postJsonSync(watchedBaseUrl + "/test-status", @{@"ticket": [NSString stringWithUTF8String:watchedTicket.c_str()]});
+                    return [st[@"state"] isEqualToString:@"failed"] &&
+                           [st[@"reason"] isEqualToString:@"target-presentation-closed"];
+                }, 5.0), "P0-3 closed presentation reports target-presentation-closed so Editor keeps draft");
+            }
+
+            // 6. PowerPoint Workspace Discovery, Snapshot Capture (P1-6) & Equation Activation (P0-4) round-trip.
             require(testStartWs(receiptDir.c_str()) == Ok, "Start PowerPoint workspace polling");
             {
                 // Write ASCII-escaped workspace-state.txt with Chinese filename.
@@ -460,6 +615,7 @@ int main(int argc, char** argv) {
                 if ([line hasPrefix:@"snapshotPath="]) snapPath = [line substringFromIndex:13];
             }
             require(snapPath.length > 0 && [samplePptx writeToFile:snapPath atomically:YES], "Write simulated SaveCopyAs snapshot");
+            const auto bgReadsBefore = testSnapBgReads();
             require(testFinishWsCmd(1) == Ok, "Finish workspace capture command");
             require(![NSFileManager.defaultManager fileExistsAtPath:snapPath], "Bridge immediately deletes temp snapshot file");
             require(pumpRunLoopUntil([]() { return false; }, 0.05) || true, "Pump runloop");
@@ -469,48 +625,140 @@ int main(int argc, char** argv) {
                     [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
                 }
             }
+            require(testSnapBgReads() == bgReadsBefore + 1, "P1-6 snapshot file read/encode executed on background serial queue");
             require(openDone && [openResult[@"ok"] boolValue] && ((NSArray*)openResult[@"objects"]).count == 1 &&
+                    [openResult[@"objects"][0][@"slideId"] intValue] == 256 &&
                     [openResult[@"objects"][0][@"shapeId"] intValue] == 42 &&
                     [openResult[@"objects"][0][@"latex"] isEqualToString:@"a^{2}+b^{2}=c^{2}"],
-                    "ppt-document-open returns parsed slide equation from live bridge snapshot");
+                    "ppt-document-open returns parsed slide equation with stable slideId from live bridge snapshot");
+            NSString* sampleNativeSha = openResult[@"objects"][0][@"nativeSha256"];
+            require(sampleNativeSha.length == 64, "ppt-document-open returned 64-hex nativeSha256");
 
-            // 6b. Trigger /api/ppt-equation-activate asynchronously and verify command file + completion.
-            lastPumpedMacro.clear();
-            __block NSDictionary* activateResult = nil;
-            __block bool activateDone = false;
+            // 6a2. P1-6: >64 MiB snapshot rejected in O(1) before reading, temp file deleted immediately, zero bg reads.
             {
-                NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"%s/api/ppt-equation-activate", baseUrl.c_str()]]];
+                const auto bgBeforeOversize = testSnapBgReads();
+                lastPumpedMacro.clear();
+                __block NSDictionary* oversizeResult = nil;
+                __block bool oversizeDone = false;
+                NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"%s/api/ppt-document-open", baseUrl.c_str()]]];
                 req.HTTPMethod = @"POST";
                 [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-                req.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
-                    @"identity": @"ppt:/tmp/测试.pptx",
-                    @"slideIndex": @1,
-                    @"shapeId": @42,
-                    @"shapeName": @"Equation 1"
-                } options:0 error:nil];
+                req.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"identity": @"ppt:/tmp/测试.pptx"} options:0 error:nil];
                 [[NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData* data, NSURLResponse*, NSError*) {
-                    if (data) activateResult = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                    activateDone = true;
+                    if (data) oversizeResult = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                    oversizeDone = true;
                 }] resume];
-            }
-            require(pumpRunLoopUntil([]() { return lastPumpedMacro == "EquationLabPowerPoint.ppam!EquationLabPptRibbon.ELPptRunWorkspaceCommand"; }, 5.0),
-                    "Receive ELPptRunWorkspaceCommand macro pump for activate-equation");
-            require(ackWsCmd() == 1, "Acknowledge workspace activate command");
-            NSString* actCmdText = [NSString stringWithContentsOfFile:[NSString stringWithFormat:@"%s/workspace-cmd.txt", receiptDir.c_str()]
-                                                             encoding:NSUTF8StringEncoding error:nil];
-            require([actCmdText containsString:@"kind=activate-equation"] &&
-                    [actCmdText containsString:@"slideIndex=1"] &&
-                    [actCmdText containsString:@"shapeId=42"] &&
-                    [actCmdText containsString:@"shapeName=Equation 1"],
-                    "workspace-cmd.txt carries exact activate-equation parameters");
-            require(testFinishWsCmd(1) == Ok, "Finish workspace activate command");
-            {
+                require(pumpRunLoopUntil([]() { return lastPumpedMacro == "EquationLabPowerPoint.ppam!EquationLabPptRibbon.ELPptRunWorkspaceCommand"; }, 5.0),
+                        "P1-6 receive capture command for oversized snapshot");
+                require(ackWsCmd() == 1, "P1-6 acknowledge oversized capture command");
+                NSString* bigCmdText = [NSString stringWithContentsOfFile:[NSString stringWithFormat:@"%s/workspace-cmd.txt", receiptDir.c_str()]
+                                                                 encoding:NSUTF8StringEncoding error:nil];
+                NSString* bigSnapPath = nil;
+                for (NSString* line in [bigCmdText componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+                    if ([line hasPrefix:@"snapshotPath="]) bigSnapPath = [line substringFromIndex:13];
+                }
+                require(bigSnapPath.length > 0, "P1-6 extract oversized snapshotPath");
+                int bigFd = open(bigSnapPath.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                require(bigFd >= 0 && ftruncate(bigFd, static_cast<off_t>(65ULL * 1024ULL * 1024ULL)) == 0, "P1-6 create 65 MiB sparse file");
+                close(bigFd);
+                const CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+                require(testFinishWsCmd(1) == InvalidArgument, "P1-6 reject >64 MiB snapshot immediately before reading");
+                const double elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+                require(elapsedMs < 200.0, "P1-6 >64 MiB rejection completed in O(1) time");
+                require(![NSFileManager.defaultManager fileExistsAtPath:bigSnapPath], "P1-6 oversized temp snapshot immediately deleted");
+                require(testSnapBgReads() == bgBeforeOversize, "P1-6 oversized snapshot did not queue background read");
                 NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5.0];
-                while (!activateDone && [NSDate.date compare:deadline] == NSOrderedAscending) {
+                while (!oversizeDone && [NSDate.date compare:deadline] == NSOrderedAscending) {
                     [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
                 }
+                require(oversizeDone && ![oversizeResult[@"ok"] boolValue] &&
+                        [((NSString*)oversizeResult[@"error"]) containsString:@"64 MiB"],
+                        "P1-6 server received 64 MiB size-limit rejection");
             }
-            require(activateDone && [activateResult[@"ok"] boolValue], "ppt-equation-activate resolves ok");
+
+            // 6b. P0-4: Trigger /api/ppt-equation-activate with slideId + shapeId + expectedNativeSha256 and verify native-open SHA check & requestId.
+            {
+                ClientSite actSite;
+                actSite.storage = storage;
+                OleObject* actObj = nullptr;
+                require(oleLoad(storage, OleObjectId, &actSite, reinterpret_cast<void**>(&actObj)) == Ok && actObj, "P0-4 OleLoad for activation");
+                require(actObj->QueryInterface(PersistStorageId, reinterpret_cast<void**>(&actSite.persist)) == Ok, "P0-4 QI persist");
+                // First fetch the actual native sha of storage by doing a quick baseline read or computing via native-open.
+                // Helper lambda for activation test cases.
+                auto runActivationCase = [&](NSString* expectedSha, std::int32_t matchFlag, NSString* expectedStatus) {
+                    lastPumpedMacro.clear();
+                    lastLaunchedUrl.clear();
+                    __block NSDictionary* activateResult = nil;
+                    __block bool activateDone = false;
+                    NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"%s/api/ppt-equation-activate", baseUrl.c_str()]]];
+                    req.HTTPMethod = @"POST";
+                    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+                    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
+                        @"identity": @"ppt:/tmp/测试.pptx",
+                        @"slideId": @256,
+                        @"slideIndex": @1,
+                        @"shapeId": @42,
+                        @"shapeName": @"Equation 1",
+                        @"expectedNativeSha256": expectedSha
+                    } options:0 error:nil];
+                    [[NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData* data, NSURLResponse*, NSError*) {
+                        if (data) activateResult = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                        activateDone = true;
+                    }] resume];
+                    require(pumpRunLoopUntil([]() { return lastPumpedMacro == "EquationLabPowerPoint.ppam!EquationLabPptRibbon.ELPptRunWorkspaceCommand"; }, 5.0),
+                            "P0-4 receive activate-equation macro pump");
+                    require(ackWsCmd() == 1, "P0-4 acknowledge workspace activate command");
+                    NSString* actCmdText = [NSString stringWithContentsOfFile:[NSString stringWithFormat:@"%s/workspace-cmd.txt", receiptDir.c_str()]
+                                                                     encoding:NSUTF8StringEncoding error:nil];
+                    require([actCmdText containsString:@"kind=activate-equation"] &&
+                            [actCmdText containsString:@"slideId=256"] &&
+                            [actCmdText containsString:@"slideIndex=1"] &&
+                            [actCmdText containsString:@"shapeId=42"] &&
+                            [actCmdText containsString:@"shapeName=Equation 1"] &&
+                            [actCmdText containsString:[@"expectedNativeSha256=" stringByAppendingString:expectedSha]],
+                            "P0-4 workspace-cmd.txt carries slideId, shapeId, and expectedNativeSha256");
+                    require(testMarkAct(matchFlag) == 1, "P0-4 mark activation match precision");
+                    require(actObj->DoVerb(0, nullptr, &actSite, 0, nullptr, nullptr) == Ok, "P0-4 DoVerb activates OLE object");
+                    require(testFinishWsCmd(1) == Ok, "P0-4 finish workspace activate command");
+                    NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5.0];
+                    while ((!activateDone || lastLaunchedUrl.empty()) && [NSDate.date compare:deadline] == NSOrderedAscending) {
+                        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+                    }
+                    require(activateDone && [activateResult[@"ok"] boolValue] && !lastLaunchedUrl.empty(), "P0-4 activate resolved ok and launched editor");
+                    NSString* cmdReqId = activateResult[@"requestId"];
+                    const std::string openTicket = extractTicket(lastLaunchedUrl);
+                    NSDictionary* readRes = postJsonSync(baseUrl + "/api/native-read", @{@"ticket": [NSString stringWithUTF8String:openTicket.c_str()]});
+                    NSDictionary* doc = readRes[@"document"];
+                    require([doc[@"requestId"] isEqualToString:cmdReqId] &&
+                            [doc[@"identity"] isEqualToString:@"ppt:/tmp/测试.pptx"] &&
+                            [doc[@"slideId"] intValue] == 256 &&
+                            [doc[@"shapeId"] intValue] == 42 &&
+                            [doc[@"activationMatch"] isEqualToString:expectedStatus],
+                            "P0-4 native-open propagated requestId, slideId, shapeId, and expected activationMatch");
+                    postJsonSync(baseUrl + "/api/native-cancel", @{@"ticket": [NSString stringWithUTF8String:openTicket.c_str()]});
+                    require(pumpRunLoopUntil([]() { return watchedActive() == 0; }, 5.0), "P0-4 cancel activation edit");
+                    return readRes[@"native"];
+                };
+
+                // 1) Mismatched expected SHA -> activationMatch == "sha-mismatch"
+                NSString* wrongSha = [@"0" stringByPaddingToLength:64 withString:@"0" startingAtIndex:0];
+                NSString* liveNativeB64 = runActivationCase(wrongSha, 1, @"sha-mismatch");
+                NSData* liveNativeBytes = [[NSData alloc] initWithBase64EncodedString:liveNativeB64 options:0];
+                require(liveNativeBytes.length > 28, "P0-4 decoded live native bytes");
+                unsigned char dig[CC_SHA256_DIGEST_LENGTH];
+                CC_SHA256(liveNativeBytes.bytes, static_cast<CC_LONG>(liveNativeBytes.length), dig);
+                NSMutableString* actualSha = [NSMutableString stringWithCapacity:64];
+                for (unsigned char b : dig) [actualSha appendFormat:@"%02x", b];
+                // 2) Exact SlideID + shapeId + matching SHA -> activationMatch == "verified"
+                (void)runActivationCase(actualSha, 1, @"verified");
+                // 3) Fuzzy VBA match (e.g. shapeName/slideIndex fallback) -> activationMatch == "fuzzy"
+                (void)runActivationCase(actualSha, 2, @"fuzzy");
+                actObj->Close(1);
+                actSite.persist->Release();
+                actObj->Release();
+                require(actSite.refs == 1 && testLiveObjects() == 0, "P0-4 activation tests leaked zero objects");
+            }
+            storage->Release();
             testStopWs();
 
             require(testRevoke() == Ok, "Revoke factory cleanly");

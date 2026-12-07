@@ -359,9 +359,9 @@ EXPORT std::int32_t ELPptAcknowledgePump() {
     return ppt_bridge::acknowledgeMacroPump();
 }
 
-EXPORT HResult ELPptFinishInsert(std::int32_t ok) {
+EXPORT HResult ELPptFinishInsert(std::int32_t status) {
     if (!insidePowerPoint() || !pthread_main_np()) return AccessDenied;
-    return ppt_bridge::finishPendingInsert(ok != 0);
+    return ppt_bridge::finishPendingInsert(status);
 }
 
 EXPORT HResult ELPptOpenEditor() {
@@ -402,6 +402,11 @@ EXPORT std::int32_t ELPptAckWorkspaceCommand() {
     return ppt_bridge::acknowledgeWorkspaceCommand();
 }
 
+EXPORT std::int32_t ELPptMarkActivationMatch(std::int32_t matchFlags) {
+    if (!insidePowerPoint() || !pthread_main_np()) return 0;
+    return ppt_bridge::markActivationMatch(matchFlags);
+}
+
 EXPORT HResult ELPptFinishWorkspaceCommand(std::int32_t status) {
     if (!insidePowerPoint() || !pthread_main_np()) return AccessDenied;
     return ppt_bridge::finishWorkspaceCommand(status);
@@ -434,9 +439,9 @@ EXPORT HResult ELPptTestStartInsert() {
     return ppt_bridge::startInsertSession();
 }
 
-EXPORT HResult ELPptTestFinishInsert(std::int32_t ok) {
+EXPORT HResult ELPptTestFinishInsert(std::int32_t status) {
     if (insidePowerPoint()) return InvalidArgument;
-    return ppt_bridge::finishPendingInsert(ok != 0);
+    return ppt_bridge::finishPendingInsert(status);
 }
 
 EXPORT HResult ELPptTestWriteStartupReceipt(const char* directory) {
@@ -469,6 +474,21 @@ EXPORT HResult ELPptTestNotifyWorkspacePublished() {
 EXPORT HResult ELPptTestFinishWorkspaceCommand(std::int32_t status) {
     if (insidePowerPoint()) return InvalidArgument;
     return ppt_bridge::finishWorkspaceCommand(status);
+}
+
+EXPORT std::int32_t ELPptTestMarkActivationMatch(std::int32_t matchFlags) {
+    if (insidePowerPoint()) return 0;
+    return ppt_bridge::markActivationMatch(matchFlags);
+}
+
+EXPORT std::uint32_t ELPptTestLiveObjectCount() {
+    if (insidePowerPoint()) return 0;
+    return liveEquationObjects();
+}
+
+EXPORT std::uint32_t ELPptTestSnapshotBackgroundReads() {
+    if (insidePowerPoint()) return 0;
+    return ppt_bridge::snapshotBackgroundReadCount();
 }
 
 EXPORT HResult ELPptTestRevokeFactory() {

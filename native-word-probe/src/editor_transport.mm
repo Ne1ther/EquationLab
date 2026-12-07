@@ -244,6 +244,9 @@ bool EquationLabTransportConnectionRefused(NSError* error){return connectionRefu
 @property(nonatomic) BOOL enrichingDocument;
 @property(nonatomic) BOOL enrichmentStarted;
 @property(nonatomic,strong) ProbeJsonRequest* enrichmentRequest;
+@property(nonatomic) BOOL rebindingDocument;
+@property(nonatomic,strong) ProbeJsonRequest* rebindRequest;
+@property(nonatomic,strong) NSDictionary* retainedActivationBinding;
 @property(nonatomic) BOOL cataloguePreview;
 @property(nonatomic) BOOL compressedCatalogue;
 @property(nonatomic) BOOL encodingCataloguePart;
@@ -251,6 +254,7 @@ bool EquationLabTransportConnectionRefused(NSError* error){return connectionRefu
 @property(nonatomic,strong) NSMutableArray<NSDictionary*>* catalogueParts;
 @property(nonatomic,strong) ProbeJsonRequest* catalogueRequest;
 @property(nonatomic) BOOL reopenRequested;
+@property(nonatomic) BOOL applyingCommit;
 @property(nonatomic) NSUInteger pollGeneration;
 @property(nonatomic) BOOL pollScheduled;
 @property(nonatomic) std::uint64_t activation;
@@ -357,6 +361,9 @@ static NSString* editorLaunchURL(ProbeEditState* state){
 - (NSDictionary*)documentForOwner:(ProbeEditState*)state;
 - (void)rememberCaptureOwner:(std::uint64_t)owner context:(NSDictionary*)context digest:(NSString*)digest;
 - (void)requestCapture:(ProbeEditState*)state;
+- (void)startDocumentRebind:(ProbeEditState*)state;
+- (void)rebindDocument:(ProbeEditState*)state;
+- (void)reportRebindFailure:(ProbeEditState*)state reason:(NSString*)reason;
 - (void)stopCataloguePreview:(ProbeEditState*)state;
 - (BOOL)captureFailed:(ProbeEditState*)state;
 - (std::int32_t)takeCaptureRequest;
@@ -449,14 +456,14 @@ static ProbeEditorTransport* transport=nil;
     ProbeCaptureRequest* request=self.captureRequest;ProbeEditState* state=request.state;
     if(!request||request.claimed||self.applying||self.backgroundSave.claimed)return 0;
     if(!state||![self active:state]||!state.awaitingDocument||state.activation!=self.activation||request.activation!=state.activation||request.epoch!=self.documentEpoch){self.captureRequest=nil;return 0;}
-    if(state.documentDeadline.timeIntervalSinceNow<=0){self.captureRequest=nil;BOOL enriching=state.enrichingDocument;BOOL ownerOpened=[self captureFailed:state];if(!enriching&&!ownerOpened)lastCaptureState=CaptureTimedOut;return 0;}
+    if(state.documentDeadline.timeIntervalSinceNow<=0){self.captureRequest=nil;BOOL silent=state.enrichingDocument||state.rebindingDocument;BOOL ownerOpened=[self captureFailed:state];if(!silent&&!ownerOpened)lastCaptureState=CaptureTimedOut;return 0;}
     request.claimed=YES;request.serial=self.captureSerial;++state.captureAttempts;return request.token;
 }
 - (std::int32_t)finishCaptureRequest:(BOOL)success {
     ProbeCaptureRequest* request=self.captureRequest;ProbeEditState* state=request.state;
     if(!request||!request.claimed||self.applying||self.backgroundSave.claimed)return -1;
     if(!state||![self active:state]||!state.awaitingDocument||state.activation!=self.activation||request.activation!=state.activation||request.epoch!=self.documentEpoch){self.captureRequest=nil;return -2;}
-    if(state.documentDeadline.timeIntervalSinceNow<=0){self.captureRequest=nil;BOOL enriching=state.enrichingDocument;BOOL ownerOpened=[self captureFailed:state];if(!enriching&&!ownerOpened)lastCaptureState=CaptureTimedOut;return -4;}
+    if(state.documentDeadline.timeIntervalSinceNow<=0){self.captureRequest=nil;BOOL silent=state.enrichingDocument||state.rebindingDocument;BOOL ownerOpened=[self captureFailed:state];if(!silent&&!ownerOpened)lastCaptureState=CaptureTimedOut;return -4;}
     NSDictionary* context=self.testDocumentContext?:EquationLabCapturedDocumentContext();NSDictionary* binding=request.binding;
     BOOL hasBinding=[binding[@"identity"] isKindOfClass:NSString.class]&&[binding[@"snapshot"] isKindOfClass:NSNumber.class]&&[binding[@"index"] isKindOfClass:NSNumber.class]&&[binding[@"digest"] isEqual:state.openDigest];
     BOOL commonMatch=success&&self.captureSerial>request.serial&&documentCapturedAt&&documentCapturedAt.timeIntervalSinceNow>=-.5&&[context[@"captureToken"] isKindOfClass:NSNumber.class]&&[context[@"captureToken"] intValue]==request.token&&[context[@"identity"] isKindOfClass:NSString.class]&&[context[@"snapshot"] isKindOfClass:NSNumber.class]&&[context[@"snapshot"] intValue]>0&&[context[@"index"] isKindOfClass:NSNumber.class]&&[context[@"index"] intValue]>=0;
@@ -471,6 +478,7 @@ static ProbeEditorTransport* transport=nil;
             [self stopCataloguePreview:state];
         }
         state.captureRequested=NO;
+        if(state.rebindingDocument&&state.activationBinding)state.activationBinding=nil;
         if(state.activation==self.activation&&state.captureAttempts<3){[self requestCapture:state];return -3;}
         [self captureFailed:state];return -3;
     }
@@ -480,7 +488,10 @@ static ProbeEditorTransport* transport=nil;
     // opening Native SHA before attaching document-wide context.
     EquationLabConsumeDocumentSelection(context);
     state.documentContext=context;state.documentEpoch=self.documentEpoch;state.editGeneration=self.cacheGeneration;state.awaitingDocument=NO;lastCaptureState=CaptureReady;
-    if(state.enrichingDocument)[self enrichDocument:state];else [self openState:state];return 0;
+    if(state.enrichingDocument)[self enrichDocument:state];
+    else if(state.rebindingDocument)[self rebindDocument:state];
+    else [self openState:state];
+    return 0;
 }
 - (BOOL)canEditRetainedOwner:(ProbeEditState*)state {
     return retainedOwnerEditingAllowed(inWord(),state.ownerIdentity,bridge_probe::editObjectIdentity(state.sessionId),state.documentRequestId);
@@ -488,8 +499,9 @@ static ProbeEditorTransport* transport=nil;
 - (BOOL)openRetainedOwner:(ProbeEditState*)state {
     if(![self active:state]||state.activation!=self.activation||state.retainedOwnerOnly||state.ticket||![self canEditRetainedOwner:state]||!nativeValid(state.openNative))return NO;
     if(self.captureRequest.state==state){self.captureRequest=nil;EquationLabDiscardDocumentParts();}
+    if(state.activationBinding)state.retainedActivationBinding=state.activationBinding;
     state.retainedOwnerOnly=YES;state.documentContext=nil;state.bindingContext=nil;state.activationBinding=nil;state.deferredReopenTool=nil;
-    state.preCapturedActivation=NO;state.awaitingDocument=NO;state.captureRequested=NO;state.requiresDocumentCapture=NO;state.enrichingDocument=NO;
+    state.preCapturedActivation=NO;state.awaitingDocument=NO;state.captureRequested=NO;state.requiresDocumentCapture=NO;state.enrichingDocument=NO;state.rebindingDocument=NO;
     lastCaptureState=CaptureReady;logOpenPhase("retained-owner-ready",state.started);[self openState:state];return YES;
 }
 - (BOOL)retryRejectedSavedCapture:(ProbeEditState*)state error:(NSError*)error {
@@ -593,8 +605,81 @@ static ProbeEditorTransport* transport=nil;
     logCataloguePhase("queued",ordinal,bytes,state.catalogueParts.count);
     [self pumpCataloguePreview:state];
 }
+- (void)reportRebindFailure:(ProbeEditState*)state reason:(NSString*)reason {
+    if(![self active:state]||!state.ticket.length)return;
+    NSMutableDictionary* body=[@{@"ticket":state.ticket,@"session":[NSString stringWithFormat:@"%llu",static_cast<unsigned long long>(state.sessionId)],@"failed":@YES} mutableCopy];
+    if(reason.length)body[@"reason"]=reason;
+    [self request:@"/api/native-rebind" body:body reply:^(NSDictionary*,NSError*){}];
+}
+- (void)startDocumentRebind:(ProbeEditState*)state {
+    if(![self active:state]||!state.retainedOwnerOnly||!state.ticket.length||state.rebindingDocument||state.rebindRequest)return;
+    if(state.activation!=self.activation||bridge_probe::editObjectIdentity(state.sessionId)!=state.ownerIdentity||self.applying||self.backgroundSave.claimed){
+        [self reportRebindFailure:state reason:@"owner-not-active"];
+        return;
+    }
+    state.rebindingDocument=YES;state.awaitingDocument=YES;state.requiresDocumentCapture=YES;
+    state.captureRequested=NO;state.captureAttempts=0;state.retryingLiveCapture=NO;
+    state.activationBinding=state.retainedActivationBinding?:self.ownerCaptureBindings[@(state.ownerIdentity)];
+    state.documentDeadline=[NSDate dateWithTimeIntervalSinceNow:10];
+    [self requestCapture:state];[self scheduleCaptureDeadline:state];
+}
+- (void)rebindDocument:(ProbeEditState*)state {
+    NSDictionary* context=state.documentContext;
+    if(!state.retainedOwnerOnly||!state.ticket.length||![context[@"identity"] isKindOfClass:NSString.class]||
+       ![context[@"snapshot"] isKindOfClass:NSNumber.class]||[context[@"snapshot"] intValue]<=0||
+       ![context[@"index"] isKindOfClass:NSNumber.class]||[context[@"index"] intValue]<0||
+       ![context[@"ooxml"] isKindOfClass:NSString.class]){
+        [self captureFailed:state];
+        return;
+    }
+    NSMutableDictionary* document=[context mutableCopy];[document removeObjectForKey:@"captureToken"];
+    NSMutableDictionary* body=[@{
+        @"ticket":state.ticket,
+        @"session":[NSString stringWithFormat:@"%llu",static_cast<unsigned long long>(state.sessionId)],
+        @"document":document
+    } mutableCopy];
+    if(self.numberingSupportRegistered)body[@"numberingSupport"]=@YES;
+    if(self.numberingContextSupportRegistered)body[@"numberingContextSupport"]=@YES;
+    if(self.numberingExistingSupportRegistered)body[@"numberingExistingSupport"]=@YES;
+    state.rebindRequest=[self request:@"/api/native-rebind" body:body reply:^(NSDictionary* result,NSError* error){
+        state.rebindRequest=nil;
+        if(![self active:state]||!state.retainedOwnerOnly)return;
+        if(error){
+            if([error.domain isEqual:@"NativeEquationHTTP"]&&error.code==400&&[context[@"encoding"] isEqual:@"docx-base64"]&&!state.retryingLiveCapture){
+                state.activationBinding=@{@"identity":context[@"identity"],@"snapshot":context[@"snapshot"],@"index":context[@"index"]};
+                state.documentContext=nil;state.retryingLiveCapture=YES;state.awaitingDocument=YES;
+                state.captureRequested=NO;state.captureAttempts=0;
+                state.documentDeadline=[NSDate dateWithTimeIntervalSinceNow:6];
+                [self requestCapture:state];[self scheduleCaptureDeadline:state];
+                return;
+            }
+            state.documentContext=nil;state.rebindingDocument=NO;state.awaitingDocument=NO;state.retryingLiveCapture=NO;state.activationBinding=nil;lastCaptureState=CaptureReady;
+            if(!([error.domain isEqual:@"NativeEquationHTTP"]&&error.code==400))[self reportRebindFailure:state reason:@"mismatch"];
+            return;
+        }
+        if(![result[@"ok"] boolValue]||bridge_probe::editObjectIdentity(state.sessionId)!=state.ownerIdentity||!bridge_probe::bindEditDocument(state.sessionId,[context[@"identity"] UTF8String])){
+            state.documentContext=nil;state.rebindingDocument=NO;state.awaitingDocument=NO;state.retryingLiveCapture=NO;state.activationBinding=nil;lastCaptureState=CaptureReady;
+            [self reportRebindFailure:state reason:@"mismatch"];
+            return;
+        }
+        [self rememberDocument:state];
+        NSMutableDictionary* binding=[context mutableCopy];[binding removeObjectForKey:@"ooxml"];
+        state.bindingContext=binding;
+        state.documentContext=nil;state.activationBinding=nil;state.retainedActivationBinding=nil;
+        state.retainedOwnerOnly=NO;state.rebindingDocument=NO;state.awaitingDocument=NO;state.retryingLiveCapture=NO;lastCaptureState=CaptureReady;
+        logOpenPhase("document-rebind-ready",state.started);
+    }];
+}
 - (BOOL)captureFailed:(ProbeEditState*)state {
     [self stopCataloguePreview:state];
+    if(state.rebindingDocument){
+        // Rebind failure must never cancel an active single-equation edit or
+        // surface a modal Word capture error; keep the user's draft safe.
+        state.awaitingDocument=NO;state.captureRequested=NO;state.rebindingDocument=NO;state.retryingLiveCapture=NO;state.activationBinding=nil;lastCaptureState=CaptureReady;
+        if(self.captureRequest.state==state){self.captureRequest=nil;EquationLabDiscardDocumentParts();}
+        [self reportRebindFailure:state reason:@"capture-failed"];
+        return NO;
+    }
     if(!state.enrichingDocument){if([self openRetainedOwner:state])return YES;lastCaptureState=CaptureRejected;[self fail:state code:InvalidReply];return NO;}
     // Metadata failure must never cancel an already editable OLE transaction.
     // The user can continue writing or save the original owner immediately.
@@ -622,7 +707,7 @@ static ProbeEditorTransport* transport=nil;
     const auto delay=std::max(.001,state.documentDeadline.timeIntervalSinceNow);__weak ProbeEditState* weak=state;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,static_cast<std::int64_t>(delay*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
         ProbeEditState* current=weak;if(!current||![self active:current]||!current.awaitingDocument)return;
-        if(current.enrichingDocument){[self captureFailed:current];return;}
+        if(current.enrichingDocument||current.rebindingDocument){[self captureFailed:current];return;}
         if(current.activation!=self.activation){lastCaptureState=CaptureSuperseded;bridge_probe::completeEdit(current.sessionId,nullptr,0,false);return;}
         lastCaptureState=CaptureTimedOut;
         if(current.requiresDocumentCapture){if(![self openRetainedOwner:current])[self fail:current code:InvalidReply];}
@@ -657,6 +742,7 @@ static ProbeEditorTransport* transport=nil;
     state.terminal=YES;state.openNative=nil;state.documentContext=nil;
     [self stopCataloguePreview:state];
     [state.enrichmentRequest cancel];state.enrichmentRequest=nil;
+    [state.rebindRequest cancel];state.rebindRequest=nil;
     if(!state.opening){[state.request cancel];state.request=nil;}
     [self.edits removeObjectForKey:@(sessionId)];
     if(state.ticket)[self retireTicket:state.ticket session:sessionId attempt:0];
@@ -697,7 +783,7 @@ static ProbeEditorTransport* transport=nil;
         existing.documentRequestId=documentRequestId;
         if(existing.request||existing.ticket){
             existing.reopenRequested=YES;
-            if(existing.ticket&&!existing.request){existing.pollScheduled=NO;++existing.pollGeneration;[self poll:existing];}
+            if(existing.ticket&&!existing.request&&!existing.applyingCommit&&!self.applying){existing.pollScheduled=NO;++existing.pollGeneration;[self poll:existing];}
             return;
         }
         if(preCaptureRejected){if([self openRetainedOwner:existing])return;lastCaptureState=CaptureRejected;[self fail:existing code:InvalidReply];return;}
@@ -720,11 +806,8 @@ static ProbeEditorTransport* transport=nil;
             if(self.captureRequest.state==existing)self.captureRequest.activation=existing.activation;
             [self documentReady];return;
         }
-        // Never relaunch a ticket whose cancel/save is already queued. Read
-        // the owner's next poll first; a terminal reply will finish the old
-        // transaction and reopen this object with a fresh identity.
-        existing.reopenRequested=YES;
-        if(existing.ticket&&!existing.request){existing.pollScheduled=NO;++existing.pollGeneration;[self poll:existing];}
+        // If the session is waiting on wake/retry with no ticket yet, keep that
+        // in-flight open instead of queuing a redundant relaunch.
         return;
     }
     [self expireWrittenDocuments];ProbeEditState* state=[ProbeEditState new];state.started=CFAbsoluteTimeGetCurrent();logOpenPhase("verb",state.started);state.sessionId=sessionId;state.activation=++self.activation;state.openNative=native;state.openDigest=nativeDigest(native);state.ownerIdentity=bridge_probe::editObjectIdentity(sessionId);self.lastOwnerIdentity=state.ownerIdentity;state.documentEpoch=self.documentEpoch;state.editGeneration=self.cacheGeneration;state.expires=[NSDate dateWithTimeIntervalSinceNow:20*60];self.edits[@(sessionId)]=state;
@@ -766,7 +849,7 @@ static ProbeEditorTransport* transport=nil;
         // capture while the state still awaits it; the queued timeout callback or
         // cleanup retires the state, while context freshness and identity checks still apply.
         if(!state.awaitingDocument||state.request)continue;
-        if(state.activation!=self.activation){if(state.enrichingDocument)[self captureFailed:state];else{lastCaptureState=CaptureSuperseded;bridge_probe::completeEdit(state.sessionId,nullptr,0,false);}continue;}
+        if(state.activation!=self.activation){if(state.enrichingDocument||state.rebindingDocument)[self captureFailed:state];else{lastCaptureState=CaptureSuperseded;bridge_probe::completeEdit(state.sessionId,nullptr,0,false);}continue;}
         if(self.captureRequest.claimed&&self.captureRequest.state==state)continue;
         if(state.requiresDocumentCapture){[self requestCapture:state];continue;}
         NSDictionary* owned=[self documentForOwner:state];NSDictionary* candidate=context;
@@ -818,12 +901,16 @@ static ProbeEditorTransport* transport=nil;
         return YES;
     }
     self.applying=YES;
-    auto hr=bridge_probe::setSessionPreview(sessionId,static_cast<const std::uint8_t*>(save.pdf.bytes),save.pdf.length,save.extent);
-    if(hr==bridge_probe::Ok)hr=bridge_probe::completeEdit(sessionId,static_cast<const std::uint8_t*>(save.native.bytes),save.native.length,true);
+    auto commitResult=bridge_probe::commitEdit(sessionId,static_cast<const std::uint8_t*>(save.native.bytes),save.native.length,static_cast<const std::uint8_t*>(save.pdf.bytes),save.pdf.length,save.extent,false);
     self.applying=NO;
-    if(hr!=bridge_probe::Ok)bridge_probe::completeEdit(sessionId,nullptr,0,false);
-    if(hr==bridge_probe::Ok&&save.numbering){save.nativeApplied=YES;return YES;}
-    [self ackBackground:save ok:hr==bridge_probe::Ok];return YES;
+    if(commitResult.commitResult!=bridge_probe::Ok){
+        bridge_probe::completeEdit(sessionId,nullptr,0,false);
+        if(commitResult.uncertain)[self ackBackgroundUncertain:save];
+        else [self ackBackground:save ok:NO];
+        return YES;
+    }
+    if(save.numbering){save.nativeApplied=YES;return YES;}
+    [self ackBackground:save ok:YES];return YES;
 }
 - (void)retryOpen:(ProbeEditState*)state {
     if(![self active:state])return;
@@ -964,6 +1051,9 @@ static ProbeEditorTransport* transport=nil;
         if(error){if(++current.failures<=3)[self schedule:current];else[self fail:current code:NetworkFailure];return;}current.failures=0;
         id status=json[@"state"];
         if([status isEqual:@"editing"]){
+            if([json[@"rebindDocument"] boolValue]&&current.retainedOwnerOnly&&!current.rebindingDocument&&!current.rebindRequest){
+                [self startDocumentRebind:current];
+            }
             if([json[@"loadDocument"] boolValue]&&!current.enrichmentStarted&&[current.bindingContext[@"scope"] isEqual:@"selection"]){
                 current.enrichmentStarted=YES;current.enrichingDocument=YES;current.awaitingDocument=YES;current.requiresDocumentCapture=YES;current.captureRequested=NO;current.captureAttempts=0;
                 current.cataloguePreview=[json[@"cataloguePreview"] isEqual:@YES];
@@ -1033,16 +1123,50 @@ static ProbeEditorTransport* transport=nil;
             return;
         }
         if(numberingValue){[self failResult:current code:InvalidReply];return;}
-        self.applying=YES;
-        auto hr=bridge_probe::setSessionPreview(current.sessionId,static_cast<const std::uint8_t*>(pdf.bytes),pdf.length,{static_cast<std::int32_t>(w),static_cast<std::int32_t>(h)});
-        // completeEdit synchronously runs the client's SaveObject contract.
-        // Capture its identity first: successful completion cleans edit state.
+        // commitEdit synchronously runs the client's SaveObject contract and
+        // separates commit outcome from any subsequent reopen DoVerb failure.
         NSString* ackTicket=current.ticket;
         NSString* ackSession=[NSString stringWithFormat:@"%llu",static_cast<unsigned long long>(current.sessionId)];
-        if(hr==bridge_probe::Ok)hr=bridge_probe::completeEdit(current.sessionId,static_cast<const std::uint8_t*>(native.bytes),native.length,true,current.reopenRequested);
+        const BOOL reopenRequested=current.reopenRequested;
+        current.applyingCommit=YES;
+        self.applying=YES;
+        struct AfterCommitContext {
+            __unsafe_unretained ProbeEditorTransport* transport;
+            __unsafe_unretained NSString* ticket;
+            __unsafe_unretained NSString* session;
+            BOOL ackSent;
+        };
+        AfterCommitContext afterCtx{self,ackTicket,ackSession,NO};
+        auto onCommitted=[](void* raw){
+            auto* ctx=static_cast<AfterCommitContext*>(raw);
+            ctx->transport.applying=NO;
+            ctx->ackSent=YES;
+            [ctx->transport request:@"/api/native-ack" body:@{@"ticket":ctx->ticket,@"session":ctx->session,@"ok":@YES} reply:^(NSDictionary*,NSError*){}];
+        };
+        auto commitResult=bridge_probe::commitEdit(
+            current.sessionId,
+            static_cast<const std::uint8_t*>(native.bytes),native.length,
+            static_cast<const std::uint8_t*>(pdf.bytes),pdf.length,
+            {static_cast<std::int32_t>(w),static_cast<std::int32_t>(h)},
+            reopenRequested,
+            onCommitted,
+            &afterCtx);
         self.applying=NO;
-        [self request:@"/api/native-ack" body:@{@"ticket":ackTicket,@"session":ackSession,@"ok":@(hr==bridge_probe::Ok)} reply:^(NSDictionary*,NSError*){}];
-        if(hr!=bridge_probe::Ok)[self fail:current code:ApplyFailure];
+        current.applyingCommit=NO;
+        if(commitResult.commitResult==bridge_probe::Ok){
+            if(!afterCtx.ackSent){
+                [self request:@"/api/native-ack" body:@{@"ticket":ackTicket,@"session":ackSession,@"ok":@YES} reply:^(NSDictionary*,NSError*){}];
+            }
+            if(reopenRequested&&commitResult.reopenResult!=bridge_probe::Ok){
+                lastError=LaunchFailure;
+            }
+        }else{
+            NSDictionary* ackBody=commitResult.uncertain
+                ?@{@"ticket":ackTicket,@"session":ackSession,@"ok":@NO,@"uncertain":@YES}
+                :@{@"ticket":ackTicket,@"session":ackSession,@"ok":@NO};
+            [self request:@"/api/native-ack" body:ackBody reply:^(NSDictionary*,NSError*){}];
+            [self fail:current code:ApplyFailure];
+        }
     }];
 }
 @end

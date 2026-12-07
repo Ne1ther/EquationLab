@@ -1268,6 +1268,7 @@ window.createPowerPointWorkspace = api => {
     identity:deck.documentIdentity,
     snapshotRevision:deck.snapshotRevision,
     index,
+    slideId:obj.slideId??null,
     slideIndex:obj.slideIndex,
     shapeId:obj.shapeId,
     shapeName:obj.shapeName,
@@ -1279,10 +1280,12 @@ window.createPowerPointWorkspace = api => {
    api.message(english?`Opening slide ${obj.slideIndex} equation in PowerPoint…`:`正在 PowerPoint 中打开第 ${obj.slideIndex} 页公式…`);
    const res=await api.native('pptEquationActivate',{
     identity:deck.documentIdentity,
+    slideId:obj.slideId??0,
     slideIndex:obj.slideIndex,
     shapeId:obj.shapeId??0,
     shapeName:obj.shapeName??'',
     nativeSha256:obj.nativeSha256??'',
+    expectedNativeSha256:obj.nativeSha256??'',
    });
    if(pendingActivation===activation&&typeof res?.requestId==='string'&&/^[0-9a-f]{64}$/.test(res.requestId)){
     activation.requestId=res.requestId;
@@ -1315,12 +1318,23 @@ window.createPowerPointWorkspace = api => {
   if(pendingActivation&&api.now()-pendingActivation.activatedAt>=20_000){
    pendingActivation=null;
   }
+  const hostDegraded=sessionDoc.activationMatch==='fuzzy'||sessionDoc.activationMatch==='sha-mismatch';
+  if(hostDegraded){
+   pendingActivation=null;
+   if(sameDeck){
+    sessionDoc.pptRefreshAfterSave=true;
+    sessionDoc.pptCatalogDegraded=true;
+   }
+   return;
+  }
   let matchedIndex=-1;
   if(pendingActivation&&sameDeck&&pendingActivation.identity===cachedDeck.documentIdentity&&pendingActivation.snapshotRevision===cachedDeck.snapshotRevision){
    const requestMatches=!sessionDoc.requestId||!pendingActivation.requestId||sessionDoc.requestId===pendingActivation.requestId;
+   const slideMatches=sessionDoc.slideId==null||pendingActivation.slideId==null||sessionDoc.slideId===pendingActivation.slideId;
+   const shapeMatches=sessionDoc.shapeId==null||pendingActivation.shapeId==null||sessionDoc.shapeId===pendingActivation.shapeId;
    const row=cachedDeck.objects[pendingActivation.index];
    const shaMatches=ownerSha!==null&&ownerSha===pendingActivation.nativeSha256&&row?.nativeSha256===ownerSha;
-   if(requestMatches&&shaMatches){
+   if(requestMatches&&slideMatches&&shapeMatches&&shaMatches){
     matchedIndex=pendingActivation.index;
     pendingActivation=null;
    }else{
@@ -1342,6 +1356,7 @@ window.createPowerPointWorkspace = api => {
    // Could not uniquely identify a catalog row: keep single-formula editing
    // safe and refresh the PowerPoint catalog after saving.
    sessionDoc.pptRefreshAfterSave=true;
+   if(sessionDoc.requestId)sessionDoc.pptCatalogDegraded=true;
   }
  }
 

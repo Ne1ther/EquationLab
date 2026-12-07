@@ -12,9 +12,20 @@ Public Sub Auto_Open()
 End Sub
 
 Public Sub ELPptRibbonInsert(ByVal control As IRibbonControl)
+    Dim targetFile As String
+    Dim targetWritten As Boolean
+    Dim fileNum As Integer
     On Error GoTo Failed
-    Dim slide As Slide
-    Set slide = RequireEditableSlide()
+    Dim targetSlide As Slide
+    Set targetSlide = RequireEditableSlide()
+    Dim targetPres As Presentation
+    Set targetPres = targetSlide.Parent
+    If targetPres Is Nothing Or ELPptIsAddInPresentation(targetPres) Then
+        Err.Raise vbObjectError + 7520, "Equation Lab", "Open a PowerPoint presentation first."
+    End If
+    If targetPres.ReadOnly Then
+        Err.Raise vbObjectError + 7521, "Equation Lab", "This presentation is read-only."
+    End If
     If Not EquationLabPptLoader.ELPptEnsureConnected() Then
         Err.Raise vbObjectError + 7510, "Equation Lab", "Equation Lab PowerPoint component is not ready."
     End If
@@ -24,6 +35,23 @@ Public Sub ELPptRibbonInsert(ByVal control As IRibbonControl)
     If EquationLabPptLoader.ELPptCallInt32("ELPptTransportActive") <> 0 Then
         Err.Raise vbObjectError + 7513, "Equation Lab", "Finish or cancel the active Equation Lab edit first."
     End If
+    Dim dirPath As String
+    dirPath = ELPptGroupContainerDir()
+    If Len(dirPath) = 0 Then
+        Err.Raise vbObjectError + 7514, "Equation Lab", "Equation Lab PowerPoint group container is unavailable."
+    End If
+    targetFile = dirPath & "/insert-target.txt"
+    fileNum = FreeFile
+    Open targetFile For Output As #fileNum
+    Print #fileNum, "identity=" & ELPptEncodeAscii(ELPptPresentationIdentity(targetPres))
+    Print #fileNum, "name=" & ELPptEncodeAscii(targetPres.Name)
+    Print #fileNum, "slideId=" & CStr(targetSlide.SlideID)
+    Print #fileNum, "slideIndex=" & CStr(targetSlide.SlideIndex)
+    Print #fileNum, "slideWidthPt100=" & CStr(CLng(targetPres.PageSetup.SlideWidth * 100!))
+    Print #fileNum, "slideHeightPt100=" & CStr(CLng(targetPres.PageSetup.SlideHeight * 100!))
+    Close #fileNum
+    fileNum = 0
+    targetWritten = True
     Dim hr As Long
     hr = EquationLabPptLoader.ELPptCallInt32("ELPptStartInsert")
     If hr <> 0 Then
@@ -31,7 +59,13 @@ Public Sub ELPptRibbonInsert(ByVal control As IRibbonControl)
     End If
     Exit Sub
 Failed:
-    MsgBox ELPptErrorMessage(Err.Number), vbExclamation, "Equation Lab"
+    Dim errNum As Long
+    errNum = Err.Number
+    On Error Resume Next
+    If fileNum <> 0 Then Close #fileNum
+    If targetWritten And Len(targetFile) > 0 Then Kill targetFile
+    On Error GoTo 0
+    MsgBox ELPptErrorMessage(errNum), vbExclamation, "Equation Lab"
 End Sub
 
 Public Sub ELPptRibbonEdit(ByVal control As IRibbonControl)
@@ -67,13 +101,66 @@ End Sub
 Public Sub ELPptCompletePendingInsert()
     Dim acked As Long
     Dim finished As Boolean
+    Dim fileNum As Integer
+    Dim failCode As Long
+    failCode = 0
     On Error GoTo Failed
     If Not EquationLabPptLoader.ELPptEnsureConnected() Then Exit Sub
     acked = EquationLabPptLoader.ELPptCallInt32("ELPptAcknowledgePump")
     If EquationLabPptLoader.ELPptCallInt32("ELPptHasPendingInsert") = 0 Then Exit Sub
 
+    Dim pendingPath As String
+    pendingPath = ELPptGroupContainerDir() & "/pending-insert.txt"
+    Dim boundIdentity As String
+    Dim boundSlideId As Long
+    Dim boundSlideWidthPt100 As Long
+    Dim boundSlideHeightPt100 As Long
+    Dim lineText As String
+    Dim eqPos As Long
+    Dim key As String
+    Dim fieldValue As String
+
+    fileNum = FreeFile
+    Open pendingPath For Input As #fileNum
+    Do While Not EOF(fileNum)
+        Line Input #fileNum, lineText
+        eqPos = InStr(1, lineText, "=", vbBinaryCompare)
+        If eqPos > 1 Then
+            key = Left$(lineText, eqPos - 1)
+            fieldValue = Mid$(lineText, eqPos + 1)
+            Select Case key
+                Case "identity": boundIdentity = ELPptDecodeAscii(fieldValue)
+                Case "slideId": boundSlideId = CLng(VBA.Val(fieldValue))
+                Case "slideWidthPt100": boundSlideWidthPt100 = CLng(VBA.Val(fieldValue))
+                Case "slideHeightPt100": boundSlideHeightPt100 = CLng(VBA.Val(fieldValue))
+            End Select
+        End If
+    Loop
+    Close #fileNum
+    fileNum = 0
+
+    If Len(boundIdentity) = 0 Or boundSlideId <= 0 Then
+        failCode = -1
+        Err.Raise vbObjectError + 7524, "Equation Lab", "Missing bound PowerPoint presentation target."
+    End If
+
+    Dim targetPres As Presentation
+    Set targetPres = ELPptFindPresentation(boundIdentity)
+    If targetPres Is Nothing Then
+        failCode = -1
+        Err.Raise vbObjectError + 7524, "Equation Lab", "The target presentation was closed."
+    End If
+    If targetPres.ReadOnly Then
+        failCode = -3
+        Err.Raise vbObjectError + 7521, "Equation Lab", "This presentation is read-only."
+    End If
+
     Dim sld As Slide
-    Set sld = RequireEditableSlide()
+    Set sld = ELPptFindSlideById(targetPres, boundSlideId)
+    If sld Is Nothing Then
+        failCode = -2
+        Err.Raise vbObjectError + 7525, "Equation Lab", "The target slide was deleted or is no longer available."
+    End If
 
     Dim widthPt As Single
     Dim heightPt As Single
@@ -84,8 +171,14 @@ Public Sub ELPptCompletePendingInsert()
 
     Dim slideWidth As Single
     Dim slideHeight As Single
-    slideWidth = ActivePresentation.PageSetup.SlideWidth
-    slideHeight = ActivePresentation.PageSetup.SlideHeight
+    On Error Resume Next
+    slideWidth = targetPres.PageSetup.SlideWidth
+    slideHeight = targetPres.PageSetup.SlideHeight
+    On Error GoTo Failed
+    If slideWidth <= 0! And boundSlideWidthPt100 > 0 Then slideWidth = CSng(boundSlideWidthPt100) / 100!
+    If slideHeight <= 0! And boundSlideHeightPt100 > 0 Then slideHeight = CSng(boundSlideHeightPt100) / 100!
+    If slideWidth <= 0! Then slideWidth = 720!
+    If slideHeight <= 0! Then slideHeight = 540!
 
     Dim leftPt As Single
     Dim topPt As Single
@@ -99,6 +192,9 @@ Public Sub ELPptCompletePendingInsert()
         Left:=leftPt, Top:=topPt, Width:=widthPt, Height:=heightPt, _
         ClassName:="Equation.DSMT4", DisplayAsIcon:=msoFalse)
     On Error Resume Next
+    If targetPres.Windows.Count > 0 Then
+        targetPres.Windows(1).View.GotoSlide sld.SlideIndex
+    End If
     shp.Select
     On Error GoTo Failed
 
@@ -109,7 +205,8 @@ Failed:
     Dim errNum As Long
     errNum = Err.Number
     On Error Resume Next
-    If Not finished Then Call EquationLabPptLoader.ELPptCallInt32Arg("ELPptFinishInsert", 0)
+    If fileNum <> 0 Then Close #fileNum
+    If Not finished Then Call EquationLabPptLoader.ELPptCallInt32Arg("ELPptFinishInsert", failCode)
     On Error GoTo 0
     MsgBox ELPptErrorMessage(errNum), vbExclamation, "Equation Lab"
 End Sub
@@ -182,6 +279,14 @@ Private Function ELPptErrorMessage(ByVal number As Long) As String
             ELPptErrorMessage = ELPptBilingual( _
                 "Select one MathType equation on the slide to edit.", _
                 "8BF7 5728 5E7B 706F 7247 4E0A 9009 4E2D 4E00 4E2A 0020 004D 0061 0074 0068 0054 0079 0070 0065 0020 516C 5F0F 540E 518D 7F16 8F91 3002", number)
+        Case vbObjectError + 7524
+            ELPptErrorMessage = ELPptBilingual( _
+                "The target presentation was closed or is no longer available. Your equation draft was kept in Equation Lab.", _
+                "76EE 6807 6F14 793A 6587 7A3F 5DF2 5173 95ED 6216 4E0D 53EF 7528 FF0C 516C 5F0F 8349 7A3F 5DF2 4FDD 7559 5728 0020 0045 0071 0075 0061 0074 0069 006F 006E 0020 004C 0061 0062 0020 4E2D 3002", number)
+        Case vbObjectError + 7525
+            ELPptErrorMessage = ELPptBilingual( _
+                "The target slide was deleted or is no longer available. Your equation draft was kept in Equation Lab.", _
+                "76EE 6807 5E7B 706F 7247 5DF2 5220 9664 6216 4E0D 53EF 7528 FF0C 516C 5F0F 8349 7A3F 5DF2 4FDD 7559 5728 0020 0045 0071 0075 0061 0074 0069 006F 006E 0020 004C 0061 0062 0020 4E2D 3002", number)
         Case Else
             ELPptErrorMessage = ELPptBilingual( _
                 "Equation Lab could not complete this PowerPoint command.", _
@@ -194,7 +299,7 @@ Private Function ELPptBilingual(ByVal english As String, ByVal chineseUnits As S
     Dim chinese As String
     Dim code As String
     For Each unit In Split(chineseUnits, " ")
-        chinese = chinese & ChrW$(Val("&H" & CStr(unit)))
+        chinese = chinese & ChrW$(CLng(VBA.Val("&H" & CStr(unit))))
     Next
     code = CStr(number)
     ELPptBilingual = english & vbCrLf & "Error code " & code & vbCrLf & vbCrLf & _
@@ -261,6 +366,7 @@ Public Sub ELPptRunWorkspaceCommand()
     Dim kind As String
     Dim identity As String
     Dim snapshotPath As String
+    Dim slideId As Long
     Dim slideIndex As Long
     Dim shapeId As Long
     Dim shapeName As String
@@ -281,6 +387,7 @@ Public Sub ELPptRunWorkspaceCommand()
                 Case "kind": kind = fieldValue
                 Case "identity": identity = ELPptDecodeAscii(fieldValue)
                 Case "snapshotPath": snapshotPath = ELPptDecodeAscii(fieldValue)
+                Case "slideId": slideId = CLng(VBA.Val(fieldValue))
                 Case "slideIndex": slideIndex = CLng(VBA.Val(fieldValue))
                 Case "shapeId": shapeId = CLng(VBA.Val(fieldValue))
                 Case "shapeName": shapeName = ELPptDecodeAscii(fieldValue)
@@ -301,33 +408,35 @@ Public Sub ELPptRunWorkspaceCommand()
         finished = True
         Exit Sub
     ElseIf kind = "activate-equation" Then
-        If slideIndex < 1 Or slideIndex > targetPres.Slides.Count Then
-            Err.Raise vbObjectError + 7532, "Equation Lab", "Slide index out of range."
-        End If
         Dim sld As Slide
-        Set sld = targetPres.Slides(slideIndex)
+        Dim isFuzzy As Boolean
+        isFuzzy = False
+        If slideId > 0 Then
+            Set sld = ELPptFindSlideById(targetPres, slideId)
+        End If
+        If sld Is Nothing Then
+            If slideIndex < 1 Or slideIndex > targetPres.Slides.Count Then
+                Err.Raise vbObjectError + 7532, "Equation Lab", "Slide not found."
+            End If
+            Set sld = targetPres.Slides(slideIndex)
+            If slideId > 0 Then isFuzzy = True
+        End If
         Dim shp As Shape
-        Dim candidate As Shape
         If shapeId > 0 Then
-            For Each candidate In sld.Shapes
-                If candidate.Id = shapeId Then
-                    Set shp = candidate
-                    Exit For
-                End If
-            Next candidate
+            Set shp = ELPptFindShapeInCollection(sld.Shapes, shapeId, "", True)
         End If
         If shp Is Nothing And Len(shapeName) > 0 Then
-            For Each candidate In sld.Shapes
-                If candidate.Name = shapeName Then
-                    Set shp = candidate
-                    Exit For
-                End If
-            Next candidate
+            Set shp = ELPptFindShapeInCollection(sld.Shapes, 0, shapeName, False)
+            If Not shp Is Nothing Then isFuzzy = True
         End If
         If shp Is Nothing Then Err.Raise vbObjectError + 7533, "Equation Lab", "Equation shape not found."
+        If Not ELPptIsEquationShape(shp) Then Err.Raise vbObjectError + 7533, "Equation Lab", "Shape is not a MathType equation."
+        Dim matchFlag As Long
+        If isFuzzy Then matchFlag = 2 Else matchFlag = 1
+        Call EquationLabPptLoader.ELPptCallInt32Arg("ELPptMarkActivationMatch", matchFlag)
         On Error Resume Next
         If targetPres.Windows.Count > 0 Then targetPres.Windows(1).Activate
-        ActiveWindow.View.GotoSlide slideIndex
+        ActiveWindow.View.GotoSlide sld.SlideIndex
         shp.Select
         On Error GoTo Failed
         shp.OLEFormat.Activate
@@ -383,6 +492,60 @@ Private Function ELPptFindPresentation(ByVal identity As String) As Presentation
     Next pres
 End Function
 
+Private Function ELPptFindSlideById(ByVal pres As Presentation, ByVal targetSlideId As Long) As Slide
+    If pres Is Nothing Or targetSlideId <= 0 Then Exit Function
+    Dim found As Slide
+    On Error Resume Next
+    Set found = pres.Slides.FindBySlideID(targetSlideId)
+    On Error GoTo 0
+    If Not found Is Nothing Then
+        Set ELPptFindSlideById = found
+        Exit Function
+    End If
+    Dim candidate As Slide
+    For Each candidate In pres.Slides
+        If candidate.SlideID = targetSlideId Then
+            Set ELPptFindSlideById = candidate
+            Exit Function
+        End If
+    Next candidate
+End Function
+
+Private Function ELPptIsEquationShape(ByVal shp As Shape) As Boolean
+    If shp Is Nothing Then Exit Function
+    If shp.Type <> msoEmbeddedOLEObject Then Exit Function
+    Dim progId As String
+    On Error Resume Next
+    progId = shp.OLEFormat.ProgID
+    On Error GoTo 0
+    ELPptIsEquationShape = (StrComp(progId, "Equation.DSMT4", vbTextCompare) = 0 Or StrComp(progId, "Equation.3", vbTextCompare) = 0)
+End Function
+
+Private Function ELPptFindShapeInCollection(ByVal shapesCol As Object, ByVal targetId As Long, ByVal targetName As String, ByVal byId As Boolean) As Shape
+    Dim candidate As Shape
+    Dim nested As Shape
+    For Each candidate In shapesCol
+        If byId Then
+            If candidate.Id = targetId Then
+                Set ELPptFindShapeInCollection = candidate
+                Exit Function
+            End If
+        Else
+            If candidate.Name = targetName Then
+                Set ELPptFindShapeInCollection = candidate
+                Exit Function
+            End If
+        End If
+        If candidate.Type = msoGroup Then
+            Set nested = ELPptFindShapeInCollection(candidate.GroupItems, targetId, targetName, byId)
+            If Not nested Is Nothing Then
+                Set ELPptFindShapeInCollection = nested
+                Exit Function
+            End If
+        End If
+    Next candidate
+End Function
+
 Private Function ELPptEncodeAscii(ByVal value As String) As String
     Dim i As Long
     Dim code As Long
@@ -411,7 +574,7 @@ Private Function ELPptDecodeAscii(ByVal value As String) As String
     Do While i <= n
         If Mid$(value, i, 2) = "\u" And i + 5 <= n Then
             hexPart = Mid$(value, i + 2, 4)
-            outText = outText & ChrW$(Val("&H" & hexPart))
+            outText = outText & ChrW$(CLng(VBA.Val("&H" & hexPart)))
             i = i + 6
         Else
             outText = outText & Mid$(value, i, 1)

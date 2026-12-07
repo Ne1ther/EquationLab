@@ -194,6 +194,9 @@ window.nativeRefreshWordWorkspace=()=>{
  if(source?.host==='powerpoint')return false;
  window.numberingRefreshAttempt=null;
  const workspace=window.wordDocumentWorkspace;
+ if(wordTicket&&source&&!source.insertion&&!source.hasDocumentContext){
+  return window.nativeRebindWordDocument();
+ }
  if(wordTicket&&source?.documentLoadFailed){
   if(source.documentLoadRetryInPlace){
    source.documentLoadFailed=false;source.documentLoadRetryInPlace=false;source.documentLoading=true;requestWorkbenchSync();
@@ -207,7 +210,8 @@ window.nativeRefreshWordWorkspace=()=>{
  }
  return workspace?.refreshCurrent();
 };
-window.nativeRetryWordDocumentRead=()=>wordTicket&&source?.documentLoadFailed?window.nativeRefreshWordWorkspace():window.wordDocumentWorkspace?.retryRead();
+window.nativeRebindWordDocument=()=>rebindWordDocument();
+window.nativeRetryWordDocumentRead=()=>wordTicket&&source&&source.host!=='powerpoint'&&!source.insertion&&!source.hasDocumentContext?window.nativeRebindWordDocument():wordTicket&&source?.documentLoadFailed?window.nativeRefreshWordWorkspace():window.wordDocumentWorkspace?.retryRead();
 window.nativeSwitchWordDocument=()=>window.wordDocumentWorkspace?.switchToCurrent();
 window.nativeChooseWordDocument=identity=>{window.pptWorkspace?.clearActiveDeck?.();return window.wordDocumentWorkspace?.chooseDocument(identity);};
 window.nativeChoosePowerPointPresentation=identity=>window.pptWorkspace?.openPresentation(identity);
@@ -686,15 +690,81 @@ window.nativeOpenWordSession=async (ticket,documentRequestId=null)=>{
  }
  const notice=r.insertion
   ?(isPowerPoint?(english?'Type or paste an equation to insert it into the current slide.':'输入或粘贴公式，完成后插入当前幻灯片。'):(english?'Type or paste an equation to insert it into Word.':'输入或粘贴公式，完成后插入 Word。'))
-  :isPowerPoint?(english?'Loaded the current PowerPoint equation.':'已载入当前 PowerPoint 公式。')
+  :isPowerPoint?(r.pptCatalogDegraded?(english?'Opened in single-equation mode (PowerPoint target changed); the catalog will refresh after saving.':'目标已变化，已降级为单公式安全编辑，保存后将自动刷新目录。'):(english?'Loaded the current PowerPoint equation.':'已载入当前 PowerPoint 公式。'))
   :r.documentLoading?(english?'Equation is ready. Loading the rest of the document…':'当前公式已就绪，正在加载文档中的其他公式…')
   :r.hasDocumentContext?(english?`Loaded ${r.objects.length} Word equations.`:'已载入 Word 文档中的 '+r.objects.length+' 个公式。')
-  :(english?'Equation loaded. Reopen it from Word to load the document list.':'已载入当前公式；未能读取文档列表，请回到 Word 重新打开。');
+  :(english?'Equation loaded in single-equation mode. Click Read Document to bind its Word document without losing your draft.':'已载入当前公式（单公式模式）；可点击“重新读取所属文档”补齐文档列表，且不会丢失当前草稿。');
  if(r.documentLoading)r.loadingNotice=notice;
  message(notice);
  }catch(e){await native('wordSessionCancel',{ticket}).catch(()=>{});throw e;}
  },true);
 };
+async function rebindWordDocument(){
+ const initial=source,ticket=wordTicket,english=!!window.workbenchEnglish;
+ if(!ticket||!initial||initial.host==='powerpoint'||initial.insertion||initial.hasDocumentContext||initial.documentRebinding||wordNavigating||wordOutcomeUnknown||wordSaveQueued||wordCommitRunning)return false;
+ const generation=window.wordSessionGeneration??0,deadline=Date.now()+14000;
+ const current=()=>wordTicket===ticket&&source===initial&&generation===(window.wordSessionGeneration??0)&&!wordNavigating&&!wordOutcomeUnknown&&!window.wordDocumentWorkspace?.wordDocumentUnavailable;
+ initial.documentRebinding=true;initial.documentRebindFailed=false;requestWorkbenchSync();
+ message(english?'Reading the Word document for this equation… Your current draft will be kept.':'正在重新读取此公式所属文档… 当前编辑草稿会全程保留。');
+ let failureReason='timeout';
+ try{
+  let started=false;
+  while(current()&&Date.now()<deadline){
+   const result=await native('wordSessionRebind',{ticket,...!started?{start:true}:{}});
+   started=true;
+   if(!current())return false;
+   if(result?.state==='failed'){
+    failureReason=result.reason||'capture-failed';
+    break;
+   }
+   if(result?.state==='available'){
+    const rebound=result.document,owner=rebound?.objects?.[rebound.activeIndex],old=selected;
+    if(!old||!rebound||rebound.wordTicket!==ticket||!rebound.hasDocumentContext||!rebound.documentIdentity||
+       !owner||owner.mainDocument!==true||!/^[a-f0-9]{64}$/.test(old.nativeSha256??'')||owner.nativeSha256!==old.nativeSha256){
+     failureReason='mismatch';
+     break;
+    }
+    while(current()&&(busy||validationRunning||validationPending||wordCommitRunning||wordSaveQueued)){
+     await new Promise(resolve=>setTimeout(resolve,40));
+    }
+    if(!current())return false;
+    // Preserve the entire active user draft (MathLive model, character edits,
+    // ruler, typography patch, undo history, and baseline) while upgrading
+    // document metadata and enabling full catalogue enrichment.
+    const baseline=old.editorBaseline,numberingRequested=old.editorNumberingRequested;
+    Object.assign(old,owner,{editorBaseline:baseline,editorNumberingRequested:numberingRequested});
+    rebound.objects[rebound.activeIndex]=old;
+    source=rebound;selected=old;
+    if(valid)validatedFormulaKey=formulaKey();
+    loadObjectLayout(old);
+    if(rebound.documentLoading)rebound.layoutBaseline=JSON.stringify(wordLayout());
+    window.wordDocumentWorkspace?.accepted?.(rebound);
+    await renderObjects();controls();
+    if(rebound.documentLoading){
+     const loadingNotice=english?'Bound to the Word document. Loading the rest of the equations…':'已重新绑定所属文档，正在加载文档中的其他公式…';
+     rebound.loadingNotice=loadingNotice;
+     message(loadingNotice);
+     rebound.documentReady=new Promise(resolve=>setTimeout(()=>void loadWordDocument(ticket,rebound).finally(resolve),40));
+    }else{
+     message(english?`Bound to the Word document (${rebound.objects.length} equations). Your current draft was kept.`:`已重新读取此公式所属文档（共 ${rebound.objects.length} 个公式），当前编辑草稿已保留。`);
+     setTimeout(()=>loadWordThumbnails(ticket,rebound),40);
+    }
+    return true;
+   }
+   await new Promise(resolve=>setTimeout(resolve,120));
+  }
+ }catch{
+  failureReason='error';
+ }
+ if(current()){
+  initial.documentRebinding=false;initial.documentRebindFailed=true;requestWorkbenchSync();
+  const detail=failureReason==='mismatch'
+   ?(english?'Could not verify this equation against the active Word document. Kept single-equation mode and preserved your draft.':'未能校验此公式与 Word 当前文档的匹配关系，已保持单公式编辑模式并保留当前草稿。')
+   :(english?'Could not read this equation\'s Word document. Kept single-equation mode and preserved your draft. Select the equation in Word and try again.':'未能读取此公式所属文档，已保持单公式编辑模式并保留当前草稿。请在 Word 中选中该公式后重试。');
+  message(detail,true);
+ }
+ return false;
+}
 async function loadWordDocument(ticket,initial){
  const generation=window.wordSessionGeneration??0,deadline=Date.now()+65000;
  const current=()=>wordTicket===ticket&&source===initial&&generation===(window.wordSessionGeneration??0)&&!wordNavigating&&!window.wordDocumentWorkspace?.wordDocumentUnavailable;
@@ -1168,7 +1238,21 @@ async function waitForWordSave(){
   if(response===timedOut){markWordOutcomeUnknown(ticket,generation);return 'unconfirmed';}
   if(wordTicket!==ticket||generation!==(window.wordSessionGeneration??0)){clearTimeout(timeoutId);throw Error(english?'This edit session has ended.':'本次编辑已结束。');}
   if(response.result?.state==='committed'){clearTimeout(timeoutId);return response.result;}
-  if(response.result?.state==='failed'){clearTimeout(timeoutId);releaseWordSaveLock();throw Error(english?`${host} failed to save. Your input was kept; copy it and reopen the ${host} equation or cancel this edit.`:`${host} 未能完成保存，输入内容已保留。可复制后重新打开 ${host} 公式，或取消当前编辑。`);}
+  if(response.result?.state==='failed'){
+   clearTimeout(timeoutId);releaseWordSaveLock();
+   const reason=response.result?.reason;
+   if(source?.insertion&&host==='PowerPoint'){
+    const msg=reason==='target-presentation-closed'
+     ?(english?'The target PowerPoint presentation was closed. Insertion was stopped and your draft was kept.':'目标 PowerPoint 演示文稿已关闭，已阻止错插并保留草稿。')
+     :reason==='target-slide-missing'
+     ?(english?'The target PowerPoint slide was deleted or is no longer available. Insertion was stopped and your draft was kept.':'目标 PowerPoint 幻灯片已删除或不可用，已阻止错插并保留草稿。')
+     :reason==='target-readonly'
+     ?(english?'The target PowerPoint presentation is read-only. Insertion was stopped and your draft was kept.':'目标 PowerPoint 演示文稿为只读，已阻止错插并保留草稿。')
+     :(english?'PowerPoint could not insert into the bound slide. Your draft was kept; copy it and start a new insertion or cancel this edit.':'PowerPoint 未能插入到绑定的幻灯片，草稿已保留。可复制后重新发起插入，或取消当前编辑。');
+    throw Error(msg);
+   }
+   throw Error(english?`${host} failed to save. Your input was kept; copy it and reopen the ${host} equation or cancel this edit.`:`${host} 未能完成保存，输入内容已保留。可复制后重新打开 ${host} 公式，或取消当前编辑。`);
+  }
   if(response.result?.state==='unconfirmed'){clearTimeout(timeoutId);markWordOutcomeUnknown(ticket,generation);return 'unconfirmed';}
   if(Date.now()>=nextNotice){message(english?`Still waiting for ${host} to confirm the save; your edits are kept.`:`仍在等待 ${host} 确认保存；编辑内容会继续保留。`);nextNotice=Date.now()+20000;}
   const remaining=deadline-Date.now();if(remaining<=0){clearTimeout(timeoutId);markWordOutcomeUnknown(ticket,generation);return 'unconfirmed';}
@@ -1312,6 +1396,9 @@ function publishWorkbenchState(){
   documentNumberFormat:source?.documentNumberFormat??null,wordNumberingMayMigrate:!!wordTicket&&!source?.insertion&&source?.wordHasLegacyNumbering===true,fileCopyGeneration:documentSource===source?source?.fileCopyGeneration??null:null,
   wordNumberingRestarts:!!source?.wordNumberingContextSupported&&(source.insertion&&(source.insertionLayout?.contextEstablished===false&&$('layout-mode').value.startsWith('numbered-')&&/#[CS]/.test($('layout-format').value)||['chapter','section'].some(key=>$('layout-'+key).value!==String(source.insertionLayout?.[key]??'')))||!source.insertion&&wordCounterContextRestarts()),
   wordDocumentLoading:!!documentSource?.documentLoading,wordDocumentLoadFailed:!!documentSource?.documentLoadFailed,wordDocumentTotal:documentSource?.documentTotal??sidebar.objects.length,
+  wordDocumentContextMissing:!isPowerPointActive&&!!wordTicket&&!!source&&!source.insertion&&!source.hasDocumentContext,
+  wordDocumentRebinding:!isPowerPointActive&&!!source?.documentRebinding,
+  wordDocumentRebindFailed:!isPowerPointActive&&!!source?.documentRebindFailed,
   wordDocumentReadState:isPowerPointActive?null:(window.wordDocumentWorkspace?.documentReadState??null),
   wordCatalogAvailable:!!(source?.catalogProof||source?.savedCatalogue),
 

@@ -179,3 +179,80 @@ test('PowerPoint sessions accept lightweight presentation name metadata while re
     /PowerPoint sessions do not accept Word document or numbering options/,
   );
 });
+
+test('P0-3 & P0-4: PowerPoint sessions validate bound SlideID/dimensions, activationMatch, and failed insert reason', async () => {
+  const createdOle = makeNewOle('a+b');
+  const createdNative = inspectOle(createdOle).native;
+  const preview = await nativePdf(createdOle, {forWord: true});
+  const sid = sessionId();
+  const openedInsert = await nativeSessionOperation('native-insert-open', {
+    session: sid,
+    host: 'powerpoint',
+    acknowledgement: true,
+    document: {
+      name: 'DeckA.pptx',
+      identity: 'ppt:/tmp/DeckA.pptx',
+      slideId: 257,
+      slideIndex: 1,
+      slideWidthPt100: 96000,
+      slideHeightPt100: 54000,
+    },
+  });
+  const readInsert = await nativeSessionOperation('native-read', {ticket: openedInsert.ticket});
+  assert.deepEqual(readInsert.document, {
+    name: 'DeckA.pptx',
+    identity: 'ppt:/tmp/DeckA.pptx',
+    slideId: 257,
+    slideIndex: 1,
+    slideWidthPt100: 96000,
+    slideHeightPt100: 54000,
+  });
+  await nativeSessionOperation('native-complete', {
+    ticket: openedInsert.ticket,
+    session: sid,
+    native: createdNative.toString('base64'),
+    ...preview,
+  });
+  await nativeSessionOperation('native-poll', {ticket: openedInsert.ticket, session: sid});
+  await nativeSessionOperation('native-ack', {
+    ticket: openedInsert.ticket,
+    session: sid,
+    ok: false,
+    reason: 'target-presentation-closed',
+  });
+  const status = await nativeSessionOperation('native-status', {ticket: openedInsert.ticket});
+  assert.deepEqual(status, {state: 'failed', reason: 'target-presentation-closed'});
+
+  const reqId = 'e'.repeat(64);
+  const editSid = sessionId();
+  const openedEdit = await nativeSessionOperation('native-open', {
+    session: editSid,
+    host: 'powerpoint',
+    acknowledgement: true,
+    native: createdNative.toString('base64'),
+    document: {
+      name: 'DeckA.pptx',
+      identity: 'ppt:/tmp/DeckA.pptx',
+      requestId: reqId,
+      slideId: 257,
+      shapeId: 42,
+      activationMatch: 'verified',
+    },
+  });
+  const readEdit = await nativeSessionOperation('native-read', {ticket: openedEdit.ticket});
+  assert.equal(readEdit.document.activationMatch, 'verified');
+  assert.equal(readEdit.document.slideId, 257);
+  assert.equal(readEdit.document.shapeId, 42);
+  await nativeSessionOperation('native-cancel', {ticket: openedEdit.ticket});
+
+  await assert.rejects(
+    nativeSessionOperation('native-open', {
+      session: sessionId(),
+      host: 'powerpoint',
+      acknowledgement: true,
+      native: createdNative.toString('base64'),
+      document: {name: 'DeckA.pptx', activationMatch: 'bogus'},
+    }),
+    /Invalid PowerPoint activation verification state/,
+  );
+});

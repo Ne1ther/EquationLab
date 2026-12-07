@@ -123,7 +123,15 @@ void setEditorOwnerForgetHook(ForgetEditorOwner);
 void setEditorOwnerWrittenHook(EditorOwnerWritten);
 std::uint64_t editObjectIdentity(std::uint64_t);
 bool bindEditDocument(std::uint64_t,const char*);
+struct EditCommitResult {
+    HResult commitResult = Ok;
+    HResult reopenResult = Ok;
+    bool rolledBack = false;
+    bool hostNotified = false;
+    bool uncertain = false;
+};
 HResult completeEdit(std::uint64_t,const std::uint8_t*,std::size_t,bool,bool reopen=false);
+EditCommitResult commitEdit(std::uint64_t,const std::uint8_t*,std::size_t,const std::uint8_t*,std::size_t,SizeL,bool reopen=false,void(*afterCommit)(void*)=nullptr,void* afterCommitContext=nullptr);
 HResult setSessionPreview(std::uint64_t,const std::uint8_t*,std::size_t,SizeL);
 std::uint32_t liveEquationObjects();
 }

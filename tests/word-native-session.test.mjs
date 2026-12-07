@@ -175,3 +175,59 @@ test('P2-1: concurrent read-only waitForAck observers share one bounded wait Pro
  assert.deepEqual(r1,{state:'committed'});
  assert.deepEqual(r2,{state:'committed'});
 });
+
+test('P0-2: single-equation Word session safely rebinds document context after SHA verification and rejects mismatch',async()=>{
+ const {createDocx,flatOpc}=await import('../src/document.mjs');
+ const eq1=makeOle('x^{2}+1'),eq2=makeOle('y^{2}+2');
+ const eq1Native=inspectOle(eq1).native;
+ const docx=await createDocx([{ole:eq1},{ole:eq2}]);
+ const opc=await flatOpc(docx);
+ const session=String(next++);
+ // 1. Open without document context (simulating double-click capture timeout fallback).
+ const opened=await operation('native-open',{session,native:eq1Native.toString('base64'),acknowledgement:true});
+ tickets.add(opened.ticket);
+ assert.equal(opened.documentContext.state,'missing');
+ const initialRead=await operation('native-read',{ticket:opened.ticket});
+ assert.equal(initialRead.document,undefined);
+
+ // 2. UI requests rebind -> native-poll advertises rebindDocument:true.
+ assert.deepEqual(await operation('native-rebind-request',{ticket:opened.ticket,start:true}),{state:'pending'});
+ const poll1=await operation('native-poll',{ticket:opened.ticket,session});
+ assert.equal(poll1.state,'editing');
+ assert.equal(poll1.rebindDocument,true);
+
+ // 3. Wrong equation index (SHA mismatch) is rejected cleanly while preserving the live single-equation session.
+ await assert.rejects(
+  operation('native-rebind',{
+   ticket:opened.ticket,session,
+   document:{ooxml:opc,index:1,name:'paper.docx',identity:'word:77',snapshot:201},
+  }),
+  /does not match the activated equation/,
+ );
+ assert.deepEqual(await operation('native-rebind-request',{ticket:opened.ticket}),{state:'failed',reason:'mismatch'});
+ assert.equal((await operation('native-read',{ticket:opened.ticket})).documentContext.state,'missing');
+
+ // 4. Retry rebind with matching equation index & SHA -> upgrades session context and enables numbering support.
+ assert.deepEqual(await operation('native-rebind-request',{ticket:opened.ticket,start:true}),{state:'pending'});
+ const rebound=await operation('native-rebind',{
+  ticket:opened.ticket,session,
+  numberingSupport:true,numberingContextSupport:true,numberingExistingSupport:true,
+  document:{ooxml:opc,index:0,name:'paper.docx',identity:'word:77',snapshot:202},
+ });
+ assert.equal(rebound.ok,true);
+ assert.equal(rebound.documentContext.state,'available');
+ assert.equal(rebound.documentContext.identity,'word:77');
+ assert.equal(rebound.documentContext.count,2);
+
+ const ready=await operation('native-rebind-request',{ticket:opened.ticket});
+ assert.equal(ready.state,'available');
+ const afterRead=await operation('native-read',{ticket:opened.ticket});
+ assert.equal(afterRead.document.identity,'word:77');
+ assert.equal(afterRead.document.index,0);
+ assert.equal(afterRead.numberingSupport,true);
+ assert.equal(afterRead.numberingContextSupport,true);
+ assert.equal(afterRead.numberingExistingSupport,true);
+ const poll2=await operation('native-poll',{ticket:opened.ticket,session});
+ assert.equal(poll2.rebindDocument,undefined);
+ await close(opened.ticket);
+});

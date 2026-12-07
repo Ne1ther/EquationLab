@@ -114,8 +114,9 @@ class EquationObject final:public OleObject,public PersistStorage,public DataObj
     Guid classId_;InteropHooks api_;std::thread::id owner_=std::this_thread::get_id();
     Ref<Storage> source_,backup_;Ref<OleClientSite> client_;Ref<AdviseSink> viewSink_;
     std::map<std::uint32_t,Connection> oleSinks_,dataSinks_;
-    std::vector<std::uint8_t> native_,pdf_;
-    SizeL extent_{2540,1270};bool dirty_=false,noScribble_=false,loaded_=false,closed_=false,editorWindowOpen_=false;
+    std::vector<std::uint8_t> native_,pdf_,sessionSavedPdf_;
+    SizeL extent_{2540,1270},sessionSavedExtent_{2540,1270};
+    bool dirty_=false,noScribble_=false,loaded_=false,closed_=false,editorWindowOpen_=false,hasSessionPreviewBackup_=false,snapshotTouchedSource_=false;
     std::uint32_t nextCookie_=1,viewAspect_=1,viewFlags_=0;
     std::uint64_t session_=0;
     const std::uint64_t identity_=nextSession++;
@@ -137,6 +138,7 @@ class EquationObject final:public OleObject,public PersistStorage,public DataObj
         auto original=source_?source_:backup_;
         if(original&&!sameStorage(original.get(),target)){auto hr=original->CopyTo(0,nullptr,nullptr,target);if(hr<0)return hr;}
         auto classResult=target->SetClass(classId_);if(classResult<0)return classResult;
+        if(source_&&sameStorage(source_.get(),target))snapshotTouchedSource_=true;
         Stream* raw=nullptr;auto hr=target->CreateStream(u"Equation Native",StorageCreateReadWriteExclusive,0,0,&raw);if(hr<0)return hr;
         Ref<Stream> stream(raw);raw->Release();ULong written=0;
         hr=stream->Write(native_.data(),static_cast<ULong>(native_.size()),&written);
@@ -212,6 +214,7 @@ public:
         // An external editor may be behind Word or hidden. Re-activation must
         // bring that SAME session back, without allocating another OLE owner.
         if(session_){auto id=session_;auto hr=openEditor(id,native_.data(),native_.size(),editorContext);if(hr>=0&&session_==id)reportEditorWindow(true);return hr;}
+        hasSessionPreviewBackup_=false;sessionSavedPdf_.clear();
         session_=nextSession++;AddRef();{std::lock_guard lock(sessionMutex);sessions[session_]=this;}
         auto id=session_;auto hr=openEditor(id,native_.data(),native_.size(),editorContext);
         if(hr<0)completeEdit(id,nullptr,0,false);else if(session_==id)reportEditorWindow(true);return hr;});
@@ -257,12 +260,75 @@ public:
     HResult SetAdvise(std::uint32_t aspect,std::uint32_t flags,AdviseSink* sink)override{if(aspect!=1)return AspectError;viewAspect_=aspect;viewFlags_=flags;viewSink_=Ref<AdviseSink>(sink);if(flags&2)notifyView();gauges();return Ok;}
     HResult GetAdvise(std::uint32_t* aspect,std::uint32_t* flags,AdviseSink** sink)override{if(aspect)*aspect=viewAspect_;if(flags)*flags=viewFlags_;if(sink){*sink=viewSink_.get();if(*sink)(*sink)->AddRef();}return Ok;}
     HResult GetExtent(std::uint32_t aspect,std::int32_t index,void* target,SizeL* out)override{if(index!=-1||target)return FormatError;return GetExtent(aspect,out);}
-    HResult finish(std::uint64_t id,const std::uint8_t* data,std::size_t size,bool apply){return measured(apply?Metric::ApplyCalls:Metric::CancelCalls,apply?Metric::ApplyResult:Metric::CancelResult,[&]() -> HResult {
+    HResult finish(std::uint64_t id,const std::uint8_t* data,std::size_t size,bool apply,const std::uint8_t* previewData=nullptr,std::size_t previewSize=0,SizeL previewExtent={0,0},EditCommitResult* outcome=nullptr){return measured(apply?Metric::ApplyCalls:Metric::CancelCalls,apply?Metric::ApplyResult:Metric::CancelResult,[&]() -> HResult {
         if(!correctThread())return WrongThread;if(id!=session_)return NoConnection;
-        if(apply){if(noScribble_||closed_)return Unexpected;if(!validNative(data,size))return StorageHeaderError;native_.assign(data,data+size);dirty_=true;increment(Metric::EditGeneration);if(forgetEditorOwner)forgetEditorOwner(0,editorContext);if(editorOwnerWritten)editorOwnerWritten(identity_,native_.data(),native_.size(),editorContext);notifyData();notifyView();if(client_){auto hr=requestSave();if(hr<0)return hr;}}
+        if(apply){
+            if(noScribble_||closed_)return Unexpected;
+            if(!validNative(data,size))return StorageHeaderError;
+            if(previewData&&(!previewSize||previewSize>MaxBytes||previewExtent.width<=0||previewExtent.height<=0))return InvalidArgument;
+            auto savedNative=native_;
+            auto savedPdf=hasSessionPreviewBackup_?sessionSavedPdf_:pdf_;
+            const SizeL savedExtent=hasSessionPreviewBackup_?sessionSavedExtent_:extent_;
+            const bool savedDirty=dirty_;
+            const bool savedNoScribble=noScribble_;
+            const auto saveCompletedBefore=current(Metric::SaveCompletedCalls);
+            const auto dataNotifyBefore=current(Metric::DataNotifications);
+            const auto viewNotifyBefore=current(Metric::ViewNotifications);
+            if(previewData){pdf_.assign(previewData,previewData+previewSize);extent_=previewExtent;}
+            native_.assign(data,data+size);dirty_=true;
+            snapshotTouchedSource_=false;
+            notifyData();notifyView();
+            const bool hostNotified=current(Metric::DataNotifications)>dataNotifyBefore||current(Metric::ViewNotifications)>viewNotifyBefore;
+            if(client_){
+                auto hr=requestSave();
+                if(hr<0){
+                    const bool persistSaveSucceeded=noScribble_&&!savedNoScribble;
+                    const bool saveCompletedRan=current(Metric::SaveCompletedCalls)>saveCompletedBefore;
+                    const bool touchedSource=snapshotTouchedSource_;
+                    native_=std::move(savedNative);
+                    pdf_=std::move(savedPdf);
+                    extent_=savedExtent;
+                    dirty_=savedDirty;
+                    noScribble_=savedNoScribble;
+                    hasSessionPreviewBackup_=false;
+                    sessionSavedPdf_.clear();
+                    bool storageClean=!persistSaveSucceeded&&!saveCompletedRan;
+                    if(storageClean&&touchedSource&&source_&&validNative(native_.data(),native_.size())){
+                        if(snapshot(source_.get())!=Ok)storageClean=false;
+                    }
+                    const bool uncertain=hostNotified||!storageClean;
+                    if(uncertain){
+                        increment(Metric::EditGeneration);
+                        if(forgetEditorOwner)forgetEditorOwner(0,editorContext);
+                    }
+                    if(outcome){
+                        outcome->commitResult=hr;
+                        outcome->rolledBack=storageClean;
+                        outcome->hostNotified=hostNotified;
+                        outcome->uncertain=uncertain;
+                    }
+                    gauges();
+                    return hr;
+                }
+            }
+            increment(Metric::EditGeneration);
+            if(forgetEditorOwner)forgetEditorOwner(0,editorContext);
+            if(editorOwnerWritten)editorOwnerWritten(identity_,native_.data(),native_.size(),editorContext);
+            hasSessionPreviewBackup_=false;sessionSavedPdf_.clear();
+            if(outcome){
+                outcome->commitResult=Ok;
+                outcome->rolledBack=false;
+                outcome->hostNotified=hostNotified;
+                outcome->uncertain=false;
+            }
+        }else if(hasSessionPreviewBackup_){
+            pdf_=std::move(sessionSavedPdf_);
+            extent_=sessionSavedExtent_;
+            hasSessionPreviewBackup_=false;
+        }
         session_=0;reportEditorWindow(false);return Ok;});
     }
-    HResult preview(const std::uint8_t* data,std::size_t size,SizeL extent){return measured(Metric::PreviewCalls,Metric::PreviewResult,[&]() -> HResult {if(!correctThread())return WrongThread;if(noScribble_||closed_)return Unexpected;if(!data||!size||size>MaxBytes||extent.width<=0||extent.height<=0)return InvalidArgument;pdf_.assign(data,data+size);extent_=extent;return Ok;});}
+    HResult preview(const std::uint8_t* data,std::size_t size,SizeL extent){return measured(Metric::PreviewCalls,Metric::PreviewResult,[&]() -> HResult {if(!correctThread())return WrongThread;if(noScribble_||closed_)return Unexpected;if(!data||!size||size>MaxBytes||extent.width<=0||extent.height<=0)return InvalidArgument;if(session_&&!hasSessionPreviewBackup_){sessionSavedPdf_=pdf_;sessionSavedExtent_=extent_;hasSessionPreviewBackup_=true;}pdf_.assign(data,data+size);extent_=extent;return Ok;});}
 };
 }
 void setInteropHooks(const InteropHooks& api){hooks=api;}
@@ -277,13 +343,31 @@ std::int32_t diagnosticValue(std::uint32_t metric){if(metric==0)return 2;return 
 HResult makeEquationObject(const Guid& clsid,const Guid& iid,void** out){if(!out)return PointerError;*out=nullptr;auto* object=new EquationObject(clsid);auto hr=object->QueryInterface(iid,out);object->Release();return hr;}
 HResult completeEdit(std::uint64_t id,const std::uint8_t* data,std::size_t size,bool apply,bool reopen){
     EquationObject* object=nullptr;{std::lock_guard lock(sessionMutex);auto it=sessions.find(id);if(it==sessions.end())return NoConnection;object=it->second;object->AddRef();}
-    auto hr=object->finish(id,data,size,apply);
-    if(hr==Ok){bool removed=false;{std::lock_guard lock(sessionMutex);removed=sessions.erase(id)>0;}if(removed){if(cancelEditor)cancelEditor(id,editorContext);object->Release();}}
+    const auto finishHr=object->finish(id,data,size,apply);
+    if(finishHr==Ok){bool removed=false;{std::lock_guard lock(sessionMutex);removed=sessions.erase(id)>0;}if(removed){if(cancelEditor)cancelEditor(id,editorContext);object->Release();}}
     // A new user activation can arrive while the previous cancellation/save
     // is being consumed. Finish that transaction first, then allocate a fresh
-    // session on this SAME live OLE object and client site.
-    if(hr==Ok&&reopen)hr=object->DoVerb(0,nullptr,nullptr,0,nullptr,nullptr);
-    object->Release();return hr;
+    // session on this SAME live OLE object and client site. Never let a reopen
+    // failure overwrite a committed save HRESULT.
+    HResult result=finishHr;
+    if(finishHr==Ok&&reopen){
+        const auto reopenHr=object->DoVerb(0,nullptr,nullptr,0,nullptr,nullptr);
+        if(!apply)result=reopenHr;
+    }
+    object->Release();return result;
+}
+EditCommitResult commitEdit(std::uint64_t id,const std::uint8_t* data,std::size_t size,const std::uint8_t* pdf,std::size_t pdfSize,SizeL extent,bool reopen,void(*afterCommit)(void*),void* afterCommitContext){
+    EditCommitResult result{};
+    EquationObject* object=nullptr;{std::lock_guard lock(sessionMutex);auto it=sessions.find(id);if(it==sessions.end()){result.commitResult=NoConnection;return result;}object=it->second;object->AddRef();}
+    result.commitResult=object->finish(id,data,size,true,pdf,pdfSize,extent,&result);
+    if(result.commitResult==Ok){
+        bool removed=false;{std::lock_guard lock(sessionMutex);removed=sessions.erase(id)>0;}
+        if(removed){if(cancelEditor)cancelEditor(id,editorContext);object->Release();}
+        if(afterCommit)afterCommit(afterCommitContext);
+        if(reopen)result.reopenResult=object->DoVerb(0,nullptr,nullptr,0,nullptr,nullptr);
+    }
+    object->Release();
+    return result;
 }
 HResult setSessionPreview(std::uint64_t id,const std::uint8_t* data,std::size_t size,SizeL extent){
     EquationObject* object=nullptr;{std::lock_guard lock(sessionMutex);auto it=sessions.find(id);if(it==sessions.end())return NoConnection;object=it->second;object->AddRef();}

@@ -37,7 +37,7 @@ export function localServer({port=37952}={}) {
     if(req.headers.origin&&req.headers.origin!==origin){res.writeHead(403);return res.end('Origin rejected');}
     if(!req.headers['content-type']?.startsWith('application/json'))throw Error('JSON required');
     const catalogueRequest=req.url==='/api/native-catalogue-part';
-    const nativeRequest=catalogueRequest||/^\/api\/native-(open|insert-open|insert-verify|read|poll|complete|cancel|ack|status|navigate|enrich|enrich-request|document-request|document-status|document-take|document-finish|document-cancel|document-workspace|document-workspace-status)$/.test(req.url);
+    const nativeRequest=catalogueRequest||/^\/api\/native-(open|insert-open|insert-verify|read|poll|complete|cancel|ack|status|navigate|enrich|enrich-request|rebind|rebind-request|document-request|document-status|document-take|document-finish|document-cancel|document-workspace|document-workspace-status)$/.test(req.url);
     const pptResultRequest=req.url==='/api/ppt-workspace-result';
     const pptRequest=pptResultRequest||/^\/api\/ppt-(workspace-update|workspace-status|workspace-poll|document-open|document-thumbnails|equation-activate)$/.test(req.url);
     const ribbonRequest=/^\/api\/ribbon-(create|number|chapter)$/.test(req.url);

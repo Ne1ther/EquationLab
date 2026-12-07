@@ -528,3 +528,98 @@ test('P1-7: PowerPoint thumbnails retry failed visible batches without halting t
  assert.ok(ppt.thumbnailCacheSize<=256,`frontend thumbnailCacheSize=${ppt.thumbnailCacheSize} must stay <= 256`);
  assert.equal(ppt.thumbnailCacheSize,256);
 });
+
+test('P0-4 (host side): workspace command carries slideId + expectedNativeSha256 and degrades cleanly on fuzzy or sha-mismatch',async()=>{
+ const ws=createPptWorkspace({
+  inspect:async()=>({
+   slideCount:2,
+   objects:[
+    {index:0,slideIndex:1,slideId:256,slideOrdinal:1,slideEquationCount:1,shapeId:42,shapeName:'Eq 1',part:'ppt/embeddings/ole1.bin',progId:'Equation.DSMT4',nativeSha256:'a'.repeat(64),oleBytes:null,latex:'a+b',publicLatex:'a+b',readOnly:false,error:null,numberText:'幻灯片 1',application:'MathType'},
+   ],
+  }),
+ });
+ const hostId='f'.repeat(64);
+ ws.update({hostId,active:{identity:'ppt:/tmp/slides.pptx',name:'slides.pptx'},presentations:[{identity:'ppt:/tmp/slides.pptx',name:'slides.pptx',readOnly:false,slideCount:2}]});
+ const pollPromise=ws.poll({hostId,waitMs:5000});
+ const activatePromise=ws.activateEquation({
+  identity:'ppt:/tmp/slides.pptx',
+  slideId:256,
+  slideIndex:1,
+  shapeId:42,
+  shapeName:'Eq 1',
+  expectedNativeSha256:'a'.repeat(64),
+ });
+ const command=await pollPromise;
+ assert.equal(command.kind,'activate-equation');
+ assert.equal(command.slideId,256);
+ assert.equal(command.shapeId,42);
+ assert.equal(command.expectedNativeSha256,'a'.repeat(64));
+ assert.equal(command.nativeSha256,'a'.repeat(64));
+ await ws.result({hostId,requestId:command.requestId,ok:true});
+ const activated=await activatePromise;
+ assert.equal(activated.ok,true);
+ assert.equal(activated.requestId,command.requestId);
+
+ // Frontend attachLiveSession: host fuzzy/sha-mismatch degrades to single-formula mode & marks refresh after save.
+ const wsCode=await readFile(new URL('../desktop/word-document-workspace.js',import.meta.url),'utf8');
+ const context=vm.createContext({window:{workbenchEnglish:false}});
+ vm.runInContext(wsCode,context);
+ const shaA='a'.repeat(64),reqId='1'.repeat(64);
+ const activatePayloads=[];
+ const state={source:null,wordTicket:null,busy:false,outcomeUnknown:false,draftChanged:false};
+ const ppt=context.window.createPowerPointWorkspace({
+  now:()=>1000,
+  state:()=>state,
+  changed(){},message(){},invalidateSidebar(){},
+  showDeck:deck=>{state.source=deck;},
+  detach:async()=>true,
+  native:async(action,payload)=>{
+   if(action==='pptWorkspaceStatus')return {connected:true,active:{identity:'ppt:/tmp/slides.pptx',name:'slides.pptx'},presentations:[{identity:'ppt:/tmp/slides.pptx',name:'slides.pptx',readOnly:false,slideCount:2}]};
+   if(action==='pptDocumentOpen')return {
+    ok:true,identity:'ppt:/tmp/slides.pptx',name:'slides.pptx',readOnly:false,slideCount:2,snapshotRevision:1,
+    objects:[{index:0,slideIndex:1,slideId:256,shapeId:42,shapeName:'Eq 1',nativeSha256:shaA,latex:'a+b',readOnly:false,numberText:'幻灯片 1'}],
+   };
+   if(action==='pptDocumentThumbnails')return {ok:true,images:[]};
+   if(action==='pptEquationActivate'){activatePayloads.push(payload);return {ok:true,requestId:reqId};}
+   return {};
+  },
+ });
+ await ppt.refreshList();
+ await ppt.openPresentation('ppt:/tmp/slides.pptx');
+ await ppt.activateRow(0);
+ assert.equal(activatePayloads[0].slideId,256);
+ assert.equal(activatePayloads[0].expectedNativeSha256,shaA);
+
+ const shaMismatchSession={host:'powerpoint',documentIdentity:'ppt:/tmp/slides.pptx',documentName:'slides.pptx',requestId:reqId,slideId:256,shapeId:42,activationMatch:'sha-mismatch',activeIndex:0,objects:[{index:0,nativeSha256:shaA,latex:'a+b'}]};
+ ppt.attachLiveSession(shaMismatchSession);
+ assert.equal(shaMismatchSession.pptDeckIndex,undefined,'sha-mismatch must not bind catalog row');
+ assert.equal(shaMismatchSession.pptRefreshAfterSave,true);
+ assert.equal(shaMismatchSession.pptCatalogDegraded,true);
+
+ await ppt.activateRow(0);
+ const fuzzySession={host:'powerpoint',documentIdentity:'ppt:/tmp/slides.pptx',documentName:'slides.pptx',requestId:reqId,slideId:256,shapeId:42,activationMatch:'fuzzy',activeIndex:0,objects:[{index:0,nativeSha256:shaA,latex:'a+b'}]};
+ ppt.attachLiveSession(fuzzySession);
+ assert.equal(fuzzySession.pptDeckIndex,undefined,'fuzzy host match must degrade to single-formula editing');
+ assert.equal(fuzzySession.pptRefreshAfterSave,true);
+ assert.equal(fuzzySession.pptCatalogDegraded,true);
+
+ await ppt.activateRow(0);
+ const verifiedSession={host:'powerpoint',documentIdentity:'ppt:/tmp/slides.pptx',documentName:'slides.pptx',requestId:reqId,slideId:256,shapeId:42,activationMatch:'verified',activeIndex:0,objects:[{index:0,nativeSha256:shaA,latex:'a+b'}]};
+ ppt.attachLiveSession(verifiedSession);
+ assert.equal(verifiedSession.pptDeckIndex,0,'verified SlideID + shapeId + requestId + SHA binds exact catalog row');
+});
+
+test('P0-3 & P0-4 VBA invariants: EquationLabPptRibbon.bas binds Presentation+SlideID, uses SlideID lookup, and obeys VBA.Val red line',async()=>{
+ const bas=await readFile(new URL('../native-ppt-bridge/loader/EquationLabPptRibbon.bas',import.meta.url),'utf8');
+ assert.equal([...bas].filter(c=>c.charCodeAt(0)>127).length,0,'VBA module must stay pure ASCII');
+ assert.equal(/\b(?:Dim|ByVal|ByRef)\s+val\b/i.test(bas),false,'VBA must never declare a variable named val');
+ assert.equal(/(?<!VBA\.)\bVal\s*\(/i.test(bas),false,'VBA must always qualify VBA.Val(...)');
+ assert.match(bas,/insert-target\.txt/);
+ assert.match(bas,/pending-insert\.txt/);
+ assert.match(bas,/FindBySlideID/);
+ assert.match(bas,/ELPptMarkActivationMatch/);
+ assert.match(bas,/ELPptIsEquationShape/);
+ const completeBody=bas.match(/Public Sub ELPptCompletePendingInsert\(\)[\s\S]*?End Sub/)?.[0]??'';
+ assert.ok(completeBody.length>0);
+ assert.equal(/RequireEditableSlide|ActiveWindow\.View\.Slide|ActivePresentation\.PageSetup/.test(completeBody),false,'ELPptCompletePendingInsert must resolve bound Presentation+SlideID instead of ActiveWindow.View.Slide or ActivePresentation');
+});

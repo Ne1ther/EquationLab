@@ -160,7 +160,7 @@ export async function inspectPptx(bytes){
  const presDoc=await readXmlPart(presEntry,xmlBudget);
  const presRels=relationshipMap(await readXmlPart(presRelsEntry,xmlBudget));
 
- const slidePaths=[];
+ const slides=[];
  const sldIdLst=presDoc.getElementsByTagNameNS(NS.p,'sldIdLst')[0];
  if(sldIdLst){
   for(const sldId of Array.from(sldIdLst.getElementsByTagNameNS(NS.p,'sldId'))){
@@ -168,15 +168,18 @@ export async function inspectPptx(bytes){
    const rel=rId?presRels.get(rId):null;
    if(!rel||rel.getAttribute('TargetMode')==='External')continue;
    const slidePath=resolvePart(rel.getAttribute('Target'),'ppt/presentation.xml');
-   if(zip.file(slidePath))slidePaths.push(slidePath);
+   const rawSlideId=sldId.getAttribute('id');
+   const parsedSlideId=rawSlideId!==null&&/^\d+$/.test(rawSlideId)?Number(rawSlideId):null;
+   const slideId=parsedSlideId!==null&&Number.isSafeInteger(parsedSlideId)&&parsedSlideId>0?parsedSlideId:null;
+   if(zip.file(slidePath))slides.push({slidePath,slideId});
   }
  }
 
  const objects=[];
  try{
-  for(let i=0;i<slidePaths.length;i++){
+  for(let i=0;i<slides.length;i++){
    const slideIndex=i+1;
-   const slidePath=slidePaths[i];
+   const {slidePath,slideId}=slides[i];
    const slideEntry=zip.file(slidePath);
    const relPath=slidePath.replace(/([^/]+)$/,'_rels/$1.rels');
    const relEntry=zip.file(relPath);
@@ -224,7 +227,7 @@ export async function inspectPptx(bytes){
        if(error?.code==='PPT_ITEM_LIMIT'){
         if(declaredEquation){
          pushSlideEquation({
-          slideIndex,shapeId,shapeName,part,progId,nativeSha256:null,oleBytes:null,
+          slideIndex,slideId,shapeId,shapeName,part,progId,nativeSha256:null,oleBytes:null,
           latex:'',publicLatex:'',readOnly:true,error:'Embedded equation exceeds size limit',
           application:'MathType',
          });
@@ -237,7 +240,7 @@ export async function inspectPptx(bytes){
       if(oleBytes.byteLength===0){
        if(declaredEquation){
         pushSlideEquation({
-         slideIndex,shapeId,shapeName,part,progId,nativeSha256:null,oleBytes:null,
+         slideIndex,slideId,shapeId,shapeName,part,progId,nativeSha256:null,oleBytes:null,
          latex:'',publicLatex:'',readOnly:true,error:'Embedded equation exceeds size limit',
          application:'MathType',
         });
@@ -254,7 +257,7 @@ export async function inspectPptx(bytes){
        if(!declaredEquation)continue;
        const messages=formulaMessages(parseIssue,{readOnly:true,copyable:false});
        pushSlideEquation({
-        slideIndex,shapeId,shapeName,part,progId,nativeSha256:null,oleBytes:null,
+        slideIndex,slideId,shapeId,shapeName,part,progId,nativeSha256:null,oleBytes:null,
         latex:'',publicLatex:'',readOnly:true,error:parseError,
         formulaIssue:parseIssue,formulaMessages:messages,application:'MathType',
        });
@@ -273,7 +276,7 @@ export async function inspectPptx(bytes){
       const messages=previewIssue?formulaMessages(previewIssue,{readOnly:true,copyable:!!previewLatex}):null;
 
       pushSlideEquation({
-       slideIndex,shapeId,shapeName,part,progId:progId||'Equation.DSMT4',
+       slideIndex,slideId,shapeId,shapeName,part,progId:progId||'Equation.DSMT4',
        nativeSha256,oleBytes,latex:effectiveLatex,publicLatex,
        readOnly:false,error:previewError,
        ...(previewIssue?{formulaIssue:previewIssue,formulaMessages:messages}:{}),
@@ -304,5 +307,5 @@ export async function inspectPptx(bytes){
   throw error;
  }
 
- return {slideCount:slidePaths.length,objects};
+ return {slideCount:slides.length,objects};
 }

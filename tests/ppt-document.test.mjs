@@ -155,3 +155,29 @@ test('P1-6: inspectPptx counts failed equation rows toward MAX_EQUATIONS and enf
   await assert.rejects(()=>inspectPptx(bytes),/size budget/);
  }
 });
+
+test('P0-4: inspectPptx extracts stable SlideID (p:sldId@id) that stays invariant when slides are reordered',async()=>{
+ const ole1=makeNewOle('x+1'),ole2=makeNewOle('y+2');
+ const makeDeck=async order=>{
+  const zip=new JSZip();
+  zip.file('ppt/presentation.xml',`<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst>${order.map(([id,rId])=>`<p:sldId id="${id}" r:id="${rId}"/>`).join('')}</p:sldIdLst></p:presentation>`);
+  zip.file('ppt/_rels/presentation.xml.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/></Relationships>');
+  zip.file('ppt/slides/slide1.xml','<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="11" name="Eq 1"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><a:graphic><a:graphicData><p:oleObj progId="Equation.DSMT4" r:id="rIdOle1"/></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>');
+  zip.file('ppt/slides/_rels/slide1.xml.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdOle1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="../embeddings/ole1.bin"/></Relationships>');
+  zip.file('ppt/slides/slide2.xml','<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="22" name="Eq 2"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><a:graphic><a:graphicData><p:oleObj progId="Equation.DSMT4" r:id="rIdOle2"/></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>');
+  zip.file('ppt/slides/_rels/slide2.xml.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdOle2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="../embeddings/ole2.bin"/></Relationships>');
+  zip.file('ppt/embeddings/ole1.bin',ole1);
+  zip.file('ppt/embeddings/ole2.bin',ole2);
+  return zip.generateAsync({type:'nodebuffer'});
+ };
+ const before=await inspectPptx(await makeDeck([[256,'rId1'],[312,'rId2']]));
+ const after=await inspectPptx(await makeDeck([[312,'rId2'],[256,'rId1']]));
+ assert.deepEqual(before.objects.map(o=>({slideIndex:o.slideIndex,slideId:o.slideId,shapeId:o.shapeId,latex:o.latex})),[
+  {slideIndex:1,slideId:256,shapeId:11,latex:'x+1'},
+  {slideIndex:2,slideId:312,shapeId:22,latex:'y+2'},
+ ]);
+ assert.deepEqual(after.objects.map(o=>({slideIndex:o.slideIndex,slideId:o.slideId,shapeId:o.shapeId,latex:o.latex})),[
+  {slideIndex:1,slideId:312,shapeId:22,latex:'y+2'},
+  {slideIndex:2,slideId:256,shapeId:11,latex:'x+1'},
+ ]);
+});

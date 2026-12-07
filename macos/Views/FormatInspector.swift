@@ -2,13 +2,14 @@ import SwiftUI
 import CoreText
 
 enum DocumentToolAvailability: Equatable {
-    case ready, noDocument, loading, loadFailed, disconnected, unconfirmedSave, staleNumbers, busy
+    case ready, noDocument, contextMissing, loading, loadFailed, disconnected, unconfirmedSave, staleNumbers, busy
 
     init(state: WorkbenchState) {
         if state.wordOutcomeUnknown { self = .unconfirmedSave }
         else if state.wordDocumentUnavailable { self = .disconnected }
-        else if state.wordDocumentLoading || (state.documentPath.isEmpty && state.wordDocumentReadState == .loading) { self = .loading }
+        else if state.wordDocumentLoading || state.wordDocumentRebinding || (state.documentPath.isEmpty && state.wordDocumentReadState == .loading) { self = .loading }
         else if state.busy { self = .busy }
+        else if state.wordDocumentContextMissing { self = .contextMissing }
         else if state.wordDocumentLoadFailed || (state.documentPath.isEmpty && state.wordDocumentReadState == .failed) { self = .loadFailed }
         else if state.documentPath.isEmpty { self = .noDocument }
         else if state.hasStaleNumbers { self = .staleNumbers }
@@ -17,6 +18,7 @@ enum DocumentToolAvailability: Equatable {
 
     var refreshAction: String? {
         switch self {
+        case .contextMissing: "nativeRebindWordDocument"
         case .loadFailed: "nativeRetryWordDocumentRead"
         case .staleNumbers: "nativeRefreshWordWorkspace"
         default: nil
@@ -28,6 +30,7 @@ enum DocumentToolAvailability: Equatable {
         switch self {
         case .ready: return nil
         case .noDocument: text = ("在 Word 中打开文档或打开 DOCX 副本后可用。", "Open a Word document or a DOCX copy to use these tools.")
+        case .contextMissing: text = ("尚未读取此公式所属文档；点击重新读取可补齐文档列表并保留当前草稿。", "This equation is in single-equation mode. Read its Word document to load the list while keeping your draft.")
         case .loading: text = ("正在载入完整文档…", "Loading the full document…")
         case .loadFailed: text = ("完整文档载入失败，可重试。", "The document did not finish loading. Try again.")
         case .disconnected: text = ("Word 文档连接已结束，请重新打开文档。", "The Word connection ended. Reopen the document.")
@@ -306,7 +309,11 @@ struct FormatInspector: View {
             .disabled(availability != .ready)
 
             if let action = availability.refreshAction {
-                Button(availability == .loadFailed ? label("重试载入", "Retry loading") : label("刷新文档快照", "Refresh snapshot")) {
+                Button(availability == .contextMissing
+                    ? label("重新读取所属文档", "Read Document")
+                    : availability == .loadFailed
+                    ? label("重试载入", "Retry loading")
+                    : label("刷新文档快照", "Refresh snapshot")) {
                     bridge.invoke(action)
                 }
                 .controlSize(.small)
