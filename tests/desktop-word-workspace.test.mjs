@@ -978,7 +978,7 @@ test('Foreground sync completes metadata retirement for an active target or no a
   assert.equal(await e.workspace.syncCurrent(),true);
   assert.equal(e.calls.filter(call=>call.action==='detach').length,1);assert.equal(e.state.wordTicket,null);assert.equal(e.state.source,null);
   assert.equal(e.calls.some(call=>call.action==='wordDocumentOpen'),active==='word:B');
-  if(active==='word:B')assert.deepEqual(JSON.parse(JSON.stringify(e.calls.find(call=>call.action==='wordDocumentOpen').payload)),{});
+  if(active==='word:B')assert.deepEqual(JSON.parse(JSON.stringify(e.calls.find(call=>call.action==='wordDocumentOpen').payload)),{documentIdentity:'word:B'});
   assert.equal(e.workspace.wordDocumentUnavailable,false);
  }
 });
@@ -1518,5 +1518,67 @@ test('P0-1: first automatic Word open failure arms bounded recovery and cancels 
    assert.equal(await e.workspace.syncCurrent(),false,'a new accepted ticket clears previous recovery');
    assert.equal(seq,1);
   }
+ }
+});
+
+test('Fix #1: Word Dock resume with confirmed active identity uses bounded auto-recovery backoff on initial failure',async()=>{
+ let now=0,seq=0,shouldFail=true;
+ const e=setup();
+ e.api.now=()=>now;
+ e.behavior(async(action,payload)=>{
+  if(action==='wordWorkspaceStatus')return catalogStatus('word:A');
+  if(action==='wordDocumentOpen'){const id=(++seq).toString(16).padStart(64,'0');return {requestId:id,state:'queued'};}
+  if(action==='wordDocumentStatus')return shouldFail?{requestId:payload.requestId,state:'failed'}:{requestId:payload.requestId,state:'queued'};
+ });
+ assert.equal(await e.workspace.resume(),true);
+ await new Promise(resolve=>setImmediate(resolve));
+ const opens=()=>e.calls.filter(c=>c.action==='wordDocumentOpen');
+ assert.equal(opens().length,1);
+ assert.deepEqual(JSON.parse(JSON.stringify(opens()[0].payload)),{documentIdentity:'word:A'});
+ assert.equal(e.workspace.documentReadState,'failed');
+
+ // Polling before +4s backoff deadline stays quiet.
+ now=3000;
+ assert.equal(await e.workspace.syncCurrent(),false);
+ assert.equal(opens().length,1);
+
+ // At +4s, polling triggers the bounded backoff retry bound to word:A.
+ shouldFail=false;
+ now=4000;
+ assert.equal(await e.workspace.syncCurrent(),true);
+ assert.equal(opens().length,2);
+ assert.deepEqual(JSON.parse(JSON.stringify(opens()[1].payload)),{documentIdentity:'word:A'});
+});
+
+test('Fix #2: automatic Word document switch never pre-approves discard and cancels if user types a draft or opens a ticket during capture',async()=>{
+ for(const interruption of ['dirty-draft','new-ticket']){
+  const e=setup(),docA={...document(),documentIdentity:'word:A',documentName:'A.docx',insertion:false};
+  e.state.source=docA;e.state.wordTicket=ticket;e.state.draftChanged=false;
+  e.workspace.accepted(docA);
+  await confirmPublished(e,docA);
+  let seq=0;
+  e.behavior(async action=>{
+   if(action==='wordWorkspaceStatus')return workspaceStatus(2,'word:B','B.docx');
+   if(action==='wordDocumentOpen')return {requestId:(++seq).toString(16).padStart(64,'0'),state:'queued'};
+   if(action==='wordDocumentStatus')return {state:'queued'};
+  });
+  // Automatic switch from clean ticket A -> B detaches A and requests B.
+  assert.equal(await e.workspace.syncCurrent(),true);
+  assert.equal(e.state.wordTicket,null);
+  assert.equal(e.workspace.pending,true);
+  const reqId='1'.padStart(64,'0');
+  const incomingB={...document(),documentIdentity:'word:B',documentName:'B.docx',insertion:false,activeIndex:0};
+
+  if(interruption==='dirty-draft'){
+   // User starts typing a standalone draft while B is still capturing.
+   e.state.draftChanged=true;
+  }else{
+   // Another ticket arrives while B is still capturing.
+   e.state.wordTicket='b'.repeat(64);
+  }
+  // prepareIncoming must cancel the auto-switch and return null (NEVER true/discardApproved).
+  assert.equal(await e.workspace.prepareIncoming(incomingB,reqId),null,interruption);
+  assert.equal(e.workspace.pending,false,interruption);
+  assert.ok(e.calls.some(c=>c.action==='wordDocumentCancel'&&c.payload.requestId===reqId),interruption);
  }
 });

@@ -407,6 +407,16 @@ EXPORT std::int32_t ELPptMarkActivationMatch(std::int32_t matchFlags) {
     return ppt_bridge::markActivationMatch(matchFlags);
 }
 
+EXPORT std::int32_t ELPptBeginActivation() {
+    if (!insidePowerPoint() || !pthread_main_np()) return 0;
+    return ppt_bridge::beginActivation();
+}
+
+EXPORT std::int32_t ELPptEndActivation() {
+    if (!insidePowerPoint() || !pthread_main_np()) return 0;
+    return ppt_bridge::endActivation();
+}
+
 EXPORT HResult ELPptFinishWorkspaceCommand(std::int32_t status) {
     if (!insidePowerPoint() || !pthread_main_np()) return AccessDenied;
     return ppt_bridge::finishWorkspaceCommand(status);
@@ -479,6 +489,16 @@ EXPORT HResult ELPptTestFinishWorkspaceCommand(std::int32_t status) {
 EXPORT std::int32_t ELPptTestMarkActivationMatch(std::int32_t matchFlags) {
     if (insidePowerPoint()) return 0;
     return ppt_bridge::markActivationMatch(matchFlags);
+}
+
+EXPORT std::int32_t ELPptTestBeginActivation() {
+    if (insidePowerPoint()) return 0;
+    return ppt_bridge::beginActivation();
+}
+
+EXPORT std::int32_t ELPptTestEndActivation() {
+    if (insidePowerPoint()) return 0;
+    return ppt_bridge::endActivation();
 }
 
 EXPORT std::uint32_t ELPptTestLiveObjectCount() {

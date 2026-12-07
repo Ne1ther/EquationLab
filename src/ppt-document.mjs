@@ -41,7 +41,9 @@ function readEntryBounded(entry,{maxBytes,budget,itemError,totalError}){
   };
   stream.on('data',chunk=>{
    if(done)return;
-   const buf=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);
+   // Always copy into an independent Buffer so STORE entries never alias
+   // the caller's ZIP ArrayBuffer (which may be zeroed immediately after load).
+   const buf=Buffer.from(chunk);
    size+=buf.byteLength;
    budget.used+=buf.byteLength;
    if(size>maxBytes){
@@ -144,9 +146,67 @@ export function formatSlideBadge(slideIndex,slideOrdinal,slideEquationCount,{eng
  * Inspect a PowerPoint (.pptx) package and return all embedded MathType
  * equations in presentation slide order.
  */
+function assertZipEntryCountWithinLimit(bytes,maxEntries){
+ const len=bytes.byteLength;
+ if(len<22)return;
+ const dv=new DataView(bytes.buffer,bytes.byteOffset,len);
+ const minStart=Math.max(0,len-65557);
+ let eocdPos=-1;
+ for(let pos=len-22;pos>=minStart;pos--){
+  if(dv.getUint32(pos,true)===0x06054b50){
+   const commentLen=dv.getUint16(pos+20,true);
+   if(pos+22+commentLen===len){eocdPos=pos;break;}
+  }
+ }
+ if(eocdPos<0)return;
+ const diskEntries=dv.getUint16(eocdPos+8,true);
+ const totalEntries=dv.getUint16(eocdPos+10,true);
+ let cdOffset=dv.getUint32(eocdPos+16,true);
+ let cdSize=dv.getUint32(eocdPos+12,true);
+
+ // Inspect ZIP64 EOCD locator/record when present or when 16-bit/32-bit fields saturate.
+ const locatorPos=eocdPos-20;
+ if(locatorPos>=0&&dv.getUint32(locatorPos,true)===0x07064b50){
+  const z64OffBig=dv.getBigUint64(locatorPos+8,true);
+  if(z64OffBig<=BigInt(len-56)){
+   const z64Pos=Number(z64OffBig);
+   if(dv.getUint32(z64Pos,true)===0x06064b50){
+    const z64Disk=dv.getBigUint64(z64Pos+24,true);
+    const z64Total=dv.getBigUint64(z64Pos+32,true);
+    if(z64Disk>BigInt(maxEntries)||z64Total>BigInt(maxEntries)){
+     throw Error('PowerPoint archive contains too many entries');
+    }
+    const z64Size=dv.getBigUint64(z64Pos+40,true);
+    const z64CdOff=dv.getBigUint64(z64Pos+48,true);
+    if(z64Size<=BigInt(len)&&z64CdOff<=BigInt(len)){
+     cdSize=Number(z64Size);
+     cdOffset=Number(z64CdOff);
+    }
+   }
+  }
+ }
+ if(diskEntries>maxEntries||totalEntries>maxEntries){
+  throw Error('PowerPoint archive contains too many entries');
+ }
+ // Bounded central directory header walk catches spoofed EOCD counts before JSZip builds tables.
+ if(cdOffset<len&&cdSize>0&&cdOffset+cdSize<=len){
+  let pos=cdOffset,end=cdOffset+cdSize,seen=0;
+  while(pos+46<=end){
+   if(dv.getUint32(pos,true)!==0x02014b50)break;
+   seen++;
+   if(seen>maxEntries)throw Error('PowerPoint archive contains too many entries');
+   const nameLen=dv.getUint16(pos+28,true);
+   const extraLen=dv.getUint16(pos+30,true);
+   const commentLen=dv.getUint16(pos+32,true);
+   pos+=46+nameLen+extraLen+commentLen;
+  }
+ }
+}
+
 export async function inspectPptx(bytes){
  if(!(bytes instanceof Uint8Array)||bytes.byteLength===0)throw Error('Invalid PowerPoint file');
  if(bytes.byteLength>MAX_PPTX_BYTES)throw Error('PowerPoint file exceeds size limit');
+ assertZipEntryCountWithinLimit(bytes,MAX_PPTX_ENTRIES);
  const zip=await JSZip.loadAsync(bytes);
  const entryNames=Object.keys(zip.files);
  if(entryNames.length>MAX_PPTX_ENTRIES)throw Error('PowerPoint archive contains too many entries');

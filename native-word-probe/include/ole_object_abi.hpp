@@ -122,6 +122,7 @@ void setEditorCancelHook(CancelEditor);
 void setEditorOwnerForgetHook(ForgetEditorOwner);
 void setEditorOwnerWrittenHook(EditorOwnerWritten);
 std::uint64_t editObjectIdentity(std::uint64_t);
+bool canBindEditDocument(std::uint64_t,const char*);
 bool bindEditDocument(std::uint64_t,const char*);
 struct EditCommitResult {
     HResult commitResult = Ok;

@@ -445,6 +445,7 @@ static ProbeEditorTransport* transport=nil;
         binding=activationBinding;
     }
     if(binding&&![binding[@"digest"] isEqual:state.openDigest])return;
+    if(state.rebindingDocument&&!binding){[self captureFailed:state];return;}
     if(!binding&&!state.requiresDocumentCapture)return;
     if(state.captureAttempts>=3){[self captureFailed:state];return;}
     state.captureRequested=YES;state.requiresDocumentCapture=YES;
@@ -467,7 +468,8 @@ static ProbeEditorTransport* transport=nil;
     NSDictionary* context=self.testDocumentContext?:EquationLabCapturedDocumentContext();NSDictionary* binding=request.binding;
     BOOL hasBinding=[binding[@"identity"] isKindOfClass:NSString.class]&&[binding[@"snapshot"] isKindOfClass:NSNumber.class]&&[binding[@"index"] isKindOfClass:NSNumber.class]&&[binding[@"digest"] isEqual:state.openDigest];
     BOOL commonMatch=success&&self.captureSerial>request.serial&&documentCapturedAt&&documentCapturedAt.timeIntervalSinceNow>=-.5&&[context[@"captureToken"] isKindOfClass:NSNumber.class]&&[context[@"captureToken"] intValue]==request.token&&[context[@"identity"] isKindOfClass:NSString.class]&&[context[@"snapshot"] isKindOfClass:NSNumber.class]&&[context[@"snapshot"] intValue]>0&&[context[@"index"] isKindOfClass:NSNumber.class]&&[context[@"index"] intValue]>=0;
-    BOOL matches=commonMatch&&(!binding||(hasBinding&&[context[@"identity"] isEqual:binding[@"identity"]]&&[context[@"snapshot"] intValue]!=[binding[@"snapshot"] intValue]&&[context[@"index"] isEqual:binding[@"index"]]));
+    BOOL bindingMatch=hasBinding&&[context[@"identity"] isEqual:binding[@"identity"]]&&[context[@"snapshot"] intValue]!=[binding[@"snapshot"] intValue]&&[context[@"index"] isEqual:binding[@"index"]];
+    BOOL matches=commonMatch&&(state.rebindingDocument?(binding!=nil&&bindingMatch):(!binding||bindingMatch));
     self.captureRequest=nil;EquationLabDiscardDocumentParts();
     if(state.retryingLiveCapture&&[context[@"encoding"] isEqual:@"docx-base64"]){[self captureFailed:state];return -3;}
     if(!matches){
@@ -478,7 +480,6 @@ static ProbeEditorTransport* transport=nil;
             [self stopCataloguePreview:state];
         }
         state.captureRequested=NO;
-        if(state.rebindingDocument&&state.activationBinding)state.activationBinding=nil;
         if(state.activation==self.activation&&state.captureAttempts<3){[self requestCapture:state];return -3;}
         [self captureFailed:state];return -3;
     }
@@ -611,31 +612,67 @@ static ProbeEditorTransport* transport=nil;
     if(reason.length)body[@"reason"]=reason;
     [self request:@"/api/native-rebind" body:body reply:^(NSDictionary*,NSError*){}];
 }
+- (NSDictionary*)verifiedRebindAnchor:(ProbeEditState*)state {
+    NSDictionary* candidate=state.retainedActivationBinding?:self.ownerCaptureBindings[@(state.ownerIdentity)];
+    if(![candidate isKindOfClass:NSDictionary.class])return nil;
+    if(![candidate[@"identity"] isKindOfClass:NSString.class]||![candidate[@"identity"] length])return nil;
+    if(![candidate[@"snapshot"] isKindOfClass:NSNumber.class]||[candidate[@"snapshot"] intValue]<=0)return nil;
+    if(![candidate[@"index"] isKindOfClass:NSNumber.class]||[candidate[@"index"] intValue]<0)return nil;
+    if(candidate[@"digest"]&&(!state.openDigest.length||![candidate[@"digest"] isEqual:state.openDigest]))return nil;
+    return @{@"identity":candidate[@"identity"],@"snapshot":candidate[@"snapshot"],@"index":candidate[@"index"]};
+}
 - (void)startDocumentRebind:(ProbeEditState*)state {
     if(![self active:state]||!state.retainedOwnerOnly||!state.ticket.length||state.rebindingDocument||state.rebindRequest)return;
     if(state.activation!=self.activation||bridge_probe::editObjectIdentity(state.sessionId)!=state.ownerIdentity||self.applying||self.backgroundSave.claimed){
         [self reportRebindFailure:state reason:@"owner-not-active"];
         return;
     }
+    NSDictionary* anchor=[self verifiedRebindAnchor:state];
+    if(!anchor){
+        [self reportRebindFailure:state reason:@"missing-anchor"];
+        return;
+    }
+    if(!bridge_probe::canBindEditDocument(state.sessionId,[anchor[@"identity"] UTF8String])){
+        [self reportRebindFailure:state reason:@"mismatch"];
+        return;
+    }
+    state.retainedActivationBinding=anchor;
     state.rebindingDocument=YES;state.awaitingDocument=YES;state.requiresDocumentCapture=YES;
     state.captureRequested=NO;state.captureAttempts=0;state.retryingLiveCapture=NO;
-    state.activationBinding=state.retainedActivationBinding?:self.ownerCaptureBindings[@(state.ownerIdentity)];
+    state.activationBinding=anchor;
     state.documentDeadline=[NSDate dateWithTimeIntervalSinceNow:10];
     [self requestCapture:state];[self scheduleCaptureDeadline:state];
 }
 - (void)rebindDocument:(ProbeEditState*)state {
     NSDictionary* context=state.documentContext;
-    if(!state.retainedOwnerOnly||!state.ticket.length||![context[@"identity"] isKindOfClass:NSString.class]||
+    NSDictionary* anchor=state.activationBinding;
+    if(!state.retainedOwnerOnly||!state.ticket.length||
+       ![anchor[@"identity"] isKindOfClass:NSString.class]||![anchor[@"identity"] length]||
+       ![anchor[@"snapshot"] isKindOfClass:NSNumber.class]||[anchor[@"snapshot"] intValue]<=0||
+       ![anchor[@"index"] isKindOfClass:NSNumber.class]||[anchor[@"index"] intValue]<0||
+       ![context[@"identity"] isKindOfClass:NSString.class]||
        ![context[@"snapshot"] isKindOfClass:NSNumber.class]||[context[@"snapshot"] intValue]<=0||
        ![context[@"index"] isKindOfClass:NSNumber.class]||[context[@"index"] intValue]<0||
-       ![context[@"ooxml"] isKindOfClass:NSString.class]){
+       ![context[@"ooxml"] isKindOfClass:NSString.class]||
+       ![context[@"identity"] isEqual:anchor[@"identity"]]||
+       ![context[@"index"] isEqual:anchor[@"index"]]||
+       [context[@"snapshot"] intValue]==[anchor[@"snapshot"] intValue]){
         [self captureFailed:state];
+        return;
+    }
+    // Verify and lock owner document identity before asking the service to
+    // publish document context, so a conflicting owner never leaks context.
+    if(bridge_probe::editObjectIdentity(state.sessionId)!=state.ownerIdentity||
+       !bridge_probe::bindEditDocument(state.sessionId,[context[@"identity"] UTF8String])){
+        state.documentContext=nil;state.rebindingDocument=NO;state.awaitingDocument=NO;state.retryingLiveCapture=NO;state.activationBinding=nil;lastCaptureState=CaptureReady;
+        [self reportRebindFailure:state reason:@"mismatch"];
         return;
     }
     NSMutableDictionary* document=[context mutableCopy];[document removeObjectForKey:@"captureToken"];
     NSMutableDictionary* body=[@{
         @"ticket":state.ticket,
         @"session":[NSString stringWithFormat:@"%llu",static_cast<unsigned long long>(state.sessionId)],
+        @"anchor":@{@"identity":anchor[@"identity"],@"snapshot":anchor[@"snapshot"],@"index":anchor[@"index"]},
         @"document":document
     } mutableCopy];
     if(self.numberingSupportRegistered)body[@"numberingSupport"]=@YES;
@@ -646,7 +683,7 @@ static ProbeEditorTransport* transport=nil;
         if(![self active:state]||!state.retainedOwnerOnly)return;
         if(error){
             if([error.domain isEqual:@"NativeEquationHTTP"]&&error.code==400&&[context[@"encoding"] isEqual:@"docx-base64"]&&!state.retryingLiveCapture){
-                state.activationBinding=@{@"identity":context[@"identity"],@"snapshot":context[@"snapshot"],@"index":context[@"index"]};
+                state.activationBinding=@{@"identity":anchor[@"identity"],@"snapshot":context[@"snapshot"],@"index":anchor[@"index"]};
                 state.documentContext=nil;state.retryingLiveCapture=YES;state.awaitingDocument=YES;
                 state.captureRequested=NO;state.captureAttempts=0;
                 state.documentDeadline=[NSDate dateWithTimeIntervalSinceNow:6];
@@ -968,6 +1005,10 @@ static ProbeEditorTransport* transport=nil;
     if(self.numberingSupportRegistered&&!state.retainedOwnerOnly)body[@"numberingSupport"]=@YES;
     if(self.numberingContextSupportRegistered&&!state.retainedOwnerOnly)body[@"numberingContextSupport"]=@YES;
     if(self.numberingExistingSupportRegistered&&!state.retainedOwnerOnly)body[@"numberingExistingSupport"]=@YES;
+    if(state.retainedOwnerOnly){
+        NSDictionary* anchor=[self verifiedRebindAnchor:state];
+        if(anchor)body[@"ownerAnchor"]=anchor;
+    }
     if(state.documentContext){
         // ELCTX4's one-shot token belongs to the Word/native handshake. The
         // service accepts only its public document schema after that check.

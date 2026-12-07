@@ -120,7 +120,7 @@ test('desktop createPowerPointWorkspace opens presentation, loads thumbnails, ac
  const calls=[],messages=[],invalidated=[];
  let shownDeck=null;
  const state={source:null,wordTicket:null,busy:false,outcomeUnknown:false,draftChanged:false};
- const sha1='1'.repeat(64),sha2='2'.repeat(64);
+ const sha1='1'.repeat(64),sha2='2'.repeat(64),req1='a'.repeat(64);
  const thumb1='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB';
  const thumb2='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAAC';
 
@@ -140,14 +140,14 @@ test('desktop createPowerPointWorkspace opens presentation, loads thumbnails, ac
    if(action==='pptDocumentOpen'){
     return {
      ok:true,identity:'ppt:/tmp/deck.pptx',name:'deck.pptx',readOnly:false,slideCount:2,snapshotRevision:1,
-     objects:[{index:0,slideIndex:1,slideOrdinal:1,slideEquationCount:1,shapeId:5,shapeName:'Eq 5',nativeSha256:sha1,latex:'a+b',readOnly:false,numberText:'幻灯片 1'}],
+     objects:[{index:0,slideId:256,slideIndex:1,slideOrdinal:1,slideEquationCount:1,shapeId:5,shapeName:'Eq 5',nativeSha256:sha1,latex:'a+b',readOnly:false,numberText:'幻灯片 1'}],
     };
    }
    if(action==='pptDocumentThumbnails'){
     return {ok:true,images:[{index:0,image:thumb1}]};
    }
    if(action==='pptEquationActivate'){
-    return {ok:true};
+    return {ok:true,requestId:req1};
    }
    return {};
   },
@@ -167,10 +167,21 @@ test('desktop createPowerPointWorkspace opens presentation, loads thumbnails, ac
  // Activate row 0 and attach incoming live PowerPoint edit session.
  assert.equal(await ppt.activateRow(0),true);
  const activateCall=calls.find(c=>c.action==='pptEquationActivate');
+ assert.equal(activateCall.payload.slideId,256);
  assert.equal(activateCall.payload.slideIndex,1);
  assert.equal(activateCall.payload.shapeId,5);
 
- const liveSession={host:'powerpoint',documentName:'deck.pptx',activeIndex:0,objects:[{index:0,nativeSha256:sha1,latex:'a+b'}]};
+ const liveSession={
+  host:'powerpoint',
+  documentIdentity:'ppt:/tmp/deck.pptx',
+  documentName:'deck.pptx',
+  requestId:req1,
+  slideId:256,
+  shapeId:5,
+  activationMatch:'verified',
+  activeIndex:0,
+  objects:[{index:0,nativeSha256:sha1,latex:'a+b'}],
+ };
  ppt.attachLiveSession(liveSession);
  assert.equal(liveSession.pptDeckIdentity,'ppt:/tmp/deck.pptx');
  assert.equal(liveSession.pptDeckIndex,0);
@@ -435,10 +446,10 @@ test('P0-4: PowerPoint live session attachment validates identity, requestId, an
    if(action==='pptDocumentOpen')return {
     ok:true,identity:'ppt:/tmp/deck.pptx',name:'deck.pptx',readOnly:false,slideCount:3,snapshotRevision:1,snapshotSource:'disk-fallback',captureFallback:true,
     objects:[
-     {index:0,slideIndex:1,shapeId:1,shapeName:'Eq 1',nativeSha256:shaA,latex:'A',readOnly:false,numberText:'幻灯片 1'},
-     {index:1,slideIndex:2,shapeId:2,shapeName:'Eq 2',nativeSha256:shaB,latex:'B',readOnly:false,numberText:'幻灯片 2'},
-     {index:2,slideIndex:3,shapeId:3,shapeName:'Eq 3',nativeSha256:shaDup,latex:'D',readOnly:false,numberText:'幻灯片 3 · #1'},
-     {index:3,slideIndex:3,shapeId:4,shapeName:'Eq 4',nativeSha256:shaDup,latex:'D',readOnly:false,numberText:'幻灯片 3 · #2'},
+     {index:0,slideId:256,slideIndex:1,shapeId:1,shapeName:'Eq 1',nativeSha256:shaA,latex:'A',readOnly:false,numberText:'幻灯片 1'},
+     {index:1,slideId:257,slideIndex:2,shapeId:2,shapeName:'Eq 2',nativeSha256:shaB,latex:'B',readOnly:false,numberText:'幻灯片 2'},
+     {index:2,slideId:258,slideIndex:3,shapeId:3,shapeName:'Eq 3',nativeSha256:shaDup,latex:'D',readOnly:false,numberText:'幻灯片 3 · #1'},
+     {index:3,slideId:258,slideIndex:3,shapeId:4,shapeName:'Eq 4',nativeSha256:shaDup,latex:'D',readOnly:false,numberText:'幻灯片 3 · #2'},
     ],
    };
    if(action==='pptDocumentThumbnails')return {ok:true,images:[]};
@@ -452,22 +463,40 @@ test('P0-4: PowerPoint live session attachment validates identity, requestId, an
  assert.equal(shownDeck.snapshotSource,'disk-fallback');
  assert.equal(shownDeck.captureFallback,true);
 
- // 1. Waiting for row 0 (shaA) but receiving row 1 (shaB) must NOT bind row 0!
+ // 1. Fix #5: Waiting for row 0 (reqA/shaA) but receiving row 1 (reqOther/shaB) must NOT bind row 0 OR fall back by unique SHA to row 1.
  await ppt.activateRow(0);
- const sessionB={host:'powerpoint',documentIdentity:'ppt:/tmp/deck.pptx',documentName:'deck.pptx',requestId:reqOther,activeIndex:0,objects:[{index:0,nativeSha256:shaB,latex:'B'}]};
+ const sessionB={host:'powerpoint',documentIdentity:'ppt:/tmp/deck.pptx',documentName:'deck.pptx',requestId:reqOther,slideId:257,shapeId:2,activationMatch:'verified',activeIndex:0,objects:[{index:0,nativeSha256:shaB,latex:'B'}]};
  ppt.attachLiveSession(sessionB);
- assert.equal(sessionB.pptDeckIndex,1,'unique SHA fallback binds actual row 1, never pending row 0');
+ assert.equal(sessionB.pptDeckIndex,undefined,'mismatched requestId must never backfill a row by unique SHA');
+ assert.equal(sessionB.pptRefreshAfterSave,true);
+ assert.equal(sessionB.pptCatalogDegraded,true);
  assert.equal(shownDeck.objects[0].latex,'A');
 
  // 2. Foreign deck identity must NOT bind to cachedDeck at all, and rememberAfterSave returns null.
  await ppt.activateRow(0);
- const foreign={host:'powerpoint',documentIdentity:'ppt:/tmp/other.pptx',documentName:'other.pptx',activeIndex:0,objects:[{index:0,nativeSha256:shaA,latex:'A'}]};
+ const foreign={host:'powerpoint',documentIdentity:'ppt:/tmp/other.pptx',documentName:'other.pptx',requestId:reqA,slideId:256,shapeId:1,activationMatch:'verified',activeIndex:0,objects:[{index:0,nativeSha256:shaA,latex:'A'}]};
  ppt.attachLiveSession(foreign);
  assert.equal(foreign.pptDeckIndex,undefined);
  assert.equal(ppt.rememberAfterSave(foreign,'HACKED',shaNew),null);
  assert.equal(shownDeck.objects[0].latex,'A');
 
- // 3. Duplicate identical formulas (shaDup on rows 2 & 3) without matching pendingActivation stay unbound & request post-save refresh.
+ // 3. Missing fields, legacy macro (no activationMatch/requestId/slideId/shapeId), or fuzzy/sha-mismatch NEVER bind.
+ for(const [label,doc] of [
+  ['missing requestId',{host:'powerpoint',documentIdentity:'ppt:/tmp/deck.pptx',documentName:'deck.pptx',slideId:256,shapeId:1,activationMatch:'verified',activeIndex:0,objects:[{index:0,nativeSha256:shaA,latex:'A'}]}],
+  ['missing slideId',{host:'powerpoint',documentIdentity:'ppt:/tmp/deck.pptx',documentName:'deck.pptx',requestId:reqA,shapeId:1,activationMatch:'verified',activeIndex:0,objects:[{index:0,nativeSha256:shaA,latex:'A'}]}],
+  ['missing shapeId',{host:'powerpoint',documentIdentity:'ppt:/tmp/deck.pptx',documentName:'deck.pptx',requestId:reqA,slideId:256,activationMatch:'verified',activeIndex:0,objects:[{index:0,nativeSha256:shaA,latex:'A'}]}],
+  ['legacy unverified macro',{host:'powerpoint',documentIdentity:'ppt:/tmp/deck.pptx',documentName:'deck.pptx',activeIndex:0,objects:[{index:0,nativeSha256:shaA,latex:'A'}]}],
+  ['fuzzy match',{host:'powerpoint',documentIdentity:'ppt:/tmp/deck.pptx',documentName:'deck.pptx',requestId:reqA,slideId:256,shapeId:1,activationMatch:'fuzzy',activeIndex:0,objects:[{index:0,nativeSha256:shaA,latex:'A'}]}],
+  ['sha-mismatch',{host:'powerpoint',documentIdentity:'ppt:/tmp/deck.pptx',documentName:'deck.pptx',requestId:reqA,slideId:256,shapeId:1,activationMatch:'sha-mismatch',activeIndex:0,objects:[{index:0,nativeSha256:shaA,latex:'A'}]}],
+ ]){
+  await ppt.activateRow(0);
+  ppt.attachLiveSession(doc);
+  assert.equal(doc.pptDeckIndex,undefined,label);
+  assert.equal(doc.pptRefreshAfterSave,true,label);
+  assert.equal(ppt.rememberAfterSave(doc,'MUTATED',shaNew),null,label);
+ }
+
+ // 4. Duplicate identical formulas (shaDup on rows 2 & 3) without matching pendingActivation stay unbound & request post-save refresh.
  const ambiguous={host:'powerpoint',documentIdentity:'ppt:/tmp/deck.pptx',documentName:'deck.pptx',activeIndex:0,objects:[{index:0,nativeSha256:shaDup,latex:'D'}]};
  ppt.attachLiveSession(ambiguous);
  assert.equal(ambiguous.pptDeckIndex,undefined,'ambiguous duplicate SHA must not guess a row');
@@ -475,6 +504,63 @@ test('P0-4: PowerPoint live session attachment validates identity, requestId, an
  assert.equal(ppt.rememberAfterSave(ambiguous,'D2',shaNew),null);
  assert.equal(shownDeck.objects[2].latex,'D');
  assert.equal(shownDeck.objects[3].latex,'D');
+
+ // 5. Exact verified match (identity + slideId + shapeId + confirmed requestId + SHA) binds strictly even among duplicate formulas.
+ await ppt.activateRow(3);
+ const verifiedDup={host:'powerpoint',documentIdentity:'ppt:/tmp/deck.pptx',documentName:'deck.pptx',requestId:reqA,slideId:258,shapeId:4,activationMatch:'verified',activeIndex:0,objects:[{index:0,nativeSha256:shaDup,latex:'D'}]};
+ ppt.attachLiveSession(verifiedDup);
+ assert.equal(verifiedDup.pptDeckIndex,3);
+ assert.equal(verifiedDup.pptRefreshAfterSave,false);
+});
+
+test('Fix #5: PowerPoint attachLiveSession waits for requestId confirmation before binding an in-flight activation',async()=>{
+ const wsCode=await readFile(new URL('../desktop/word-document-workspace.js',import.meta.url),'utf8');
+ const context=vm.createContext({window:{workbenchEnglish:false}});
+ vm.runInContext(wsCode,context);
+
+ const shaA='a'.repeat(64),reqConfirmed='9'.repeat(64),reqForeign='8'.repeat(64);
+ let resolveActivate=null;
+ const state={source:null,wordTicket:null,busy:false,outcomeUnknown:false,draftChanged:false};
+ const ppt=context.window.createPowerPointWorkspace({
+  now:()=>1000,
+  state:()=>state,
+  changed(){},
+  message(){},
+  invalidateSidebar(){},
+  showDeck:deck=>{state.source=deck;},
+  detach:async()=>true,
+  native:async action=>{
+   if(action==='pptWorkspaceStatus')return {connected:true,active:{identity:'ppt:/tmp/deck.pptx',name:'deck.pptx'},presentations:[{identity:'ppt:/tmp/deck.pptx',name:'deck.pptx',readOnly:false,slideCount:1}]};
+   if(action==='pptDocumentOpen')return {ok:true,identity:'ppt:/tmp/deck.pptx',name:'deck.pptx',readOnly:false,slideCount:1,snapshotRevision:1,objects:[{index:0,slideId:256,slideIndex:1,shapeId:7,shapeName:'Eq 7',nativeSha256:shaA,latex:'A',readOnly:false}]};
+   if(action==='pptDocumentThumbnails')return {ok:true,images:[]};
+   if(action==='pptEquationActivate')return new Promise(resolve=>{resolveActivate=resolve;});
+   return {};
+  },
+ });
+ await ppt.refreshList();
+ await ppt.openPresentation('ppt:/tmp/deck.pptx');
+
+ // Case A: Live session with matching requestId arrives BEFORE pptEquationActivate resolves -> stays unbound until confirmed, then binds.
+ const pendingCall=ppt.activateRow(0);
+ await new Promise(r=>setImmediate(r));
+ const earlySession={host:'powerpoint',documentIdentity:'ppt:/tmp/deck.pptx',documentName:'deck.pptx',requestId:reqConfirmed,slideId:256,shapeId:7,activationMatch:'verified',activeIndex:0,objects:[{index:0,nativeSha256:shaA,latex:'A'}]};
+ state.source=earlySession;
+ ppt.attachLiveSession(earlySession);
+ assert.equal(earlySession.pptDeckIndex,undefined,'must NOT bind before pptEquationActivate confirms requestId');
+ resolveActivate({ok:true,requestId:reqConfirmed});
+ await pendingCall;
+ assert.equal(earlySession.pptDeckIndex,0,'binds strictly once confirmed requestId matches');
+
+ // Case B: Foreign session arriving before pptEquationActivate resolves remains unbound after confirmation.
+ const pendingCall2=ppt.activateRow(0);
+ await new Promise(r=>setImmediate(r));
+ const foreignEarly={host:'powerpoint',documentIdentity:'ppt:/tmp/deck.pptx',documentName:'deck.pptx',requestId:reqForeign,slideId:256,shapeId:7,activationMatch:'verified',activeIndex:0,objects:[{index:0,nativeSha256:shaA,latex:'A'}]};
+ state.source=foreignEarly;
+ ppt.attachLiveSession(foreignEarly);
+ assert.equal(foreignEarly.pptDeckIndex,undefined);
+ resolveActivate({ok:true,requestId:reqConfirmed});
+ await pendingCall2;
+ assert.equal(foreignEarly.pptDeckIndex,undefined,'foreign requestId never binds even after activation resolves');
 });
 
 test('P1-7: PowerPoint thumbnails retry failed visible batches without halting the queue and enforce frontend LRU cache limits',async()=>{
@@ -616,10 +702,144 @@ test('P0-3 & P0-4 VBA invariants: EquationLabPptRibbon.bas binds Presentation+Sl
  assert.equal(/(?<!VBA\.)\bVal\s*\(/i.test(bas),false,'VBA must always qualify VBA.Val(...)');
  assert.match(bas,/insert-target\.txt/);
  assert.match(bas,/pending-insert\.txt/);
+ assert.match(bas,/instanceToken=/);
+ assert.match(bas,/ELPptInstanceToken/);
+ assert.match(bas,/ELPptFindPresentationInstance/);
  assert.match(bas,/FindBySlideID/);
- assert.match(bas,/ELPptMarkActivationMatch/);
+ assert.match(bas,/activation-context\.txt/);
+ assert.match(bas,/ELPptBeginActivation/);
+ assert.match(bas,/ELPptEndActivation/);
  assert.match(bas,/ELPptIsEquationShape/);
  const completeBody=bas.match(/Public Sub ELPptCompletePendingInsert\(\)[\s\S]*?End Sub/)?.[0]??'';
  assert.ok(completeBody.length>0);
- assert.equal(/RequireEditableSlide|ActiveWindow\.View\.Slide|ActivePresentation\.PageSetup/.test(completeBody),false,'ELPptCompletePendingInsert must resolve bound Presentation+SlideID instead of ActiveWindow.View.Slide or ActivePresentation');
+ assert.match(completeBody,/ELPptFindPresentationInstance/);
+ assert.equal(/RequireEditableSlide|ActiveWindow\.View\.Slide|ActivePresentation\.PageSetup/.test(completeBody),false,'ELPptCompletePendingInsert must resolve bound Presentation instance+SlideID instead of ActiveWindow.View.Slide or ActivePresentation');
+});
+
+test('Fix #10: createPptWorkspace rejects >64 MiB base64 snapshot before decoding',async()=>{
+ let inspectCalled=0;
+ const ws=createPptWorkspace({
+  inspect:async()=>{inspectCalled++;throw Error('should not inspect oversized snapshot');},
+ });
+ ws.update({
+  hostId:hostA,
+  active:{identity:'ppt:/decks/huge.pptx',name:'huge.pptx'},
+  presentations:[{identity:'ppt:/decks/huge.pptx',name:'huge.pptx',readOnly:false,slideCount:1}],
+ });
+ const pollPromise=ws.poll({hostId:hostA,waitMs:5000});
+ const openPromise=ws.openDocument({identity:'ppt:/decks/huge.pptx'});
+ const cmd=await pollPromise;
+ // 64 MiB + 3 bytes -> (64*1024*1024 + 3) / 3 * 4 = 89,478,488 base64 chars (exact decoded > 64 MiB).
+ const over64MiBBase64='A'.repeat(Math.ceil((64*1024*1024+3)/3)*4);
+ await ws.result({hostId:hostA,requestId:cmd.requestId,ok:true,pptxBase64:over64MiBBase64});
+ await assert.rejects(openPromise,err=>err.statusCode===413&&/size limit/i.test(err.message));
+ assert.equal(inspectCalled,0);
+});
+
+test('Fix #11: STORE-compressed PPTX cached oleBytes survive snapshot buffer zeroing and render thumbnails',async()=>{
+ const ole=makeNewOle('x^{2}+y^{2}');
+ const zip=new JSZip();
+ zip.file('ppt/presentation.xml','<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>');
+ zip.file('ppt/_rels/presentation.xml.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>');
+ zip.file('ppt/slides/slide1.xml','<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="9" name="Eq 1"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><a:graphic><a:graphicData><p:oleObj progId="Equation.DSMT4" r:id="rIdOle1"/></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>');
+ zip.file('ppt/slides/_rels/slide1.xml.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdOle1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="../embeddings/ole1.bin"/></Relationships>');
+ zip.file('ppt/embeddings/ole1.bin',ole);
+ const storedBytes=await zip.generateAsync({type:'nodebuffer',compression:'STORE'});
+
+ let renderedHeader='';
+ const ws=createPptWorkspace({
+  render:async oleBytes=>{
+   renderedHeader=Buffer.from(oleBytes).subarray(0,8).toString('hex');
+   return {png:Buffer.from('89504e470d0a1a0a','hex')};
+  },
+ });
+ ws.update({
+  hostId:hostA,
+  active:{identity:'ppt:/decks/store.pptx',name:'store.pptx'},
+  presentations:[{identity:'ppt:/decks/store.pptx',name:'store.pptx',readOnly:false,slideCount:1}],
+ });
+ const pollPromise=ws.poll({hostId:hostA,waitMs:5000});
+ const openPromise=ws.openDocument({identity:'ppt:/decks/store.pptx'});
+ const cmd=await pollPromise;
+ await ws.result({hostId:hostA,requestId:cmd.requestId,ok:true,pptxBase64:storedBytes.toString('base64')});
+ const opened=await openPromise;
+ assert.equal(opened.objects.length,1);
+ const thumbs=await ws.thumbnails({identity:'ppt:/decks/store.pptx',snapshotRevision:opened.snapshotRevision,indices:[0]});
+ assert.equal(renderedHeader,'d0cf11e0a1b11ae1','cached STORE oleBytes must retain CFB header after snapshot buffer zeroing');
+ assert.match(thumbs.images[0].image,/^data:image\/png;base64,/);
+});
+
+test('Fix #12: single thumbnail render failure returns retryable:true and frontend retries boundedly until recovery or cap',async()=>{
+ // 1. Server side: transient throw returns {index, image:null, retryable:true} while succeeding sibling returns image.
+ let row0Fails=1;
+ const pptxBytes=await makePptx('x+1');
+ const ws=createPptWorkspace({
+  render:async()=>{
+   if(row0Fails-->0)throw Error('transient CoreText timeout');
+   return {png:Buffer.from('89504e470d0a1a0a','hex')};
+  },
+ });
+ ws.update({
+  hostId:hostA,
+  active:{identity:'ppt:/decks/retry.pptx',name:'retry.pptx'},
+  presentations:[{identity:'ppt:/decks/retry.pptx',name:'retry.pptx',readOnly:false,slideCount:1}],
+ });
+ const pollPromise=ws.poll({hostId:hostA,waitMs:5000});
+ const openPromise=ws.openDocument({identity:'ppt:/decks/retry.pptx'});
+ const cmd=await pollPromise;
+ await ws.result({hostId:hostA,requestId:cmd.requestId,ok:true,pptxBase64:pptxBytes.toString('base64')});
+ const opened=await openPromise;
+ const first=await ws.thumbnails({identity:'ppt:/decks/retry.pptx',snapshotRevision:opened.snapshotRevision,indices:[0]});
+ assert.deepEqual(first.images,[{index:0,image:null,retryable:true}]);
+ const second=await ws.thumbnails({identity:'ppt:/decks/retry.pptx',snapshotRevision:opened.snapshotRevision,indices:[0]});
+ assert.match(second.images[0].image,/^data:image\/png;base64,/);
+ assert.equal(second.images[0].retryable,undefined);
+
+ // 2. Frontend side: single-item retryable:true failure retries row 0 (recovers) and caps permanent failure on row 1.
+ const wsCode=await readFile(new URL('../desktop/word-document-workspace.js',import.meta.url),'utf8');
+ const context=vm.createContext({window:{workbenchEnglish:false}});
+ vm.runInContext(wsCode,context);
+ const attempts=new Map();
+ let deck=null;
+ const identity='ppt:/tmp/retry-ui.pptx';
+ const ppt=context.window.createPowerPointWorkspace({
+  now:Date.now,
+  pause:async()=>{},
+  state:()=>({source:deck}),
+  changed(){},message(){},invalidateSidebar(){},
+  showDeck:d=>{deck=d;},
+  async native(action,payload){
+   if(action==='pptWorkspaceStatus')return {connected:true,presentations:[{identity,name:'retry-ui.pptx'}]};
+   if(action==='pptDocumentOpen')return {
+    ok:true,identity,name:'retry-ui.pptx',snapshotRevision:1,
+    objects:[
+     {index:0,slideId:256,slideIndex:1,shapeId:1,shapeName:'Eq 0',nativeSha256:'1'.repeat(64),latex:'a',readOnly:false},
+     {index:1,slideId:256,slideIndex:1,shapeId:2,shapeName:'Eq 1',nativeSha256:'2'.repeat(64),latex:'b',readOnly:false},
+     {index:2,slideId:256,slideIndex:1,shapeId:3,shapeName:'Eq 2',nativeSha256:'3'.repeat(64),latex:'c',readOnly:false},
+    ],
+   };
+   if(action==='pptDocumentThumbnails'){
+    return {
+     ok:true,
+     images:payload.indices.map(index=>{
+      const n=(attempts.get(index)??0)+1;
+      attempts.set(index,n);
+      if(index===0&&n===1)return {index,image:null,retryable:true}; // transient failure -> recovers on retry 1
+      if(index===1)return {index,image:null,retryable:true};        // permanent failure -> bounded to 1 + MAX_THUMBNAIL_RETRIES (3 total)
+      return {index,image:`data:image/png;base64,ok-${index}`};
+     }),
+    };
+   }
+   return {};
+  },
+ });
+ await ppt.refreshList();
+ await ppt.openPresentation(identity);
+ await new Promise(r=>setTimeout(r,20));
+ assert.equal(deck.objects[0].image,'data:image/png;base64,ok-0','transient single-item failure recovered via retry queue');
+ assert.equal(deck.objects[1].image,null,'permanent failure stays null');
+ assert.equal(deck.objects[2].image,'data:image/png;base64,ok-2');
+ assert.equal(attempts.get(0),2);
+ assert.equal(attempts.get(1),3,'permanent retryable failure bounded to initial + 2 retries');
+ assert.equal(attempts.get(2),1);
 });

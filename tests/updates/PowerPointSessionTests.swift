@@ -129,6 +129,103 @@ final class PowerPointSessionTests: XCTestCase {
         XCTAssertTrue(bridge.installationRunning)
         XCTAssertEqual(bridge.powerPointPluginChecking, false)
         XCTAssertNil(bridge.lastPowerPointPluginVerification)
+        XCTAssertEqual(bridge.pendingPowerPointVerify?.generation, bridge.powerPointHostProbeGeneration)
+    }
+
+    func testHostRestartDuringBusyPluginVerifyQueuesAndReplaysLatestGeneration() {
+        // 1. PowerPoint: old check in flight -> two restarts advance generation -> old check finishes -> automatically runs ONCE for latest generation.
+        let bridge = DesktopBridge()
+        var pptRuns: [UInt64] = []
+        bridge.powerPointPluginVerifyOverride = { _ in
+            bridge.powerPointPluginChecking = true
+            pptRuns.append(bridge.powerPointHostProbeGeneration)
+        }
+
+        bridge.verifyPowerPointPlugin(showResult: false)
+        XCTAssertEqual(pptRuns.count, 1)
+        let firstPptGen = pptRuns[0]
+        XCTAssertTrue(bridge.powerPointPluginChecking)
+
+        // First restart while old check is in flight.
+        let restartGen1 = bridge.invalidatePowerPointHostProbes()
+        bridge.lastPowerPointPluginVerification = nil
+        bridge.verifyPowerPointPlugin(showResult: false)
+        XCTAssertEqual(pptRuns.count, 1, "busy flag must prevent concurrent verification")
+        XCTAssertEqual(bridge.pendingPowerPointVerify?.generation, restartGen1)
+
+        // Second rapid restart supersedes pending generation before old check returns.
+        let restartGen2 = bridge.invalidatePowerPointHostProbes()
+        bridge.lastPowerPointPluginVerification = nil
+        bridge.verifyPowerPointPlugin(showResult: false)
+        XCTAssertEqual(pptRuns.count, 1)
+        XCTAssertEqual(bridge.pendingPowerPointVerify?.generation, restartGen2)
+
+        // Old check completes -> stale write is dropped AND latest generation replays automatically once.
+        var appliedStalePpt = false
+        bridge.completePowerPointPluginVerification(capturedGeneration: firstPptGen, readOnlyVerify: true) {
+            appliedStalePpt = true
+        }
+        XCTAssertFalse(appliedStalePpt, "stale generation completion must not overwrite newer state")
+        XCTAssertEqual(pptRuns.count, 2, "releasing busy flag must automatically replay the latest pending generation once")
+        XCTAssertNil(bridge.pendingPowerPointVerify)
+        XCTAssertTrue(bridge.powerPointPluginChecking)
+
+        let latestPptGen = pptRuns[1]
+        var appliedLatestPpt = false
+        bridge.completePowerPointPluginVerification(capturedGeneration: latestPptGen, readOnlyVerify: true) {
+            appliedLatestPpt = true
+        }
+        XCTAssertTrue(appliedLatestPpt)
+        XCTAssertFalse(bridge.powerPointPluginChecking)
+        XCTAssertEqual(pptRuns.count, 2, "must not re-trigger after latest generation finishes")
+
+        // 2. Word: old verify in flight (installationRunning == true) -> Word AND PowerPoint restart -> releasing busy flag replays both latest checks cleanly.
+        var wordRuns: [UInt64] = []
+        bridge.wordPluginVerifyOverride = { _ in
+            bridge.installationRunning = true
+            wordRuns.append(bridge.wordHostProbeGeneration)
+        }
+
+        bridge.verifyWordPlugin(showResult: false)
+        XCTAssertEqual(wordRuns.count, 1)
+        let firstWordGen = wordRuns[0]
+        XCTAssertTrue(bridge.installationRunning)
+
+        // Both hosts restart while Word verify holds installationRunning.
+        let wordRestartGen = bridge.invalidateWordHostProbes()
+        bridge.lastWordPluginVerification = nil
+        bridge.verifyWordPlugin(showResult: false)
+        let pptRestartGen = bridge.invalidatePowerPointHostProbes()
+        bridge.lastPowerPointPluginVerification = nil
+        bridge.verifyPowerPointPlugin(showResult: false)
+        XCTAssertEqual(wordRuns.count, 1)
+        XCTAssertEqual(pptRuns.count, 2)
+        XCTAssertEqual(bridge.pendingWordVerify?.generation, wordRestartGen)
+        XCTAssertEqual(bridge.pendingPowerPointVerify?.generation, pptRestartGen)
+
+        var appliedStaleWord = false
+        bridge.completeWordPluginVerification(capturedGeneration: firstWordGen, isReadOnlyVerify: true) {
+            appliedStaleWord = true
+        }
+        XCTAssertFalse(appliedStaleWord)
+        // Both queued checks ran without losing either host's restart generation!
+        XCTAssertEqual(pptRuns.count, 3)
+        XCTAssertEqual(wordRuns.count, 2)
+
+        var appliedLatestWord = false
+        bridge.completeWordPluginVerification(capturedGeneration: wordRuns[1], isReadOnlyVerify: true) {
+            appliedLatestWord = true
+        }
+        XCTAssertTrue(appliedLatestWord)
+        var appliedFinalPpt = false
+        bridge.completePowerPointPluginVerification(capturedGeneration: pptRuns[2], readOnlyVerify: true) {
+            appliedFinalPpt = true
+        }
+        XCTAssertTrue(appliedFinalPpt)
+        XCTAssertFalse(bridge.installationRunning)
+        XCTAssertFalse(bridge.powerPointPluginChecking)
+        XCTAssertEqual(wordRuns.count, 2)
+        XCTAssertEqual(pptRuns.count, 3)
     }
 
     func testHostProbeGenerationsDropStaleOutOfOrderAsyncCompletions() {

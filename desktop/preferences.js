@@ -31,8 +31,8 @@
      }
     }
     const supportsInkSwap=transparent||next.naturalWidth*next.naturalHeight<=16;
-    const hasLight=covered>0&&light*8>covered;
-    const hasDark=covered>0&&dark*8>covered;
+    const hasLight=covered>0&&light*20>covered;
+    const hasDark=covered>0&&dark*20>covered;
     // Opaque pictures already carry their own backdrop; never invert them.
     // Mixed bicolor ink (both dark and light strokes) keeps original colors on
     // a soft neutral gray backdrop instead of mis-inverting either side.

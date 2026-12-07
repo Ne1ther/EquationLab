@@ -43,6 +43,8 @@ bridge_probe::HResult reportWorkspaceJson(const char* jsonUtf8);
 bridge_probe::HResult notifyWorkspacePublished();
 std::int32_t acknowledgeWorkspaceCommand();
 std::int32_t markActivationMatch(std::int32_t matchFlags);
+std::int32_t beginActivation();
+std::int32_t endActivation();
 bridge_probe::HResult finishWorkspaceCommand(std::int32_t status);
 std::uint32_t snapshotBackgroundReadCount();
 

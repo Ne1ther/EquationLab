@@ -183,34 +183,70 @@ test('P0-2: single-equation Word session safely rebinds document context after S
  const docx=await createDocx([{ole:eq1},{ole:eq2}]);
  const opc=await flatOpc(docx);
  const session=String(next++);
- // 1. Open without document context (simulating double-click capture timeout fallback).
- const opened=await operation('native-open',{session,native:eq1Native.toString('base64'),acknowledgement:true});
+ // 1. Open without document context AND without ownerAnchor -> rebind is refused cleanly (cannot blind-bind foreign copy).
+ {
+  const unanchoredSession=String(next++);
+  const unanchored=await operation('native-open',{session:unanchoredSession,native:eq1Native.toString('base64'),acknowledgement:true});
+  tickets.add(unanchored.ticket);
+  assert.deepEqual(await operation('native-rebind-request',{ticket:unanchored.ticket,start:true}),{state:'failed',reason:'missing-anchor'});
+  await assert.rejects(
+   operation('native-rebind',{
+    ticket:unanchored.ticket,session:unanchoredSession,
+    anchor:{identity:'word:99',snapshot:100,index:0},
+    document:{ooxml:opc,index:0,name:'foreign-copy.docx',identity:'word:99',snapshot:101},
+   }),
+   /original equation anchor/,
+  );
+  assert.equal((await operation('native-read',{ticket:unanchored.ticket})).documentContext.state,'missing');
+  await close(unanchored.ticket);
+ }
+
+ // 2. Open without document context WITH ownerAnchor (simulating anchored double-click capture timeout fallback).
+ const opened=await operation('native-open',{
+  session,native:eq1Native.toString('base64'),acknowledgement:true,
+  ownerAnchor:{identity:'word:77',snapshot:200,index:0},
+ });
  tickets.add(opened.ticket);
  assert.equal(opened.documentContext.state,'missing');
  const initialRead=await operation('native-read',{ticket:opened.ticket});
  assert.equal(initialRead.document,undefined);
 
- // 2. UI requests rebind -> native-poll advertises rebindDocument:true.
+ // 3. UI requests rebind -> native-poll advertises rebindDocument:true.
  assert.deepEqual(await operation('native-rebind-request',{ticket:opened.ticket,start:true}),{state:'pending'});
  const poll1=await operation('native-poll',{ticket:opened.ticket,session});
  assert.equal(poll1.state,'editing');
  assert.equal(poll1.rebindDocument,true);
 
- // 3. Wrong equation index (SHA mismatch) is rejected cleanly while preserving the live single-equation session.
+ // 4. Foreign document B containing an identical-byte copy of eq1 is strictly rejected despite identical Native SHA.
  await assert.rejects(
   operation('native-rebind',{
    ticket:opened.ticket,session,
-   document:{ooxml:opc,index:1,name:'paper.docx',identity:'word:77',snapshot:201},
+   anchor:{identity:'word:88',snapshot:200,index:0},
+   document:{ooxml:opc,index:0,name:'other.docx',identity:'word:88',snapshot:201},
   }),
-  /does not match the activated equation/,
+  /does not match the original equation anchor/,
  );
  assert.deepEqual(await operation('native-rebind-request',{ticket:opened.ticket}),{state:'failed',reason:'mismatch'});
  assert.equal((await operation('native-read',{ticket:opened.ticket})).documentContext.state,'missing');
 
- // 4. Retry rebind with matching equation index & SHA -> upgrades session context and enables numbering support.
+ // 5. Wrong equation index (index mismatch against ownerAnchor) is rejected cleanly while preserving the live single-equation session.
+ assert.deepEqual(await operation('native-rebind-request',{ticket:opened.ticket,start:true}),{state:'pending'});
+ await assert.rejects(
+  operation('native-rebind',{
+   ticket:opened.ticket,session,
+   anchor:{identity:'word:77',snapshot:200,index:0},
+   document:{ooxml:opc,index:1,name:'paper.docx',identity:'word:77',snapshot:201},
+  }),
+  /does not match the original equation anchor/,
+ );
+ assert.deepEqual(await operation('native-rebind-request',{ticket:opened.ticket}),{state:'failed',reason:'mismatch'});
+ assert.equal((await operation('native-read',{ticket:opened.ticket})).documentContext.state,'missing');
+
+ // 6. Retry rebind with matching ownerAnchor + fresh snapshot + matching equation SHA -> upgrades session context and enables numbering support.
  assert.deepEqual(await operation('native-rebind-request',{ticket:opened.ticket,start:true}),{state:'pending'});
  const rebound=await operation('native-rebind',{
   ticket:opened.ticket,session,
+  anchor:{identity:'word:77',snapshot:200,index:0},
   numberingSupport:true,numberingContextSupport:true,numberingExistingSupport:true,
   document:{ooxml:opc,index:0,name:'paper.docx',identity:'word:77',snapshot:202},
  });

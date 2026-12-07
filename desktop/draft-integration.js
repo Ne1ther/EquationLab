@@ -36,12 +36,24 @@
   // Clearing this launch’s record also removes its staged recovery document.
   canClearCleanDraft:()=>!source?.recoveredDraft,
   changed:publish,onSaved:()=>{if(recoveryError){recoveryError='';publish();}},onError:()=>{recoveryError='本地草稿备份未完成，请先保存或导出当前公式。';publish();}});
+ function validatedDegradedRuler(){
+  if(editingRuler===undefined)return {present:false,value:undefined};
+  if(!Array.isArray(editingRuler)||editingRuler.length>255)return null;
+  const seen=new Set(),cloned=[];
+  for(const tab of editingRuler){
+   if(!tab||typeof tab!=='object'||!Number.isInteger(tab.position)||tab.position<0||tab.position>32767||!Number.isInteger(tab.type)||tab.type<0||tab.type>4||seen.has(tab.position))return null;
+   seen.add(tab.position);
+   cloned.push({position:tab.position,type:tab.type});
+  }
+  return {present:true,value:cloned};
+ }
  function captureDegradedRebuild(){
   const current=draftChanges();if(!current)return null;
+  const ruler=validatedDegradedRuler();if(!ruler)return null;
   const {layout,knownLayout,outcomeUnknown,patch}=current;
   const typography=window.desktopTypographySnapshot?.()??patch;
   if(selected?.editorNumberingRequested&&knownLayout&&!layout.mode.startsWith('numbered-'))layout.mode='numbered-right';
-  return {draft:{latex:mf.value,mode:'rebuild',...typography?{typography}:{},...knownLayout?{layout}:{},replacements:{},outcomeUnknown}};
+  return {draft:{latex:mf.value,mode:'rebuild',...typography?{typography}:{},...ruler.present?{ruler:ruler.value}:{},...knownLayout?{layout}:{},replacements:{},outcomeUnknown}};
  }
  // An unchanged snapshot may have been removed by another app launch.
  // Distinguish 'skipped' (clean/no backup needed), 'backed_up', and 'failed'.

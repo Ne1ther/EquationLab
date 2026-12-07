@@ -181,3 +181,53 @@ test('P0-4: inspectPptx extracts stable SlideID (p:sldId@id) that stays invarian
   {slideIndex:2,slideId:256,shapeId:11,latex:'x+1'},
  ]);
 });
+
+test('Fix #10: inspectPptx rejects >4096 entries in EOCD and ZIP64 EOCD before JSZip builds its file table',async()=>{
+ // 1. Standard 22-byte EOCD declaring 4097 entries (no actual ZIP entries needed to trigger pre-JSZip guard).
+ {
+  const eocd=Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50,0);
+  eocd.writeUInt16LE(4097,8);
+  eocd.writeUInt16LE(4097,10);
+  await assert.rejects(()=>inspectPptx(eocd),/too many entries/);
+ }
+ // 2. ZIP64 EOCD + Locator + EOCD declaring 5000 entries.
+ {
+  const z64=Buffer.alloc(56+20+22);
+  // ZIP64 EOCD at offset 0
+  z64.writeUInt32LE(0x06064b50,0);
+  z64.writeBigUInt64LE(44n,4);
+  z64.writeBigUInt64LE(5000n,24);
+  z64.writeBigUInt64LE(5000n,32);
+  // ZIP64 EOCD Locator at offset 56
+  z64.writeUInt32LE(0x07064b50,56);
+  z64.writeBigUInt64LE(0n,64);
+  // Standard EOCD at offset 76
+  z64.writeUInt32LE(0x06054b50,76);
+  z64.writeUInt16LE(0xffff,84);
+  z64.writeUInt16LE(0xffff,86);
+  await assert.rejects(()=>inspectPptx(z64),/too many entries/);
+ }
+});
+
+test('Fix #11: STORE-compressed PPTX keeps caller buffer untouched and cached oleBytes immune to ZIP zeroing',async()=>{
+ const ole=makeNewOle('a+b');
+ const zip=new JSZip();
+ zip.file('ppt/presentation.xml','<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>');
+ zip.file('ppt/_rels/presentation.xml.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>');
+ zip.file('ppt/slides/slide1.xml','<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="7" name="Eq 1"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><a:graphic><a:graphicData><p:oleObj progId="Equation.DSMT4" r:id="rIdOle1"/></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>');
+ zip.file('ppt/slides/_rels/slide1.xml.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdOle1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="../embeddings/ole1.bin"/></Relationships>');
+ zip.file('ppt/embeddings/ole1.bin',ole);
+ const storedZip=await zip.generateAsync({type:'nodebuffer',compression:'STORE'});
+ const pristineCopy=Buffer.from(storedZip);
+
+ const parsed=await inspectPptx(storedZip);
+ assert.deepEqual(storedZip,pristineCopy,'inspectPptx must never mutate caller input buffer (including STORE XML parts)');
+ assert.equal(parsed.objects.length,1);
+ assert.equal(parsed.objects[0].oleBytes.subarray(0,8).toString('hex'),'d0cf11e0a1b11ae1');
+
+ // Zeroing the ZIP buffer afterwards (as ppt-workspace does) must NOT zero cached STORE oleBytes.
+ storedZip.fill(0);
+ assert.equal(parsed.objects[0].oleBytes.subarray(0,8).toString('hex'),'d0cf11e0a1b11ae1');
+ assert.deepEqual(parsed.objects[0].oleBytes,ole);
+});

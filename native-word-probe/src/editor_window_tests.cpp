@@ -109,15 +109,21 @@ struct MockStorage final:Storage {
 
 struct SavingSite final:OleClientSite {
     ULong refs=1;int saves=0;HResult saveResult=Ok;
-    PersistStorage* persist=nullptr;Storage* saveTarget=nullptr;bool callPersist=false;
+    PersistStorage* persist=nullptr;Storage* saveTarget=nullptr;bool callPersist=false;bool handsOffOnFailure=false;
     HResult QueryInterface(const Guid&,void** out)override{if(!out)return PointerError;*out=this;AddRef();return Ok;}
     ULong AddRef()override{return ++refs;}ULong Release()override{return --refs;}
     HResult SaveObject()override{
         ++saves;
         if(callPersist&&persist&&saveTarget){
             auto hr=persist->Save(saveTarget,1);
-            if(hr<0)return hr;
-            if(saveResult<0)return saveResult;
+            if(hr<0){
+                if(handsOffOnFailure)persist->HandsOffStorage();
+                return hr;
+            }
+            if(saveResult<0){
+                if(handsOffOnFailure)persist->HandsOffStorage();
+                return saveResult;
+            }
             return persist->SaveCompleted(nullptr);
         }
         return saveResult;
@@ -256,6 +262,28 @@ int main(){try{
         check(obj->Close(1)==Ok,"close after reopen failure");
         obj->Release();
         check(site.refs==1,"reopen failure site ref balanced");
+    }
+
+    // Fix #6: Short-write touches source storage and host calls HandsOffStorage before failing SaveObject -> must report uncertain even with zero advise sinks.
+    {
+        setEditorHooks(normalOpen,nullptr);
+        MockStorage src;
+        const auto oldNative=makeNative(0x61),newNative=makeNative(0x62);
+        src.nativeStream=oldNative;
+        src.remainingShortWrites=1;
+        auto* obj=new EquationObject(ProbeClassId);
+        check(obj->Load(&src)==Ok,"handsOff uncertain test load");
+        SavingSite site;site.persist=obj;site.saveTarget=&src;site.callPersist=true;site.handsOffOnFailure=true;
+        check(obj->DoVerb(0,nullptr,&site,0,nullptr,nullptr)==Ok,"handsOff uncertain test open");
+        const auto sid=session;
+        auto res=commitEdit(sid,newNative.data(),newNative.size(),nullptr,0,{0,0});
+        check(res.commitResult==Unexpected&&!res.hostNotified&&!res.rolledBack&&res.uncertain,
+              "touched source storage + HandsOffStorage must report uncertain=true and rolledBack=false");
+        check(obj->IsDirty()==1,"in-memory dirty flag still restored after hands-off failure");
+        check(completeEdit(sid,nullptr,0,false)==Ok,"cancel session cleanly after hands-off failure");
+        check(obj->Close(0)==Ok,"Close(0) after hands-off failure");
+        obj->Release();
+        check(site.refs==1,"hands-off uncertain site ref balanced");
     }
 
     check(first.refs==1&&second.refs==1&&background.refs==1&&failed.refs==1&&liveEquationObjects()==0,"window lifecycle leaked a client/owner");

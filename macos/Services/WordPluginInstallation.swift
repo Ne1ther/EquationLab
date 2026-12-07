@@ -165,6 +165,7 @@ extension DesktopBridge {
                 self.installationRunning = false
                 if let completedFailure { self.installationMessage = completedFailure }
                 else if !NSWorkspace.shared.open(package) { self.installationMessage = "未能打开 macOS 安装器。" }
+                self.drainPendingPluginVerifications()
             }
         }
     }
@@ -214,7 +215,10 @@ extension DesktopBridge {
     }
 
     func verifyWordPlugin(showResult: Bool = false) {
-        guard !installationRunning else { return }
+        if installationRunning {
+            recordPendingWordVerify(showResult: showResult)
+            return
+        }
         let wordPID = NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word").first?.processIdentifier
         if lastObservedWordPID != wordPID {
             lastObservedWordPID = wordPID
@@ -224,10 +228,28 @@ extension DesktopBridge {
            previous.wordPID == wordPID, Date().timeIntervalSince(previous.date) < 30 { return }
         lastWordPluginVerification = (Date(), wordPID)
         let verifyGeneration = invalidateWordHostProbes()
+        if let override = wordPluginVerifyOverride {
+            override(showResult)
+            return
+        }
         restoreWordOfficeAccessAsync { [weak self] in
-            guard let self, !self.installationRunning, self.wordHostProbeGeneration == verifyGeneration else { return }
+            guard let self else { return }
+            if self.installationRunning {
+                if self.wordHostProbeGeneration == verifyGeneration {
+                    self.recordPendingWordVerify(showResult: showResult)
+                }
+                return
+            }
+            guard self.wordHostProbeGeneration == verifyGeneration else { return }
             self.refreshWordApplicationAsync { [weak self] found in
-                guard let self, !self.installationRunning else { return }
+                guard let self else { return }
+                if self.installationRunning {
+                    if self.wordHostProbeGeneration == verifyGeneration {
+                        self.recordPendingWordVerify(showResult: showResult)
+                    }
+                    return
+                }
+                guard self.wordHostProbeGeneration == verifyGeneration else { return }
                 let probeGeneration = self.wordHostProbeGeneration
                 guard found else {
                     self.wordPluginDiagnosticInput = ["installation": ["phase": "failed", "error": ["code": "WORD_NOT_FOUND"]]]
@@ -237,6 +259,7 @@ extension DesktopBridge {
                     let missing = "没有找到桌面版 Microsoft Word。请安装 Word，或选择它的实际位置。"
                     if self.nativeWordStatus != missing { self.nativeWordStatus = missing }
                     if showResult { self.installationMessage = missing }
+                    self.drainPendingPluginVerifications()
                     return
                 }
                 self.performNativeInstallation([
@@ -246,8 +269,17 @@ extension DesktopBridge {
         }
     }
 
+    func completeWordPluginVerification(capturedGeneration: UInt64, isReadOnlyVerify: Bool, apply: () -> Void) {
+        installationRunning = false
+        if !isReadOnlyVerify || wordHostProbeGeneration == capturedGeneration {
+            apply()
+        }
+        drainPendingPluginVerifications()
+    }
+
     func uninstallWordPluginManually() {
         guard !installationRunning else { return }
+        pendingWordVerify = nil
         invalidateWordHostProbes()
         guard NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word").isEmpty else {
             installationMessage = "请先保存文档并完全退出 Word，再移除插件。"
@@ -267,7 +299,10 @@ extension DesktopBridge {
         }
         let isReadOnlyVerify = (request["action"] as? String) == "verify"
         let capturedGeneration = expectedProbeGeneration ?? wordHostProbeGeneration
-        if !isReadOnlyVerify { invalidateWordHostProbes() }
+        if !isReadOnlyVerify {
+            pendingWordVerify = nil
+            invalidateWordHostProbes()
+        }
         installationRunning = true
         let started = DispatchTime.now().uptimeNanoseconds
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -293,51 +328,51 @@ extension DesktopBridge {
             let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.installationRunning = false
-                if isReadOnlyVerify && self.wordHostProbeGeneration != capturedGeneration { return }
-                let success = completed["ok"] as? Bool == true
-                let phase = completed["phase"] as? String ?? "failed"
-                let errorCode = (completed["error"] as? [String: Any])?["code"] as? String
-                let nextOfficeAccess = ["WORD_SETTINGS_ACCESS_DENIED", "WORD_STARTUP_ACCESS_DENIED"].contains(errorCode ?? "")
-                if self.wordOfficeAccessRequired != nextOfficeAccess { self.wordOfficeAccessRequired = nextOfficeAccess }
-                let expectedVersion = self.nativeArtifactURL?
-                    .appendingPathComponent("artifact-manifest.json")
-                let expected = expectedVersion.flatMap { try? Data(contentsOf: $0) }
-                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["nativeVersion"] as? String
-                let installedVersion = (completed["installedFiles"] as? [[String: Any]])?.first?["version"] as? String
-                // Kept only in this process. The export helper applies a fixed
-                // whitelist; error messages, paths and receipt IDs never leave it.
-                self.wordPluginDiagnosticInput["installation"] = completed
-                self.wordPluginDiagnosticInput["installationElapsedMs"] = elapsedMs
-                if let expected { self.wordPluginDiagnosticInput["expectedHelperVersion"] = expected }
-                let needsUpdate = success && expected != nil && installedVersion != nil && expected != installedVersion
-                let nextPhase = success ? phase : ""
-                if self.wordPluginPhase != nextPhase { self.wordPluginPhase = nextPhase }
-                if self.wordPluginNeedsUpdate != needsUpdate { self.wordPluginNeedsUpdate = needsUpdate }
-                let nextConnected = success && phase == "native-registered"
-                if self.wordPluginConnected != nextConnected { self.wordPluginConnected = nextConnected }
-                let message: String
-                if !success {
-                    message = self.wordOfficeAccessRequired
-                        ? "macOS 尚未允许访问 Word 文件夹。请点击“允许访问 Word 文件夹”，在系统文件窗口中确认已定位的 Office 文件夹，然后重试。"
-                        : (completed["error"] as? [String: Any])?["message"] as? String
-                        ?? completed["error"] as? String ?? "Word 插件操作未完成。"
-                } else if needsUpdate {
-                    message = "当前 Word 插件需要更新。点击“安装 / 更新 Word 插件”即可自动完成。"
-                } else {
-                    switch phase {
-                    case "native-registered": message = "Word 插件已连接，可双击公式继续编辑。"
-                    case "startup-path-mismatch": message = "Word 的启动目录已更改。请完全退出 Word，再点击“安装 / 更新 Word 插件”，会自动修复安装位置。"
-                    case "awaiting-word-restart": message = "插件已安装。重新打开 Word 后会自动连接。"
-                    case "removed": message = "Word 插件已移除。"
-                    case "rolled-back": message = "已恢复安装前的 Word 组件。"
-                    case "not-installed": message = "尚未安装 Word 插件。"
-                    default: message = "Word 插件操作已完成。"
+                self.completeWordPluginVerification(capturedGeneration: capturedGeneration, isReadOnlyVerify: isReadOnlyVerify) {
+                    let success = completed["ok"] as? Bool == true
+                    let phase = completed["phase"] as? String ?? "failed"
+                    let errorCode = (completed["error"] as? [String: Any])?["code"] as? String
+                    let nextOfficeAccess = ["WORD_SETTINGS_ACCESS_DENIED", "WORD_STARTUP_ACCESS_DENIED"].contains(errorCode ?? "")
+                    if self.wordOfficeAccessRequired != nextOfficeAccess { self.wordOfficeAccessRequired = nextOfficeAccess }
+                    let expectedVersion = self.nativeArtifactURL?
+                        .appendingPathComponent("artifact-manifest.json")
+                    let expected = expectedVersion.flatMap { try? Data(contentsOf: $0) }
+                        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["nativeVersion"] as? String
+                    let installedVersion = (completed["installedFiles"] as? [[String: Any]])?.first?["version"] as? String
+                    // Kept only in this process. The export helper applies a fixed
+                    // whitelist; error messages, paths and receipt IDs never leave it.
+                    self.wordPluginDiagnosticInput["installation"] = completed
+                    self.wordPluginDiagnosticInput["installationElapsedMs"] = elapsedMs
+                    if let expected { self.wordPluginDiagnosticInput["expectedHelperVersion"] = expected }
+                    let needsUpdate = success && expected != nil && installedVersion != nil && expected != installedVersion
+                    let nextPhase = success ? phase : ""
+                    if self.wordPluginPhase != nextPhase { self.wordPluginPhase = nextPhase }
+                    if self.wordPluginNeedsUpdate != needsUpdate { self.wordPluginNeedsUpdate = needsUpdate }
+                    let nextConnected = success && phase == "native-registered"
+                    if self.wordPluginConnected != nextConnected { self.wordPluginConnected = nextConnected }
+                    let message: String
+                    if !success {
+                        message = self.wordOfficeAccessRequired
+                            ? "macOS 尚未允许访问 Word 文件夹。请点击“允许访问 Word 文件夹”，在系统文件窗口中确认已定位的 Office 文件夹，然后重试。"
+                            : (completed["error"] as? [String: Any])?["message"] as? String
+                            ?? completed["error"] as? String ?? "Word 插件操作未完成。"
+                    } else if needsUpdate {
+                        message = "当前 Word 插件需要更新。点击“安装 / 更新 Word 插件”即可自动完成。"
+                    } else {
+                        switch phase {
+                        case "native-registered": message = "Word 插件已连接，可双击公式继续编辑。"
+                        case "startup-path-mismatch": message = "Word 的启动目录已更改。请完全退出 Word，再点击“安装 / 更新 Word 插件”，会自动修复安装位置。"
+                        case "awaiting-word-restart": message = "插件已安装。重新打开 Word 后会自动连接。"
+                        case "removed": message = "Word 插件已移除。"
+                        case "rolled-back": message = "已恢复安装前的 Word 组件。"
+                        case "not-installed": message = "尚未安装 Word 插件。"
+                        default: message = "Word 插件操作已完成。"
+                        }
                     }
+                    let nextWordStatus = success || self.wordOfficeAccessRequired ? message : "未能确认 Word 插件连接。"
+                    if self.nativeWordStatus != nextWordStatus { self.nativeWordStatus = nextWordStatus }
+                    if showResult { self.installationMessage = message }
                 }
-                let nextWordStatus = success || self.wordOfficeAccessRequired ? message : "未能确认 Word 插件连接。"
-                if self.nativeWordStatus != nextWordStatus { self.nativeWordStatus = nextWordStatus }
-                if showResult { self.installationMessage = message }
             }
         }
     }

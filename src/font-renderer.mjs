@@ -274,15 +274,21 @@ async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnk
   // bundled STIX Two Math upright optical display glyphs (.updsp), matching
   // Windows MathType's upright silhouette instead of Apple Symbol's slanted
   // overflowing integral. Preserve source MTEF bytes untouched.
-  const useStixIntegral=state.style===0&&!!stixIntegrals.glyphs[n.code]&&(symbol||lowerFont==='stix two math'||lowerFont==='cambria math'||usesBundledMathOutline(n.code,state.font,state.encoding));
+  const stixIntegralGlyph=!!stixIntegrals.glyphs[n.code];
+  const useStixIntegral=state.style===0&&stixIntegralGlyph&&(symbol||lowerFont==='stix two math'||lowerFont==='cambria math'||usesBundledMathOutline(n.code,state.font,state.encoding));
   if(useStixIntegral)return registeredGlyph(n.code,'STIX Two Math',0,state.size,state.color,undefined,{stixIntegral:true});
+  // Legacy single-CHAR multiple/contour integrals (\iint U+222C, \iiint U+222D,
+  // \oint U+222E, ...) in Symbol have no macOS Symbol glyph; when bold/italic
+  // bypasses the upright .updsp table, reuse bundled STIX Two Math outlines
+  // with CoreText's synthetic bold/italic transforms.
+  const symbolStixIntegral=symbol&&stixIntegralGlyph&&n.code!==0x222b;
   // The macOS Symbol cmap exposes its own angleleft/angleright outlines at
   // U+3008/3009, not the old MathType U+2329/232A or modern math U+27E8/27E9.
   // These are the same named Symbol glyphs (not a CJK-font substitution).
   // Resolve only the outline lookup; the source MTCode and font position stay
   // intact for no-op saves and character-only edits.
   const symbolAngle=symbol?symbolAngleOutlines[n.code]:undefined;
-  const alias=legacyOutline(n.code,state.font),eastAsianMath=n.typeface===12&&[0x2223].includes(n.code),missing=n.code===0xf700,useSTIX=symbolStar||alias!==null||eastAsianMath||missing||usesBundledMathOutline(n.code,state.font,state.encoding);
+  const alias=legacyOutline(n.code,state.font),eastAsianMath=n.typeface===12&&[0x2223].includes(n.code),missing=n.code===0xf700,useSTIX=symbolStar||symbolStixIntegral||alias!==null||eastAsianMath||missing||usesBundledMathOutline(n.code,state.font,state.encoding);
   const code=missing?0x25a1:alias??symbolAngle??(symbolStar?0x2217:symbol&&n.code===0x2d?0x2212:n.code),fontName=useSTIX?'STIX Two Math':state.font,fontStyle=state.style;
   // The document's East Asian style can use an ordinary family such as Arial.
   // Allow a fallback for CJK in that slot without weakening explicit math fonts.

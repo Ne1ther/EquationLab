@@ -46,6 +46,7 @@ struct ClientSite final : OleClientSite {
     int saves = 0;
     HResult forcedSaveResult = Ok;
     bool skipPersistOnFailure = false;
+    bool handsOffAfterSave = false;
 
     HResult QueryInterface(const Guid& iid, void** out) override {
         if (!out) return PointerError;
@@ -61,8 +62,14 @@ struct ClientSite final : OleClientSite {
         ++saves;
         if (forcedSaveResult < 0 && skipPersistOnFailure) return forcedSaveResult;
         auto hr = persist->Save(storage, 1);
-        if (hr != Ok) return hr;
-        if (forcedSaveResult < 0) return forcedSaveResult;
+        if (hr != Ok) {
+            if (handsOffAfterSave) persist->HandsOffStorage();
+            return hr;
+        }
+        if (forcedSaveResult < 0) {
+            if (handsOffAfterSave) persist->HandsOffStorage();
+            return forcedSaveResult;
+        }
         hr = storage->Commit(0);
         return hr == Ok ? persist->SaveCompleted(nullptr) : hr;
     }
@@ -253,12 +260,14 @@ int main(int argc, char** argv) {
         auto ackWsCmd = symbol<std::int32_t (*)()>(bridge, "ELPptAckWorkspaceCommand");
         auto testFinishWsCmd = symbol<HResult (*)(std::int32_t)>(bridge, "ELPptTestFinishWorkspaceCommand");
         auto testMarkAct = symbol<std::int32_t (*)(std::int32_t)>(bridge, "ELPptTestMarkActivationMatch");
+        auto testBeginAct = symbol<std::int32_t (*)()>(bridge, "ELPptTestBeginActivation");
+        auto testEndAct = symbol<std::int32_t (*)()>(bridge, "ELPptTestEndActivation");
         auto testLiveObjects = symbol<std::uint32_t (*)()>(bridge, "ELPptTestLiveObjectCount");
         auto testSnapBgReads = symbol<std::uint32_t (*)()>(bridge, "ELPptTestSnapshotBackgroundReads");
         require(initShipping && testRegister && testWriteReg && testConfig && testStartInsert &&
                 testFinishInsert && testWriteReceipt && testRevoke && regState && transportActive && hasPending &&
                 widthPt100 && heightPt100 && ackPump && testStartWs && testStopWs && testNotifyWs && ackWsCmd &&
-                testFinishWsCmd && testMarkAct && testLiveObjects && testSnapBgReads,
+                testFinishWsCmd && testMarkAct && testBeginAct && testEndAct && testLiveObjects && testSnapBgReads,
                 "Resolve exported C symbols");
 
         if (mode == "--build-registry") {
@@ -323,7 +332,35 @@ int main(int argc, char** argv) {
                     ((NSString*)receiptJson[@"helperSha256"]).length == 64,
                     "Validate startup receipt contents");
 
-            // 4. Live Insert round-trip against real local Node server.
+            // 4. Fix #4: Legacy PPAM without bound insert-target.txt (or missing instanceToken) is strictly refused before opening any ticket.
+            lastLaunchedUrl.clear();
+            lastPumpedMacro.clear();
+            require(testStartInsert() == InvalidArgument && transportActive() == 0 && lastLaunchedUrl.empty(),
+                    "Fix #4 refuse insert request without bound insert-target.txt");
+            {
+                const std::string targetFile = receiptDir + "/insert-target.txt";
+                std::ofstream tOut(targetFile, std::ios::binary);
+                tOut << "identity=ppt:/tmp/legacy.pptx\n";
+                tOut << "name=legacy.pptx\n";
+                tOut << "slideId=256\n";
+                tOut.close();
+                require(testStartInsert() == InvalidArgument && transportActive() == 0 && lastLaunchedUrl.empty(),
+                        "Fix #4 refuse insert request without runtime instanceToken");
+            }
+
+            // 4b. Live Insert round-trip against real local Node server with bound target + runtime instanceToken.
+            {
+                const std::string targetFile = receiptDir + "/insert-target.txt";
+                std::ofstream tOut(targetFile, std::ios::binary);
+                tOut << "identity=ppt:/tmp/initial-deck.pptx\n";
+                tOut << "instanceToken=inst-1-100\n";
+                tOut << "name=initial-deck.pptx\n";
+                tOut << "slideId=256\n";
+                tOut << "slideIndex=1\n";
+                tOut << "slideWidthPt100=96000\n";
+                tOut << "slideHeightPt100=54000\n";
+                tOut.close();
+            }
             lastLaunchedUrl.clear();
             lastPumpedMacro.clear();
             require(testStartInsert() == Ok, "Start PowerPoint live insert session");
@@ -519,11 +556,109 @@ int main(int argc, char** argv) {
                         "P0-5 uncertain failure leaked zero sessions, sinks, or EquationObject refs");
             }
 
-            // 5e. P0-3: Bound insert target (Presentation identity + SlideID + size) survives switch and rejects closed presentation / deleted slide cleanly.
+            // 5d2. Fix #6: Touching source storage (metadata stream / SetClass) then failing Save + HandsOffStorage with ZERO advise sinks must report uncertain -> unconfirmed.
+            {
+                struct PartialTouchStorage final : Storage {
+                    ULong refs = 1;
+                    Storage* inner = nullptr;
+                    bool failNativeCreate = false;
+                    HResult QueryInterface(const Guid& iid, void** out) override {
+                        if (!out) return PointerError;
+                        *out = nullptr;
+                        if (equal(iid, UnknownId) || equal(iid, oleIid(0x0b))) { *out = this; AddRef(); return Ok; }
+                        return inner ? inner->QueryInterface(iid, out) : NoInterface;
+                    }
+                    ULong AddRef() override { return ++refs; }
+                    ULong Release() override { return --refs; }
+                    HResult CreateStream(const OleChar* name, std::uint32_t m, std::uint32_t r1, std::uint32_t r2, Stream** out) override {
+                        if (failNativeCreate && name && std::u16string_view(name) == u"Equation Native") return Unexpected;
+                        return inner->CreateStream(name, m, r1, r2, out);
+                    }
+                    HResult OpenStream(const OleChar* name, void* r1, std::uint32_t m, std::uint32_t r2, Stream** out) override { return inner->OpenStream(name, r1, m, r2, out); }
+                    HResult CreateStorage(const OleChar* n, std::uint32_t m, std::uint32_t r1, std::uint32_t r2, Storage** out) override { return inner->CreateStorage(n, m, r1, r2, out); }
+                    HResult OpenStorage(const OleChar* n, Storage* p, std::uint32_t m, OleChar** s, std::uint32_t r, Storage** out) override { return inner->OpenStorage(n, p, m, s, r, out); }
+                    HResult CopyTo(std::uint32_t c, const Guid* g, OleChar** s, Storage* d) override { return inner->CopyTo(c, g, s, d); }
+                    HResult MoveElementTo(const OleChar* n, Storage* d, const OleChar* nn, std::uint32_t f) override { return inner->MoveElementTo(n, d, nn, f); }
+                    HResult Commit(std::uint32_t f) override { return inner->Commit(f); }
+                    HResult Revert() override { return inner->Revert(); }
+                    HResult EnumElements(std::uint32_t r1, void* r2, std::uint32_t r3, EnumStatStg** out) override { return inner->EnumElements(r1, r2, r3, out); }
+                    HResult DestroyElement(const OleChar* n) override { return inner->DestroyElement(n); }
+                    HResult RenameElement(const OleChar* o, const OleChar* n) override { return inner->RenameElement(o, n); }
+                    HResult SetElementTimes(const OleChar* n, const FileTime* c, const FileTime* a, const FileTime* m) override { return inner->SetElementTimes(n, c, a, m); }
+                    HResult SetClass(const Guid& id) override { return inner->SetClass(id); }
+                    HResult SetStateBits(std::uint32_t b, std::uint32_t m) override { return inner->SetStateBits(b, m); }
+                    HResult Stat(StatStg* st, std::uint32_t f) override { return inner->Stat(st, f); }
+                };
+                PartialTouchStorage wrapped;
+                wrapped.inner = storage;
+                ClientSite handsOffSite;
+                handsOffSite.storage = &wrapped;
+                handsOffSite.forcedSaveResult = Unexpected;
+                handsOffSite.handsOffAfterSave = true;
+                OleObject* hoObj = nullptr;
+                require(oleLoad(&wrapped, OleObjectId, &handsOffSite, reinterpret_cast<void**>(&hoObj)) == Ok && hoObj, "OleLoad for Fix #6 hands-off uncertain");
+                require(hoObj->QueryInterface(PersistStorageId, reinterpret_cast<void**>(&handsOffSite.persist)) == Ok, "QI persist for Fix #6");
+                wrapped.failNativeCreate = true; // SetClass + ensureMetadataStream touch source_ before CreateStream("Equation Native") fails!
+                lastLaunchedUrl.clear();
+                require(hoObj->DoVerb(0, nullptr, &handsOffSite, 0, nullptr, nullptr) == Ok, "DoVerb for Fix #6");
+                require(pumpRunLoopUntil([]() { return !lastLaunchedUrl.empty(); }), "Receive ticket for Fix #6");
+                const std::string hoTicket = extractTicket(lastLaunchedUrl);
+                NSDictionary* hoComplete = postJsonSync(baseUrl + "/test-complete-edit", @{@"ticket": [NSString stringWithUTF8String:hoTicket.c_str()]});
+                require([hoComplete[@"ok"] boolValue], "Complete edit for Fix #6");
+                static ClientSite* watchedHoSite = nullptr;
+                watchedHoSite = &handsOffSite;
+                require(pumpRunLoopUntil([]() { return watchedHoSite->saves == 1 && watchedActive() == 0; }, 5.0),
+                        "Fix #6 SaveObject ran once and retired transport");
+                watchedTicket = hoTicket;
+                require(pumpRunLoopUntil([]() {
+                    NSDictionary* st = postJsonSync(watchedBaseUrl + "/test-status", @{@"ticket": [NSString stringWithUTF8String:watchedTicket.c_str()]});
+                    return [st[@"state"] isEqualToString:@"unconfirmed"];
+                }, 5.0), "Fix #6 touched source storage + HandsOffStorage with zero advise sinks acked as unconfirmed");
+                require(hoObj->Close(0) == Ok, "Fix #6 Close(0) clean");
+                handsOffSite.persist->Release();
+                hoObj->Release();
+                require(handsOffSite.refs == 1 && wrapped.refs == 1 && testLiveObjects() == 0,
+                        "Fix #6 leaked zero sessions or EquationObject refs");
+            }
+
+            // 5d3. Fix #7: SaveObject returning NoConnection or WrongThread must still erase session map entry and release DoVerb COM ref (zero leak).
+            const HResult kWrongThread = static_cast<HResult>(0x8001010eu);
+            for (const HResult edgeHr : {NoConnection, kWrongThread}) {
+                ClientSite edgeSite;
+                edgeSite.storage = storage;
+                edgeSite.forcedSaveResult = edgeHr;
+                edgeSite.skipPersistOnFailure = true;
+                OleObject* edgeObj = nullptr;
+                require(oleLoad(storage, OleObjectId, &edgeSite, reinterpret_cast<void**>(&edgeObj)) == Ok && edgeObj, "OleLoad for Fix #7 edge HRESULT");
+                require(edgeObj->QueryInterface(PersistStorageId, reinterpret_cast<void**>(&edgeSite.persist)) == Ok, "QI persist for Fix #7");
+                lastLaunchedUrl.clear();
+                require(edgeObj->DoVerb(0, nullptr, &edgeSite, 0, nullptr, nullptr) == Ok, "DoVerb for Fix #7");
+                require(pumpRunLoopUntil([]() { return !lastLaunchedUrl.empty(); }), "Receive ticket for Fix #7");
+                const std::string edgeTicket = extractTicket(lastLaunchedUrl);
+                NSDictionary* edgeComplete = postJsonSync(baseUrl + "/test-complete-edit", @{@"ticket": [NSString stringWithUTF8String:edgeTicket.c_str()]});
+                require([edgeComplete[@"ok"] boolValue], "Complete edit for Fix #7");
+                static ClientSite* watchedEdgeSite = nullptr;
+                watchedEdgeSite = &edgeSite;
+                require(pumpRunLoopUntil([]() { return watchedEdgeSite->saves == 1 && watchedActive() == 0; }, 5.0),
+                        "Fix #7 edge SaveObject ran once and retired transport");
+                watchedTicket = edgeTicket;
+                require(pumpRunLoopUntil([]() {
+                    NSDictionary* st = postJsonSync(watchedBaseUrl + "/test-status", @{@"ticket": [NSString stringWithUTF8String:watchedTicket.c_str()]});
+                    return [st[@"state"] isEqualToString:@"failed"];
+                }, 5.0), "Fix #7 edge SaveObject failure acked as failed");
+                require(edgeObj->Close(0) == Ok, "Fix #7 Close(0) clean");
+                edgeSite.persist->Release();
+                edgeObj->Release();
+                require(edgeSite.refs == 1 && testLiveObjects() == 0,
+                        "Fix #7 NoConnection/WrongThread SaveObject leaked zero sessions or EquationObject refs");
+            }
+
+            // 5e. P0-3 + Fix #4: Bound insert target (Presentation identity + runtime instanceToken + SlideID + size) survives switch and rejects closed/reopened presentation cleanly.
             {
                 const std::string targetFile = receiptDir + "/insert-target.txt";
                 std::ofstream tOut(targetFile, std::ios::binary);
                 tOut << "identity=ppt:/tmp/deck-A.pptx\n";
+                tOut << "instanceToken=inst-2-200\n";
                 tOut << "name=deck-A.pptx\n";
                 tOut << "slideId=257\n";
                 tOut << "slideIndex=1\n";
@@ -553,10 +688,11 @@ int main(int argc, char** argv) {
                 NSString* pendingPath = [NSString stringWithFormat:@"%s/pending-insert.txt", receiptDir.c_str()];
                 NSString* pendingText = [NSString stringWithContentsOfFile:pendingPath encoding:NSUTF8StringEncoding error:nil];
                 require([pendingText containsString:@"identity=ppt:/tmp/deck-A.pptx"] &&
+                        [pendingText containsString:@"instanceToken=inst-2-200"] &&
                         [pendingText containsString:@"slideId=257"] &&
                         [pendingText containsString:@"slideWidthPt100=96000"] &&
                         [pendingText containsString:@"slideHeightPt100=54000"],
-                        "P0-3 pending-insert.txt preserves exact bound target even if user switched presentations");
+                        "P0-3/Fix #4 pending-insert.txt preserves exact bound target and runtime instanceToken");
                 // Simulate target Presentation A closed -> VBA reports -1 without calling AddOLEObject.
                 require(testFinishInsert(-1) == Unexpected, "P0-3 finish insert with closed target fails safely");
                 require(![NSFileManager.defaultManager fileExistsAtPath:pendingPath], "P0-3 pending-insert.txt cleaned on rejection");
@@ -676,16 +812,35 @@ int main(int argc, char** argv) {
                         "P1-6 server received 64 MiB size-limit rejection");
             }
 
-            // 6b. P0-4: Trigger /api/ppt-equation-activate with slideId + shapeId + expectedNativeSha256 and verify native-open SHA check & requestId.
+            // 6b. P0-4 + Fix #5: Trigger /api/ppt-equation-activate with slideId + shapeId + expectedNativeSha256 and verify in-call-only activation scope.
             {
                 ClientSite actSite;
                 actSite.storage = storage;
                 OleObject* actObj = nullptr;
                 require(oleLoad(storage, OleObjectId, &actSite, reinterpret_cast<void**>(&actObj)) == Ok && actObj, "P0-4 OleLoad for activation");
                 require(actObj->QueryInterface(PersistStorageId, reinterpret_cast<void**>(&actSite.persist)) == Ok, "P0-4 QI persist");
-                // First fetch the actual native sha of storage by doing a quick baseline read or computing via native-open.
-                // Helper lambda for activation test cases.
-                auto runActivationCase = [&](NSString* expectedSha, std::int32_t matchFlag, NSString* expectedStatus) {
+
+                auto extractField = [](NSString* text, NSString* prefix) -> NSString* {
+                    for (NSString* line in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+                        if ([line hasPrefix:prefix]) return [line substringFromIndex:prefix.length];
+                    }
+                    return @"";
+                };
+                auto writeActCtx = [&](NSString* reqId, NSString* actualIdentityEsc, NSString* actualNameEsc, std::int64_t actualSlideId, std::int64_t actualShapeId, int fuzzy) {
+                    const std::string ctxPath = receiptDir + "/activation-context.txt";
+                    std::ofstream cOut(ctxPath, std::ios::binary);
+                    cOut << "requestId=" << reqId.UTF8String << "\n";
+                    cOut << "identity=" << actualIdentityEsc.UTF8String << "\n";
+                    cOut << "instanceToken=inst-ws-1\n";
+                    cOut << "name=" << actualNameEsc.UTF8String << "\n";
+                    cOut << "slideId=" << actualSlideId << "\n";
+                    cOut << "slideIndex=1\n";
+                    cOut << "shapeId=" << actualShapeId << "\n";
+                    cOut << "fuzzy=" << fuzzy << "\n";
+                    cOut.close();
+                };
+
+                auto runActivationCase = [&](NSString* expectedSha, NSString* actualIdentityEsc, NSString* actualNameEsc, std::int64_t actualSlideId, std::int64_t actualShapeId, int fuzzy, NSString* expectedStatus, bool testPreRaceDoVerb = false) {
                     lastPumpedMacro.clear();
                     lastLaunchedUrl.clear();
                     __block NSDictionary* activateResult = nil;
@@ -717,8 +872,27 @@ int main(int argc, char** argv) {
                             [actCmdText containsString:@"shapeName=Equation 1"] &&
                             [actCmdText containsString:[@"expectedNativeSha256=" stringByAppendingString:expectedSha]],
                             "P0-4 workspace-cmd.txt carries slideId, shapeId, and expectedNativeSha256");
-                    require(testMarkAct(matchFlag) == 1, "P0-4 mark activation match precision");
+                    NSString* cmdReqIdFromFile = extractField(actCmdText, @"requestId=");
+                    require(cmdReqIdFromFile.length == 64, "Fix #5 workspace-cmd.txt carries 64-hex requestId");
+
+                    if (testPreRaceDoVerb) {
+                        // Fix #5: A manual double-click arriving BEFORE ELPptBeginActivation must NOT consume the pending command or receive verified/requestId!
+                        require(actObj->DoVerb(0, nullptr, &actSite, 0, nullptr, nullptr) == Ok, "Fix #5 premature DoVerb opens manual edit");
+                        require(pumpRunLoopUntil([]() { return !lastLaunchedUrl.empty(); }, 5.0), "Fix #5 premature DoVerb received ticket");
+                        const std::string raceTicket = extractTicket(lastLaunchedUrl);
+                        NSDictionary* raceRead = postJsonSync(baseUrl + "/api/native-read", @{@"ticket": [NSString stringWithUTF8String:raceTicket.c_str()]});
+                        NSDictionary* raceDoc = raceRead[@"document"];
+                        require(raceDoc[@"requestId"] == nil && raceDoc[@"activationMatch"] == nil && raceDoc[@"slideId"] == nil && raceDoc[@"shapeId"] == nil,
+                                "Fix #5 premature DoVerb before BeginActivation never inherits command requestId or verified status");
+                        postJsonSync(baseUrl + "/api/native-cancel", @{@"ticket": [NSString stringWithUTF8String:raceTicket.c_str()]});
+                        require(pumpRunLoopUntil([]() { return watchedActive() == 0; }, 5.0), "Fix #5 cancel premature manual edit");
+                        lastLaunchedUrl.clear();
+                    }
+
+                    writeActCtx(cmdReqIdFromFile, actualIdentityEsc, actualNameEsc, actualSlideId, actualShapeId, fuzzy);
+                    require(testBeginAct() == 1, "Fix #5 BeginActivation arms in-call-only scope");
                     require(actObj->DoVerb(0, nullptr, &actSite, 0, nullptr, nullptr) == Ok, "P0-4 DoVerb activates OLE object");
+                    require(testEndAct() == 1, "Fix #5 EndActivation immediately revokes activation scope");
                     require(testFinishWsCmd(1) == Ok, "P0-4 finish workspace activate command");
                     NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5.0];
                     while ((!activateDone || lastLaunchedUrl.empty()) && [NSDate.date compare:deadline] == NSOrderedAscending) {
@@ -730,33 +904,48 @@ int main(int argc, char** argv) {
                     NSDictionary* readRes = postJsonSync(baseUrl + "/api/native-read", @{@"ticket": [NSString stringWithUTF8String:openTicket.c_str()]});
                     NSDictionary* doc = readRes[@"document"];
                     require([doc[@"requestId"] isEqualToString:cmdReqId] &&
-                            [doc[@"identity"] isEqualToString:@"ppt:/tmp/测试.pptx"] &&
-                            [doc[@"slideId"] intValue] == 256 &&
-                            [doc[@"shapeId"] intValue] == 42 &&
+                            [doc[@"slideId"] intValue] == actualSlideId &&
+                            [doc[@"shapeId"] intValue] == actualShapeId &&
                             [doc[@"activationMatch"] isEqualToString:expectedStatus],
-                            "P0-4 native-open propagated requestId, slideId, shapeId, and expected activationMatch");
+                            "P0-4/Fix #5 native-open propagated actual resolved slideId/shapeId, requestId, and expected activationMatch");
                     postJsonSync(baseUrl + "/api/native-cancel", @{@"ticket": [NSString stringWithUTF8String:openTicket.c_str()]});
                     require(pumpRunLoopUntil([]() { return watchedActive() == 0; }, 5.0), "P0-4 cancel activation edit");
                     return readRes[@"native"];
                 };
 
+                NSString* deckIdentityEsc = @"ppt:/tmp/\\u6d4b\\u8bd5.pptx";
+                NSString* deckNameEsc = @"\\u6d4b\\u8bd5.pptx";
                 // 1) Mismatched expected SHA -> activationMatch == "sha-mismatch"
                 NSString* wrongSha = [@"0" stringByPaddingToLength:64 withString:@"0" startingAtIndex:0];
-                NSString* liveNativeB64 = runActivationCase(wrongSha, 1, @"sha-mismatch");
+                NSString* liveNativeB64 = runActivationCase(wrongSha, deckIdentityEsc, deckNameEsc, 256, 42, 0, @"sha-mismatch", false);
                 NSData* liveNativeBytes = [[NSData alloc] initWithBase64EncodedString:liveNativeB64 options:0];
                 require(liveNativeBytes.length > 28, "P0-4 decoded live native bytes");
                 unsigned char dig[CC_SHA256_DIGEST_LENGTH];
                 CC_SHA256(liveNativeBytes.bytes, static_cast<CC_LONG>(liveNativeBytes.length), dig);
                 NSMutableString* actualSha = [NSMutableString stringWithCapacity:64];
                 for (unsigned char b : dig) [actualSha appendFormat:@"%02x", b];
-                // 2) Exact SlideID + shapeId + matching SHA -> activationMatch == "verified"
-                (void)runActivationCase(actualSha, 1, @"verified");
+                // 2) Premature DoVerb race + exact SlideID + shapeId + matching SHA -> premature stays unverified, real call gets "verified"
+                (void)runActivationCase(actualSha, deckIdentityEsc, deckNameEsc, 256, 42, 0, @"verified", true);
                 // 3) Fuzzy VBA match (e.g. shapeName/slideIndex fallback) -> activationMatch == "fuzzy"
-                (void)runActivationCase(actualSha, 2, @"fuzzy");
+                (void)runActivationCase(actualSha, deckIdentityEsc, deckNameEsc, 256, 42, 1, @"fuzzy", false);
+                // 4) Fix #5: Foreign presentation identity with identical equation SHA -> downgraded to "fuzzy" (never "verified")
+                (void)runActivationCase(actualSha, @"ppt:/tmp/other-deck.pptx", @"other-deck.pptx", 256, 42, 0, @"fuzzy", false);
+                // 5) Fix #5: DoVerb arriving AFTER EndActivation gets NO verified stamp or requestId.
+                lastLaunchedUrl.clear();
+                require(actObj->DoVerb(0, nullptr, &actSite, 0, nullptr, nullptr) == Ok, "Fix #5 post-EndActivation manual DoVerb");
+                require(pumpRunLoopUntil([]() { return !lastLaunchedUrl.empty(); }, 5.0), "Fix #5 post-EndActivation ticket received");
+                const std::string postTicket = extractTicket(lastLaunchedUrl);
+                NSDictionary* postRead = postJsonSync(baseUrl + "/api/native-read", @{@"ticket": [NSString stringWithUTF8String:postTicket.c_str()]});
+                NSDictionary* postDoc = postRead[@"document"];
+                require(postDoc[@"requestId"] == nil && postDoc[@"activationMatch"] == nil,
+                        "Fix #5 post-EndActivation DoVerb stays unverified");
+                postJsonSync(baseUrl + "/api/native-cancel", @{@"ticket": [NSString stringWithUTF8String:postTicket.c_str()]});
+                require(pumpRunLoopUntil([]() { return watchedActive() == 0; }, 5.0), "Fix #5 cancel post-EndActivation edit");
+
                 actObj->Close(1);
                 actSite.persist->Release();
                 actObj->Release();
-                require(actSite.refs == 1 && testLiveObjects() == 0, "P0-4 activation tests leaked zero objects");
+                require(actSite.refs == 1 && testLiveObjects() == 0, "P0-4/Fix #5 activation tests leaked zero objects");
             }
             storage->Release();
             testStopWs();

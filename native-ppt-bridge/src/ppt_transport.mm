@@ -358,6 +358,7 @@ didReceiveResponse:(NSURLResponse*)response
 @property(nonatomic, strong) NSString* launchURL;
 @property(nonatomic, strong) NSData* initialNative;
 @property(nonatomic, strong) NSString* documentIdentity;
+@property(nonatomic, strong) NSString* instanceToken;
 @property(nonatomic, strong) NSString* documentName;
 @property(nonatomic, strong) NSString* activationRequestId;
 @property(nonatomic, strong) NSString* activationMatch;
@@ -383,6 +384,7 @@ ELPptSessionController* activeSession = nil;
 
 struct PptInsertTarget {
     std::string identity;
+    std::string instanceToken;
     std::string name;
     std::int64_t slideId = 0;
     std::int64_t slideIndex = 0;
@@ -390,19 +392,35 @@ struct PptInsertTarget {
     std::int32_t slideHeightPt100 = 0;
 };
 
-struct PendingActivationContext {
+struct ExpectedActivationCommand {
     bool active = false;
     std::string requestId;
     std::string identity;
-    std::string name;
     std::int64_t slideId = 0;
     std::int64_t slideIndex = 0;
     std::int64_t shapeId = 0;
     std::string expectedNativeSha256;
-    bool fuzzyMatch = false;
     CFAbsoluteTime expiresAt = 0;
 };
-PendingActivationContext pendingActivation;
+ExpectedActivationCommand expectedActivationCmd;
+
+struct InFlightActivationScope {
+    bool active = false;
+    std::string requestId;
+    std::string actualIdentity;
+    std::string actualInstanceToken;
+    std::string actualName;
+    std::int64_t actualSlideId = 0;
+    std::int64_t actualSlideIndex = 0;
+    std::int64_t actualShapeId = 0;
+    bool fuzzyMatch = false;
+    std::string expectedIdentity;
+    std::int64_t expectedSlideId = 0;
+    std::int64_t expectedShapeId = 0;
+    std::string expectedNativeSha256;
+    CFAbsoluteTime expiresAt = 0;
+};
+InFlightActivationScope inFlightActivation;
 
 struct StagedInsert {
     bool active = false;
@@ -421,8 +439,15 @@ bool ensureSecureDir(const std::string& dir);
 bool writeAtomicFile(const std::string& target, const std::string& content);
 std::string encodeAsciiEscaped(NSString* value);
 NSString* decodeAsciiEscaped(NSString* raw);
-NSString* workspaceNameForIdentity(NSString* identity);
 NSDictionary* activeWorkspaceDocument();
+
+bool validInstanceToken(const std::string& token) {
+    if (token.empty() || token.size() > 128) return false;
+    for (unsigned char c : token) {
+        if (c < 0x21 || c > 0x7e) return false;
+    }
+    return true;
+}
 
 PptInsertTarget consumeInsertTargetFile() {
     PptInsertTarget target;
@@ -443,6 +468,12 @@ PptInsertTarget consumeInsertTargetFile() {
         if ([key isEqualToString:@"identity"]) {
             NSString* decoded = decodeAsciiEscaped(valText);
             if ([decoded hasPrefix:@"ppt:"] && decoded.UTF8String) target.identity = decoded.UTF8String;
+        } else if ([key isEqualToString:@"instanceToken"]) {
+            NSString* decoded = decodeAsciiEscaped(valText);
+            if (decoded.length && decoded.UTF8String) {
+                std::string tok = decoded.UTF8String;
+                if (validInstanceToken(tok)) target.instanceToken = std::move(tok);
+            }
         } else if ([key isEqualToString:@"name"]) {
             NSString* decoded = decodeAsciiEscaped(valText);
             if (decoded.length && decoded.UTF8String) target.name = decoded.UTF8String;
@@ -471,6 +502,9 @@ void writePendingInsertTargetFile(std::uint64_t sessionId, const PptInsertTarget
     content += "session=" + std::to_string(sessionId) + "\n";
     if (!target.identity.empty()) {
         content += "identity=" + encodeAsciiEscaped([NSString stringWithUTF8String:target.identity.c_str()]) + "\n";
+    }
+    if (!target.instanceToken.empty()) {
+        content += "instanceToken=" + encodeAsciiEscaped([NSString stringWithUTF8String:target.instanceToken.c_str()]) + "\n";
     }
     if (!target.name.empty()) {
         content += "name=" + encodeAsciiEscaped([NSString stringWithUTF8String:target.name.c_str()]) + "\n";
@@ -581,6 +615,7 @@ void handleComplete(ELPptSessionController* ctrl, NSDictionary* reply) {
                                         static_cast<const std::uint8_t*>(pdfData.bytes) + pdfData.length);
         stagedInsert.payload.extent = extent;
         if (ctrl.documentIdentity.length && ctrl.documentIdentity.UTF8String) stagedInsert.target.identity = ctrl.documentIdentity.UTF8String;
+        if (ctrl.instanceToken.length && ctrl.instanceToken.UTF8String) stagedInsert.target.instanceToken = ctrl.instanceToken.UTF8String;
         if (ctrl.documentName.length && ctrl.documentName.UTF8String) stagedInsert.target.name = ctrl.documentName.UTF8String;
         stagedInsert.target.slideId = ctrl.slideId;
         stagedInsert.target.slideIndex = ctrl.slideIndex;
@@ -778,7 +813,7 @@ HResult openLiveEditSession(std::uint64_t session, const std::uint8_t* bytes, st
     if (stagedInsert.active) return Conflict;
     if (activeSession && !activeSession.terminal) {
         if (!activeSession.isInsert && activeSession.sessionId == session) {
-            if (pendingActivation.active) pendingActivation = {};
+            if (inFlightActivation.active) inFlightActivation = {};
             if (activeSession.launchURL.length) {
                 launchEquationLabURL([NSURL URLWithString:activeSession.launchURL], nil);
             }
@@ -801,30 +836,37 @@ HResult openLiveEditSession(std::uint64_t session, const std::uint8_t* bytes, st
     ctrl.initialNative = [NSData dataWithBytes:bytes length:size];
     ctrl.expiresAt = [NSDate dateWithTimeIntervalSinceNow:SessionTTL];
     const auto nowAbs = CFAbsoluteTimeGetCurrent();
-    if (pendingActivation.active && nowAbs < pendingActivation.expiresAt) {
-        const auto activation = pendingActivation;
-        pendingActivation = {};
+    // Only consume an activation scope explicitly opened by VBA right around
+    // shp.OLEFormat.Activate (ELPptBeginActivation -> DoVerb -> ELPptEndActivation).
+    // Manual double-clicks arriving before or after that call never inherit
+    // command metadata or a false "verified" stamp.
+    if (inFlightActivation.active && nowAbs < inFlightActivation.expiresAt) {
+        const auto scope = inFlightActivation;
+        inFlightActivation = {};
         const std::string actualSha = sha256Bytes(bytes, size);
-        const bool hasExpected = activation.expectedNativeSha256.size() == 64;
-        const bool shaMismatch = hasExpected && actualSha != activation.expectedNativeSha256;
-        if (!activation.identity.empty()) {
-            ctrl.documentIdentity = [NSString stringWithUTF8String:activation.identity.c_str()];
+        const bool hasExpectedSha = scope.expectedNativeSha256.size() == 64;
+        const bool shaMatch = hasExpectedSha && actualSha == scope.expectedNativeSha256;
+        const bool identityMatch = !scope.actualIdentity.empty() && scope.actualIdentity == scope.expectedIdentity;
+        const bool slideMatch = scope.expectedSlideId > 0 && scope.actualSlideId == scope.expectedSlideId;
+        const bool shapeMatch = scope.expectedShapeId > 0 && scope.actualShapeId == scope.expectedShapeId;
+        if (!scope.actualIdentity.empty()) {
+            ctrl.documentIdentity = [NSString stringWithUTF8String:scope.actualIdentity.c_str()];
         }
-        if (!activation.name.empty()) {
-            ctrl.documentName = [NSString stringWithUTF8String:activation.name.c_str()];
+        if (!scope.actualName.empty()) {
+            ctrl.documentName = [NSString stringWithUTF8String:scope.actualName.c_str()];
         }
-        if (activation.requestId.size() == 64) {
-            ctrl.activationRequestId = [NSString stringWithUTF8String:activation.requestId.c_str()];
+        if (scope.requestId.size() == 64) {
+            ctrl.activationRequestId = [NSString stringWithUTF8String:scope.requestId.c_str()];
         }
-        ctrl.slideId = activation.slideId;
-        ctrl.slideIndex = activation.slideIndex;
-        ctrl.shapeId = activation.shapeId;
-        if (shaMismatch) ctrl.activationMatch = @"sha-mismatch";
-        else if (activation.fuzzyMatch) ctrl.activationMatch = @"fuzzy";
-        else if (hasExpected) ctrl.activationMatch = @"verified";
+        ctrl.slideId = scope.actualSlideId;
+        ctrl.slideIndex = scope.actualSlideIndex;
+        ctrl.shapeId = scope.actualShapeId;
+        if (hasExpectedSha && !shaMatch) ctrl.activationMatch = @"sha-mismatch";
+        else if (scope.fuzzyMatch || !identityMatch || !slideMatch || !shapeMatch) ctrl.activationMatch = @"fuzzy";
+        else if (hasExpectedSha) ctrl.activationMatch = @"verified";
         else ctrl.activationMatch = @"unverified";
     } else {
-        if (pendingActivation.active) pendingActivation = {};
+        if (inFlightActivation.active) inFlightActivation = {};
         NSDictionary* activeDoc = activeWorkspaceDocument();
         NSString* windowName = activePresentationName();
         if (activeDoc && (!windowName.length || [activeDoc[@"name"] isEqualToString:windowName])) {
@@ -878,13 +920,19 @@ HResult startInsertSession() {
     if (!NSThread.isMainThread) return static_cast<HResult>(0x8001010eu);
     if ((activeSession && !activeSession.terminal) || stagedInsert.active) return Conflict;
     const auto target = consumeInsertTargetFile();
+    // Strictly require a bound Presentation identity, live runtime instance
+    // token, and stable SlideID from the add-in before opening an insert ticket.
+    // Older add-ins without target binding are refused instead of risking
+    // cross-presentation mis-insertion.
+    if (target.identity.empty() || target.instanceToken.empty() || target.slideId <= 0) {
+        return InvalidArgument;
+    }
     ELPptSessionController* ctrl = [ELPptSessionController new];
     ctrl.isInsert = YES;
     ctrl.sessionId = nextInsertSessionId();
     ctrl.expiresAt = [NSDate dateWithTimeIntervalSinceNow:SessionTTL];
-    if (!target.identity.empty()) {
-        ctrl.documentIdentity = [NSString stringWithUTF8String:target.identity.c_str()];
-    }
+    ctrl.documentIdentity = [NSString stringWithUTF8String:target.identity.c_str()];
+    ctrl.instanceToken = [NSString stringWithUTF8String:target.instanceToken.c_str()];
     if (!target.name.empty()) {
         ctrl.documentName = [NSString stringWithUTF8String:target.name.c_str()];
     }
@@ -1054,23 +1102,6 @@ bool lastPublishedHasPresentations() {
     if (!lastPublishedWorkspace) return false;
     id list = lastPublishedWorkspace[@"presentations"];
     return [list isKindOfClass:NSArray.class] && ((NSArray*)list).count > 0;
-}
-
-NSString* workspaceNameForIdentity(NSString* identity) {
-    if (!identity.length || !lastPublishedWorkspace) return nil;
-    id list = lastPublishedWorkspace[@"presentations"];
-    if ([list isKindOfClass:NSArray.class]) {
-        for (id item in (NSArray*)list) {
-            if ([item isKindOfClass:NSDictionary.class] && [item[@"identity"] isEqual:identity] && [item[@"name"] isKindOfClass:NSString.class]) {
-                return item[@"name"];
-            }
-        }
-    }
-    id active = lastPublishedWorkspace[@"active"];
-    if ([active isKindOfClass:NSDictionary.class] && [active[@"identity"] isEqual:identity] && [active[@"name"] isKindOfClass:NSString.class]) {
-        return active[@"name"];
-    }
-    return nil;
 }
 
 NSDictionary* activeWorkspaceDocument() {
@@ -1269,8 +1300,11 @@ void dispatchWorkspaceCommandPump(std::uint64_t generation) {
             const std::string kind = activeWorkspaceCmd.kind;
             const std::string snap = activeWorkspaceCmd.snapshotPath;
             activeWorkspaceCmd = {};
-            if (kind == "activate-equation" && pendingActivation.active && pendingActivation.requestId == reqId) {
-                pendingActivation = {};
+            if (kind == "activate-equation") {
+                inFlightActivation = {};
+                if (expectedActivationCmd.active && expectedActivationCmd.requestId == reqId) {
+                    expectedActivationCmd = {};
+                }
             }
             if (!snap.empty()) unlink(snap.c_str());
             postWorkspaceResult(reqId, false, @"PowerPoint did not respond to workspace command", nil);
@@ -1313,7 +1347,7 @@ void handleWorkspaceCommand(NSDictionary* json) {
     if (!snapshotPath.empty()) {
         cmdContent += "snapshotPath=" + encodeAsciiEscaped([NSString stringWithUTF8String:snapshotPath.c_str()]) + "\n";
     }
-    PendingActivationContext nextActivation{};
+    ExpectedActivationCommand nextExpected{};
     if ([kind isEqualToString:@"activate-equation"]) {
         NSNumber* slideId = [json[@"slideId"] isKindOfClass:NSNumber.class] ? json[@"slideId"] : @0;
         NSNumber* slideIndex = [json[@"slideIndex"] isKindOfClass:NSNumber.class] ? json[@"slideIndex"] : @0;
@@ -1328,19 +1362,16 @@ void handleWorkspaceCommand(NSDictionary* json) {
         cmdContent += "shapeName=" + encodeAsciiEscaped(shapeName) + "\n";
         cmdContent += "nativeSha256=" + encodeAsciiEscaped(expectedSha) + "\n";
         cmdContent += "expectedNativeSha256=" + encodeAsciiEscaped(expectedSha) + "\n";
-        nextActivation.active = true;
-        nextActivation.requestId = requestId.UTF8String ? requestId.UTF8String : "";
-        nextActivation.identity = identity.UTF8String ? identity.UTF8String : "";
-        NSString* knownName = workspaceNameForIdentity(identity);
-        if (knownName.length && knownName.UTF8String) nextActivation.name = knownName.UTF8String;
-        nextActivation.slideId = slideId.longLongValue > 0 ? slideId.longLongValue : 0;
-        nextActivation.slideIndex = slideIndex.longLongValue > 0 ? slideIndex.longLongValue : 0;
-        nextActivation.shapeId = shapeId.longLongValue > 0 ? shapeId.longLongValue : 0;
+        nextExpected.active = true;
+        nextExpected.requestId = requestId.UTF8String ? requestId.UTF8String : "";
+        nextExpected.identity = identity.UTF8String ? identity.UTF8String : "";
+        nextExpected.slideId = slideId.longLongValue > 0 ? slideId.longLongValue : 0;
+        nextExpected.slideIndex = slideIndex.longLongValue > 0 ? slideIndex.longLongValue : 0;
+        nextExpected.shapeId = shapeId.longLongValue > 0 ? shapeId.longLongValue : 0;
         if (expectedSha.length == 64 && expectedSha.UTF8String) {
-            nextActivation.expectedNativeSha256 = expectedSha.UTF8String;
+            nextExpected.expectedNativeSha256 = expectedSha.UTF8String;
         }
-        nextActivation.fuzzyMatch = false;
-        nextActivation.expiresAt = CFAbsoluteTimeGetCurrent() + 20.0;
+        nextExpected.expiresAt = CFAbsoluteTimeGetCurrent() + 20.0;
     }
 
     const std::string cmdFile = dir + "/workspace-cmd.txt";
@@ -1353,7 +1384,10 @@ void handleWorkspaceCommand(NSDictionary* json) {
         unlink(activeWorkspaceCmd.snapshotPath.c_str());
     }
     activeWorkspaceCmd = {};
-    pendingActivation = nextActivation;
+    // Store expected command parameters only; never arm inFlightActivation
+    // until VBA resolves the exact target and enters ELPptBeginActivation.
+    inFlightActivation = {};
+    expectedActivationCmd = nextExpected;
     activeWorkspaceCmd.active = true;
     activeWorkspaceCmd.pumpPending = true;
     activeWorkspaceCmd.generation = ++nextPumpGeneration;
@@ -1500,7 +1534,8 @@ void stopWorkspacePolling() {
         unlink(activeWorkspaceCmd.snapshotPath.c_str());
     }
     activeWorkspaceCmd = {};
-    pendingActivation = {};
+    expectedActivationCmd = {};
+    inFlightActivation = {};
     lastPublishedWorkspace = nil;
     lastPublishedWindowSignature.clear();
     workspaceEmptyWindowRefreshes = 0;
@@ -1588,8 +1623,103 @@ std::int32_t acknowledgeWorkspaceCommand() {
 }
 
 std::int32_t markActivationMatch(std::int32_t matchFlags) {
-    if (!NSThread.isMainThread || !pendingActivation.active) return 0;
-    pendingActivation.fuzzyMatch = (matchFlags == 2);
+    (void)matchFlags;
+    // Retained only for binary compatibility with older PPAMs; verified
+    // activation requires ELPptBeginActivation / ELPptEndActivation with an
+    // explicit per-call activation-context.txt from the active macro.
+    return 0;
+}
+
+std::int32_t beginActivation() {
+    if (!NSThread.isMainThread) return 0;
+    inFlightActivation = {};
+    const std::string dir = groupContainerDirectory();
+    if (dir.empty()) return 0;
+    const std::string ctxPath = dir + "/activation-context.txt";
+    NSString* text = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:ctxPath.c_str()]
+                                               encoding:NSUTF8StringEncoding
+                                                  error:nil];
+    unlink(ctxPath.c_str());
+    const auto nowAbs = CFAbsoluteTimeGetCurrent();
+    if (!expectedActivationCmd.active || nowAbs >= expectedActivationCmd.expiresAt ||
+        !activeWorkspaceCmd.active || activeWorkspaceCmd.kind != "activate-equation" ||
+        activeWorkspaceCmd.requestId != expectedActivationCmd.requestId) {
+        return 0;
+    }
+    if (!text.length) return 0;
+
+    std::string reqId;
+    std::string actualIdentity;
+    std::string actualInstanceToken;
+    std::string actualName;
+    std::int64_t actualSlideId = 0;
+    std::int64_t actualSlideIndex = 0;
+    std::int64_t actualShapeId = 0;
+    bool fuzzy = false;
+
+    for (NSString* rawLine in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        if (!rawLine.length) continue;
+        NSRange eq = [rawLine rangeOfString:@"="];
+        if (eq.location == NSNotFound || eq.location == 0) continue;
+        NSString* key = [rawLine substringToIndex:eq.location];
+        NSString* valText = [rawLine substringFromIndex:eq.location + 1];
+        if ([key isEqualToString:@"requestId"]) {
+            NSString* decoded = decodeAsciiEscaped(valText);
+            if (decoded.length == 64 && decoded.UTF8String) reqId = decoded.UTF8String;
+        } else if ([key isEqualToString:@"identity"]) {
+            NSString* decoded = decodeAsciiEscaped(valText);
+            if ([decoded hasPrefix:@"ppt:"] && decoded.UTF8String) actualIdentity = decoded.UTF8String;
+        } else if ([key isEqualToString:@"instanceToken"]) {
+            NSString* decoded = decodeAsciiEscaped(valText);
+            if (decoded.length && decoded.UTF8String) {
+                std::string tok = decoded.UTF8String;
+                if (validInstanceToken(tok)) actualInstanceToken = std::move(tok);
+            }
+        } else if ([key isEqualToString:@"name"]) {
+            NSString* decoded = decodeAsciiEscaped(valText);
+            if (decoded.length && decoded.UTF8String) actualName = decoded.UTF8String;
+        } else if ([key isEqualToString:@"slideId"]) {
+            const auto parsed = valText.longLongValue;
+            if (parsed > 0 && parsed <= INT32_MAX) actualSlideId = parsed;
+        } else if ([key isEqualToString:@"slideIndex"]) {
+            const auto parsed = valText.longLongValue;
+            if (parsed > 0 && parsed <= 100000) actualSlideIndex = parsed;
+        } else if ([key isEqualToString:@"shapeId"]) {
+            const auto parsed = valText.longLongValue;
+            if (parsed > 0 && parsed <= INT32_MAX) actualShapeId = parsed;
+        } else if ([key isEqualToString:@"fuzzy"]) {
+            fuzzy = ([valText integerValue] != 0);
+        }
+    }
+
+    if (reqId.size() != 64 || reqId != expectedActivationCmd.requestId ||
+        actualIdentity.empty() || actualInstanceToken.empty() ||
+        actualSlideId <= 0 || actualShapeId <= 0) {
+        return 0;
+    }
+
+    inFlightActivation.active = true;
+    inFlightActivation.requestId = reqId;
+    inFlightActivation.actualIdentity = std::move(actualIdentity);
+    inFlightActivation.actualInstanceToken = std::move(actualInstanceToken);
+    inFlightActivation.actualName = std::move(actualName);
+    inFlightActivation.actualSlideId = actualSlideId;
+    inFlightActivation.actualSlideIndex = actualSlideIndex;
+    inFlightActivation.actualShapeId = actualShapeId;
+    inFlightActivation.fuzzyMatch = fuzzy;
+    inFlightActivation.expectedIdentity = expectedActivationCmd.identity;
+    inFlightActivation.expectedSlideId = expectedActivationCmd.slideId;
+    inFlightActivation.expectedShapeId = expectedActivationCmd.shapeId;
+    inFlightActivation.expectedNativeSha256 = expectedActivationCmd.expectedNativeSha256;
+    inFlightActivation.expiresAt = nowAbs + 5.0;
+    return 1;
+}
+
+std::int32_t endActivation() {
+    if (!NSThread.isMainThread) return 0;
+    inFlightActivation = {};
+    const std::string dir = groupContainerDirectory();
+    if (!dir.empty()) unlink((dir + "/activation-context.txt").c_str());
     return 1;
 }
 
@@ -1692,8 +1822,12 @@ HResult finishWorkspaceCommand(std::int32_t status) {
         return Ok;
     }
 
-    if (status == 0 && kind == "activate-equation" && pendingActivation.active && pendingActivation.requestId == requestId) {
-        pendingActivation = {};
+    if (kind == "activate-equation") {
+        inFlightActivation = {};
+        if (expectedActivationCmd.active && expectedActivationCmd.requestId == requestId) {
+            expectedActivationCmd = {};
+        }
+        if (!dir.empty()) unlink((dir + "/activation-context.txt").c_str());
     }
     postWorkspaceResult(requestId, status != 0, status != 0 ? nil : @"PowerPoint could not activate equation", nil);
     return status != 0 ? Ok : Unexpected;

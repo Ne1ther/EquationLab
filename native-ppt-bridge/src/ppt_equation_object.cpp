@@ -333,6 +333,7 @@ class EquationObject final : public OleObject, public PersistStorage, public Dat
                 auto hr = original->CopyTo(0, nullptr, nullptr, target);
                 if (hr < 0) return hr;
             }
+            if (source_ && sameStorage(source_.get(), target)) snapshotTouchedSource_ = true;
             auto classResult = target->SetClass(classId_);
             if (classResult < 0) return classResult;
             // Ensure standard MathType OLE 2.0 metadata streams exist on freshly
@@ -343,7 +344,6 @@ class EquationObject final : public OleObject, public PersistStorage, public Dat
             if (hr < 0) return hr;
             hr = ensureMetadataStream(target, u"\u0003ObjInfo", CanonicalObjInfoStream, sizeof(CanonicalObjInfoStream));
             if (hr < 0) return hr;
-            if (source_ && sameStorage(source_.get(), target)) snapshotTouchedSource_ = true;
             Stream* raw = nullptr;
             hr = target->CreateStream(u"Equation Native", StorageCreateReadWriteExclusive, 0, 0, &raw);
             if (hr < 0) return hr;
@@ -792,7 +792,9 @@ public:
 
     HResult finish(std::uint64_t id, const std::uint8_t* data, std::size_t size, bool apply,
                    const std::uint8_t* previewData = nullptr, std::size_t previewSize = 0,
-                   SizeL previewExtent = {0, 0}, EditCommitResult* outcome = nullptr) {
+                   SizeL previewExtent = {0, 0}, EditCommitResult* outcome = nullptr,
+                   bool* sessionTerminated = nullptr) {
+        if (sessionTerminated) *sessionTerminated = false;
         return measured(apply ? Metric::ApplyCalls : Metric::CancelCalls,
                         apply ? Metric::ApplyResult : Metric::CancelResult, [&]() -> HResult {
             if (!correctThread()) return WrongThread;
@@ -805,6 +807,7 @@ public:
                         hasSessionPreviewBackup_ = false;
                     }
                     session_ = 0;
+                    if (sessionTerminated) *sessionTerminated = true;
                     reportEditorWindow(false);
                     if (outcome) {
                         outcome->commitResult = Unexpected;
@@ -821,6 +824,7 @@ public:
                         hasSessionPreviewBackup_ = false;
                     }
                     session_ = 0;
+                    if (sessionTerminated) *sessionTerminated = true;
                     reportEditorWindow(false);
                     if (outcome) {
                         outcome->commitResult = StorageHeaderError;
@@ -837,6 +841,7 @@ public:
                         hasSessionPreviewBackup_ = false;
                     }
                     session_ = 0;
+                    if (sessionTerminated) *sessionTerminated = true;
                     reportEditorWindow(false);
                     if (outcome) {
                         outcome->commitResult = InvalidArgument;
@@ -879,8 +884,10 @@ public:
                         hasSessionPreviewBackup_ = false;
                         sessionSavedPdf_.clear();
                         bool storageClean = !persistSaveSucceeded && !saveCompletedRan;
-                        if (storageClean && touchedSource && source_ && validNative(native_.data(), native_.size())) {
-                            if (snapshot(source_.get()) != Ok) storageClean = false;
+                        if (storageClean && touchedSource) {
+                            if (!source_ || !validNative(native_.data(), native_.size()) || snapshot(source_.get()) != Ok) {
+                                storageClean = false;
+                            }
                         }
                         const bool uncertain = hostNotified || !storageClean;
                         if (uncertain) {
@@ -888,6 +895,7 @@ public:
                             if (forgetEditorOwner) forgetEditorOwner(0, editorContext);
                         }
                         session_ = 0;
+                        if (sessionTerminated) *sessionTerminated = true;
                         reportEditorWindow(false);
                         if (outcome) {
                             outcome->commitResult = hr;
@@ -916,6 +924,7 @@ public:
                 hasSessionPreviewBackup_ = false;
             }
             session_ = 0;
+            if (sessionTerminated) *sessionTerminated = true;
             reportEditorWindow(false);
             return Ok;
         });
@@ -982,11 +991,12 @@ HResult completeEdit(std::uint64_t id, const std::uint8_t* data, std::size_t siz
         object = it->second;
         object->AddRef();
     }
-    const auto hr = object->finish(id, data, size, apply);
+    bool sessionTerminated = false;
+    const auto hr = object->finish(id, data, size, apply, nullptr, 0, {0, 0}, nullptr, &sessionTerminated);
     // Unified session cleanup: erase the session entry and release DoVerb's
-    // object reference on both success and failure so SaveObject errors never
-    // leak sessions or EquationObject references.
-    if (hr != WrongThread && hr != NoConnection) {
+    // object reference whenever finish() actually terminated the session,
+    // including when SaveObject propagates NoConnection or WrongThread.
+    if (sessionTerminated) {
         bool removed = false;
         {
             std::lock_guard lock(sessionMutex);
@@ -1020,8 +1030,9 @@ EditCommitResult commitEdit(std::uint64_t id, const std::uint8_t* data, std::siz
         object = it->second;
         object->AddRef();
     }
-    result.commitResult = object->finish(id, data, size, true, pdf, pdfSize, extent, &result);
-    if (result.commitResult != WrongThread && result.commitResult != NoConnection) {
+    bool sessionTerminated = false;
+    result.commitResult = object->finish(id, data, size, true, pdf, pdfSize, extent, &result, &sessionTerminated);
+    if (sessionTerminated) {
         bool removed = false;
         {
             std::lock_guard lock(sessionMutex);

@@ -137,8 +137,8 @@ class EquationObject final:public OleObject,public PersistStorage,public DataObj
         if(!validNative(native_.data(),native_.size()))return StorageHeaderError;
         auto original=source_?source_:backup_;
         if(original&&!sameStorage(original.get(),target)){auto hr=original->CopyTo(0,nullptr,nullptr,target);if(hr<0)return hr;}
-        auto classResult=target->SetClass(classId_);if(classResult<0)return classResult;
         if(source_&&sameStorage(source_.get(),target))snapshotTouchedSource_=true;
+        auto classResult=target->SetClass(classId_);if(classResult<0)return classResult;
         Stream* raw=nullptr;auto hr=target->CreateStream(u"Equation Native",StorageCreateReadWriteExclusive,0,0,&raw);if(hr<0)return hr;
         Ref<Stream> stream(raw);raw->Release();ULong written=0;
         hr=stream->Write(native_.data(),static_cast<ULong>(native_.size()),&written);
@@ -158,7 +158,8 @@ public:
     explicit EquationObject(Guid clsid):classId_(clsid),api_(hooks){++live;}
     ~EquationObject(){if(forgetEditorOwner)forgetEditorOwner(identity_,editorContext);--live;}
     std::uint64_t identity()const{return identity_;}
-    bool bindDocument(const char* identity){if(!identity||!correctThread())return false;if(documentIdentity_.empty())documentIdentity_=identity;return documentIdentity_==identity;}
+    bool canBindDocument(const char* identity)const{return identity&&*identity&&correctThread()&&(documentIdentity_.empty()||documentIdentity_==identity);}
+    bool bindDocument(const char* identity){if(!identity||!*identity||!correctThread())return false;if(documentIdentity_.empty())documentIdentity_=identity;return documentIdentity_==identity;}
     bool correctThread()const{return owner_==std::this_thread::get_id();}
     HResult QueryInterface(const Guid& iid,void** out)override{
         if(equal(iid,oleIid(0x126)))increment(Metric::RunnableQueries);
@@ -293,8 +294,10 @@ public:
                     hasSessionPreviewBackup_=false;
                     sessionSavedPdf_.clear();
                     bool storageClean=!persistSaveSucceeded&&!saveCompletedRan;
-                    if(storageClean&&touchedSource&&source_&&validNative(native_.data(),native_.size())){
-                        if(snapshot(source_.get())!=Ok)storageClean=false;
+                    if(storageClean&&touchedSource){
+                        if(!source_||!validNative(native_.data(),native_.size())||snapshot(source_.get())!=Ok){
+                            storageClean=false;
+                        }
                     }
                     const bool uncertain=hostNotified||!storageClean;
                     if(uncertain){
@@ -337,6 +340,7 @@ void setEditorCancelHook(CancelEditor cancel){cancelEditor=cancel;}
 void setEditorOwnerForgetHook(ForgetEditorOwner forget){forgetEditorOwner=forget;}
 void setEditorOwnerWrittenHook(EditorOwnerWritten written){editorOwnerWritten=written;}
 std::uint64_t editObjectIdentity(std::uint64_t session){std::lock_guard lock(sessionMutex);auto it=sessions.find(session);return it==sessions.end()?0:it->second->identity();}
+bool canBindEditDocument(std::uint64_t session,const char* identity){std::lock_guard lock(sessionMutex);auto it=sessions.find(session);return it!=sessions.end()&&it->second->canBindDocument(identity);}
 bool bindEditDocument(std::uint64_t session,const char* identity){std::lock_guard lock(sessionMutex);auto it=sessions.find(session);return it!=sessions.end()&&it->second->bindDocument(identity);}
 std::uint32_t liveEquationObjects(){return live.load();}
 std::int32_t diagnosticValue(std::uint32_t metric){if(metric==0)return 2;return metric<MetricCount?diagnostics.values[metric].load():InvalidArgument;}

@@ -176,3 +176,61 @@ test('P1-5: nativeFlushDraftStatus distinguishes skipped, backed_up, degraded re
   assert.equal(lastSave.payload.draft.latex,'x+2');
  }
 });
+
+test('Fix #9: degraded rebuild backup preserves editingRuler (including empty clear array) and fails if ruler cannot be backed up',async()=>{
+ // 1. Non-empty editingRuler is preserved in degraded rebuild backup.
+ {
+  const {c,calls}=editor({
+   onNative:(action,payload)=>{
+    if(action==='draftSave'&&payload?.source)throw Error('source staging failed');
+   },
+  });
+  await c.window.draftRecovery.initialize();
+  c.source={path:'/private/doc.docx',objects:[{index:0,latex:'x+1',nativeSha256:'f'.repeat(64)}]};
+  c.selectObject(0);
+  c.mf.value='x+2';
+  c.editingRuler=[{position:320,type:0},{position:640,type:1}];
+  const res=await c.window.nativeFlushDraftStatus({degradeToRebuild:true});
+  assert.equal(res.ok,true);
+  assert.equal(res.status,'backed_up');
+  assert.equal(res.degraded,true);
+  const lastSave=calls.filter(call=>call.action==='draftSave').at(-1);
+  assert.deepEqual(lastSave.payload.draft.ruler,[{position:320,type:0},{position:640,type:1}]);
+ }
+ // 2. Explicit empty editingRuler [] (clearing ruler stops) is preserved in degraded rebuild backup.
+ {
+  const {c,calls}=editor({
+   onNative:(action,payload)=>{
+    if(action==='draftSave'&&payload?.source)throw Error('source staging failed');
+   },
+  });
+  await c.window.draftRecovery.initialize();
+  c.source={path:'/private/doc.docx',objects:[{index:0,latex:'x+1',nativeSha256:'f'.repeat(64)}]};
+  c.selectObject(0);
+  c.mf.value='x+3';
+  c.editingRuler=[];
+  const res=await c.window.nativeFlushDraftStatus({degradeToRebuild:true});
+  assert.equal(res.ok,true);
+  assert.equal(res.status,'backed_up');
+  const lastSave=calls.filter(call=>call.action==='draftSave').at(-1);
+  assert.deepEqual(lastSave.payload.draft.ruler,[]);
+ }
+ // 3. Invalid editingRuler cannot be silently dropped — degraded rebuild returns failed and keeps editor input.
+ {
+  const {c,calls}=editor({
+   onNative:(action,payload)=>{
+    if(action==='draftSave'&&payload?.source)throw Error('source staging failed');
+   },
+  });
+  await c.window.draftRecovery.initialize();
+  c.source={path:'/private/doc.docx',objects:[{index:0,latex:'x+1',nativeSha256:'f'.repeat(64)}]};
+  c.selectObject(0);
+  c.mf.value='x+4';
+  c.editingRuler=[{position:-1,type:0}];
+  const res=await c.window.nativeFlushDraftStatus({degradeToRebuild:true});
+  assert.equal(res.ok,false);
+  assert.equal(res.status,'failed');
+  assert.equal(c.mf.value,'x+4');
+  assert.equal(calls.filter(call=>call.action==='draftSave'&&!call.payload.source).length,0);
+ }
+});

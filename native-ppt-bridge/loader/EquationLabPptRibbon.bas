@@ -1,6 +1,10 @@
 Attribute VB_Name = "EquationLabPptRibbon"
 Option Explicit
 
+Private mTrackedPresentations As Collection
+Private mTrackedTokens As Collection
+Private mInstanceSeq As Long
+
 Public Sub Auto_Open()
     EquationLabPptLoader.ELPptConnectAtStartup
     On Error Resume Next
@@ -40,10 +44,13 @@ Public Sub ELPptRibbonInsert(ByVal control As IRibbonControl)
     If Len(dirPath) = 0 Then
         Err.Raise vbObjectError + 7514, "Equation Lab", "Equation Lab PowerPoint group container is unavailable."
     End If
+    Dim instanceToken As String
+    instanceToken = ELPptInstanceToken(targetPres)
     targetFile = dirPath & "/insert-target.txt"
     fileNum = FreeFile
     Open targetFile For Output As #fileNum
     Print #fileNum, "identity=" & ELPptEncodeAscii(ELPptPresentationIdentity(targetPres))
+    Print #fileNum, "instanceToken=" & ELPptEncodeAscii(instanceToken)
     Print #fileNum, "name=" & ELPptEncodeAscii(targetPres.Name)
     Print #fileNum, "slideId=" & CStr(targetSlide.SlideID)
     Print #fileNum, "slideIndex=" & CStr(targetSlide.SlideIndex)
@@ -112,6 +119,7 @@ Public Sub ELPptCompletePendingInsert()
     Dim pendingPath As String
     pendingPath = ELPptGroupContainerDir() & "/pending-insert.txt"
     Dim boundIdentity As String
+    Dim boundInstanceToken As String
     Dim boundSlideId As Long
     Dim boundSlideWidthPt100 As Long
     Dim boundSlideHeightPt100 As Long
@@ -130,6 +138,7 @@ Public Sub ELPptCompletePendingInsert()
             fieldValue = Mid$(lineText, eqPos + 1)
             Select Case key
                 Case "identity": boundIdentity = ELPptDecodeAscii(fieldValue)
+                Case "instanceToken": boundInstanceToken = ELPptDecodeAscii(fieldValue)
                 Case "slideId": boundSlideId = CLng(VBA.Val(fieldValue))
                 Case "slideWidthPt100": boundSlideWidthPt100 = CLng(VBA.Val(fieldValue))
                 Case "slideHeightPt100": boundSlideHeightPt100 = CLng(VBA.Val(fieldValue))
@@ -139,13 +148,13 @@ Public Sub ELPptCompletePendingInsert()
     Close #fileNum
     fileNum = 0
 
-    If Len(boundIdentity) = 0 Or boundSlideId <= 0 Then
+    If Len(boundIdentity) = 0 Or Len(boundInstanceToken) = 0 Or boundSlideId <= 0 Then
         failCode = -1
         Err.Raise vbObjectError + 7524, "Equation Lab", "Missing bound PowerPoint presentation target."
     End If
 
     Dim targetPres As Presentation
-    Set targetPres = ELPptFindPresentation(boundIdentity)
+    Set targetPres = ELPptFindPresentationInstance(boundIdentity, boundInstanceToken)
     If targetPres Is Nothing Then
         failCode = -1
         Err.Raise vbObjectError + 7524, "Equation Lab", "The target presentation was closed."
@@ -356,6 +365,7 @@ End Sub
 Public Sub ELPptRunWorkspaceCommand()
     Const EL_PP_SAVE_AS_OPENXML As Long = 24
     Dim finished As Boolean
+    Dim activationArmed As Boolean
     Dim fileNum As Integer
     On Error GoTo Failed
     If Not EquationLabPptLoader.ELPptEnsureConnected() Then Exit Sub
@@ -363,6 +373,7 @@ Public Sub ELPptRunWorkspaceCommand()
 
     Dim cmdPath As String
     cmdPath = ELPptGroupContainerDir() & "/workspace-cmd.txt"
+    Dim requestId As String
     Dim kind As String
     Dim identity As String
     Dim snapshotPath As String
@@ -384,6 +395,7 @@ Public Sub ELPptRunWorkspaceCommand()
             key = Left$(lineText, eqPos - 1)
             fieldValue = Mid$(lineText, eqPos + 1)
             Select Case key
+                Case "requestId": requestId = fieldValue
                 Case "kind": kind = fieldValue
                 Case "identity": identity = ELPptDecodeAscii(fieldValue)
                 Case "snapshotPath": snapshotPath = ELPptDecodeAscii(fieldValue)
@@ -431,15 +443,37 @@ Public Sub ELPptRunWorkspaceCommand()
         End If
         If shp Is Nothing Then Err.Raise vbObjectError + 7533, "Equation Lab", "Equation shape not found."
         If Not ELPptIsEquationShape(shp) Then Err.Raise vbObjectError + 7533, "Equation Lab", "Shape is not a MathType equation."
-        Dim matchFlag As Long
-        If isFuzzy Then matchFlag = 2 Else matchFlag = 1
-        Call EquationLabPptLoader.ELPptCallInt32Arg("ELPptMarkActivationMatch", matchFlag)
+
+        Dim actCtxPath As String
+        Dim fuzzyFlag As String
+        If isFuzzy Then fuzzyFlag = "1" Else fuzzyFlag = "0"
+        actCtxPath = ELPptGroupContainerDir() & "/activation-context.txt"
+        fileNum = FreeFile
+        Open actCtxPath For Output As #fileNum
+        Print #fileNum, "requestId=" & ELPptEncodeAscii(requestId)
+        Print #fileNum, "identity=" & ELPptEncodeAscii(ELPptPresentationIdentity(targetPres))
+        Print #fileNum, "instanceToken=" & ELPptEncodeAscii(ELPptInstanceToken(targetPres))
+        Print #fileNum, "name=" & ELPptEncodeAscii(targetPres.Name)
+        Print #fileNum, "slideId=" & CStr(sld.SlideID)
+        Print #fileNum, "slideIndex=" & CStr(sld.SlideIndex)
+        Print #fileNum, "shapeId=" & CStr(shp.Id)
+        Print #fileNum, "fuzzy=" & fuzzyFlag
+        Close #fileNum
+        fileNum = 0
+
         On Error Resume Next
         If targetPres.Windows.Count > 0 Then targetPres.Windows(1).Activate
         ActiveWindow.View.GotoSlide sld.SlideIndex
         shp.Select
         On Error GoTo Failed
+
+        If EquationLabPptLoader.ELPptCallInt32("ELPptBeginActivation") = 0 Then
+            Err.Raise vbObjectError + 7534, "Equation Lab", "Could not begin verified equation activation."
+        End If
+        activationArmed = True
         shp.OLEFormat.Activate
+        Call EquationLabPptLoader.ELPptCallInt32("ELPptEndActivation")
+        activationArmed = False
         Call EquationLabPptLoader.ELPptCallInt32Arg("ELPptFinishWorkspaceCommand", 1)
         finished = True
         Exit Sub
@@ -448,6 +482,7 @@ Public Sub ELPptRunWorkspaceCommand()
 Failed:
     On Error Resume Next
     If fileNum <> 0 Then Close #fileNum
+    If activationArmed Then Call EquationLabPptLoader.ELPptCallInt32("ELPptEndActivation")
     If Not finished Then Call EquationLabPptLoader.ELPptCallInt32Arg("ELPptFinishWorkspaceCommand", 0)
     On Error GoTo 0
 End Sub
@@ -480,6 +515,47 @@ Private Function ELPptPresentationIdentity(ByVal pres As Presentation) As String
     End If
 End Function
 
+Private Function ELPptIsPresentationOpen(ByVal candidate As Presentation) As Boolean
+    If candidate Is Nothing Then Exit Function
+    Dim openPres As Presentation
+    For Each openPres In Application.Presentations
+        If openPres Is candidate Then
+            ELPptIsPresentationOpen = True
+            Exit Function
+        End If
+    Next openPres
+End Function
+
+Private Function ELPptInstanceToken(ByVal pres As Presentation) As String
+    If pres Is Nothing Then Exit Function
+    If mTrackedPresentations Is Nothing Then Set mTrackedPresentations = New Collection
+    If mTrackedTokens Is Nothing Then Set mTrackedTokens = New Collection
+    Dim idx As Long
+    Dim tracked As Presentation
+    For idx = mTrackedPresentations.Count To 1 Step -1
+        Set tracked = Nothing
+        On Error Resume Next
+        Set tracked = mTrackedPresentations(idx)
+        On Error GoTo 0
+        If Not ELPptIsPresentationOpen(tracked) Then
+            mTrackedPresentations.Remove idx
+            mTrackedTokens.Remove idx
+        End If
+    Next idx
+    For idx = 1 To mTrackedPresentations.Count
+        If mTrackedPresentations(idx) Is pres Then
+            ELPptInstanceToken = CStr(mTrackedTokens(idx))
+            Exit Function
+        End If
+    Next idx
+    mInstanceSeq = mInstanceSeq + 1
+    Dim token As String
+    token = "inst-" & CStr(mInstanceSeq) & "-" & CStr(CLng(Timer * 100!))
+    mTrackedPresentations.Add pres
+    mTrackedTokens.Add token
+    ELPptInstanceToken = token
+End Function
+
 Private Function ELPptFindPresentation(ByVal identity As String) As Presentation
     Dim pres As Presentation
     For Each pres In Application.Presentations
@@ -487,6 +563,21 @@ Private Function ELPptFindPresentation(ByVal identity As String) As Presentation
             If ELPptPresentationIdentity(pres) = identity Then
                 Set ELPptFindPresentation = pres
                 Exit Function
+            End If
+        End If
+    Next pres
+End Function
+
+Private Function ELPptFindPresentationInstance(ByVal identity As String, ByVal instanceToken As String) As Presentation
+    If Len(identity) = 0 Or Len(instanceToken) = 0 Then Exit Function
+    Dim pres As Presentation
+    For Each pres In Application.Presentations
+        If Not ELPptIsAddInPresentation(pres) Then
+            If ELPptPresentationIdentity(pres) = identity Then
+                If ELPptInstanceToken(pres) = instanceToken Then
+                    Set ELPptFindPresentationInstance = pres
+                    Exit Function
+                End If
             End If
         End If
     Next pres

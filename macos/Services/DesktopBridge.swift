@@ -168,6 +168,10 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     var lastPowerPointPluginVerification: (date: Date, pptPID: pid_t?)?
     var wordHostProbeGeneration: UInt64 = 0
     var powerPointHostProbeGeneration: UInt64 = 0
+    var pendingWordVerify: (generation: UInt64, showResult: Bool)?
+    var pendingPowerPointVerify: (generation: UInt64, showResult: Bool)?
+    var wordPluginVerifyOverride: ((Bool) -> Void)?
+    var powerPointPluginVerifyOverride: ((Bool) -> Void)?
     var lastObservedWordPID: pid_t?
     var lastObservedPowerPointPID: pid_t?
     private(set) var lastEndedNativeHost = "word"
@@ -182,6 +186,36 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     func invalidatePowerPointHostProbes() -> UInt64 {
         powerPointHostProbeGeneration &+= 1
         return powerPointHostProbeGeneration
+    }
+
+    func recordPendingWordVerify(showResult: Bool) {
+        let current = wordHostProbeGeneration
+        let mergedShow = (pendingWordVerify?.generation == current ? pendingWordVerify?.showResult : false) ?? false
+        pendingWordVerify = (generation: current, showResult: mergedShow || showResult)
+    }
+
+    func recordPendingPowerPointVerify(showResult: Bool) {
+        let current = powerPointHostProbeGeneration
+        let mergedShow = (pendingPowerPointVerify?.generation == current ? pendingPowerPointVerify?.showResult : false) ?? false
+        pendingPowerPointVerify = (generation: current, showResult: mergedShow || showResult)
+    }
+
+    func drainPendingPluginVerifications() {
+        guard !installationRunning else { return }
+        if let pending = pendingPowerPointVerify, !powerPointPluginChecking {
+            pendingPowerPointVerify = nil
+            if pending.generation == powerPointHostProbeGeneration {
+                lastPowerPointPluginVerification = nil
+                verifyPowerPointPlugin(showResult: pending.showResult)
+            }
+        }
+        if !installationRunning, let pending = pendingWordVerify {
+            pendingWordVerify = nil
+            if pending.generation == wordHostProbeGeneration {
+                lastWordPluginVerification = nil
+                verifyWordPlugin(showResult: pending.showResult)
+            }
+        }
     }
     var activeHostBundleIdentifier: String {
         activeNativeHost == "powerpoint" ? PowerPointHostInstallation.bundleIdentifier : "com.microsoft.Word"
@@ -374,11 +408,10 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
                     if isWord {
                         self.invalidateWordHostProbes()
                         self.lastObservedWordPID = NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word").first?.processIdentifier
+                        self.lastWordPluginVerification = nil
                         if launched {
                             self.updateWorkspacePollingSchedule()
                             self.syncActiveWordWorkspace()
-                        } else {
-                            self.lastWordPluginVerification = nil
                         }
                         self.verifyWordPlugin()
                     }

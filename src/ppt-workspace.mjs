@@ -12,8 +12,34 @@ const DEFAULT_MAX_CACHE_ENTRIES=4;
 const MAX_THUMBNAIL_CACHE=256;
 const MAX_THUMBNAIL_BYTES=8_000_000;
 const MAX_LOCAL_FILE_BYTES=64*1024*1024;
+const MAX_SNAPSHOT_BASE64_CHARS=Math.ceil(MAX_LOCAL_FILE_BYTES/3)*4;
 const ALLOWED_LOCAL_PPT_EXT=/\.(?:pptx|pptm|ppsx|potx)$/i;
 const THUMBNAIL_SIZE={maxWidth:640,maxHeight:240};
+
+function decodedBase64ByteLength(value){
+ if(typeof value!=='string'||!value.length)return 0;
+ const len=value.length;
+ let hasWs=len>MAX_SNAPSHOT_BASE64_CHARS;
+ if(!hasWs){
+  for(let i=0;i<len;i++){
+   const c=value.charCodeAt(i);
+   if(c===0x20||c===0x09||c===0x0a||c===0x0d){hasWs=true;break;}
+  }
+ }
+ if(!hasWs){
+  const pad=value.endsWith('==')?2:value.endsWith('=')?1:0;
+  return Math.floor(len*3/4)-pad;
+ }
+ let nonWs=0,pad=0;
+ for(let i=0;i<len;i++){
+  const c=value.charCodeAt(i);
+  if(c===0x20||c===0x09||c===0x0a||c===0x0d)continue;
+  nonWs++;
+  if(c===0x3d)pad++;
+  else pad=0;
+ }
+ return Math.floor(nonWs*3/4)-Math.min(pad,2);
+}
 
 function protocolError(message,status=400){
  const error=new Error(message);
@@ -420,13 +446,21 @@ export function createPptWorkspace({
     settleCommand(command,protocolError('Missing PowerPoint snapshot bytes',400));
     return {ok:true};
    }
+   const decodedBytes=decodedBase64ByteLength(body.pptxBase64);
+   if(decodedBytes<=0||decodedBytes>MAX_LOCAL_FILE_BYTES){
+    settleCommand(command,protocolError('PowerPoint snapshot exceeds size limit',413));
+    return {ok:true};
+   }
    let zipBytes;
    try{
     zipBytes=Buffer.from(body.pptxBase64,'base64');
+    if(zipBytes.byteLength===0||zipBytes.byteLength>MAX_LOCAL_FILE_BYTES){
+     throw protocolError('PowerPoint snapshot exceeds size limit',413);
+    }
     const parsed=await inspect(zipBytes);
     settleCommand(command,null,storeDeckSnapshot(command.identity,command.name,parsed));
    }catch(error){
-    settleCommand(command,protocolError(error.message||'Failed to inspect PowerPoint snapshot',500));
+    settleCommand(command,protocolError(error.message||'Failed to inspect PowerPoint snapshot',error.statusCode||500));
    }finally{
     zipBytes?.fill(0);
    }
@@ -504,17 +538,21 @@ export function createPptWorkspace({
     continue;
    }
    let image=obj.nativeSha256?thumbnailCache.get(obj.nativeSha256):null;
+   let retryable=false;
    if(!image){
     try{
      const rendered=await render(obj.oleBytes,THUMBNAIL_SIZE);
      if(rendered?.png){
       image=cacheThumbnail(obj.nativeSha256,previewDataUrl(rendered.png));
+     }else{
+      retryable=true;
      }
     }catch{
      image=null;
+     retryable=true;
     }
    }
-   images.push({index,image:image??null});
+   images.push({index,image:image??null,...retryable?{retryable:true}:{}});
   }
   return {ok:true,images};
  }

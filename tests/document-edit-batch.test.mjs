@@ -142,4 +142,18 @@ test('P1-4: signed and protected DOCX packages block all copy writers while keep
     await assert.rejects(editDocxBatch(protBytes,[{index:0,expectedNativeSha256:sha,latex:'x+2'}]),/Protected documents/);
     await assert.rejects(arrangeDocx(protBytes,{indices:[0],layout:{mode:'display'}}),/Protected documents/);
   }
+
+  // Fix #8: Package root _rels/.rels digital-signature/origin relationship pointing outside _xmlsignatures/ also blocks all copy writers.
+  {
+    const sigOriginZip=await JSZip.loadAsync(base);
+    const rootRels=await sigOriginZip.file('_rels/.rels').async('string');
+    sigOriginZip.file('_rels/.rels',rootRels.replace('</Relationships>','<Relationship Id="rIdSigOrigin" Type="http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin" Target="signatures/origin.sigs"/></Relationships>'));
+    sigOriginZip.file('signatures/origin.sigs','');
+    const sigOriginBytes=await sigOriginZip.generateAsync({type:'nodebuffer'});
+    assert.equal((await inspectDocx(sigOriginBytes)).objects.length,1,'read-only inspect still works with non-_xmlsignatures origin');
+    await assert.rejects(editDocx(sigOriginBytes,0,{[charOffset]:'2'}),/Signed documents/);
+    await assert.rejects(replaceDocxEquation(sigOriginBytes,0,'x+2'),/Signed documents/);
+    await assert.rejects(editDocxBatch(sigOriginBytes,[{index:0,expectedNativeSha256:sha,latex:'x+2'}]),/Signed documents/);
+    await assert.rejects(arrangeDocx(sigOriginBytes,{indices:[0],layout:{mode:'display'}}),/Signed documents/);
+  }
 });

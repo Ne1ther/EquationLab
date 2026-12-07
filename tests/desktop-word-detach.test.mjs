@@ -56,9 +56,20 @@ test('Closing the source document lets a clean expired ticket detach and read th
  assert.equal(e.context.wordTicket,null);
  assert.equal(e.context.source,null);
  assert.equal(e.context.mf.value,'x','keep the old formula until a fresh target is accepted');
+ assert.equal(e.context.window.hasRecoverableDraft(),false,'detached clean baseline keeps the editor clean so B opens without prompting');
  assert.equal(e.calls.filter(x=>x.action==='wordDocumentOpen').length,1);
- assert.equal(await e.workspace.prepareIncoming({...document('B'),activeIndex:0},requestId),true);
+ assert.equal(await e.workspace.prepareIncoming({...document('B'),activeIndex:0},requestId),false,'automatic switch never pre-approves discarding drafts');
  await e.workspace.cancelPending();
+
+ // Fix #2 integration with real app.js detach + draft-integration.js:
+ // typing a new draft during B capture makes hasRecoverableDraft() true and cancels B cleanly.
+ const e2=await editor(()=>{throw Error('Unknown or expired native session');});
+ assert.equal(await e2.workspace.syncCurrent(),true);
+ e2.context.mf.value='x+typed-during-capture';
+ assert.equal(e2.context.window.hasRecoverableDraft(),true);
+ assert.equal(await e2.workspace.prepareIncoming({...document('B'),activeIndex:0},requestId),null,'new draft typed during auto-switch capture cancels B instead of clearing draft');
+ assert.equal(e2.context.mf.value,'x+typed-during-capture');
+ assert.ok(e2.calls.some(x=>x.action==='wordDocumentCancel'&&x.payload.requestId===requestId));
 });
 
 test('A closed source document does not discard a dirty draft without an explicit switch',async()=>{

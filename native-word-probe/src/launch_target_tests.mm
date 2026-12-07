@@ -4,7 +4,7 @@
 #include <iostream>
 #include <stdexcept>
 
-namespace { NSDictionary* fixtureDocumentContext; BOOL fixtureSelectionPending=NO; NSDictionary* fixtureActivationAnchor; NSDictionary* fixturePreCapturedActivation; BOOL emulateDeferredReopen=NO; NSString* reopenedDocumentIdentity=@"process:77"; std::uint64_t fixtureLiveOwner=0; bridge_probe::EditCommitResult fixtureCommitOutcome{}; BOOL fixtureUseCustomCommit=NO; }
+namespace { NSDictionary* fixtureDocumentContext; BOOL fixtureSelectionPending=NO; NSDictionary* fixtureActivationAnchor; NSDictionary* fixturePreCapturedActivation; BOOL emulateDeferredReopen=NO; NSString* reopenedDocumentIdentity=@"process:77"; std::uint64_t fixtureLiveOwner=0; BOOL fixtureAllowBindDocument=YES; bridge_probe::EditCommitResult fixtureCommitOutcome{}; BOOL fixtureUseCustomCommit=NO; }
 void EquationLabDiscardDocumentParts(){}
 // This launcher fixture owns edit sessions only. The document request manager
 // also checks insertion ownership; insertion lifecycle has its own runner.
@@ -30,7 +30,8 @@ void setEditorCancelHook(CancelEditor){}
 void setEditorOwnerForgetHook(ForgetEditorOwner){}
 void setEditorOwnerWrittenHook(EditorOwnerWritten){}
 std::uint64_t editObjectIdentity(std::uint64_t){return fixtureLiveOwner;}
-bool bindEditDocument(std::uint64_t,const char*){return true;}
+bool canBindEditDocument(std::uint64_t,const char*){return fixtureAllowBindDocument;}
+bool bindEditDocument(std::uint64_t,const char*){return fixtureAllowBindDocument;}
 std::int32_t diagnosticValue(std::uint32_t){return 0;}
 HResult completeEdit(std::uint64_t session,const std::uint8_t*,std::size_t,bool,bool reopen){
     ProbeEditState* old=transport.edits[@(session)];std::uint64_t owner=old.ownerIdentity;
@@ -727,12 +728,13 @@ void runWordRebindRecoveryCases(){
     check(!st.retainedOwnerOnly&&!st.rebindingDocument&&[st.bindingContext[@"identity"] isEqual:@"process:50"]&&[st.bindingContext[@"snapshot"] isEqual:@501],"successful rebind did not upgrade active session out of single-equation mode");
     [client cleanup:96001];
 
-    // 2. Saved docx-base64 rejected with 400 triggers live-XML retry once without cancelling session.
+    // 2. Saved docx-base64 rejected with 400 triggers anchored live-XML retry once without cancelling session.
     client.rebindBodies=[NSMutableArray array];
     fixtureLiveOwner=502;
     ProbeEditState* st2=[ProbeEditState new];
     st2.sessionId=96002;st2.ownerIdentity=502;st2.openNative=native;st2.openDigest=nativeDigest(native);
     st2.activation=++client.activation;st2.expires=[NSDate dateWithTimeIntervalSinceNow:60];
+    st2.retainedActivationBinding=@{@"identity":@"process:51",@"snapshot":@599,@"index":@1};
     st2.retainedOwnerOnly=YES;st2.ticket=[@"b" stringByPaddingToLength:64 withString:@"b" startingAtIndex:0];
     client.edits[@96002]=st2;
     [client startDocumentRebind:st2];
@@ -743,7 +745,7 @@ void runWordRebindRecoveryCases(){
     check(MathTypeBridgeFinishDocumentCaptureRequest()==0,"saved-package rebind submit failed");
     check(st2.retainedOwnerOnly&&st2.retryingLiveCapture&&st2.awaitingDocument,"400 on saved docx-base64 rebind did not arm live-XML retry");
     token=MathTypeBridgeTakeDocumentCaptureRequest();
-    check(token>0&&MathTypeBridgeDocumentCaptureRequiresLiveXML()==1,"live-XML rebind retry did not set RequiresLiveXML");
+    check(token>0&&MathTypeBridgeDocumentCaptureRequiresLiveXML()==1&&MathTypeBridgeDocumentCaptureIdentity()==51&&MathTypeBridgeDocumentCaptureSnapshot()==600&&MathTypeBridgeDocumentCaptureIndex()==2,"live-XML rebind retry did not retain exact anchor or set RequiresLiveXML");
     client.testDocumentContext=@{@"identity":@"process:51",@"snapshot":@601,@"index":@1,@"captureToken":@(token),@"name":@"unsaved.docx",@"ooxml":@"<live-xml/>"};
     EquationLabDocumentContextDidCapture();
     check(MathTypeBridgeFinishDocumentCaptureRequest()==0,"live-XML rebind retry did not succeed");
@@ -756,6 +758,7 @@ void runWordRebindRecoveryCases(){
     ProbeEditState* st3=[ProbeEditState new];
     st3.sessionId=96003;st3.ownerIdentity=503;st3.openNative=native;st3.openDigest=nativeDigest(native);
     st3.activation=++client.activation;st3.expires=[NSDate dateWithTimeIntervalSinceNow:60];
+    st3.retainedActivationBinding=@{@"identity":@"process:52",@"snapshot":@700,@"index":@0};
     st3.retainedOwnerOnly=YES;st3.ticket=[@"c" stringByPaddingToLength:64 withString:@"c" startingAtIndex:0];
     client.edits[@96003]=st3;
     [client startDocumentRebind:st3];
@@ -764,6 +767,56 @@ void runWordRebindRecoveryCases(){
     check([client active:st3]&&st3.retainedOwnerOnly&&!st3.rebindingDocument&&lastCaptureState==CaptureReady,"rebind timeout cancelled active session or raised modal capture state");
     check(client.rebindBodies.count==1&&[client.rebindBodies[0][@"failed"] boolValue],"rebind timeout did not notify service");
     [client cleanup:96003];
+
+    // 4. Fix #3: Missing anchor is refused immediately without issuing an unbound capture (prevents ActiveDocument blind-bind).
+    client.rebindBodies=[NSMutableArray array];
+    fixtureLiveOwner=504;
+    ProbeEditState* st4=[ProbeEditState new];
+    st4.sessionId=96004;st4.ownerIdentity=504;st4.openNative=native;st4.openDigest=nativeDigest(native);
+    st4.activation=++client.activation;st4.expires=[NSDate dateWithTimeIntervalSinceNow:60];
+    st4.retainedOwnerOnly=YES;st4.ticket=[@"d" stringByPaddingToLength:64 withString:@"d" startingAtIndex:0];
+    client.edits[@96004]=st4;
+    [client startDocumentRebind:st4];
+    check(!st4.rebindingDocument&&client.captureRequest==nil,"unanchored rebind must not start an unbound capture");
+    check([client active:st4]&&st4.retainedOwnerOnly,"unanchored rebind refusal must keep single-equation session alive");
+    check(client.rebindBodies.count==1&&[client.rebindBodies[0][@"failed"] boolValue]&&[client.rebindBodies[0][@"reason"] isEqual:@"missing-anchor"],"unanchored rebind did not report missing-anchor");
+    [client cleanup:96004];
+
+    // 5. Fix #3: Foreign Document B with identical equation bytes is rejected on all retries and NEVER clears the original anchor.
+    client.rebindBodies=[NSMutableArray array];
+    fixtureLiveOwner=505;
+    ProbeEditState* st5=[ProbeEditState new];
+    st5.sessionId=96005;st5.ownerIdentity=505;st5.openNative=native;st5.openDigest=nativeDigest(native);
+    st5.activation=++client.activation;st5.expires=[NSDate dateWithTimeIntervalSinceNow:60];
+    st5.retainedActivationBinding=@{@"identity":@"process:55",@"snapshot":@800,@"index":@2};
+    st5.retainedOwnerOnly=YES;st5.ticket=[@"e" stringByPaddingToLength:64 withString:@"e" startingAtIndex:0];
+    client.edits[@96005]=st5;
+    [client startDocumentRebind:st5];
+    for(int attempt=0;attempt<3;++attempt){
+        token=MathTypeBridgeTakeDocumentCaptureRequest();
+        check(token>0&&MathTypeBridgeDocumentCaptureIdentity()==55&&MathTypeBridgeDocumentCaptureSnapshot()==800&&MathTypeBridgeDocumentCaptureIndex()==3,"rebind retry cleared or altered the original owner anchor");
+        client.testDocumentContext=@{@"identity":@"process:99",@"snapshot":@(801+attempt),@"index":@2,@"captureToken":@(token),@"name":@"foreign-copy.docx",@"ooxml":@"<identical-native-in-doc-b/>"};
+        EquationLabDocumentContextDidCapture();
+        check(MathTypeBridgeFinishDocumentCaptureRequest()==-3,"foreign document B copy was erroneously accepted by rebind");
+    }
+    check([client active:st5]&&st5.retainedOwnerOnly&&!st5.rebindingDocument&&st5.retainedActivationBinding!=nil,"exhausted foreign mismatch must preserve single-equation session and retained anchor");
+    check(client.rebindBodies.count==1&&[client.rebindBodies[0][@"failed"] boolValue],"foreign mismatch must never publish foreign document to service");
+    [client cleanup:96005];
+
+    // 6. Fix #3: Conflicting owner document binding aborts BEFORE publishing to /api/native-rebind.
+    client.rebindBodies=[NSMutableArray array];
+    fixtureLiveOwner=506;fixtureAllowBindDocument=NO;
+    ProbeEditState* st6=[ProbeEditState new];
+    st6.sessionId=96006;st6.ownerIdentity=506;st6.openNative=native;st6.openDigest=nativeDigest(native);
+    st6.activation=++client.activation;st6.expires=[NSDate dateWithTimeIntervalSinceNow:60];
+    st6.retainedActivationBinding=@{@"identity":@"process:56",@"snapshot":@900,@"index":@0};
+    st6.retainedOwnerOnly=YES;st6.ticket=[@"f" stringByPaddingToLength:64 withString:@"f" startingAtIndex:0];
+    client.edits[@96006]=st6;
+    [client startDocumentRebind:st6];
+    check(!st6.rebindingDocument&&client.captureRequest==nil,"conflicting owner document identity must abort before capture");
+    check(client.rebindBodies.count==1&&[client.rebindBodies[0][@"failed"] boolValue]&&[client.rebindBodies[0][@"reason"] isEqual:@"mismatch"],"conflicting owner did not report mismatch");
+    fixtureAllowBindDocument=YES;
+    [client cleanup:96006];
 
     client.testDocumentContext=nil;fixtureLiveOwner=0;transport=saved;
 }

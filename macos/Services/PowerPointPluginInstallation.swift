@@ -150,7 +150,10 @@ extension DesktopBridge {
     }
 
     func verifyPowerPointPlugin(showResult: Bool = false) {
-        guard !installationRunning, !powerPointPluginChecking else { return }
+        if installationRunning || powerPointPluginChecking {
+            recordPendingPowerPointVerify(showResult: showResult)
+            return
+        }
         let pptPID = NSRunningApplication.runningApplications(withBundleIdentifier: PowerPointHostInstallation.bundleIdentifier).first?.processIdentifier
         if lastObservedPowerPointPID != pptPID {
             lastObservedPowerPointPID = pptPID
@@ -160,11 +163,28 @@ extension DesktopBridge {
            previous.pptPID == pptPID, Date().timeIntervalSince(previous.date) < 30 { return }
         lastPowerPointPluginVerification = (Date(), pptPID)
         let verifyGeneration = invalidatePowerPointHostProbes()
+        if let override = powerPointPluginVerifyOverride {
+            override(showResult)
+            return
+        }
         restoreWordOfficeAccessAsync { [weak self] in
-            guard let self, !self.installationRunning, !self.powerPointPluginChecking,
-                  self.powerPointHostProbeGeneration == verifyGeneration else { return }
+            guard let self else { return }
+            if self.installationRunning || self.powerPointPluginChecking {
+                if self.powerPointHostProbeGeneration == verifyGeneration {
+                    self.recordPendingPowerPointVerify(showResult: showResult)
+                }
+                return
+            }
+            guard self.powerPointHostProbeGeneration == verifyGeneration else { return }
             self.refreshPowerPointApplicationAsync { [weak self] found in
-                guard let self, !self.installationRunning, !self.powerPointPluginChecking else { return }
+                guard let self else { return }
+                if self.installationRunning || self.powerPointPluginChecking {
+                    if self.powerPointHostProbeGeneration == verifyGeneration {
+                        self.recordPendingPowerPointVerify(showResult: showResult)
+                    }
+                    return
+                }
+                guard self.powerPointHostProbeGeneration == verifyGeneration else { return }
                 let probeGeneration = self.powerPointHostProbeGeneration
                 guard found else {
                     if self.powerPointPluginConnected { self.powerPointPluginConnected = false }
@@ -172,6 +192,7 @@ extension DesktopBridge {
                     let missing = "没有找到桌面版 Microsoft PowerPoint。请安装 PowerPoint，或选择它的实际位置。"
                     if self.nativePowerPointStatus != missing { self.nativePowerPointStatus = missing }
                     if showResult { self.installationMessage = missing }
+                    self.drainPendingPluginVerifications()
                     return
                 }
                 self.performPowerPointInstallation([
@@ -182,8 +203,22 @@ extension DesktopBridge {
         }
     }
 
+    func completePowerPointPluginVerification(capturedGeneration: UInt64, readOnlyVerify: Bool = true, apply: () -> Void) {
+        if readOnlyVerify {
+            powerPointPluginChecking = false
+            if !installationRunning && powerPointHostProbeGeneration == capturedGeneration {
+                apply()
+            }
+        } else {
+            installationRunning = false
+            apply()
+        }
+        drainPendingPluginVerifications()
+    }
+
     func installPowerPointPlugin() {
         guard !installationRunning, !powerPointPluginChecking else { return }
+        pendingPowerPointVerify = nil
         invalidatePowerPointHostProbes()
         lastPowerPointPluginVerification = nil
         restoreWordOfficeAccess()
@@ -209,6 +244,7 @@ extension DesktopBridge {
 
     func uninstallPowerPointPlugin() {
         guard !installationRunning, !powerPointPluginChecking else { return }
+        pendingPowerPointVerify = nil
         invalidatePowerPointHostProbes()
         lastPowerPointPluginVerification = nil
         guard NSRunningApplication.runningApplications(withBundleIdentifier: PowerPointHostInstallation.bundleIdentifier).isEmpty else {
@@ -309,32 +345,28 @@ extension DesktopBridge {
             let completed = result
             DispatchQueue.main.async {
                 guard let self else { return }
-                if readOnlyVerify {
-                    self.powerPointPluginChecking = false
-                    guard !self.installationRunning, self.powerPointHostProbeGeneration == capturedGeneration else { return }
-                } else {
-                    self.installationRunning = false
-                }
-                let errorCode = (completed["error"] as? [String: Any])?["code"] as? String
-                if ["PPT_STARTUP_ACCESS_DENIED", "EACCES", "EPERM"].contains(errorCode ?? ""), !self.wordOfficeAccessRequired {
-                    self.wordOfficeAccessRequired = true
-                }
-                let classified = PowerPointPluginStatusClassifier.statusMessage(for: completed)
-                let ok = completed["ok"] as? Bool == true
-                let phase = ok ? (completed["phase"] as? String ?? "") : ""
-                if self.powerPointPluginPhase != phase { self.powerPointPluginPhase = phase }
-                let nextConnected = phase == "native-registered" || phase == "native-registered-edit-only"
-                if self.powerPointPluginConnected != nextConnected { self.powerPointPluginConnected = nextConnected }
-                if let reg = classified.registryInstalled, self.powerPointRegistryInstalled != reg {
-                    self.powerPointRegistryInstalled = reg
-                } else {
-                    let existsOnDisk = FileManager.default.fileExists(atPath: PowerPointHostInstallation.registryPath)
-                    if self.powerPointRegistryInstalled != existsOnDisk {
-                        self.powerPointRegistryInstalled = existsOnDisk
+                self.completePowerPointPluginVerification(capturedGeneration: capturedGeneration, readOnlyVerify: readOnlyVerify) {
+                    let errorCode = (completed["error"] as? [String: Any])?["code"] as? String
+                    if ["PPT_STARTUP_ACCESS_DENIED", "EACCES", "EPERM"].contains(errorCode ?? ""), !self.wordOfficeAccessRequired {
+                        self.wordOfficeAccessRequired = true
                     }
+                    let classified = PowerPointPluginStatusClassifier.statusMessage(for: completed)
+                    let ok = completed["ok"] as? Bool == true
+                    let phase = ok ? (completed["phase"] as? String ?? "") : ""
+                    if self.powerPointPluginPhase != phase { self.powerPointPluginPhase = phase }
+                    let nextConnected = phase == "native-registered" || phase == "native-registered-edit-only"
+                    if self.powerPointPluginConnected != nextConnected { self.powerPointPluginConnected = nextConnected }
+                    if let reg = classified.registryInstalled, self.powerPointRegistryInstalled != reg {
+                        self.powerPointRegistryInstalled = reg
+                    } else {
+                        let existsOnDisk = FileManager.default.fileExists(atPath: PowerPointHostInstallation.registryPath)
+                        if self.powerPointRegistryInstalled != existsOnDisk {
+                            self.powerPointRegistryInstalled = existsOnDisk
+                        }
+                    }
+                    if self.nativePowerPointStatus != classified.status { self.nativePowerPointStatus = classified.status }
+                    if showResult { self.installationMessage = classified.status }
                 }
-                if self.nativePowerPointStatus != classified.status { self.nativePowerPointStatus = classified.status }
-                if showResult { self.installationMessage = classified.status }
             }
         }
     }

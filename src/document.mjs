@@ -398,6 +398,13 @@ export async function assertDocxCopyWritable(zip,mainPart) {
   if(Object.keys(zip.files).some(name=>/^_xmlsignatures\//i.test(name))) {
     throw Error('Signed documents cannot be changed by the copy engine');
   }
+  const rootRelsName=Object.keys(zip.files).find(name=>name.toLowerCase()==='_rels/.rels');
+  if(rootRelsName&&zip.file(rootRelsName)) {
+    const rootRels=parseXml(await zip.file(rootRelsName).async('string'));
+    const signed=Array.from(rootRels.getElementsByTagName('*'))
+      .some(node=>node.localName==='Relationship'&&/\/digital-signature\/origin$/i.test((node.getAttribute('Type')??'').trim()));
+    if(signed)throw Error('Signed documents cannot be changed by the copy engine');
+  }
   const relationshipFile=zip.file(mainPart.replace(/([^/]+)$/,'_rels/$1.rels'));
   const relationships=relationshipFile?parseXml(await relationshipFile.async('string')):null;
   const links=Array.from(relationships?.getElementsByTagNameNS(NS.rels,'Relationship')??[])
