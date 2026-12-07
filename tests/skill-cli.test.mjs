@@ -343,3 +343,46 @@ test('inspect-pptx inspects slides in presentation order with --summary, --slide
   assert.equal(detail.equation.latex, 'E=mc^{2}');
   assert.equal(detail.equation.oleBytes, undefined);
 });
+
+test('P2-3: inspect --summary and --errors-only include typographyError and expose distinct diagnostic fields', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'el-skill-typo-err-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const { wrapNative } = await import('../src/native.mjs');
+  const baseDocx = await createDocx([
+    { latex: 'x+1' },
+    { latex: 'y+2' },
+    { latex: 'z+3' },
+  ], { fragment: true });
+  const { zip, objects } = await inspectDocx(baseDocx);
+  // Equation 1: corrupt OLE -> parseError.
+  zip.file(objects[1].path, Buffer.from('corrupt-ole'));
+  // Equation 2: valid parse/preview, missing EQN_PREFS -> typographyError only.
+  const { header, data, parsed } = inspectOle(objects[2].ole);
+  const pref = parsed.records.find(r => r.type === 18);
+  const stripped = Buffer.concat([data.subarray(0, pref.start), data.subarray(pref.end)]);
+  const nextHeader = Buffer.from(header);
+  nextHeader.writeUInt32LE(stripped.length, 8);
+  zip.file(objects[2].path, wrapNative(Buffer.concat([nextHeader, stripped]), objects[2].ole));
+  const docxBytes = await zip.generateAsync({ type: 'nodebuffer' });
+  const inputPath = join(dir, 'mixed-errors.docx');
+  await writeFile(inputPath, docxBytes);
+
+  const summary = await runSkill(['inspect', inputPath, '--summary']);
+  assert.equal(summary.equationCount, 3);
+  assert.equal(summary.errorCount, 2);
+  assert.equal(summary.parseErrorCount, 1);
+  assert.equal(summary.previewErrorCount, 0);
+  assert.equal(summary.typographyErrorCount, 1);
+
+  const errorsOnly = await runSkill(['inspect', inputPath, '--errors-only']);
+  assert.equal(errorsOnly.totalCount, 2);
+  assert.deepEqual(errorsOnly.equations.map(item => item.index), [1, 2]);
+  assert.ok(errorsOnly.equations[0].parseError);
+  assert.equal(errorsOnly.equations[0].previewError, null);
+  assert.equal(errorsOnly.equations[0].typographyError, null);
+  assert.equal(errorsOnly.equations[1].parseError, null);
+  assert.equal(errorsOnly.equations[1].previewError, null);
+  assert.match(errorsOnly.equations[1].typographyError, /EQN_PREFS/);
+  assert.equal(errorsOnly.equations[1].error, errorsOnly.equations[1].typographyError);
+});

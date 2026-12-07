@@ -194,9 +194,16 @@ window.nativeRefreshWordWorkspace=()=>{
  if(source?.host==='powerpoint')return false;
  window.numberingRefreshAttempt=null;
  const workspace=window.wordDocumentWorkspace;
- if(wordTicket&&source?.documentLoadFailed&&!source.insertion&&selected){
-  if(wordSessionChanged()){message('当前公式有未保存的修改。更新或取消后可重新读取全文编号。',true);return false;}
-  return workspace?.select(selected.index,{reload:true,fallbackToDocument:true});
+ if(wordTicket&&source?.documentLoadFailed){
+  if(source.documentLoadRetryInPlace){
+   source.documentLoadFailed=false;source.documentLoadRetryInPlace=false;source.documentLoading=true;requestWorkbenchSync();
+   source.documentReady=loadWordDocument(wordTicket,source);
+   return true;
+  }
+  if(!source.insertion&&selected){
+   if(wordSessionChanged()){message('当前公式有未保存的修改。更新或取消后可重新读取全文编号。',true);return false;}
+   return workspace?.select(selected.index,{reload:true,fallbackToDocument:true});
+  }
  }
  return workspace?.refreshCurrent();
 };
@@ -691,13 +698,29 @@ window.nativeOpenWordSession=async (ticket,documentRequestId=null)=>{
 async function loadWordDocument(ticket,initial){
  const generation=window.wordSessionGeneration??0,deadline=Date.now()+65000;
  const current=()=>wordTicket===ticket&&source===initial&&generation===(window.wordSessionGeneration??0)&&!wordNavigating&&!window.wordDocumentWorkspace?.wordDocumentUnavailable;
+ const MAX_CONSECUTIVE_RPC_ERRORS=4,RPC_RETRY_DELAYS=[180,400,800,1500];
+ let consecutiveRpcErrors=0,mismatchError=false,transientRpcFailed=false;
  try{
   while(current()&&Date.now()<deadline){
    let receivedPreview=false;
    if(!busy&&!wordSaveQueued&&!wordOutcomeUnknown&&!wordCommitRunning&&!validationRunning&&!validationPending){
     const canPreview=initial.cataloguePreviewAvailable===true;
     const catalogueCount=initial.catalogueRows?.length??0;
-    const result=await native('wordSessionDocument',{ticket,...canPreview?{catalogueCount}:{}});
+    let result;
+    try{
+     result=await native('wordSessionDocument',{ticket,...canPreview?{catalogueCount}:{}});
+     consecutiveRpcErrors=0;
+    }catch{
+     if(!current())return;
+     consecutiveRpcErrors++;
+     if(consecutiveRpcErrors>=MAX_CONSECUTIVE_RPC_ERRORS){
+      transientRpcFailed=true;
+      break;
+     }
+     const delay=RPC_RETRY_DELAYS[Math.min(consecutiveRpcErrors-1,RPC_RETRY_DELAYS.length-1)];
+     await new Promise(resolve=>setTimeout(resolve,delay));
+     continue;
+    }
     if(!current())return;
     if(result.state==='failed')break;
     const preview=result.catalogue;
@@ -715,7 +738,7 @@ async function loadWordDocument(ticket,initial){
     if(result.state==='available'){
      const full=result.document,owner=full?.objects?.[full.activeIndex],old=selected;
      if(initial.insertion){
-      if(!full?.insertion||full.documentLoading||full.wordTicket!==ticket||full.documentIdentity!==initial.documentIdentity||full.activeIndex!==null||full.documentContext?.count!==initial.documentTotal||full.objects?.filter(object=>object.mainDocument===true).length!==initial.documentTotal)throw Error('Word 插入文档列表与当前会话不一致');
+      if(!full?.insertion||full.documentLoading||full.wordTicket!==ticket||full.documentIdentity!==initial.documentIdentity||full.activeIndex!==null||full.documentContext?.count!==initial.documentTotal||full.objects?.filter(object=>object.mainDocument===true).length!==initial.documentTotal){mismatchError=true;throw Error('Word 插入文档列表与当前会话不一致');}
       while(current()&&(busy||validationRunning||validationPending||wordCommitRunning||wordSaveQueued))await new Promise(resolve=>setTimeout(resolve,40));
       if(!current()||wordOutcomeUnknown)return;
       full.insertionLayout=initial.insertionLayout;full.insertionDraftFormat=initial.insertionDraftFormat;full.layoutBaseline=initial.layoutBaseline;
@@ -723,7 +746,7 @@ async function loadWordDocument(ticket,initial){
       carryWordNumberingRevision(initial,full);source=full;if(valid)validatedFormulaKey=formulaKey();
       window.wordDocumentWorkspace?.remember(full);await renderObjects();controls();setTimeout(()=>loadWordThumbnails(ticket,full),0);return;
      }
-     if(!old||full.documentLoading||full.wordTicket!==ticket||full.documentIdentity!==initial.documentIdentity||full.activeIndex!==initial.documentPosition||full.documentContext?.count!==initial.documentTotal||owner?.nativeSha256!==old.nativeSha256)throw Error('Word 文档列表与当前公式不一致');
+     if(!old||full.documentLoading||full.wordTicket!==ticket||full.documentIdentity!==initial.documentIdentity||full.activeIndex!==initial.documentPosition||full.documentContext?.count!==initial.documentTotal||owner?.nativeSha256!==old.nativeSha256){mismatchError=true;throw Error('Word 文档列表与当前公式不一致');}
      // Wait for any edit started during the RPC. Replace metadata only: keep
      // MathLive's model/selection, undo history, font/ruler patch and inputs.
      while(current()&&(busy||validationRunning||validationPending||wordCommitRunning||wordSaveQueued))await new Promise(resolve=>setTimeout(resolve,40));
@@ -749,10 +772,13 @@ async function loadWordDocument(ticket,initial){
   }
  }catch{/* A list failure never discards or reloads the active draft. */}
  if(current()){
-  if(initial.catalogueRows||initial.retainedCatalogueRows){
+  // Only clear verified catalogue rows on identity/SHA mismatch. Retain already
+  // validated rows across transient RPC errors or timeouts so the sidebar stays
+  // populated alongside a visible retry action.
+  if(mismatchError&&(initial.catalogueRows||initial.retainedCatalogueRows)){
    delete initial.catalogueRows;delete initial.retainedCatalogueRows;window.sidebarPublisher?.invalidate(initial);
   }
-  initial.documentLoadFailed=true;initial.documentLoading=false;requestWorkbenchSync();
+  initial.documentLoadFailed=true;initial.documentLoading=false;initial.documentLoadRetryInPlace=transientRpcFailed;requestWorkbenchSync();
   if($('message').textContent===initial.loadingNotice)message(window.workbenchEnglish
    ? 'Could not load the full document. The current equation is still available. Reload to access document numbering.'
    : '未能载入完整文档。当前公式仍可查看，请刷新文档后再设置编号。',true);
@@ -1058,8 +1084,19 @@ function commitWordSession(quitPreparation){
    .then(({text})=>{sidebarNumbering.previewText=text;}).catch(()=>{});
  }
  window.wordSaveInFlight=true;
- await window.nativeFlushDraft?.();
+ const isRebuildCommit=!!source.insertion||(!scoped&&sourceEditMode()==='rebuild');
+ const rawFlush=window.nativeFlushDraft
+  ?await window.nativeFlushDraft({detailed:true,degradeToRebuild:isRebuildCommit})
+  :{ok:true,status:'skipped'};
+ const flushResult=rawFlush&&typeof rawFlush==='object'
+  ?rawFlush
+  :(rawFlush===false?{ok:false,status:'failed'}:{ok:true,status:'backed_up'});
  if(!current()||!canSubmit())return false;
+ if(!flushResult?.ok){
+  throw Error(english
+   ?'Local draft backup failed. Your edit was kept and was not written back; please export or retry.'
+   :'本地草稿备份失败，当前输入已保留且未写回原文档；请先导出备份或稍后重试。');
+ }
  if(scoped&&(guardedNumberingRevision()!==existingRevision||$('layout-format').value!==numbering.format))throw Error('Word 编号或当前草稿已变化。请核对后重新点击“更新公式”。');
  const insertion=source.insertion,binding={ticket,input:source.activePath??source.path,...quitPayload};
  const payload=insertion
@@ -1105,6 +1142,8 @@ async function finishWordSave(timing,confirmation,numbering,saveResult=null){
  resetNewFormula();$('word-session-actions').hidden=true;$('export').hidden=false;
  if(updatedPptDeck&&!wordTicket){
   source=updatedPptDeck;selected=null;renderObjects(false);controls();
+ }else if(!updatedPptDeck&&!wordTicket&&savedSource?.host==='powerpoint'&&savedSource.pptRefreshAfterSave&&window.pptWorkspace?.activeDeckIdentity){
+  void window.pptWorkspace.refreshCurrentPresentation?.();
  }
  message(draftCleared?(english?`Saved to ${host} equation.`:`已保存回 ${host} 原生公式。`):(english?`Saved to ${host}; local draft cleanup will retry.`:`已保存回 ${host}；本地草稿清理尚未完成，会继续重试。`));
  if(confirmed!==null){

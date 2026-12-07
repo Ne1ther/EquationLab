@@ -1081,11 +1081,34 @@ test('Manual refresh recaptures the same clean Word document while automatic syn
  assert.equal(await c.window.nativeRefreshWordWorkspace(),true,'the explicit refresh requests a fresh capture');
  await statusStarted.promise;
  assert.equal(c.wordTicket,null);assert.equal(c.source,null);
- assert.deepEqual(JSON.parse(JSON.stringify(editor.calls.filter(call=>call.action==='wordDocumentOpen').at(-1).payload)),{});
+ assert.deepEqual(JSON.parse(JSON.stringify(editor.calls.filter(call=>call.action==='wordDocumentOpen').at(-1).payload)),{documentIdentity});
  assert.equal(editor.calls.filter(call=>call.action==='confirmWordSessionSwitch').length,0,'a clean manual refresh needs no confirmation');
  assert.equal(await c.window.nativeOpenWordSession(freshTicket,requestId),true);
  assert.equal(c.wordTicket,freshTicket);assert.equal(c.source.documentSnapshot,updated.documentSnapshot);
  assert.equal(c.source.activeIndex,1);assert.equal(c.mf.value,updated.objects[1].latex);
  assert.equal(editor.calls.filter(call=>call.action==='wordSessionCancel'&&call.payload.ticket===ticket).length,1);
  pending.resolve({state:'opened'});
+});
+
+test('P1-5: commitWordSession blocks structure-dependent writes when local draft backup fails while preserving user input',async()=>{
+ const editor=createEditor({recoverDrafts:true}),c=editor.context;
+ const doc=structuredClone(documentSnapshotFor(0));
+ editor.setNativeBehavior(async(action,payload)=>{
+  if(action==='wordSessionRead')return doc;
+  if(action==='draftStatus')return {available:false};
+  if(action==='draftSave')throw Error('disk full');
+  if(action==='wordSessionSave')return {acknowledgement:false};
+  return {};
+ });
+ await c.window.draftRecovery.initialize();
+ assert.equal(await c.window.nativeOpenWordSession(ticket),true);
+ c.mode='characters';
+ c.mf.value='x+1';
+ c.wordSessionChanged=()=>true;
+ const committed=await c.window.nativeCommitWordSession();
+ assert.equal(committed,false,'structure-dependent commit must abort when backup fails');
+ assert.equal(editor.calls.some(call=>call.action==='wordSessionSave'),false,'must not write back to Word when backup fails');
+ assert.equal(c.wordTicket,ticket,'session stays open');
+ assert.equal(c.mf.value,'x+1','user input is preserved');
+ assert.ok(editor.messages.some(m=>m.isError&&/备份失败/.test(m.text)));
 });

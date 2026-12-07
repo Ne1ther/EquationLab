@@ -6,7 +6,8 @@ import {join} from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
-import {createDocx,editDocxBatch,hash,inspectDocx} from '../src/document.mjs';
+import JSZip from 'jszip';
+import {arrangeDocx,createDocx,editDocx,editDocxBatch,hash,inspectDocx,replaceDocxEquation} from '../src/document.mjs';
 import {auditDocx} from '../src/document-audit.mjs';
 import {applyTypography,preflightTypography} from '../src/document-typography.mjs';
 import {inspectOle,wrapNative} from '../src/native.mjs';
@@ -111,4 +112,34 @@ test('Explicit SIZE and invalid attached rulers cannot be replaced through CLI o
   const changed=(await inspectDocx((await applyTypography(bytes,plan)).buffer)).objects;
   assert.notEqual(changed[0].nativeSha256,inspected[0].nativeSha256);
   assert.deepEqual(changed.slice(1).map(row=>row.nativeSha256),inspected.slice(1).map(row=>row.nativeSha256));
+});
+
+test('P1-4: signed and protected DOCX packages block all copy writers while keeping read-only inspect working',async()=>{
+  const base=await createDocx([{latex:'x+1'}]);
+  const inspectedBase=await inspectDocx(base);
+  const sha=inspectedBase.objects[0].nativeSha256;
+  const charOffset=inspectedBase.objects[0].characters.find(c=>c.char==='1').offset;
+
+  for(const sigPath of ['_xmlsignatures/sig1.xml','_XMLSignatures/sig2.xml']){
+    const signedZip=await JSZip.loadAsync(base);
+    signedZip.file(sigPath,'<Signature/>');
+    const signedBytes=await signedZip.generateAsync({type:'nodebuffer'});
+    assert.equal((await inspectDocx(signedBytes)).objects.length,1,'read-only inspect remains available on signed docs');
+    await assert.rejects(editDocx(signedBytes,0,{[charOffset]:'2'}),/Signed documents/);
+    await assert.rejects(replaceDocxEquation(signedBytes,0,'x+2'),/Signed documents/);
+    await assert.rejects(editDocxBatch(signedBytes,[{index:0,expectedNativeSha256:sha,latex:'x+2'}]),/Signed documents/);
+    await assert.rejects(arrangeDocx(signedBytes,{indices:[0],layout:{mode:'display'}}),/Signed documents/);
+  }
+
+  for(const enforcement of ['1','true','on','TRUE']){
+    const protZip=await JSZip.loadAsync(base);
+    const settingsXml=await protZip.file('word/settings.xml').async('string');
+    protZip.file('word/settings.xml',settingsXml.replace('</w:settings>',`<w:documentProtection w:edit="readOnly" w:enforcement="${enforcement}"/></w:settings>`));
+    const protBytes=await protZip.generateAsync({type:'nodebuffer'});
+    assert.equal((await inspectDocx(protBytes)).objects.length,1,'read-only inspect remains available on protected docs');
+    await assert.rejects(editDocx(protBytes,0,{[charOffset]:'2'}),/Protected documents/);
+    await assert.rejects(replaceDocxEquation(protBytes,0,'x+2'),/Protected documents/);
+    await assert.rejects(editDocxBatch(protBytes,[{index:0,expectedNativeSha256:sha,latex:'x+2'}]),/Protected documents/);
+    await assert.rejects(arrangeDocx(protBytes,{indices:[0],layout:{mode:'display'}}),/Protected documents/);
+  }
 });

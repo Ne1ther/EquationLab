@@ -1,7 +1,7 @@
 import {open,unlink,realpath} from 'node:fs/promises';
 import {resolve,posix} from 'node:path';
 import {XMLSerializer} from '@xmldom/xmldom';
-import {inspectDocx,NS,hash,sharedNumberRangeNodes} from './document.mjs';
+import {assertDocxCopyWritable,inspectDocx,NS,hash,sharedNumberRangeNodes} from './document.mjs';
 import {previewNumberFormat} from './layout.mjs';
 import {readDocxInput,parseDocxXml,resolveDocxPart,scanWordNumberingPart} from './document-audit.mjs';
 
@@ -233,9 +233,9 @@ function normalizeOptions(value,count){
 }
 async function makePlan(bytes,options,{checkpoint}={}){
  const scans=new Map();
- const document=await inspectDocx(bytes,{checkpoint,numberingScans:scans}),selection=normalizeOptions(options,document.objects.length),normalized=selection.options,settings=await settingsInfo(document);
- if(Object.keys(document.zip.files).some(path=>/^_xmlsignatures\//.test(path)))throw Error('Signed documents cannot be changed by the copy engine');
- if(descendants(settings.doc,'documentProtection').some(node=>node.getAttributeNS(NS.w,'enforcement')&&!['false','0','off'].includes(node.getAttributeNS(NS.w,'enforcement'))))throw Error('Protected documents require a Word host operation');
+ const document=await inspectDocx(bytes,{checkpoint,numberingScans:scans}),selection=normalizeOptions(options,document.objects.length),normalized=selection.options;
+ await assertDocxCopyWritable(document.zip,document.mainPart);
+ const settings=await settingsInfo(document);
  const bookmarkNames=new Map(),bookmarkIDs=new Map();let scannedBookmarks=0;
  if(checkpoint)await checkpoint();
  for(const doc of new Set(document.objects.map(o=>o.partDoc)))for(const bookmark of descendants(doc,'bookmarkStart')){

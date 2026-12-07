@@ -25,25 +25,31 @@
     await clearPending();
     if(encoded===null){
      if(last!==null&&canClearCleanDraft()){await clearDraft(id);onSaved();}
-     return;
+     return 'skipped';
     }
-    if(!force&&encoded===last)return;
+    if(!force&&encoded===last)return 'skipped';
     // A failed reply can follow a committed write. Recheck on the next flush.
     last=undefined;
     await native('draftSave',{clientId:id,...JSON.parse(encoded)});
     last=encoded;onSaved();
+    return 'backed_up';
    });
   }
-  async function flush({force=false}={}){
-   cancelTimer();if(suspended||!canCapture())return false;
-   if(!ready)return false;
-   await persist(capture(),force);return true;
+  async function flushDetailed({force=false}={}){
+   cancelTimer();if(suspended||!canCapture())return {ok:false,status:'failed'};
+   if(!ready)return {ok:false,status:'failed'};
+   const status=await persist(capture(),force);
+   return {ok:true,status};
+  }
+  async function flush(options={}){
+   return (await flushDetailed(options)).ok;
   }
   const api={
    get available(){return available;},
    async initialize(){ready=true;try{await refresh();return available;}finally{api.schedule();}},
    schedule(){if(!ready||suspended||!canCapture())return;cancelTimer();timer=setTimer(()=>{timer=null;void flush().catch(onError);},500);},
    flush,
+   flushDetailed,
    async clear(){cancelTimer();await clearRecord(id);},
    async discardRecovery(){const candidate=available;if(!candidate.available)return;await clearRecord(candidate.id);await refresh();},
    async restore(apply){

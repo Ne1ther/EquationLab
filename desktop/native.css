@@ -43,6 +43,8 @@
 .native-layout #desktop-font-preview img{display:block;flex:none;width:calc(min(var(--word-preview-natural-width,100%),100%) * var(--word-preview-scale,1));max-width:none;height:auto}
 .native-layout #desktop-font-preview[data-backdrop="dark"][data-dark-ink="true"] img{filter:invert(0.92) hue-rotate(180deg)}
 .native-layout #desktop-font-preview[data-backdrop="dark"][data-dark-ink="false"] img,.native-layout #desktop-font-preview[data-backdrop="light"] img{filter:none}
+.native-layout #desktop-font-preview[data-backdrop="dark"][data-ink-mode="mixed"]{--word-preview-paper:#7c828d;background:#7c828d}
+.native-layout #desktop-font-preview[data-backdrop="dark"][data-ink-mode="mixed"] img{filter:none}
 .native-layout #latex-details textarea{box-sizing:border-box;display:block;resize:none;width:100%;flex:1;min-height:0;max-height:none;padding:16px;margin:0;border:0;border-radius:0;outline:none;background:var(--native-control,#f7f9fb);color:var(--native-label,#26364b);font:12px/1.7 'SFMono-Regular',Menlo,monospace;tab-size:2;overflow-x:hidden;overflow-y:auto;scrollbar-width:none}
 .native-layout #latex-details textarea::-webkit-scrollbar{display:none;width:0;height:0}
 .native-layout #source-panel{scrollbar-width:none}

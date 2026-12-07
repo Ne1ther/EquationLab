@@ -87,27 +87,43 @@ extension DesktopBridge {
 
     @discardableResult
     func refreshWordApplication() -> Bool {
+        let generation = invalidateWordHostProbes()
         let preferred = UserDefaults.standard.string(forKey: "EquationLab.WordApplicationPath")
             .map { URL(fileURLWithPath: $0) }
-        return applyWordHostInstallation(WordHostInstallation.detect(preferredURL: preferred))
+        return applyWordHostInstallation(WordHostInstallation.detect(preferredURL: preferred), expectedGeneration: generation)
     }
 
-    func refreshWordApplicationAsync(completion: @escaping @MainActor (Bool) -> Void) {
+    func refreshWordApplicationAsync(
+        detect: @escaping @Sendable (URL?, [URL]) -> WordHostInstallation? = { preferred, running in
+            WordHostInstallation.detect(preferredURL: preferred, runningBundleURLs: running)
+        },
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        let generation = invalidateWordHostProbes()
         let preferred = UserDefaults.standard.string(forKey: "EquationLab.WordApplicationPath")
             .map { URL(fileURLWithPath: $0) }
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word")
-            .compactMap(\.bundleURL)
+        let runningApps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word")
+        let running = runningApps.compactMap(\.bundleURL)
+        let startedPID = runningApps.first?.processIdentifier
+        lastObservedWordPID = startedPID
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let host = WordHostInstallation.detect(preferredURL: preferred, runningBundleURLs: running)
+            let host = detect(preferred, running)
             DispatchQueue.main.async {
-                guard let self else { return }
-                completion(self.applyWordHostInstallation(host))
+                guard let self, self.wordHostProbeGeneration == generation else { return }
+                let currentPID = NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word").first?.processIdentifier
+                guard currentPID == startedPID else {
+                    self.lastObservedWordPID = currentPID
+                    self.invalidateWordHostProbes()
+                    return
+                }
+                completion(self.applyWordHostInstallation(host, expectedGeneration: generation))
             }
         }
     }
 
     @discardableResult
-    private func applyWordHostInstallation(_ host: WordHostInstallation?) -> Bool {
+    func applyWordHostInstallation(_ host: WordHostInstallation?, expectedGeneration: UInt64) -> Bool {
+        guard wordHostProbeGeneration == expectedGeneration else { return false }
         let nextPath = host?.applicationURL.path ?? ""
         let nextVersion = host?.version ?? ""
         if wordApplicationPath != nextPath { wordApplicationPath = nextPath }
@@ -131,6 +147,7 @@ extension DesktopBridge {
             return
         }
         UserDefaults.standard.set(host.applicationURL.path, forKey: "EquationLab.WordApplicationPath")
+        lastWordPluginVerification = nil
         refreshWordApplication()
         verifyWordPlugin()
     }

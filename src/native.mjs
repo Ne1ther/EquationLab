@@ -1409,10 +1409,11 @@ function renderTemplateContents(n,ctx){
     const placement=sum===defaultSum&&!forceStacked?'':sum?'\\limits':'\\nolimits';
     if(ctx.fontToken&&(variation&0x100||original&&!legacy))return `\\elStretchIntegral{${variation}}{${body}}{${lower}}{${upper}}`;
     if(variation&0x100)return preservedMacro(integralMacroName(variation),n.templateOptions,body,lower,upper);
-    // Symbol has the single integral outline, but no Unicode double/triple
-    // integral glyph. Those are compound templates; use the layout engine's
-    // template drawing rather than requesting a nonexistent Symbol character.
-    const compound=selector===15&&(['iint','iiint'].includes(command)||original&&!legacy);
+    // Original multi-glyph MathType integrals are already handled by
+    // \elStretchIntegral above when rendering with font tokens. Legacy
+    // single-char double/triple integrals (\iint/\iiint) carry their own
+    // Unicode codepoint and can use the bundled STIX upright integral glyphs.
+    const compound=selector===15&&(!ctx.fontToken&&['iint','iiint'].includes(command)||original&&!legacy);
     const operator=ctx.fontToken&&!compound?`\\mathop{${renderChar(decor[0],ctx)}}${sum?'\\limits':'\\nolimits'}`:`\\${command}${placement}`;
     return `${operator}${variation&0x10?`_{${lower}}`:''}${variation&0x20?`^{${upper}}`:''}{${body}}`;
   }

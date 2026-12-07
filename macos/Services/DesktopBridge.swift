@@ -166,7 +166,23 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     @Published var wordDocumentRequestPending = false
     var lastWordPluginVerification: (date: Date, wordPID: pid_t?)?
     var lastPowerPointPluginVerification: (date: Date, pptPID: pid_t?)?
+    var wordHostProbeGeneration: UInt64 = 0
+    var powerPointHostProbeGeneration: UInt64 = 0
+    var lastObservedWordPID: pid_t?
+    var lastObservedPowerPointPID: pid_t?
     private(set) var lastEndedNativeHost = "word"
+
+    @discardableResult
+    func invalidateWordHostProbes() -> UInt64 {
+        wordHostProbeGeneration &+= 1
+        return wordHostProbeGeneration
+    }
+
+    @discardableResult
+    func invalidatePowerPointHostProbes() -> UInt64 {
+        powerPointHostProbeGeneration &+= 1
+        return powerPointHostProbeGeneration
+    }
     var activeHostBundleIdentifier: String {
         activeNativeHost == "powerpoint" ? PowerPointHostInstallation.bundleIdentifier : "com.microsoft.Word"
     }
@@ -356,6 +372,8 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
                     guard let self else { return }
                     self.refreshRunningOfficeHosts()
                     if isWord {
+                        self.invalidateWordHostProbes()
+                        self.lastObservedWordPID = NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word").first?.processIdentifier
                         if launched {
                             self.updateWorkspacePollingSchedule()
                             self.syncActiveWordWorkspace()
@@ -365,6 +383,8 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
                         self.verifyWordPlugin()
                     }
                     if isPowerPoint {
+                        self.invalidatePowerPointHostProbes()
+                        self.lastObservedPowerPointPID = NSRunningApplication.runningApplications(withBundleIdentifier: PowerPointHostInstallation.bundleIdentifier).first?.processIdentifier
                         self.lastPowerPointPluginVerification = nil
                         if launched {
                             self.updateWorkspacePollingSchedule()

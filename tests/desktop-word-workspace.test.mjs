@@ -705,7 +705,7 @@ test('Switching between documents with identical formulas and names opens a fres
  e.behavior(async action=>action==='wordWorkspaceStatus'?workspaceStatus(1,'B','same.docx'):undefined);
  assert.equal(await e.workspace.syncCurrent(),true);
  assert.deepEqual(e.calls.filter(c=>c.action==='detach').length,1);
- const opening=e.calls.find(c=>c.action==='wordDocumentOpen');assert.deepEqual(JSON.parse(JSON.stringify(opening.payload)),{});
+ const opening=e.calls.find(c=>c.action==='wordDocumentOpen');assert.deepEqual(JSON.parse(JSON.stringify(opening.payload)),{documentIdentity:'B'});
  assert.equal(e.workspace.visibleSource(null),null,'the old formula list is hidden while the new Word document is being read');
 });
 
@@ -1448,4 +1448,75 @@ test('PowerPoint sessions isolate Word workspace polling and cleanly switch back
  assert.ok(detachIdx>=0&&openIdx>detachIdx,'PowerPoint session must detach before requesting Word document');
  assert.equal(e.state.wordTicket,null);
  assert.equal(e.calls[openIdx].payload.documentIdentity,wordDoc.documentIdentity);
+});
+
+test('P0-1: first automatic Word open failure arms bounded recovery and cancels cleanly on doc switch, draft edit, or new ticket',async()=>{
+ // 1. Initial follow passes documentIdentity explicitly and recovers with bounded backoff (+4s) when first open fails.
+ {
+  let now=0,seq=0,shouldFail=true;
+  const e=setup();
+  e.api.now=()=>now;
+  e.behavior(async(action,payload)=>{
+   if(action==='wordWorkspaceStatus')return catalogStatus('word:A');
+   if(action==='wordDocumentOpen'){const id=(++seq).toString(16).padStart(64,'0');return {requestId:id,state:'queued'};}
+   if(action==='wordDocumentStatus')return shouldFail?{requestId:payload.requestId,state:'failed'}:{requestId:payload.requestId,state:'queued'};
+  });
+  assert.equal(await e.workspace.syncCurrent(),true);
+  await new Promise(resolve=>setImmediate(resolve));
+  const opens=()=>e.calls.filter(c=>c.action==='wordDocumentOpen');
+  assert.equal(opens().length,1);
+  assert.deepEqual(JSON.parse(JSON.stringify(opens()[0].payload)),{documentIdentity:'word:A'});
+  assert.equal(e.workspace.documentReadState,'failed');
+
+  // Before backoff deadline, polling waits quietly.
+  now=3000;
+  assert.equal(await e.workspace.syncCurrent(),false);
+  assert.equal(opens().length,1);
+
+  // At +4s, bounded auto-recovery retries with explicit documentIdentity and succeeds once Word delivers.
+  shouldFail=false;
+  now=4000;
+  assert.equal(await e.workspace.syncCurrent(),true);
+  assert.equal(opens().length,2);
+  assert.deepEqual(JSON.parse(JSON.stringify(opens()[1].payload)),{documentIdentity:'word:A'});
+  const incoming={...document(),documentIdentity:'word:A',insertion:false,activeIndex:0};
+  assert.equal(await e.workspace.prepareIncoming(incoming,'2'.padStart(64,'0')),false,'auto-recovery never blindly approves discarding standalone drafts');
+  e.workspace.accepted(incoming);
+  assert.equal(e.workspace.documentReadState,null);
+ }
+
+ // 2. Cancels scheduled or in-flight recovery on document switch, dirty draft, or new ticket.
+ for(const cancelReason of ['switch','dirty','new-ticket']){
+  let now=0,seq=0;
+  const e=setup();
+  e.api.now=()=>now;
+  let activeId='word:A';
+  e.behavior(async(action,payload)=>{
+   if(action==='wordWorkspaceStatus')return catalogStatus(activeId);
+   if(action==='wordDocumentOpen'){const id=(++seq).toString(16).padStart(64,'0');return {requestId:id,state:'queued'};}
+   if(action==='wordDocumentStatus')return {requestId:payload.requestId,state:'failed'};
+  });
+  assert.equal(await e.workspace.syncCurrent(),true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(seq,1);
+
+  if(cancelReason==='switch'){
+   activeId='word:B';
+   now=1000;
+   assert.equal(await e.workspace.syncCurrent(),true,'switching to word:B opens word:B immediately instead of waiting on word:A retry');
+   assert.equal(e.calls.filter(c=>c.action==='wordDocumentOpen').at(-1).payload.documentIdentity,'word:B');
+  }else if(cancelReason==='dirty'){
+   e.state.draftChanged=true;
+   now=5000;
+   assert.equal(await e.workspace.syncCurrent(),false,'dirty standalone draft must cancel recovery');
+   assert.equal(seq,1);
+  }else{
+   const incoming={...document(),documentIdentity:'word:C',insertion:false,activeIndex:0};
+   e.state.source=incoming;e.state.wordTicket=ticket;
+   e.workspace.accepted(incoming);
+   now=5000;
+   assert.equal(await e.workspace.syncCurrent(),false,'a new accepted ticket clears previous recovery');
+   assert.equal(seq,1);
+  }
+ }
 });

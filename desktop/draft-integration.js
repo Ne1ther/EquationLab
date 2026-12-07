@@ -36,8 +36,54 @@
   // Clearing this launch’s record also removes its staged recovery document.
   canClearCleanDraft:()=>!source?.recoveredDraft,
   changed:publish,onSaved:()=>{if(recoveryError){recoveryError='';publish();}},onError:()=>{recoveryError='本地草稿备份未完成，请先保存或导出当前公式。';publish();}});
+ function captureDegradedRebuild(){
+  const current=draftChanges();if(!current)return null;
+  const {layout,knownLayout,outcomeUnknown,patch}=current;
+  const typography=window.desktopTypographySnapshot?.()??patch;
+  if(selected?.editorNumberingRequested&&knownLayout&&!layout.mode.startsWith('numbered-'))layout.mode='numbered-right';
+  return {draft:{latex:mf.value,mode:'rebuild',...typography?{typography}:{},...knownLayout?{layout}:{},replacements:{},outcomeUnknown}};
+ }
  // An unchanged snapshot may have been removed by another app launch.
- window.nativeFlushDraft=async()=>{try{return await window.draftRecovery.flush({force:true});}catch(error){recoveryError='本地草稿备份未完成，请先保存或导出当前公式。';publish();return false;}};
+ // Distinguish 'skipped' (clean/no backup needed), 'backed_up', and 'failed'.
+ window.lastDraftFlushStatus={ok:true,status:'skipped'};
+ async function flushDraftInternal({degradeToRebuild=false}={}){
+  if(typeof window.draftRecovery?.flushDetailed!=='function'&&typeof window.draftRecovery?.flush!=='function'){
+   window.lastDraftFlushStatus={ok:true,status:'skipped'};
+   return window.lastDraftFlushStatus;
+  }
+  try{
+   const result=typeof window.draftRecovery.flushDetailed==='function'
+    ?await window.draftRecovery.flushDetailed({force:true})
+    :((await window.draftRecovery.flush({force:true}))?{ok:true,status:draftChanges()?'backed_up':'skipped'}:{ok:false,status:'failed'});
+   if(result.ok){
+    window.lastDraftFlushStatus=result;
+    return result;
+   }
+   recoveryError='本地草稿备份未完成，请先保存或导出当前公式。';publish();
+   window.lastDraftFlushStatus={ok:false,status:'failed'};
+   return window.lastDraftFlushStatus;
+  }catch(error){
+   if(degradeToRebuild){
+    const fallback=captureDegradedRebuild();
+    if(fallback){
+     try{
+      await native('draftSave',{clientId:id,...fallback});
+      if(recoveryError){recoveryError='';publish();}
+      window.lastDraftFlushStatus={ok:true,status:'backed_up',degraded:true};
+      return window.lastDraftFlushStatus;
+     }catch{}
+    }
+   }
+   recoveryError='本地草稿备份未完成，请先保存或导出当前公式。';publish();
+   window.lastDraftFlushStatus={ok:false,status:'failed',error:error?.message??'Draft backup failed'};
+   return window.lastDraftFlushStatus;
+  }
+ }
+ window.nativeFlushDraft=async options=>{
+  const result=await flushDraftInternal(options&&typeof options==='object'?options:{});
+  return options?.detailed?result:result.ok;
+ };
+ window.nativeFlushDraftStatus=options=>window.nativeFlushDraft({...(options&&typeof options==='object'?options:{}),detailed:true});
  window.materializeUnknownDraft=async()=>{if(!await window.nativeFlushDraft())return null;return native('draftRestore',{id,clientId:id});};
  window.clearSavedDrafts=async()=>{
   try{await window.draftRecovery.clear();if(window.draftRecovery.available.restored)await window.draftRecovery.discardRecovery();}

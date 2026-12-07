@@ -394,6 +394,28 @@ async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCata
   return {zip,doc,mainPart,objects,numberFormat,numberingRevision,hasLegacyNumbering};
 }
 
+export async function assertDocxCopyWritable(zip,mainPart) {
+  if(Object.keys(zip.files).some(name=>/^_xmlsignatures\//i.test(name))) {
+    throw Error('Signed documents cannot be changed by the copy engine');
+  }
+  const relationshipFile=zip.file(mainPart.replace(/([^/]+)$/,'_rels/$1.rels'));
+  const relationships=relationshipFile?parseXml(await relationshipFile.async('string')):null;
+  const links=Array.from(relationships?.getElementsByTagNameNS(NS.rels,'Relationship')??[])
+    .filter(link=>link.getAttribute('Type')===NS.r+'/settings');
+  if(links.length>1||links[0]?.getAttribute('TargetMode')==='External') {
+    throw Error('Ambiguous document settings relationship');
+  }
+  const settingsPath=links.length?resolveDocxPart(links[0].getAttribute('Target'),mainPart):null;
+  if(settingsPath&&!zip.file(settingsPath))throw Error('DOCX settings part is missing');
+  for(const name of new Set([settingsPath,posix.join(posix.dirname(mainPart),'settings.xml')])) {
+    if(!name||!zip.file(name))continue;
+    const settings=parseXml(await zip.file(name).async('string'));
+    const protectedDocument=Array.from(settings.getElementsByTagNameNS(NS.w,'documentProtection'))
+      .some(node=>/^(?:1|true|on)$/i.test(node.getAttributeNS(NS.w,'enforcement')??''));
+    if(protectedDocument)throw Error('Protected documents require an authorized Word host operation');
+  }
+}
+
 export async function editDocx(buffer,index,replacements,{typography,ruler}={}) {
   if(replacements==null)throw Error('Invalid character replacement');
   return updateDocx(buffer,index,ole=>editFormulaOle(ole,{replacements,typography}),ruler);
@@ -409,6 +431,7 @@ export async function editDocxBatch(buffer,edits) {
   if(!Array.isArray(edits)||edits.length===0)throw Error('Expected a nonempty equation edit list');
   const editIndices=new Set(edits.map(edit=>edit?.index));
   const document=await inspectWordPackage(await JSZip.loadAsync(buffer),{wordPreviewLimits:true,editIndices});
+  await assertDocxCopyWritable(document.zip,document.mainPart);
   const seen=new Set();
   const allowed=new Set(['index','expectedNativeSha256','latex','replacements','typography','ruler']);
   const updates=edits.map(edit=>{
@@ -460,6 +483,7 @@ export function sharedNumberRangeNodes(object,paragraph,scan){
 export async function arrangeDocx(buffer,{indices,layout={},defaultNumberingFamily='equationlab'}={}) {
   if(!['equationlab','mathtype'].includes(defaultNumberingFamily))throw Error('Invalid numbering family');
   const {zip,doc,objects,mainPart}=await inspectDocx(buffer),targets=indices??objects.map(o=>o.index);
+  await assertDocxCopyWritable(zip,mainPart);
   const documentFamily=objects.some(o=>o.layout.bookmarkName&&o.layout.numberingFamily!=='mathtype')?'equationlab':objects.some(o=>o.layout.numberingFamily==='mathtype')?'mathtype':defaultNumberingFamily;
   if(!Array.isArray(targets)||!targets.length||new Set(targets).size!==targets.length)throw Error('请选择互不重复的公式');
   const serializer=new XMLSerializer(),changedParts=new Map();
@@ -558,7 +582,9 @@ function isFieldlessEquationLabExport(zip,mainPart,doc,objects,relationships){
 }
 
 async function updateDocx(buffer,index,transform,ruler) {
-  const {zip,objects}=await inspectWordPackage(await JSZip.loadAsync(buffer),{wordPreviewLimits:true,editIndices:new Set([Number(index)])}), obj=objects[index]; if(!obj) throw Error('Equation index not found');
+  const {zip,mainPart,objects}=await inspectWordPackage(await JSZip.loadAsync(buffer),{wordPreviewLimits:true,editIndices:new Set([Number(index)])});
+  await assertDocxCopyWritable(zip,mainPart);
+  const obj=objects[index]; if(!obj) throw Error('Equation index not found');
   return (await updateDocxObjects(buffer,zip,[{object:obj,transform,ruler}],{skipUnchanged:true})).bytes;
 }
 

@@ -4,11 +4,11 @@ import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 const controller=await readFile(new URL('../desktop/draft-recovery.js',import.meta.url),'utf8'),integration=await readFile(new URL('../desktop/draft-integration.js',import.meta.url),'utf8'),app=await readFile(new URL('../desktop/app.js',import.meta.url),'utf8');
 const id='aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa',old='bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb';
-function editor({recovered,restoreResult=recovered}={}){
+function editor({recovered,restoreResult=recovered,onNative}={}){
  const calls=[],elements=new Map();let inputs=[],timer=0,composing=false;
  const element=id=>{if(!elements.has(id))elements.set(id,{value:({'layout-mode':'inline','layout-format':'(#E1)','layout-chapter':'1','layout-section':'1'})[id]??'',disabled:false,listeners:{},addEventListener(name,fn){this.listeners[name]=fn;},querySelectorAll:()=>inputs});return elements.get(id);};
  const c=vm.createContext({crypto:{randomUUID:()=>id},setTimeout:()=>++timer,clearTimeout(){},window:{},source:null,selected:null,mode:'rebuild',wordTicket:null,wordOutcomeUnknown:false,wordSaveQueued:false,wordCommitRunning:null,busy:false,editingRuler:undefined,mf:{value:''},$:element,
-  native:async(action,payload)=>{calls.push({action,payload:JSON.parse(JSON.stringify(payload??{}))});if(action==='draftStatus')return recovered&&!(restoreResult?.available===false&&calls.some(c=>c.action==='draftRestore'))?{available:true,id:old,updatedAt:100,outcomeUnknown:recovered.draft.outcomeUnknown}:{available:false};if(action==='draftRestore')return restoreResult;if(action==='confirmWordSessionSwitch')return {discard:true};return {};},
+  native:async(action,payload)=>{calls.push({action,payload:JSON.parse(JSON.stringify(payload??{}))});if(onNative){const overridden=await onNative(action,payload);if(overridden!==undefined)return overridden;}if(action==='draftStatus')return recovered&&!(restoreResult?.available===false&&calls.some(c=>c.action==='draftRestore'))?{available:true,id:old,updatedAt:100,outcomeUnknown:recovered.draft.outcomeUnknown}:{available:false};if(action==='draftRestore')return restoreResult;if(action==='confirmWordSessionSwitch')return {discard:true};return {};},
   requestWorkbenchSync(){},message(){},renderModes(){inputs=(c.selected?.characters??[]).map(char=>({dataset:{offset:String(char.offset)},value:char.char}));},
   sourceEditMode:()=>c.mode,wordLayout:()=>({mode:element('layout-mode').value,numberFormat:element('layout-format').value,chapter:Number(element('layout-chapter').value),section:Number(element('layout-section').value)}),
   wordSessionChanged:()=>c.mode==='characters'||c.mf.value!==c.selected?.editorBaseline,
@@ -131,4 +131,48 @@ test('character replacement production entry schedules backup without changing i
  const source=app.slice(app.indexOf('async function previewCharacterEdit()'),app.indexOf("$('mode-characters').onclick"));
  let scheduled=0,checks=0;const c=vm.createContext({window:{draftRecovery:{schedule:()=>scheduled++}},revision:0,valid:true,validationPending:false,controls(){},timer:1,clearTimeout(){},validate:async()=>{checks++;}});
  vm.runInContext(source,c);await c.previewCharacterEdit();assert.equal(scheduled,1);assert.equal(checks,1);
+});
+test('P1-5: nativeFlushDraftStatus distinguishes skipped, backed_up, degraded rebuild fallback, and failed backups',async()=>{
+ // 1. Clean editor -> skipped (no draftSave call)
+ {
+  const {c,calls}=editor();await c.window.draftRecovery.initialize();
+  const res=await c.window.nativeFlushDraftStatus();
+  assert.deepEqual({...res},{ok:true,status:'skipped'});
+  assert.equal(calls.some(call=>call.action==='draftSave'),false);
+ }
+ // 2. Dirty editor -> backed_up
+ {
+  const {c}=editor();await c.window.draftRecovery.initialize();
+  c.mf.value='x^2+1';
+  const res=await c.window.nativeFlushDraftStatus();
+  assert.deepEqual({...res},{ok:true,status:'backed_up'});
+ }
+ // 3. Source-bound draftSave fails -> rebuild mode degrades to LaTeX+typography without source; structure mode fails without dropping warning.
+ {
+  const {c,calls}=editor({
+   onNative:(action,payload)=>{
+    if(action==='draftSave'&&payload?.source)throw Error('source staging failed');
+   },
+  });
+  await c.window.draftRecovery.initialize();
+  c.source={path:'/private/doc.docx',objects:[{index:0,latex:'x+1',nativeSha256:'f'.repeat(64)}]};
+  c.selectObject(0);
+  c.mf.value='x+2';
+
+  // Structure-dependent mode (degradeToRebuild: false) fails cleanly and surfaces recoveryError.
+  const failed=await c.window.nativeFlushDraftStatus({degradeToRebuild:false});
+  assert.equal(failed.ok,false);
+  assert.equal(failed.status,'failed');
+  assert.ok(c.window.draftRecoveryState.error.length>0);
+
+  // Rebuild mode (degradeToRebuild: true) degrades cleanly to LaTeX + typography parameters without source.
+  const degraded=await c.window.nativeFlushDraftStatus({degradeToRebuild:true});
+  assert.equal(degraded.ok,true);
+  assert.equal(degraded.status,'backed_up');
+  assert.equal(degraded.degraded,true);
+  const lastSave=calls.filter(call=>call.action==='draftSave').at(-1);
+  assert.equal(lastSave.payload.source,undefined,'degraded rebuild backup omits failing source binding');
+  assert.equal(lastSave.payload.draft.mode,'rebuild');
+  assert.equal(lastSave.payload.draft.latex,'x+2');
+ }
 });

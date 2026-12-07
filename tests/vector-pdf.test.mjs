@@ -148,8 +148,23 @@ test('Font metrics helper rejects invalid or unsafe text-glyph payloads',()=>{
   ['unfilled glyph',{...baseOutline,fill:'none'}],
   ['mirrored matrix',{...baseOutline,matrix:[-1,0,0,-1,0,0]}]
  ];
- for(const [label,outline]of invalidCases){
+  for(const [label,outline]of invalidCases){
   const res=run({...baseRequest,vector:[outline]});
   assert.ok(typeof res.error==='string'&&res.error.length>0,`${label} must be rejected`);
  }
+});
+
+test('Upright STIX OTF integrals stay vector paths while regular text embeds TrueType subsets, and empty paths are skipped',async()=>{
+ const ole=makeNewOle('\\int_0^1 x^2');
+ const result=await nativePdf(ole);
+ const pdf=Buffer.from(result.pdf,'base64').toString('latin1');
+ assert.match(pdf,/^%PDF-/);
+ assert.match(pdf,/\/FontFile2\b/,'ordinary characters must stay TrueType subsets');
+ assert.doesNotMatch(pdf,/\/FontFile3\b/,'STIX OTF integral must draw as vector path, not CFF/FontFile3');
+ assert.doesNotMatch(pdf,/\/Subtype\s*\/Image/);
+
+ // P1-2: zero-command empty <path d=""/> must be ignored rather than emitting blank vector ops.
+ const parsed=vectorPdfRequest('<svg viewBox="0 0 10 10"><path d=""/><path d="M0 0L10 10"/></svg>',10,10);
+ assert.equal(parsed.vector.length,1);
+ assert.deepEqual(parsed.vector[0].commands,[{op:'M',values:[0,0]},{op:'L',values:[10,10]}]);
 });

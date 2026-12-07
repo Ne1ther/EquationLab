@@ -24,6 +24,7 @@ import {isStoredPreviewCandidate,pngPreviewDimensions,previewDataUrl} from './pr
 const adaptor=liteAdaptor();RegisterHTMLHandler(adaptor);
 const {mtExtraOperators={}}=JSON.parse(readFileSync(new URL('./native-template-pieces.json',import.meta.url)));
 const stixFences=JSON.parse(readFileSync(new URL('./stix-fences.json',import.meta.url)));
+const stixIntegrals=JSON.parse(readFileSync(new URL('./stix-integrals.json',import.meta.url)));
 const symbolAngleOutlines=Object.freeze({0x2329:0x3008,0x232a:0x3009,0x27e8:0x3008,0x27e9:0x3009});
 new CommandMap('equation-native-glyphs',{elglyph:'Glyph',elprime:'Prime',elroot:'Root',elmeta:'Metadata',elruler:'Ruler',elrows:'PileRows',elwhite:'WhiteFence',elbar:'Bar',elDoubleArrow:'DoubleArrow',elStretchIntegral:'StretchIntegral',elJstat:'Jstat',overrightharpoon:'Harpoon',underrightharpoon:'Harpoon'},{Glyph(parser,name){
  const variant=parser.GetArgument(name),size=Number(parser.GetArgument(name)),code=Number.parseInt(parser.GetArgument(name),16),color=parser.GetArgument(name);
@@ -92,16 +93,44 @@ function helperRequest(request){
   return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{if(worker===current)worker=null;current.pending=null;current.child.kill();reject(Error('原生字体工具超时'));},15000);current.pending={resolve,reject,timer};current.child.stdout.ref?.();current.child.stdin.ref?.();current.child.stdin.write(JSON.stringify(request)+'\n',error=>{if(error){clearTimeout(timer);current.pending=null;if(worker===current)worker=null;reject(error);}});});
  });workerTail=result.catch(()=>{});return result;
 }
-function faceKey({font,style,fallbackFonts}){
- return font.toLowerCase()+'\0'+style+'\0'+(fallbackFonts?.join('\0')??'');
+function faceKey({font,style,fallbackFonts,stixIntegral}){
+ return font.toLowerCase()+'\0'+style+'\0'+(fallbackFonts===undefined?'!':fallbackFonts.join('\0'))+(stixIntegral?'\0integral':'');
 }
 async function metrics(faces){
+ // Pre-extracted OFL STIX Two Math upright display integrals: zero runtime
+ // helper cost, pure vector paths (trueType: false), no CoreText lookup.
+ for(const face of faces)if(face.stixIntegral){
+  const key=faceKey(face),old=glyphCache.get(key),glyphs={...old?.glyphs};
+  for(const code of face.characters){
+   const source=stixIntegrals.glyphs[code];
+   if(source&&!glyphs[code]){
+    glyphs[code]={advance:source.advance,height:source.height,depth:source.depth,bottom:source.bottom,left:source.left,right:source.right,path:source.path,postscript:stixIntegrals.font.postscript,glyphId:0,trueType:false,syntheticItalic:false,syntheticBold:false};
+    glyphCount++;
+   }
+  }
+  glyphCache.set(key,{...old,font:face.font,style:0,postscript:stixIntegrals.font.postscript,syntheticItalic:false,syntheticBold:false,outlineSource:'stix-two-math-ofl',glyphs});
+ }
  // Preserve the MTEF font declaration while using the shipped, licensed STIX
  // outlines for these three operators. Report the actual outline source.
- for(const face of faces)if(face.font.toLowerCase()==='mt extra'&&face.style===0){const key=faceKey(face),old=glyphCache.get(key),glyphs={...old?.glyphs};let postscript=old?.postscript;for(const code of face.characters){const source=mtExtraOperators[code];if(source&&!glyphs[code]){const [left,bottom,right,top]=source.bounds;glyphs[code]={advance:source.advance,height:Math.max(0,top),depth:Math.max(0,-bottom),left,right,path:source.path};postscript=source.postscript;glyphCount++;}}glyphCache.set(key,{font:face.font,style:0,postscript:postscript??'STIXTwoMath-Regular',syntheticItalic:false,syntheticBold:false,outlineSource:'stix-two-math-ofl',glyphs});}
+ for(const face of faces)if(face.font.toLowerCase()==='mt extra'&&face.style===0){const key=faceKey(face),old=glyphCache.get(key),glyphs={...old?.glyphs};let postscript=old?.postscript;for(const code of face.characters){const source=mtExtraOperators[code];if(source&&!glyphs[code]){const [left,bottom,right,top]=source.bounds;glyphs[code]={advance:source.advance,height:Math.max(0,top),depth:Math.max(0,-bottom),bottom,left,right,path:source.path};postscript=source.postscript;glyphCount++;}}glyphCache.set(key,{...old,font:face.font,style:0,postscript:postscript??'STIXTwoMath-Regular',syntheticItalic:old?.syntheticItalic??false,syntheticBold:old?.syntheticBold??false,outlineSource:'stix-two-math-ofl',glyphs});}
  const needed=[];
  for(const face of faces){const cached=glyphCache.get(faceKey(face)),characters=[...new Set(face.characters)].filter(code=>!cached?.glyphs[code]);stats.glyphMisses+=characters.length;stats.glyphHits+=new Set(face.characters).size-characters.length;if(characters.length)needed.push({...face,characters});}
- if(needed.length){const response=await helperRequest({faces:needed});for(const [index,face] of response.faces.entries()){const key=faceKey(needed[index]),old=glyphCache.get(key);glyphCount+=Object.keys(face.glyphs).filter(code=>!old?.glyphs[code]).length;glyphCache.delete(key);glyphCache.set(key,{...face,glyphs:{...old?.glyphs,...face.glyphs}});}}
+ if(needed.length){
+  const response=await helperRequest({faces:needed});
+  for(const [index,face] of response.faces.entries()){
+   const key=faceKey(needed[index]),old=glyphCache.get(key);
+   glyphCount+=Object.keys(face.glyphs).filter(code=>!old?.glyphs[code]).length;
+   glyphCache.delete(key);
+   // Preserve face-level primary metrics/metadata across incremental delta
+   // fetches so a later fallback glyph never contaminates cached face metrics.
+   glyphCache.set(key,{
+    ...face,
+    ...(old?.metrics?{metrics:old.metrics,postscript:old.postscript,syntheticItalic:old.syntheticItalic,syntheticBold:old.syntheticBold}:{}),
+    ...(old?.outlineSource?{outlineSource:old.outlineSource}:{}),
+    glyphs:{...old?.glyphs,...face.glyphs}
+   });
+  }
+ }
  const result=faces.map(face=>{const cached=glyphCache.get(faceKey(face));if(!cached&&face.characters.length)throw Error('Missing CoreText glyph response');return {...cached,...face,glyphs:Object.fromEntries(face.characters.map(code=>[code,cached.glyphs[code]]))};});
  // Eviction occurs after building this response, so a large valid request can
  // use its own glyphs even when it crosses the cache capacity.
@@ -226,8 +255,8 @@ async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnk
  // Full preference. The original explicit point sizes remain authoritative.
  if(!prefs){if(states.size!==1)throw Error('Preference-free rendering requires a single explicit native glyph');full=states.values().next().value.size;}
  const faces=[],faceIds=new Map();
- const registeredGlyph=(code,font,style,size,color,fallbackFonts=textFontFallbacks(font))=>{
-  const face={font,style,fallbackFonts},key=faceKey(face);let index=faceIds.get(key);
+ const registeredGlyph=(code,font,style,size,color,fallbackFonts=textFontFallbacks(font),{stixIntegral=false}={})=>{
+  const face={font,style,fallbackFonts,...stixIntegral?{stixIntegral:true}:{}},key=faceKey(face);let index=faceIds.get(key);
   if(index===undefined){index=faces.length;faceIds.set(key,index);faces.push({...face,characters:[]});}
   if(!faces[index].characters.includes(code))faces[index].characters.push(code);
   return `\\elglyph{el${index}}{${size/full}}{${code.toString(16)}}{${color}}`;
@@ -240,7 +269,13 @@ async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnk
   // shipped STIX face for preview only; keep the source MTEF font and bytes.
   // Old Equation Lab objects also used ASCII '-' in Symbol; render it as a
   // mathematical minus without changing stored data or text hyphens.
-  const symbol=state.font.toLowerCase()==='symbol',symbolStar=symbol&&n.code===0x2a;
+  const lowerFont=state.font.toLowerCase(),symbol=lowerFont==='symbol',symbolStar=symbol&&n.code===0x2a;
+  // Upgrade default math integrals (\int, \iint, \iiint, \oint, ...) to the
+  // bundled STIX Two Math upright optical display glyphs (.updsp), matching
+  // Windows MathType's upright silhouette instead of Apple Symbol's slanted
+  // overflowing integral. Preserve source MTEF bytes untouched.
+  const useStixIntegral=state.style===0&&!!stixIntegrals.glyphs[n.code]&&(symbol||lowerFont==='stix two math'||lowerFont==='cambria math'||usesBundledMathOutline(n.code,state.font,state.encoding));
+  if(useStixIntegral)return registeredGlyph(n.code,'STIX Two Math',0,state.size,state.color,undefined,{stixIntegral:true});
   // The macOS Symbol cmap exposes its own angleleft/angleright outlines at
   // U+3008/3009, not the old MathType U+2329/232A or modern math U+27E8/27E9.
   // These are the same named Symbol glyphs (not a CJK-font substitution).
@@ -287,39 +322,53 @@ async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnk
  const usedFaceCount=faces.length;
  // Function Full space advance drives the recovered token-gap arithmetic.
  // Request that face even when the formula contains only Variable glyphs.
- if(prefs?.styles[1]?.font){const definition=prefs.styles[1],index=faces.findIndex(f=>f.font===definition.font&&f.style===definition.style);if(index<0)faces.push({font:definition.font,style:definition.style,fallbackFonts:textFontFallbacks(definition.font),characters:[32,61,120,73]});else for(const code of [32,61,120,73])if(!faces[index].characters.includes(code))faces[index].characters.push(code);}
+ // Match by exact faceKey so fallback-tagged East Asian slots never hijack it.
+ let functionFaceIndex=-1,symbolFaceIndex=-1;
+ if(prefs?.styles[1]?.font){const definition=prefs.styles[1],probe={font:definition.font,style:definition.style,fallbackFonts:textFontFallbacks(definition.font)},probeKey=faceKey(probe);let index=faces.findIndex(f=>faceKey(f)===probeKey);if(index<0){index=faces.length;faces.push({...probe,characters:[32,61,120,73]});}else for(const code of [32,61,120,73])if(!faces[index].characters.includes(code))faces[index].characters.push(code);functionFaceIndex=index;}
  // 677140 takes the mathematical axis from Symbol Full independently of the
  // Function Full ascent/x-height. Keep those two font probes separate.
- if(prefs?.styles[5]?.font){const definition=prefs.styles[5],index=faces.findIndex(f=>f.font===definition.font&&f.style===definition.style);if(index<0)faces.push({font:definition.font,style:definition.style,fallbackFonts:textFontFallbacks(definition.font),characters:[61]});else if(!faces[index].characters.includes(61))faces[index].characters.push(61);}
- const nativeFaces=await metrics(faces),font=formulaFont(),layout=createNativeLayout(prefs,full,nativeFaces);
+ if(prefs?.styles[5]?.font){const definition=prefs.styles[5],probe={font:definition.font,style:definition.style,fallbackFonts:textFontFallbacks(definition.font)},probeKey=faceKey(probe);let index=faces.findIndex(f=>faceKey(f)===probeKey);if(index<0){index=faces.length;faces.push({...probe,characters:[61]});}else if(!faces[index].characters.includes(61))faces[index].characters.push(61);symbolFaceIndex=index;}
+ const nativeFaces=await metrics(faces),font=formulaFont(),layout=createNativeLayout(prefs,full,nativeFaces,{functionFace:functionFaceIndex>=0?nativeFaces[functionFaceIndex]:undefined,symbolFace:symbolFaceIndex>=0?nativeFaces[symbolFaceIndex]:undefined});
  for(const [name,value]of Object.entries(layout.fontParameters??{}))if(value!==undefined)font.params[name]=value;
  for(let i=0;i<nativeFaces.length;i++){
   const name='el'+i; font.createVariant(name,'normal');font.variant[name].cacheID=name;
   const chars={};for(const [code,g]of Object.entries(nativeFaces[i].glyphs))chars[code]=[g.height/1000,g.depth/1000,g.advance/1000,{p:g.path.replace(/^M/,''),ic:Math.max(0,g.right-g.advance)/1000}];font.defineChars(name,chars);
  }
  const tex=new TeX({packages:[...AllPackages.filter(p=>!['noerrors','noundefined'].includes(p)),'equation-native-fonts']});
- tex.postFilters.add(({data})=>data.root.walkTree(node=>{const ratio=node.getProperty('equationNativeSize');if(ratio){node.attributes.set('scriptlevel',0);node.attributes.set('mathsize',ratio+'em');}}),10);
+ // MTEF supplies exact explicit point sizes (equationNativeSize / elNativeBoxRatio)
+ // on every glyph and template. Keep MathJax template containers at scriptlevel=0 so
+ // radicals/fractions/tables inside fractions or scripts are not double-scaled by 0.71x.
+ tex.postFilters.add(({data})=>data.root.walkTree(node=>{
+  const ratio=node.getProperty('equationNativeSize');
+  if(ratio){node.attributes.set('scriptlevel',0);node.attributes.set('mathsize',ratio+'em');}
+  else if(prefs&&['mfrac','msqrt','mroot','mtable','mrow','inferredMrow','msub','msup','msubsup','munder','mover','munderover','menclose','mpadded'].includes(node.kind)){
+   node.attributes.set('scriptlevel',0);
+  }
+ }),10);
  tex.postFilters.add(layout.postFilter,20);
  const doc=mathjax.document('',{InputJax:tex,OutputJax:new SVG({fontCache:'local',font,wrapperFactory:layout.factory,mathmlSpacing:true})});
  let svg=adaptor.outerHTML(doc.convert(latex,{display:false}));if(svg.includes('data-mjx-error'))throw Error('原生字体排版失败: '+(svg.match(/data-mjx-error="([^"]*)"/)?.[1]??'unknown layout error'));
  svg=svg.slice(svg.indexOf('<svg'),svg.lastIndexOf('</svg>')+6);
  const [,view]=/viewBox="([^"]+)"/.exec(svg),[x,y,w,h]=view.split(/\s+/).map(Number);
- const left=Math.max(0,...nativeFaces.slice(0,usedFaceCount).flatMap(f=>Object.values(f.glyphs).map(g=>-g.left))),right=20;
  // MathType 7.8 picture box contract (mathtype.ex_ 0x679aa0 -> 0x69a2a0 ->
  // 0x698380 PicturePadding default 2pt -> USER32!InflateRect(rc, +2pt, +2pt);
  // LineBoxClass 0x67b430 initializes line top to baseline - M0).
- // Union layout box with actual vector ink first, enforce the top-line M0
- // ascent floor, round ascent/descent/width UP to whole points (32 internal
- // units), then inflate all four sides by 2pt so Word line spacing and
- // baseline depth match Windows MathType WMF boxes.
+ // Union layout box with actual transformed vector ink first (which already
+ // captures any leading negative left bearing or trailing overhang without
+ // adding phantom left padding for mid-equation italic letters), enforce the
+ // top-line M0 ascent floor, round ascent/descent/width UP to whole points,
+ // then inflate all four sides by 2pt so Word line spacing and baseline depth
+ // match Windows MathType WMF boxes.
  const ink=vectorInkBounds(vectorPdfRequest(svg,1,1)),picturePadding=2,unitsPerPt=1000/full;
- const minX=Math.min(x-left,ink?.[0]??x),minY=Math.min(y,ink?.[1]??y),maxX=Math.max(x+w+right,ink?.[2]??x+w),maxY=Math.max(y+h,ink?.[3]??y+h);
+ const minX=Math.min(x,ink?.[0]??x),minY=Math.min(y,ink?.[1]??y),maxX=Math.max(x+w,ink?.[2]??x+w),maxY=Math.max(y+h,ink?.[3]??y+h);
  const ceilPt=v=>Math.ceil(Math.max(0,v)-1e-6);
  const lineMinAscentPt=(layout.lineMinAscent??0)*full;
  const rawWidthPt=Math.max(0,(maxX-minX)*full/1000);
  const rawAscentPt=Math.max(lineMinAscentPt,-minY*full/1000);
  const rawDescentPt=Math.max(0,maxY*full/1000);
- const ascent=ceilPt(rawAscentPt)+picturePadding,descent=ceilPt(rawDescentPt)+picturePadding;
+ const totalBodyHeight=ceilPt(rawAscentPt+rawDescentPt);
+ const bodyDescent=Math.min(totalBodyHeight,ceilPt(rawDescentPt));
+ const ascent=totalBodyHeight-bodyDescent+picturePadding,descent=bodyDescent+picturePadding;
  const width=Math.max(2,ceilPt(rawWidthPt))+2*picturePadding,height=ascent+descent,depth=descent;
  const boxMinX=minX-picturePadding*unitsPerPt,boxMinY=-ascent*unitsPerPt;
  svg=svg.replace(/viewBox="[^"]+"/,`viewBox="${boxMinX} ${boxMinY} ${width*unitsPerPt} ${height*unitsPerPt}"`);
@@ -329,12 +378,19 @@ async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnk
  // consumer, rather than doing unused image encoding after every keystroke.
  const png=raster?await rasterizeNativeSvg(svg,width,height,{maxWidth,maxHeight}):undefined;
  const warnings=[];function missingGlyphs(nodes){for(const n of nodes){if(n.type===2&&n.code===0xf700&&!warnings.length)warnings.push('原公式含未映射字符，方框为占位显示；原始字符数据已保留。');if(n.children)missingGlyphs(n.children);}}missingGlyphs(parsed.records);
+ const missingOutlineCodes=[];
+ for(const face of nativeFaces.slice(0,usedFaceCount)){
+  for(const [codeText,g]of Object.entries(face.glyphs)){
+   if(g?.missingOutline){const tag='U+'+Number(codeText).toString(16).toUpperCase().padStart(4,'0');if(!missingOutlineCodes.includes(tag))missingOutlineCodes.push(tag);}
+  }
+ }
+ if(missingOutlineCodes.length)warnings.push(`原公式含缺少单色矢量轮廓的字符（${missingOutlineCodes.join('、')}），预览以占位框显示；原始字符数据已保留。`);
  const textGlyphs=new Map();
  for(let i=0;i<nativeFaces.length;i++){
   const name='el'+i;
   for(const [codeText,g]of Object.entries(nativeFaces[i].glyphs)){
    const code=Number(codeText);
-   if(g?.trueType&&typeof g.postscript==='string'&&Number.isInteger(g.glyphId)&&g.glyphId>0&&g.path){
+   if(g?.trueType&&!g.missingOutline&&typeof g.postscript==='string'&&Number.isInteger(g.glyphId)&&g.glyphId>0&&g.path){
     textGlyphs.set(`${name}-${code.toString(16).toUpperCase()}`,{postscript:g.postscript,glyphId:g.glyphId,code,syntheticItalic:!!g.syntheticItalic});
    }
   }

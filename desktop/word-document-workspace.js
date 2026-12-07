@@ -1,7 +1,7 @@
 // Document thumbnails outlive an edit ticket. They never authorize a write:
 // reopening requires a fresh, Word-owned document capture and OLE session.
 window.createWordDocumentWorkspace = api => {
- let cached=null,pending=null,generation=0,selecting=false,statusFlight=null,refreshFlight=null,observedIdentity=undefined,active=null,wordDocumentUnavailable=false,unavailableIdentity=null,unavailableName='',knownRetired=new Set();
+ let cached=null,pending=null,generation=0,selecting=false,statusFlight=null,refreshFlight=null,observedIdentity=undefined,loadedIdentity=undefined,active=null,wordDocumentUnavailable=false,unavailableIdentity=null,unavailableName='',knownRetired=new Set();
  let documents=[],connected=false,insertionSupported=false,metadataFlight=null,emptyDocument=null,preparedInsertionDraft=null,awaitingPublishedIdentity=null;
  let displayedDuringLoad=null,catalogueDuringDetach=null;
  let revealRequest=null;
@@ -319,22 +319,30 @@ window.createWordDocumentWorkspace = api => {
   // and the first document parse can legitimately take more than 25 seconds.
   const deadline=api.now()+60000;
   while(pending===request){
+   if(request.autoRefresh&&!request.discardApproved&&(dirty(api.state())||api.state().wordTicket)){await cancelPending();return;}
    if(api.now()>=deadline){await api.native('wordDocumentCancel',{requestId:request.requestId}).catch(()=>{});failure(request,'未能读取 Word 当前文档。草稿仍保留，请检查 Word 后重试。');return;}
    try{
     const result=await api.native('wordDocumentStatus',{requestId:request.requestId});
     if(pending!==request)return;
+    if(request.autoRefresh&&!request.discardApproved&&(dirty(api.state())||api.state().wordTicket)){await cancelPending();return;}
     if(result.state==='empty'||result.state==='no-document'){
      if(request.expectedIdentity){
       const fresh=await readStatus();
       if(pending!==request)return;
       if(numberingReadbackInterrupted(request)){await cancelPending();return;}
       updateCatalog(fresh);
-      const matches=request.documentIdentity?result.documentIdentity===request.documentIdentity&&documents.some(item=>item.identity===request.documentIdentity):fresh.active?.identity===request.expectedIdentity;
+      const matches=request.documentIdentity
+       ?(result.documentIdentity!==undefined
+         ?result.documentIdentity===request.documentIdentity&&(!documents.length||documents.some(item=>item.identity===request.documentIdentity))
+         :fresh.active?.identity===request.documentIdentity)
+       :fresh.active?.identity===request.expectedIdentity;
       if(!fresh?.connected||!matches||fresh.retiredIdentities?.includes(request.expectedIdentity)){failure(request,'Word 当前文档已变化。草稿仍保留，请重新选择目标文档。',{allowRecovery:false});return;}
-      emptyDocument=result.state==='empty'?(request.documentIdentity?documents.find(item=>item.identity===request.documentIdentity):fresh.active):null;
+      emptyDocument=result.state==='empty'
+       ?((request.documentIdentity?documents.find(item=>item.identity===request.documentIdentity):null)||(fresh.active?.identity===request.expectedIdentity?fresh.active:null))
+       :null;
      }else emptyDocument=null;
      if((request.discardApproved||request.insertion)&&!request.clearOnEmpty){observedIdentity=identityOf(cached);failure(request,'Word 当前文档没有可编辑公式。当前草稿仍保留。',{allowRecovery:false});return;}
-     clearAutoRecovery();cached=null;pending=null;if(!dirty(api.state()))clearUnavailable();if(request.clearOnEmpty&&!dirty(api.state()))api.empty?.();changed();api.message(result.state==='empty'?'Word 当前文档中还没有 MathType 公式。':'请先打开 Word 文档。');return;
+     clearAutoRecovery();failedDocumentIdentity=null;cached=null;pending=null;loadedIdentity=emptyDocument?.identity??null;observedIdentity=loadedIdentity;if(!dirty(api.state()))clearUnavailable();if(request.clearOnEmpty&&!dirty(api.state()))api.empty?.();changed();api.message(result.state==='empty'?'Word 当前文档中还没有 MathType 公式。':'请先打开 Word 文档。');return;
     }
     if(['failed','cancelled','superseded','expired'].includes(result.state)){
      const target=request.target;
@@ -444,7 +452,7 @@ window.createWordDocumentWorkspace = api => {
   if(!status?.connected||status.active?.identity!==awaitingPublishedIdentity||status.retiredIdentities?.includes(awaitingPublishedIdentity))return true;
   awaitingPublishedIdentity=null;return false;
  }
- const currentIdentity=()=>identityOf(api.state().source)||identityOf(cached)||(wordDocumentUnavailable?unavailableIdentity:emptyDocument?.identity||observedIdentity)||null;
+ const currentIdentity=()=>identityOf(api.state().source)||identityOf(cached)||(wordDocumentUnavailable?unavailableIdentity:emptyDocument?.identity||loadedIdentity||failedDocumentIdentity)||null;
  async function detachClean(keepSelecting=false,options={}){selecting=true;changed();try{return await api.detach(options);}finally{if(!keepSelecting){selecting=false;changed();}}}
  const dirty=state=>!!state.draftChanged;
  function numberingReadbackInterrupted(request){
@@ -500,10 +508,11 @@ window.createWordDocumentWorkspace = api => {
    const retiredIdentity=retiredSource||(!sourceIdentity&&retiredCache)||null;
    if(retiredCache)cached=null;
    if(retiredIdentity){
+    clearAutoRecovery();
     const displayDocument=state.source&&identityOf(state.source)===retiredIdentity?state.source:cachedBeforeRetirement;
     wordDocumentUnavailable=true;unavailableIdentity=retiredIdentity;
     unavailableName=String(displayDocument?.documentName||unavailableName||'Word 文档');
-    cached=null;changed();
+    cached=null;if(loadedIdentity===retiredIdentity)loadedIdentity=null;if(failedDocumentIdentity===retiredIdentity)failedDocumentIdentity=null;changed();
     if(state.busy||state.outcomeUnknown||pending||selecting)return false;
     const wasDirty=dirty(state),sourceBefore=state.source,ticketBefore=state.wordTicket;
     if(wasDirty){
@@ -521,7 +530,7 @@ window.createWordDocumentWorkspace = api => {
      if(current.busy||current.wordTicket||current.outcomeUnknown||sourceBefore&&current.source===sourceBefore)return false;
     }
     observedIdentity=nextIdentity;
-    if(!target){emptyDocument=null;clearUnavailable();api.empty?.();changed();return true;}
+    if(!target){loadedIdentity=null;emptyDocument=null;clearUnavailable();api.empty?.();changed();return true;}
     clearUnavailable();cached=null;changed();
     return requestOpen(null,!!ticketBefore,nextIdentity,!!ticketBefore);
    }
@@ -538,15 +547,20 @@ window.createWordDocumentWorkspace = api => {
     observedIdentity=nextIdentity;cached=null;clearUnavailable();changed();
     return requestOpen(null,!!ticketBefore,nextIdentity,!!ticketBefore);
    }
+   if(pending?.autoRefresh&&!pending.discardApproved&&(dirty(state)||state.wordTicket||nextIdentity!==pending.expectedIdentity)){
+    await cancelPending();
+   }
    if(autoRecovery){
     if(state.wordTicket||state.source||dirty(state)||wordDocumentUnavailable||knownRetired.has(autoRecovery.identity)||!target||target.identity!==autoRecovery.identity){
+     if(!target||target.identity!==autoRecovery.identity){if(failedDocumentIdentity===autoRecovery.identity)failedDocumentIdentity=null;}
      clearAutoRecovery();
     }else if(!force&&!state.busy&&!state.outcomeUnknown&&!pending&&!selecting&&autoRecovery.attempts<AUTO_RECOVERY_MAX_ATTEMPTS&&api.now()>=autoRecovery.nextRetryAt){
      const entry=documents.find(item=>item.identity===autoRecovery.identity);
-     if(entry?.readOnly===false){
+     const writable=entry?entry.readOnly===false:documents.length===0;
+     if(writable){
       const nextAttempt=autoRecovery.attempts+1,priorMessage=autoRecovery.lastMessage,identity=autoRecovery.identity;
       observedIdentity=identity;
-      return requestOpen(null,true,identity,true,identity,null,false,null,{autoRefresh:true,fallbackDocument:false,recoveryAttempt:nextAttempt,lastMessage:priorMessage});
+      return requestOpen(null,false,identity,true,identity,null,false,null,{autoRefresh:true,fallbackDocument:false,recoveryAttempt:nextAttempt,lastMessage:priorMessage});
      }
     }
    }
@@ -554,14 +568,16 @@ window.createWordDocumentWorkspace = api => {
     const refresh=refreshCachedNumbering(state,target);
     if(refresh)return refresh;
    }
-   if(!force&&nextIdentity===observedIdentity&&!wordDocumentUnavailable)return false;
+   if(failedDocumentIdentity&&nextIdentity!==failedDocumentIdentity&&!pending)failedDocumentIdentity=null;
+   const settledSameIdentity=nextIdentity===observedIdentity&&(nextIdentity===loadedIdentity||failedDocumentIdentity===nextIdentity||autoRecovery?.identity===nextIdentity);
+   if(!force&&settledSameIdentity&&!wordDocumentUnavailable)return false;
    const oldIdentity=currentIdentity();
    if(force&&dirty(state)){api.message('刷新已跳过：当前公式有未保存更改，草稿已保留。',true);return false;}
    if(state.busy||state.outcomeUnknown||pending||selecting)return false;
-   if(nextIdentity===oldIdentity&&!force){observedIdentity=nextIdentity;return false;}
+   if(nextIdentity===oldIdentity&&!force){observedIdentity=nextIdentity;if(nextIdentity&&nextIdentity!==failedDocumentIdentity)loadedIdentity=nextIdentity;return false;}
    if(!target){
     if(dirty(state))return false;
-    observedIdentity=null;
+    observedIdentity=null;loadedIdentity=null;failedDocumentIdentity=null;clearAutoRecovery();
     const sourceBefore=state.source;
     if(state.wordTicket&&!await detachClean()){observedIdentity=oldIdentity;return false;}
     if(statusGeneration!==generation)return false;
@@ -581,7 +597,7 @@ window.createWordDocumentWorkspace = api => {
    if(sourceBefore&&current.source&&current.source!==sourceBefore){observedIdentity=oldIdentity;return false;}
    if(identityOf(cached)!==nextIdentity)cached=null;
    changed();
-   return requestOpen(null,!!ticketBefore,nextIdentity,!!ticketBefore);
+   return requestOpen(null,!!ticketBefore,nextIdentity,!!ticketBefore,nextIdentity,null,false,null,{autoRefresh:!force,fallbackDocument:false,recoveryAttempt:0});
   })().catch(error=>{reportStatusError('未能检查 Word 当前文档：',error,force);return false;}).finally(()=>{statusFlight=null;if(releaseSelection)selecting=false;if(releaseSelection||activeMetadataChanged)changed();});
   return statusFlight;
  }
@@ -793,7 +809,7 @@ window.createWordDocumentWorkspace = api => {
    if(pending||selecting)return true;
    if(state.busy||state.wordTicket||state.outcomeUnknown||state.draftChanged)return false;
    if(state.source&&!state.source.wordTicket&&!state.source.insertion)return false;
-   if(!wordRunning){await cancelPending();cached=null;active=null;observedIdentity=null;clearUnavailable();changed();return false;}
+   if(!wordRunning){await cancelPending();cached=null;active=null;observedIdentity=null;loadedIdentity=null;failedDocumentIdentity=null;clearUnavailable();changed();return false;}
    const before=generation;
    const status=await api.native('wordWorkspaceStatus').catch(()=>null);
    const current=api.state();
@@ -929,6 +945,7 @@ window.createWordDocumentWorkspace = api => {
    if(requestId&&(pending!==request||request.generation!==generation))throw Error('这次 Word 文档打开请求已经结束。');
    if(!request){restoreSavedNumberingLayout(document);return false;}
    if(!requestId){await cancelPending();restoreSavedNumberingLayout(document);return false;}
+   if(request.autoRefresh&&!request.discardApproved&&(dirty(api.state())||api.state().wordTicket)){await cancelPending();return null;}
    if(numberingReadbackInterrupted(request)){await cancelPending();return null;}
    if(request.expectedIdentity&&document.documentIdentity!==request.expectedIdentity){await cancelPending();throw Error('Word 当前文档已变化。草稿仍保留，请重新打开目标文档。');}
    const observedRevision=cached?.documentIdentity===identity?cached.liveNumberingRevision:undefined;
@@ -1008,14 +1025,54 @@ window.createWordDocumentWorkspace = api => {
    pending=null;clearAutoRecovery();generation++;changed();return !!approved;
   },
   clearUnavailable,
-  accepted(document){generation++;clearAutoRecovery();lastStatusError=null;emptyDocument=null;failedDocumentIdentity=null;savedPresentation=null;if(document?.host==='powerpoint'){awaitingPublishedIdentity=null;changed();return;}const identity=identityOf(document);awaitingPublishedIdentity=identity;if(identity)knownRetired.delete(identity);else cached=null;wordDocumentUnavailable=false;unavailableIdentity=null;unavailableName='';reconcileNumberingReadback(document);remember(document);observedIdentity=identity;active=identity?{identity,name:document.documentName||'Word 文档'}:active;changed();}
+  accepted(document){generation++;clearAutoRecovery();lastStatusError=null;emptyDocument=null;failedDocumentIdentity=null;savedPresentation=null;if(document?.host==='powerpoint'){awaitingPublishedIdentity=null;changed();return;}const identity=identityOf(document);awaitingPublishedIdentity=identity;if(identity)knownRetired.delete(identity);else cached=null;wordDocumentUnavailable=false;unavailableIdentity=null;unavailableName='';reconcileNumberingReadback(document);remember(document);observedIdentity=identity;loadedIdentity=identity;active=identity?{identity,name:document.documentName||'Word 文档'}:active;changed();}
  };
 };
 
 window.createPowerPointWorkspace = api => {
+ const MAX_THUMBNAIL_CACHE=256;
+ const MAX_THUMBNAIL_BYTES=8_000_000;
+ const MAX_THUMBNAIL_RETRIES=2;
  let connected=false,presentations=[],active=null,cachedDeck=null,activeDeckIdentity=null,pending=false,pendingActivation=null,metadataFlight=null,generation=0;
  const thumbnailCache=new Map();
+ let thumbnailCacheBytes=0;
  const changed=()=>api.changed();
+
+ function getCachedThumbnail(sha){
+  if(!sha)return null;
+  const value=thumbnailCache.get(sha);
+  if(value===undefined)return null;
+  thumbnailCache.delete(sha);
+  thumbnailCache.set(sha,value);
+  return value;
+ }
+
+ function setCachedThumbnail(sha,dataUrl){
+  if(!sha||typeof dataUrl!=='string'||!dataUrl.length)return;
+  const existing=thumbnailCache.get(sha);
+  if(existing!==undefined){
+   thumbnailCacheBytes-=existing.length;
+   thumbnailCache.delete(sha);
+  }
+  if(dataUrl.length>MAX_THUMBNAIL_BYTES)return;
+  thumbnailCache.set(sha,dataUrl);
+  thumbnailCacheBytes+=dataUrl.length;
+  while(thumbnailCache.size>MAX_THUMBNAIL_CACHE||thumbnailCacheBytes>MAX_THUMBNAIL_BYTES){
+   const oldest=thumbnailCache.keys().next().value;
+   if(oldest===undefined)break;
+   const removed=thumbnailCache.get(oldest);
+   thumbnailCache.delete(oldest);
+   thumbnailCacheBytes-=removed?.length??0;
+  }
+ }
+
+ function deckMatchesSession(deck,sessionDoc){
+  if(!deck||!sessionDoc)return false;
+  if(typeof sessionDoc.documentIdentity==='string'&&sessionDoc.documentIdentity.length){
+   return sessionDoc.documentIdentity===deck.documentIdentity;
+  }
+  return typeof sessionDoc.documentName==='string'&&sessionDoc.documentName.length>0&&sessionDoc.documentName===deck.documentName;
+ }
 
  function normalizePresentations(list){
   if(!Array.isArray(list))return [];
@@ -1071,20 +1128,35 @@ window.createPowerPointWorkspace = api => {
      if(requested.size===8)break;
     }
     if(!requested.size)continue;
-    const res=await api.native('pptDocumentThumbnails',{identity:deck.documentIdentity,snapshotRevision:deck.snapshotRevision,indices:[...requested.keys()]});
-    if(deck!==cachedDeck||activeDeckIdentity!==deck.documentIdentity||!res?.images)return;
+    let res;
+    try{
+     res=await api.native('pptDocumentThumbnails',{identity:deck.documentIdentity,snapshotRevision:deck.snapshotRevision,indices:[...requested.keys()]});
+    }catch{
+     if(deck!==cachedDeck||activeDeckIdentity!==deck.documentIdentity)return;
+     for(const index of requested.keys()){
+      const attempts=(deck.thumbnailRetries.get(index)??0)+1;
+      deck.thumbnailRetries.set(index,attempts);
+      if(attempts<=MAX_THUMBNAIL_RETRIES&&deck.visibleIndices.has(index)){
+       deck.thumbnailQueue.add(index);
+      }
+     }
+     if(typeof api.pause==='function'&&deck.thumbnailQueue.size)await api.pause(150);
+     continue;
+    }
+    if(deck!==cachedDeck||activeDeckIdentity!==deck.documentIdentity)return;
+    if(res?.stale||res?.unavailable)return;
+    if(!res?.images)continue;
     const updated=[];
     for(const {index,image} of res.images){
      const row=requested.get(index);
      if(!image||!row||deck.objects[index]!==row)continue;
      row.image=image;
-     thumbnailCache.set(row.nativeSha256,image);
+     deck.thumbnailRetries.delete(index);
+     setCachedThumbnail(row.nativeSha256,image);
      updated.push(index);
     }
     if(updated.length)api.invalidateSidebar?.(deck,updated);
    }
-  }catch{
-   // A later visibility notification can retry a failed batch.
   }finally{
    deck.thumbnailLoading=false;
   }
@@ -1092,8 +1164,10 @@ window.createPowerPointWorkspace = api => {
 
  function thumbnailVisibility(deck,index,visible){
   if(deck!==cachedDeck||!deck.objects[index])return;
-  if(!visible){deck.thumbnailQueue.delete(index);return;}
+  if(!visible){deck.visibleIndices.delete(index);deck.thumbnailQueue.delete(index);return;}
+  deck.visibleIndices.add(index);
   if(!deck.objects[index].image){
+   deck.thumbnailRetries.delete(index);
    deck.thumbnailQueue.add(index);
    void loadThumbnails(deck);
   }
@@ -1136,11 +1210,15 @@ window.createPowerPointWorkspace = api => {
     readOnly:result.readOnly===true,
     slideCount:result.slideCount??target.slideCount??0,
     snapshotRevision:result.snapshotRevision??1,
+    snapshotSource:result.snapshotSource??'live-capture',
+    captureFallback:result.captureFallback===true,
     path:'',
     thumbnailQueue:new Set(),
+    visibleIndices:new Set(),
+    thumbnailRetries:new Map(),
     objects:(result.objects||[]).map(o=>({
      ...o,
-     image:o.image||(o.nativeSha256?thumbnailCache.get(o.nativeSha256):null)||null,
+     image:o.image||(o.nativeSha256?getCachedThumbnail(o.nativeSha256):null)||null,
     })),
    };
    cachedDeck=deck;
@@ -1150,7 +1228,7 @@ window.createPowerPointWorkspace = api => {
    api.message(deck.objects.length
     ?(english?`Loaded ${deck.objects.length} PowerPoint equations.`:`已载入 ${deck.documentName} 中的 ${deck.objects.length} 个公式。`)
     :(english?`No MathType equations found in ${deck.documentName}.`:`${deck.documentName} 中暂无 MathType 公式。`));
-   for(const row of deck.objects.slice(0,8))deck.thumbnailQueue.add(row.index);
+   for(const row of deck.objects.slice(0,8)){deck.visibleIndices.add(row.index);deck.thumbnailQueue.add(row.index);}
    void loadThumbnails(deck);
    return true;
   }catch(error){
@@ -1186,23 +1264,29 @@ window.createPowerPointWorkspace = api => {
   try{
    if(api.state().wordTicket&&!await api.detach())return false;
    if(beforeGen!==generation)return false;
-   pendingActivation={
+   const activation={
     identity:deck.documentIdentity,
+    snapshotRevision:deck.snapshotRevision,
     index,
     slideIndex:obj.slideIndex,
     shapeId:obj.shapeId,
     shapeName:obj.shapeName,
     nativeSha256:obj.nativeSha256,
+    requestId:null,
     activatedAt:api.now(),
    };
+   pendingActivation=activation;
    api.message(english?`Opening slide ${obj.slideIndex} equation in PowerPoint…`:`正在 PowerPoint 中打开第 ${obj.slideIndex} 页公式…`);
-   await api.native('pptEquationActivate',{
+   const res=await api.native('pptEquationActivate',{
     identity:deck.documentIdentity,
     slideIndex:obj.slideIndex,
     shapeId:obj.shapeId??0,
     shapeName:obj.shapeName??'',
     nativeSha256:obj.nativeSha256??'',
    });
+   if(pendingActivation===activation&&typeof res?.requestId==='string'&&/^[0-9a-f]{64}$/.test(res.requestId)){
+    activation.requestId=res.requestId;
+   }
    return true;
   }catch(error){
    pendingActivation=null;
@@ -1218,26 +1302,46 @@ window.createPowerPointWorkspace = api => {
  function attachLiveSession(sessionDoc){
   if(sessionDoc?.host!=='powerpoint')return;
   if(sessionDoc.insertion){
-   const match=presentations.find(p=>p.name===sessionDoc.documentName)||active;
-   if(match&&cachedDeck?.documentIdentity===match.identity){
+   if(cachedDeck&&deckMatchesSession(cachedDeck,sessionDoc)){
     activeDeckIdentity=cachedDeck.documentIdentity;
+    sessionDoc.pptRefreshAfterSave=true;
    }
    return;
   }
   if(!cachedDeck)return;
   const owner=sessionDoc.objects?.[sessionDoc.activeIndex??0];
-  let matchedIndex=-1;
-  if(pendingActivation&&pendingActivation.identity===cachedDeck.documentIdentity&&api.now()-pendingActivation.activatedAt<20_000){
-   matchedIndex=pendingActivation.index;
+  const ownerSha=typeof owner?.nativeSha256==='string'&&/^[a-f0-9]{64}$/.test(owner.nativeSha256)?owner.nativeSha256:null;
+  const sameDeck=deckMatchesSession(cachedDeck,sessionDoc);
+  if(pendingActivation&&api.now()-pendingActivation.activatedAt>=20_000){
    pendingActivation=null;
-  }else if(owner?.nativeSha256&&(!sessionDoc.documentName||sessionDoc.documentName===cachedDeck.documentName)){
-   matchedIndex=cachedDeck.objects.findIndex(o=>o.nativeSha256===owner.nativeSha256);
+  }
+  let matchedIndex=-1;
+  if(pendingActivation&&sameDeck&&pendingActivation.identity===cachedDeck.documentIdentity&&pendingActivation.snapshotRevision===cachedDeck.snapshotRevision){
+   const requestMatches=!sessionDoc.requestId||!pendingActivation.requestId||sessionDoc.requestId===pendingActivation.requestId;
+   const row=cachedDeck.objects[pendingActivation.index];
+   const shaMatches=ownerSha!==null&&ownerSha===pendingActivation.nativeSha256&&row?.nativeSha256===ownerSha;
+   if(requestMatches&&shaMatches){
+    matchedIndex=pendingActivation.index;
+    pendingActivation=null;
+   }else{
+    pendingActivation=null;
+   }
+  }
+  if(matchedIndex<0&&sameDeck&&ownerSha){
+   const matches=cachedDeck.objects.filter(o=>o.nativeSha256===ownerSha);
+   if(matches.length===1)matchedIndex=matches[0].index;
   }
   if(matchedIndex>=0&&cachedDeck.objects[matchedIndex]){
    sessionDoc.pptDeckIdentity=cachedDeck.documentIdentity;
    sessionDoc.pptDeckIndex=matchedIndex;
+   sessionDoc.pptDeckSnapshotRevision=cachedDeck.snapshotRevision;
+   sessionDoc.pptOwnerNativeSha256=ownerSha;
    sessionDoc.pptDeckSource=cachedDeck;
    activeDeckIdentity=cachedDeck.documentIdentity;
+  }else if(sameDeck){
+   // Could not uniquely identify a catalog row: keep single-formula editing
+   // safe and refresh the PowerPoint catalog after saving.
+   sessionDoc.pptRefreshAfterSave=true;
   }
  }
 
@@ -1245,11 +1349,13 @@ window.createPowerPointWorkspace = api => {
   if(savedSource?.host!=='powerpoint'||!cachedDeck)return null;
   const idx=savedSource.pptDeckIndex;
   if(savedSource.pptDeckIdentity!==cachedDeck.documentIdentity||!Number.isInteger(idx)||!cachedDeck.objects[idx])return null;
+  if(savedSource.pptDeckSnapshotRevision!==undefined&&savedSource.pptDeckSnapshotRevision!==cachedDeck.snapshotRevision)return null;
   const row=cachedDeck.objects[idx];
+  if(savedSource.pptOwnerNativeSha256!==undefined&&row.nativeSha256!==savedSource.pptOwnerNativeSha256)return null;
   const nextSha=savedNativeSha256||row.nativeSha256;
   const confirmedImage=thumbnail?.image?.startsWith('data:image/png;base64,')&&(!thumbnail.nativeSha256||thumbnail.nativeSha256===nextSha);
   const nextImage=confirmedImage?thumbnail.image:nextSha===row.nativeSha256?row.image:null;
-  if(nextSha&&nextImage)thumbnailCache.set(nextSha,nextImage);
+  if(nextSha&&nextImage)setCachedThumbnail(nextSha,nextImage);
   cachedDeck.objects[idx]={
    ...row,
    latex:savedLatex??row.latex,
@@ -1290,5 +1396,7 @@ window.createPowerPointWorkspace = api => {
   get activeDeckIdentity(){return activeDeckIdentity;},
   get cachedDeck(){return cachedDeck;},
   get pending(){return pending;},
+  get thumbnailCacheSize(){return thumbnailCache.size;},
+  get thumbnailCacheBytes(){return thumbnailCacheBytes;},
  };
 };

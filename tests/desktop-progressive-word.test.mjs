@@ -334,3 +334,61 @@ test('Favorites reuse an available preview when an earlier document row has the 
  assert.ok(Object.hasOwn(messages[5].payload,'categories'));
  assert.ok(Object.hasOwn(messages[5].payload,'favorites'));
 });
+
+test('P0-2: transient enrichment RPC errors retry inside the loop, preserve validated catalogue rows, while mismatches still abort and clear',async()=>{
+ const rowA={latex:'x+1',numberText:'(1)',nativeSha256:'1'.repeat(64)};
+ const rowB={latex:'y+2',numberText:'(2)',nativeSha256:'2'.repeat(64)};
+
+ // 1. Single transient RPC error after receiving catalogue rows retries and succeeds without clearing rows.
+ {
+  let step=0;
+  const e=editor((ctx,full)=>{
+   step++;
+   if(step===1)return {state:'pending',catalogue:{start:0,rows:[rowA]}};
+   if(step===2)throw Error('transient socket reset');
+   if(step===3)return {state:'pending',catalogue:{start:1,rows:[rowB]}};
+   return {state:'available',document:full};
+  });
+  e.initial.cataloguePreviewAvailable=true;
+  await e.context.loadWordDocument(e.context.wordTicket,e.initial);
+  assert.equal(step,4);
+  assert.equal(e.context.source,e.full);
+  assert.equal(e.initial.catalogueRows.length,2);
+  assert.equal(e.initial.documentLoadFailed,undefined);
+ }
+
+ // 2. Exhausted transient RPC errors preserve already validated catalogueRows and mark retryable in place.
+ {
+  let step=0;
+  const e=editor(()=>{
+   step++;
+   if(step===1)return {state:'pending',catalogue:{start:0,rows:[rowA,rowB]}};
+   throw Error('worker temporarily unreachable');
+  });
+  e.initial.cataloguePreviewAvailable=true;
+  await e.context.loadWordDocument(e.context.wordTicket,e.initial);
+  assert.equal(step,5,'1 preview + 4 bounded retries');
+  assert.equal(e.initial.documentLoadFailed,true);
+  assert.equal(e.initial.documentLoading,false);
+  assert.equal(e.initial.documentLoadRetryInPlace,true);
+  assert.deepEqual(Array.from(e.initial.catalogueRows),[rowA,rowB],'validated catalogue rows must be preserved on transient error');
+ }
+
+ // 3. Identity or SHA mismatch terminates immediately and clears untrusted catalogue rows.
+ for(const mismatch of ['identity','sha']){
+  let step=0;
+  const e=editor((ctx,full)=>{
+   step++;
+   if(step===1)return {state:'pending',catalogue:{start:0,rows:[rowA]}};
+   const tampered=mismatch==='identity'
+    ?{...full,documentIdentity:'word:foreign'}
+    :{...full,objects:full.objects.map((o,i)=>i===25?{...o,nativeSha256:'0'.repeat(64)}:o)};
+   return {state:'available',document:tampered};
+  });
+  e.initial.cataloguePreviewAvailable=true;
+  await e.context.loadWordDocument(e.context.wordTicket,e.initial);
+  assert.equal(step,2,mismatch);
+  assert.equal(e.initial.documentLoadFailed,true,mismatch);
+  assert.equal(e.initial.catalogueRows,undefined,`mismatched catalogue rows must be cleared (${mismatch})`);
+ }
+});

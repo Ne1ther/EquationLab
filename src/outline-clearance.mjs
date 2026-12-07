@@ -73,3 +73,17 @@ export function outlineLetterClearance(glyph,nextGlyph,advance){
  }
  return clearance;
 }
+
+/** Rightmost ink extent of a base glyph up to maxY (in 1000-unit em coords),
+ * used to tuck subscripts cleanly beneath italic overhangs and integral stems
+ * without letting strokes collide. */
+export function outlineRightBelow(glyph,maxY){
+ const profile=inkProfile(glyph);
+ if(!profile?.size)return glyph.right;
+ const limit=Math.floor(maxY/band);
+ let right=-Infinity;
+ for(const [strip,[,r]] of profile){
+  if(strip<=limit&&r>right)right=r;
+ }
+ return Number.isFinite(right)?right:glyph.right;
+}

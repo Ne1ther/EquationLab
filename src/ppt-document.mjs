@@ -16,20 +16,85 @@ const NS={
 const MAX_PPTX_BYTES=128_000_000;
 const MAX_PPTX_ENTRIES=4096;
 const MAX_XML_BYTES=32_000_000;
+const MAX_TOTAL_XML_BYTES=64_000_000;
 const MAX_OLE_BYTES=16_000_000;
+const MAX_TOTAL_OLE_BYTES=64_000_000;
 const MAX_EQUATIONS=1000;
 
 const sha256=bytes=>createHash('sha256').update(bytes).digest('hex');
 
+function readEntryBounded(entry,{maxBytes,budget,itemError,totalError}){
+ return new Promise((resolve,reject)=>{
+  const chunks=[];
+  let size=0,done=false;
+  const stream=entry.nodeStream('nodebuffer');
+  const fail=error=>{
+   if(done)return;
+   done=true;
+   for(const chunk of chunks)chunk.fill(0);
+   chunks.length=0;
+   stream.removeAllListeners();
+   stream.on('error',()=>{});
+   stream.pause?.();
+   stream.destroy?.();
+   reject(error);
+  };
+  stream.on('data',chunk=>{
+   if(done)return;
+   const buf=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);
+   size+=buf.byteLength;
+   budget.used+=buf.byteLength;
+   if(size>maxBytes){
+    const err=Error(itemError);err.code='PPT_ITEM_LIMIT';
+    fail(err);
+    return;
+   }
+   if(budget.used>budget.limit){
+    const err=Error(totalError);err.code='PPT_BUDGET_LIMIT';
+    fail(err);
+    return;
+   }
+   chunks.push(buf);
+  });
+  stream.on('error',fail);
+  stream.on('end',()=>{
+   if(done)return;
+   done=true;
+   if(chunks.length===0)resolve(Buffer.alloc(0));
+   else if(chunks.length===1)resolve(chunks[0]);
+   else{
+    const joined=Buffer.concat(chunks,size);
+    for(const chunk of chunks)chunk.fill(0);
+    resolve(joined);
+   }
+  });
+ });
+}
+
 function parseXml(text){
  text=text.replace(/^\uFEFF/,'');
  if(Buffer.byteLength(text,'utf8')>MAX_XML_BYTES)throw Error('PowerPoint XML part exceeds size limit');
+ if(/<!(?:DOCTYPE|ENTITY)\b/i.test(text))throw Error('PowerPoint XML document type declarations are not allowed');
  const errors=[];
  const doc=new DOMParser({
   onError:(level,msg)=>{if(level==='error'||level==='fatalError')errors.push(msg);},
  }).parseFromString(text,'application/xml');
  if(errors.length)throw Error(errors.join('; '));
  return doc;
+}
+
+async function readXmlPart(entry,xmlBudget){
+ const bytes=await readEntryBounded(entry,{
+  maxBytes:MAX_XML_BYTES,
+  budget:xmlBudget,
+  itemError:'PowerPoint XML part exceeds size limit',
+  totalError:'PowerPoint XML content exceeds size budget',
+ });
+ try{
+  return parseXml(bytes.toString('utf8'));
+ }finally{
+  bytes.fill(0);
+ }
 }
 
 function resolvePart(target,source){
@@ -90,8 +155,10 @@ export async function inspectPptx(bytes){
  const presRelsEntry=zip.file('ppt/_rels/presentation.xml.rels');
  if(!presEntry||!presRelsEntry)throw Error('PowerPoint package is missing presentation metadata');
 
- const presDoc=parseXml(await presEntry.async('string'));
- const presRels=relationshipMap(parseXml(await presRelsEntry.async('string')));
+ const xmlBudget={used:0,limit:MAX_TOTAL_XML_BYTES};
+ const oleBudget={used:0,limit:MAX_TOTAL_OLE_BYTES};
+ const presDoc=await readXmlPart(presEntry,xmlBudget);
+ const presRels=relationshipMap(await readXmlPart(presRelsEntry,xmlBudget));
 
  const slidePaths=[];
  const sldIdLst=presDoc.getElementsByTagNameNS(NS.p,'sldIdLst')[0];
@@ -106,98 +173,135 @@ export async function inspectPptx(bytes){
  }
 
  const objects=[];
- for(let i=0;i<slidePaths.length;i++){
-  const slideIndex=i+1;
-  const slidePath=slidePaths[i];
-  const slideEntry=zip.file(slidePath);
-  const relPath=slidePath.replace(/([^/]+)$/,'_rels/$1.rels');
-  const relEntry=zip.file(relPath);
-  if(!slideEntry||!relEntry)continue;
+ try{
+  for(let i=0;i<slidePaths.length;i++){
+   const slideIndex=i+1;
+   const slidePath=slidePaths[i];
+   const slideEntry=zip.file(slidePath);
+   const relPath=slidePath.replace(/([^/]+)$/,'_rels/$1.rels');
+   const relEntry=zip.file(relPath);
+   if(!slideEntry||!relEntry)continue;
 
-  const slideDoc=parseXml(await slideEntry.async('string'));
-  const slideRels=relationshipMap(parseXml(await relEntry.async('string')));
-  const slideEquations=[];
+   const slideDoc=await readXmlPart(slideEntry,xmlBudget);
+   const slideRels=relationshipMap(await readXmlPart(relEntry,xmlBudget));
+   const slideEquations=[];
+   const pushSlideEquation=row=>{
+    if(objects.length+slideEquations.length>=MAX_EQUATIONS){
+     throw Error('PowerPoint presentation exceeds equation limit');
+    }
+    slideEquations.push(row);
+   };
 
-  for(const frame of Array.from(slideDoc.getElementsByTagNameNS(NS.p,'graphicFrame'))){
-   if(isInsideFallback(frame,slideDoc.documentElement))continue;
-   const oleNodes=Array.from(frame.getElementsByTagNameNS(NS.p,'oleObj')).filter(node=>!isInsideFallback(node,frame));
-   if(!oleNodes.length)continue;
-   const {shapeId,shapeName}=readShapeIdentity(frame);
-   for(const oleNode of oleNodes){
-    const progId=oleNode.getAttribute('progId')||'';
-    const rId=oleNode.getAttributeNS(NS.r,'id')||oleNode.getAttribute('r:id');
-    const rel=rId?slideRels.get(rId):null;
-    if(!rel||rel.getAttribute('TargetMode')==='External')continue;
-    let part;
-    try{part=resolvePart(rel.getAttribute('Target'),slidePath);}catch{continue;}
-    const partEntry=zip.file(part);
-    if(!partEntry)continue;
+   try{
+    for(const frame of Array.from(slideDoc.getElementsByTagNameNS(NS.p,'graphicFrame'))){
+     if(isInsideFallback(frame,slideDoc.documentElement))continue;
+     const oleNodes=Array.from(frame.getElementsByTagNameNS(NS.p,'oleObj')).filter(node=>!isInsideFallback(node,frame));
+     if(!oleNodes.length)continue;
+     const {shapeId,shapeName}=readShapeIdentity(frame);
+     for(const oleNode of oleNodes){
+      const progId=oleNode.getAttribute('progId')||'';
+      const rId=oleNode.getAttributeNS(NS.r,'id')||oleNode.getAttribute('r:id');
+      const rel=rId?slideRels.get(rId):null;
+      if(!rel||rel.getAttribute('TargetMode')==='External')continue;
+      let part;
+      try{part=resolvePart(rel.getAttribute('Target'),slidePath);}catch{continue;}
+      const partEntry=zip.file(part);
+      if(!partEntry)continue;
 
-    const declaredEquation=progId==='Equation.DSMT4'||progId==='Equation.3';
-    const binCandidate=/\/oleObject[^/]*\.bin$/i.test(part)||part.toLowerCase().endsWith('.bin');
-    if(!declaredEquation&&!binCandidate)continue;
+      const declaredEquation=progId==='Equation.DSMT4'||progId==='Equation.3';
+      const binCandidate=/\/oleObject[^/]*\.bin$/i.test(part)||part.toLowerCase().endsWith('.bin');
+      if(!declaredEquation&&!binCandidate)continue;
 
-    const oleBytes=await partEntry.async('nodebuffer');
-    if(oleBytes.byteLength===0||oleBytes.byteLength>MAX_OLE_BYTES){
-     if(declaredEquation){
-      slideEquations.push({
-       slideIndex,shapeId,shapeName,part,progId,nativeSha256:null,oleBytes:null,
-       latex:'',publicLatex:'',readOnly:true,error:'Embedded equation exceeds size limit',
-       application:'MathType',
+      let oleBytes;
+      try{
+       oleBytes=await readEntryBounded(partEntry,{
+        maxBytes:MAX_OLE_BYTES,
+        budget:oleBudget,
+        itemError:'Embedded equation exceeds size limit',
+        totalError:'PowerPoint embedded equation content exceeds size budget',
+       });
+      }catch(error){
+       if(error?.code==='PPT_ITEM_LIMIT'){
+        if(declaredEquation){
+         pushSlideEquation({
+          slideIndex,shapeId,shapeName,part,progId,nativeSha256:null,oleBytes:null,
+          latex:'',publicLatex:'',readOnly:true,error:'Embedded equation exceeds size limit',
+          application:'MathType',
+         });
+        }
+        continue;
+       }
+       throw error;
+      }
+
+      if(oleBytes.byteLength===0){
+       if(declaredEquation){
+        pushSlideEquation({
+         slideIndex,shapeId,shapeName,part,progId,nativeSha256:null,oleBytes:null,
+         latex:'',publicLatex:'',readOnly:true,error:'Embedded equation exceeds size limit',
+         application:'MathType',
+        });
+       }
+       continue;
+      }
+
+      let inspected=null,parseError=null,parseIssue=null;
+      try{inspected=inspectOle(oleBytes);}
+      catch(error){parseError=error.message;parseIssue=formulaIssue(error,'native-parse');}
+
+      if(!inspected){
+       oleBytes.fill(0);
+       if(!declaredEquation)continue;
+       const messages=formulaMessages(parseIssue,{readOnly:true,copyable:false});
+       pushSlideEquation({
+        slideIndex,shapeId,shapeName,part,progId,nativeSha256:null,oleBytes:null,
+        latex:'',publicLatex:'',readOnly:true,error:parseError,
+        formulaIssue:parseIssue,formulaMessages:messages,application:'MathType',
+       });
+       continue;
+      }
+
+      const nativeSha256=sha256(inspected.native);
+      let latex=null,previewLatex=null,previewError=null,previewIssue=null;
+      try{latex=nativeLatex(inspected.parsed);}
+      catch(error){
+       previewError=error.message;previewIssue=formulaIssue(error,'native-unsupported');
+       try{previewLatex=nativePreviewLatex(inspected.parsed);}catch{}
+      }
+      const effectiveLatex=latex??previewLatex??'';
+      const publicLatex=effectiveLatex?publicEquationLatex(effectiveLatex):'';
+      const messages=previewIssue?formulaMessages(previewIssue,{readOnly:true,copyable:!!previewLatex}):null;
+
+      pushSlideEquation({
+       slideIndex,shapeId,shapeName,part,progId:progId||'Equation.DSMT4',
+       nativeSha256,oleBytes,latex:effectiveLatex,publicLatex,
+       readOnly:false,error:previewError,
+       ...(previewIssue?{formulaIssue:previewIssue,formulaMessages:messages}:{}),
+       application:inspected.parsed?.application||'MathType',
       });
      }
-     continue;
     }
+   }catch(error){
+    for(const eq of slideEquations)if(eq.oleBytes instanceof Uint8Array)eq.oleBytes.fill(0);
+    throw error;
+   }
 
-    let inspected=null,parseError=null,parseIssue=null;
-    try{inspected=inspectOle(oleBytes);}
-    catch(error){parseError=error.message;parseIssue=formulaIssue(error,'native-parse');}
-
-    if(!inspected){
-     if(!declaredEquation)continue;
-     const messages=formulaMessages(parseIssue,{readOnly:true,copyable:false});
-     slideEquations.push({
-      slideIndex,shapeId,shapeName,part,progId,nativeSha256:null,oleBytes,
-      latex:'',publicLatex:'',readOnly:true,error:parseError,
-      formulaIssue:parseIssue,formulaMessages:messages,application:'MathType',
-     });
-     continue;
-    }
-
-    const nativeSha256=sha256(inspected.native);
-    let latex=null,previewLatex=null,previewError=null,previewIssue=null;
-    try{latex=nativeLatex(inspected.parsed);}
-    catch(error){
-     previewError=error.message;previewIssue=formulaIssue(error,'native-unsupported');
-     try{previewLatex=nativePreviewLatex(inspected.parsed);}catch{}
-    }
-    const effectiveLatex=latex??previewLatex??'';
-    const publicLatex=effectiveLatex?publicEquationLatex(effectiveLatex):'';
-    const messages=previewIssue?formulaMessages(previewIssue,{readOnly:true,copyable:!!previewLatex}):null;
-
-    slideEquations.push({
-     slideIndex,shapeId,shapeName,part,progId:progId||'Equation.DSMT4',
-     nativeSha256,oleBytes,latex:effectiveLatex,publicLatex,
-     readOnly:false,error:previewError,
-     ...(previewIssue?{formulaIssue:previewIssue,formulaMessages:messages}:{}),
-     application:inspected.parsed?.application||'MathType',
+   const count=slideEquations.length;
+   for(let j=0;j<count;j++){
+    const eq=slideEquations[j];
+    const slideOrdinal=j+1;
+    objects.push({
+     index:objects.length,
+     ...eq,
+     slideOrdinal,
+     slideEquationCount:count,
+     numberText:formatSlideBadge(slideIndex,slideOrdinal,count),
     });
-    if(objects.length+slideEquations.length>MAX_EQUATIONS)throw Error('PowerPoint presentation exceeds equation limit');
    }
   }
-
-  const count=slideEquations.length;
-  for(let j=0;j<count;j++){
-   const eq=slideEquations[j];
-   const slideOrdinal=j+1;
-   objects.push({
-    index:objects.length,
-    ...eq,
-    slideOrdinal,
-    slideEquationCount:count,
-    numberText:formatSlideBadge(slideIndex,slideOrdinal,count),
-   });
-  }
+ }catch(error){
+  for(const obj of objects)if(obj.oleBytes instanceof Uint8Array)obj.oleBytes.fill(0);
+  throw error;
  }
 
  return {slideCount:slidePaths.length,objects};

@@ -224,8 +224,13 @@ async function expireEntry(entry){
 async function expire(){
  const now=Date.now();
  for(const [ticket,receipt] of receipts){
-  if(receipt.expires!==null&&receipt.expires<=now)receipts.delete(ticket);
-  else if(receipt.state==='delivered'&&receipt.deliveredAt+ACK_CONFIRMATION_TIMEOUT<=now)receipt.state='unconfirmed';
+  if(receipt.expires!==null&&receipt.expires<=now){
+   receipt.finishWait?.();
+   receipts.delete(ticket);
+  }else if(receipt.state==='delivered'&&receipt.deliveredAt+ACK_CONFIRMATION_TIMEOUT<=now){
+   receipt.state='unconfirmed';
+   receipt.finishWait?.();
+  }
  }
  for(const entry of sessions.values())if(entry.expires<=now){try{await expireEntry(entry);}catch{/* The per-entry timer retries; other sessions stay isolated. */}}
 }
@@ -260,6 +265,7 @@ function startInsertionTargetCheck(entry){
  const nonce=randomBytes(32).toString('hex'),deadline=performance.now()+INSERTION_TARGET_CHECK_TIMEOUT;
  return new Promise(resolve=>{
   const timer=setTimeout(()=>finishInsertionTargetCheck(entry,false),INSERTION_TARGET_CHECK_TIMEOUT);
+  timer.unref?.();
   entry.insertionTargetCheck={nonce,deadline,timer,resolve};
  });
 }
@@ -296,9 +302,23 @@ async function stage(entry){
 
 function powerPointDocumentMetadata(value){
  if(value===undefined)return null;
- if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>k!=='name')||typeof value.name!=='string'||value.name.length>256)throw Error('PowerPoint sessions do not accept Word document or numbering options');
- const name=value.name.replace(/[\x00-\x1f\x7f]/g,'').trim();
- return name?{name}:null;
+ const allowed=new Set(['name','identity','requestId']);
+ if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!allowed.has(k)))throw Error('PowerPoint sessions do not accept Word document or numbering options');
+ const out={};
+ if(value.name!==undefined){
+  if(typeof value.name!=='string'||value.name.length>256)throw Error('PowerPoint sessions do not accept Word document or numbering options');
+  const name=value.name.replace(/[\x00-\x1f\x7f]/g,'').trim();
+  if(name)out.name=name;
+ }
+ if(value.identity!==undefined){
+  if(typeof value.identity!=='string'||value.identity.length<3||value.identity.length>1024||!value.identity.startsWith('ppt:')||/[\x00-\x1f\x7f]/.test(value.identity))throw Error('Invalid PowerPoint document identity');
+  out.identity=value.identity;
+ }
+ if(value.requestId!==undefined){
+  if(typeof value.requestId!=='string'||!/^[0-9a-f]{64}$/.test(value.requestId))throw Error('Invalid PowerPoint activation request id');
+  out.requestId=value.requestId;
+ }
+ return Object.keys(out).length?out:null;
 }
 
 async function documentContext(value,native,insertion=false,signal){
@@ -491,17 +511,21 @@ export async function nativeSessionOperation(path,body){
  if(operation==='native-catalogue-part')return previewCataloguePart(body);
  if(operation==='native-status'&&body.waitForAck){
   // Register and check atomically, then release the queue so poll/ack can run.
+  // Concurrent read-only observers on the same ticket share one bounded <= 1s wait.
   const {pending}=await serial(async()=>{
    await expire();
    const receipt=receipts.get(body.ticket);
    if(!receipt||body.session!==undefined&&receipt.session!==body.session)throw Error('Unknown or expired native receipt');
    if(!['queued','delivered'].includes(receipt.state))return {};
-   if(receipt.finishWait)throw Error('A native receipt wait is already active');
-   return {pending:new Promise(resolve=>{
-    const timer=setTimeout(finish,1000);
-    function finish(){clearTimeout(timer);delete receipt.finishWait;resolve();}
-    receipt.finishWait=finish;
-   })};
+   if(!receipt.waitPromise){
+    receipt.waitPromise=new Promise(resolve=>{
+     const timer=setTimeout(finish,1000);
+     timer.unref?.();
+     function finish(){clearTimeout(timer);delete receipt.finishWait;delete receipt.waitPromise;resolve();}
+     receipt.finishWait=finish;
+    });
+   }
+   return {pending:receipt.waitPromise};
   });
   await pending;
   delete body.waitForAck;
@@ -571,7 +595,7 @@ export async function nativeSessionOperation(path,body){
    }catch(error){native?.fill(0);throw error;}
    let ticket;
    do{ticket=randomBytes(32).toString('hex');}while(sessions.has(ticket));
-   const entry={ticket,session:body.session,host,document,presentationName:powerPointDocument?.name??null,layout,insertion,numberingSupport:body.numberingSupport===true,numberingContextSupport:body.numberingContextSupport===true,numberingExistingSupport:body.numberingExistingSupport===true,insertionTargetCheckSupport:body.insertionTargetCheckSupport===true,acknowledgement:body.acknowledgement===true,native,result:null,state:'editing',expires:Date.now()+TTL,directory:null,path:null,timer:null};
+   const entry={ticket,session:body.session,host,document,presentationName:powerPointDocument?.name??null,presentationDocument:powerPointDocument,layout,insertion,numberingSupport:body.numberingSupport===true,numberingContextSupport:body.numberingContextSupport===true,numberingExistingSupport:body.numberingExistingSupport===true,insertionTargetCheckSupport:body.insertionTargetCheckSupport===true,acknowledgement:body.acknowledgement===true,native,result:null,state:'editing',expires:Date.now()+TTL,directory:null,path:null,timer:null};
    sessions.set(ticket,entry);arm(entry);
    return {ticket,editorUrl:'equationlab://word-edit/'+ticket,documentContext:contextStatus(document),...powerpoint?{host:'powerpoint'}:{},...insertion&&!powerpoint?{insertionReplay:true}:{}};
   }
@@ -631,7 +655,7 @@ export async function nativeSessionOperation(path,body){
    const snapshot=entry.document;
    const catalogProof=snapshot?.scope==='selection'&&snapshot.count>1&&Number.isSafeInteger(snapshot.snapshot)&&snapshot.snapshot<=0x7fffffff
     ?wordCatalogProof(snapshot.identity,snapshot.snapshot,snapshot.count,entry.expires):null;
-   return {native:entry.native.toString('base64'),session:entry.session,ticket:entry.ticket,path,documentContext:contextStatus(snapshot),...entry.host==='powerpoint'?{host:'powerpoint'}:{},...catalogProof?{catalogProof,cataloguePreviewAvailable:true}:{},...snapshot?{document:{path:snapshot.path,index:snapshot.index,name:snapshot.name,identity:snapshot.identity,snapshot:snapshot.snapshot,...snapshot.savedSha256?{savedSha256:snapshot.savedSha256}:{},...snapshot.numberingRevision!==undefined?{numberingRevision:snapshot.numberingRevision}:{},...snapshot.mainStoryOnly?{mainStoryOnly:true}:{},...snapshot.partial?{scope:snapshot.scope,position:snapshot.position,count:snapshot.count}:{}}}:entry.presentationName?{document:{name:entry.presentationName}}:{},...entry.insertion?{insertion:true,...entry.layout?{layout:{...entry.layout}}:{}}:{},...entry.numberingSupport?{numberingSupport:true}:{},...entry.numberingContextSupport?{numberingContextSupport:true}:{},...entry.numberingExistingSupport?{numberingExistingSupport:true}:{},...entry.insertionTargetCheckSupport?{insertionTargetCheckSupport:true}:{},...entry.acknowledgement?{acknowledgement:true}:{}};
+   return {native:entry.native.toString('base64'),session:entry.session,ticket:entry.ticket,path,documentContext:contextStatus(snapshot),...entry.host==='powerpoint'?{host:'powerpoint'}:{},...catalogProof?{catalogProof,cataloguePreviewAvailable:true}:{},...snapshot?{document:{path:snapshot.path,index:snapshot.index,name:snapshot.name,identity:snapshot.identity,snapshot:snapshot.snapshot,...snapshot.savedSha256?{savedSha256:snapshot.savedSha256}:{},...snapshot.numberingRevision!==undefined?{numberingRevision:snapshot.numberingRevision}:{},...snapshot.mainStoryOnly?{mainStoryOnly:true}:{},...snapshot.partial?{scope:snapshot.scope,position:snapshot.position,count:snapshot.count}:{}}}:entry.presentationDocument?{document:{...entry.presentationDocument}}:{},...entry.insertion?{insertion:true,...entry.layout?{layout:{...entry.layout}}:{}}:{},...entry.numberingSupport?{numberingSupport:true}:{},...entry.numberingContextSupport?{numberingContextSupport:true}:{},...entry.numberingExistingSupport?{numberingExistingSupport:true}:{},...entry.insertionTargetCheckSupport?{insertionTargetCheckSupport:true}:{},...entry.acknowledgement?{acknowledgement:true}:{}};
   }
   if(operation==='native-navigate'){
    if(entry.insertion||!entry.document||entry.document.partial||!Number.isInteger(body.index)||body.index<0||body.index>=entry.document.count||body.index===entry.document.index)throw Error('Invalid Word navigation target');
@@ -639,7 +663,7 @@ export async function nativeSessionOperation(path,body){
   }
   if(operation==='native-cancel'){
    finishInsertionTargetCheck(entry,false);
-   await removeStage(entry);stopEnrichment(entry);entry.native.fill(0);entry.native=null;entry.state='cancelled';
+   await removeStage(entry);stopEnrichment(entry);entry.document?.bytes.fill(0);entry.document=null;entry.native.fill(0);entry.native=null;entry.state='cancelled';
    return {ok:true,state:'cancelled'};
   }
   let native,pdf,docx,insertionMode,insertionNumberFormat=null;
@@ -684,7 +708,7 @@ export async function nativeSessionOperation(path,body){
     ...document.partial&&!existingNumberOnly?{displayOnly:true}:{},
     ...entry.selectionSnapshot!=null&&!target?{selectionSnapshot:entry.selectionSnapshot}:{}
    }:null;
-   stopEnrichment(entry);entry.native.fill(0);entry.native=null;entry.result={native,pdf,width,height,target,numbering,docx,insertionMode,insertionNumberFormat};entry.state='complete';
+   stopEnrichment(entry);entry.document?.bytes.fill(0);entry.document=null;entry.native.fill(0);entry.native=null;entry.result={native,pdf,width,height,target,numbering,docx,insertionMode,insertionNumberFormat};entry.state='complete';
    finishInsertionTargetCheck(entry,false);
    // Keep an unresolved acknowledgement until Word reports a terminal result.
    if(entry.acknowledgement)receipts.set(entry.ticket,{session:entry.session,state:'queued',deliveredAt:null,expires:null,change,localNumberingAllowed:!!change&&!!numbering&&!numbering.context});

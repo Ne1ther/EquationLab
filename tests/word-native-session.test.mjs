@@ -161,3 +161,17 @@ test('A failed host acknowledgement is also idempotent and rejects a conflicting
  assert.deepEqual(await operation('native-ack',{ticket:opened.ticket,session,ok:false}),{state:'failed'});
  await assert.rejects(operation('native-ack',{ticket:opened.ticket,session,ok:true}),/Conflicting native acknowledgement/);
 });
+
+test('P2-1: concurrent read-only waitForAck observers share one bounded wait Promise without throwing',async()=>{
+ const session='99000003',opened=await operation('native-open',{session,native:initial.toString('base64'),acknowledgement:true});tickets.add(opened.ticket);
+ await operation('native-complete',{...resultBody(opened.ticket),session});
+ await operation('native-poll',{ticket:opened.ticket});tickets.delete(opened.ticket);
+ const wait1=operation('native-status',{ticket:opened.ticket,waitForAck:true});
+ const wait2=operation('native-status',{ticket:opened.ticket,waitForAck:true});
+ // Let both observers register on the shared wait Promise before acknowledging.
+ await new Promise(resolve=>setTimeout(resolve,25));
+ await operation('native-ack',{ticket:opened.ticket,session,ok:true});
+ const [r1,r2]=await Promise.all([wait1,wait2]);
+ assert.deepEqual(r1,{state:'committed'});
+ assert.deepEqual(r2,{state:'committed'});
+});

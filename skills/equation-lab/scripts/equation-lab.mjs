@@ -63,6 +63,9 @@ async function assertDistinctOutputPath(input, output) {
 }
 
 function row(object) {
+  const parseError = object.parseError ?? null;
+  const previewError = parseError ? null : (object.previewError ?? null);
+  const typographyError = parseError ? null : (object.typographyError ?? null);
   return {
     index: object.index,
     part: object.part,
@@ -70,7 +73,10 @@ function row(object) {
     latex: object.latex ?? null,
     nativeSha256: object.nativeSha256,
     layout: object.layout,
-    error: object.parseError ?? object.previewError ?? null,
+    parseError,
+    previewError,
+    typographyError,
+    error: parseError ?? previewError ?? typographyError ?? null,
   };
 }
 
@@ -127,27 +133,7 @@ function parseInspectOptions(rest, { allowSlide = false } = {}) {
 }
 
 async function assertWritableCopy(engine, source) {
-  const { zip, mainPart } = source;
-  const { NS, parseDocxXml, resolveDocxPart } = engine;
-  if (Object.keys(zip.files).some(name => /^_xmlsignatures\//i.test(name))) {
-    throw Error('Signed documents require their authorized Word workflow');
-  }
-  const relationshipFile = zip.file(mainPart.replace(/([^/]+)$/, '_rels/$1.rels'));
-  const relationships = relationshipFile ? parseDocxXml(await relationshipFile.async('string')) : null;
-  const links = Array.from(relationships?.getElementsByTagNameNS(NS.rels, 'Relationship') ?? [])
-    .filter(link => link.getAttribute('Type') === NS.r + '/settings');
-  if (links.length > 1 || links[0]?.getAttribute('TargetMode') === 'External') {
-    throw Error('Ambiguous document settings relationship');
-  }
-  const settingsPath = links.length ? resolveDocxPart(links[0].getAttribute('Target'), mainPart) : null;
-  if (settingsPath && !zip.file(settingsPath)) throw Error('DOCX settings part is missing');
-  for (const name of new Set([settingsPath, posix.join(posix.dirname(mainPart), 'settings.xml')])) {
-    if (!name || !zip.file(name)) continue;
-    const settings = parseDocxXml(await zip.file(name).async('string'));
-    const protectedDocument = Array.from(settings.getElementsByTagNameNS(NS.w, 'documentProtection'))
-      .some(node => /^(?:1|true|on)$/i.test(node.getAttributeNS(NS.w, 'enforcement')));
-    if (protectedDocument) throw Error('Protected documents require an authorized Word host operation');
-  }
+  await engine.assertDocxCopyWritable(source.zip, source.mainPart);
 }
 
 function assertPlainTarget(engine, object) {
@@ -270,8 +256,14 @@ async function runInspectDocx(load, input, flags) {
   if (parsed.mode === 'summary') {
     const parts = {};
     let errorCount = 0;
+    let parseErrorCount = 0;
+    let previewErrorCount = 0;
+    let typographyErrorCount = 0;
     for (const item of rows) {
       parts[item.part] = (parts[item.part] ?? 0) + 1;
+      if (item.parseError !== null) parseErrorCount++;
+      if (item.previewError !== null) previewErrorCount++;
+      if (item.typographyError !== null) typographyErrorCount++;
       if (item.error !== null) errorCount++;
     }
     return {
@@ -279,10 +271,15 @@ async function runInspectDocx(load, input, flags) {
       numberFormat: source.numberFormat,
       equationCount: source.objects.length,
       errorCount,
+      parseErrorCount,
+      previewErrorCount,
+      typographyErrorCount,
       parts,
     };
   }
-  const filtered = parsed.errorsOnly ? rows.filter(item => item.error !== null) : rows;
+  const filtered = parsed.errorsOnly
+    ? rows.filter(item => item.parseError !== null || item.previewError !== null || item.typographyError !== null)
+    : rows;
   const start = parsed.offset ?? 0;
   const sliced = parsed.limit === undefined ? filtered.slice(start) : filtered.slice(start, start + parsed.limit);
   return {

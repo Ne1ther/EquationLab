@@ -86,7 +86,7 @@ test('createPptWorkspace tracks presentations, TTL expiration, capture, thumbnai
  assert.equal(actCmd.slideIndex,1);
  assert.equal(actCmd.shapeId,9);
  await ws.result({hostId:hostA,requestId:actCmd.requestId,ok:true});
- assert.deepEqual(await actPromise,{ok:true});
+ assert.deepEqual(await actPromise,{ok:true,requestId:actCmd.requestId});
 
  // LRU max 2 presentations evicts oldest.
  for(const [id,latex] of [['ppt:/decks/b.pptx','y+2'],['ppt:/decks/c.pptx','z+3']]){
@@ -411,4 +411,120 @@ test('refreshing the same PowerPoint deck accepts only visibility events and thu
  requests[2].finish();
  await new Promise(resolve=>setImmediate(resolve));
  assert.equal(context.source.objects[90].image,'snapshot-2');
+});
+
+test('P0-4: PowerPoint live session attachment validates identity, requestId, and SHA and avoids ambiguous overwrite',async()=>{
+ const wsCode=await readFile(new URL('../desktop/word-document-workspace.js',import.meta.url),'utf8');
+ const context=vm.createContext({window:{workbenchEnglish:false}});
+ vm.runInContext(wsCode,context);
+
+ const shaA='a'.repeat(64),shaB='b'.repeat(64),shaDup='c'.repeat(64),shaNew='d'.repeat(64);
+ const reqA='1'.repeat(64),reqOther='2'.repeat(64);
+ let shownDeck=null;
+ const state={source:null,wordTicket:null,busy:false,outcomeUnknown:false,draftChanged:false};
+ const ppt=context.window.createPowerPointWorkspace({
+  now:()=>1000,
+  state:()=>state,
+  changed(){},
+  message(){},
+  invalidateSidebar(){},
+  showDeck:deck=>{shownDeck=deck;state.source=deck;},
+  detach:async()=>true,
+  native:async(action)=>{
+   if(action==='pptWorkspaceStatus')return {connected:true,active:{identity:'ppt:/tmp/deck.pptx',name:'deck.pptx'},presentations:[{identity:'ppt:/tmp/deck.pptx',name:'deck.pptx',readOnly:false,slideCount:3}]};
+   if(action==='pptDocumentOpen')return {
+    ok:true,identity:'ppt:/tmp/deck.pptx',name:'deck.pptx',readOnly:false,slideCount:3,snapshotRevision:1,snapshotSource:'disk-fallback',captureFallback:true,
+    objects:[
+     {index:0,slideIndex:1,shapeId:1,shapeName:'Eq 1',nativeSha256:shaA,latex:'A',readOnly:false,numberText:'幻灯片 1'},
+     {index:1,slideIndex:2,shapeId:2,shapeName:'Eq 2',nativeSha256:shaB,latex:'B',readOnly:false,numberText:'幻灯片 2'},
+     {index:2,slideIndex:3,shapeId:3,shapeName:'Eq 3',nativeSha256:shaDup,latex:'D',readOnly:false,numberText:'幻灯片 3 · #1'},
+     {index:3,slideIndex:3,shapeId:4,shapeName:'Eq 4',nativeSha256:shaDup,latex:'D',readOnly:false,numberText:'幻灯片 3 · #2'},
+    ],
+   };
+   if(action==='pptDocumentThumbnails')return {ok:true,images:[]};
+   if(action==='pptEquationActivate')return {ok:true,requestId:reqA};
+   return {};
+  },
+ });
+
+ await ppt.refreshList();
+ await ppt.openPresentation('ppt:/tmp/deck.pptx');
+ assert.equal(shownDeck.snapshotSource,'disk-fallback');
+ assert.equal(shownDeck.captureFallback,true);
+
+ // 1. Waiting for row 0 (shaA) but receiving row 1 (shaB) must NOT bind row 0!
+ await ppt.activateRow(0);
+ const sessionB={host:'powerpoint',documentIdentity:'ppt:/tmp/deck.pptx',documentName:'deck.pptx',requestId:reqOther,activeIndex:0,objects:[{index:0,nativeSha256:shaB,latex:'B'}]};
+ ppt.attachLiveSession(sessionB);
+ assert.equal(sessionB.pptDeckIndex,1,'unique SHA fallback binds actual row 1, never pending row 0');
+ assert.equal(shownDeck.objects[0].latex,'A');
+
+ // 2. Foreign deck identity must NOT bind to cachedDeck at all, and rememberAfterSave returns null.
+ await ppt.activateRow(0);
+ const foreign={host:'powerpoint',documentIdentity:'ppt:/tmp/other.pptx',documentName:'other.pptx',activeIndex:0,objects:[{index:0,nativeSha256:shaA,latex:'A'}]};
+ ppt.attachLiveSession(foreign);
+ assert.equal(foreign.pptDeckIndex,undefined);
+ assert.equal(ppt.rememberAfterSave(foreign,'HACKED',shaNew),null);
+ assert.equal(shownDeck.objects[0].latex,'A');
+
+ // 3. Duplicate identical formulas (shaDup on rows 2 & 3) without matching pendingActivation stay unbound & request post-save refresh.
+ const ambiguous={host:'powerpoint',documentIdentity:'ppt:/tmp/deck.pptx',documentName:'deck.pptx',activeIndex:0,objects:[{index:0,nativeSha256:shaDup,latex:'D'}]};
+ ppt.attachLiveSession(ambiguous);
+ assert.equal(ambiguous.pptDeckIndex,undefined,'ambiguous duplicate SHA must not guess a row');
+ assert.equal(ambiguous.pptRefreshAfterSave,true);
+ assert.equal(ppt.rememberAfterSave(ambiguous,'D2',shaNew),null);
+ assert.equal(shownDeck.objects[2].latex,'D');
+ assert.equal(shownDeck.objects[3].latex,'D');
+});
+
+test('P1-7: PowerPoint thumbnails retry failed visible batches without halting the queue and enforce frontend LRU cache limits',async()=>{
+ const wsCode=await readFile(new URL('../desktop/word-document-workspace.js',import.meta.url),'utf8');
+ const context=vm.createContext({window:{workbenchEnglish:false}});
+ vm.runInContext(wsCode,context);
+
+ let failFirstBatch=true;
+ const batchLog=[];
+ let deck=null;
+ const identity='ppt:/tmp/large.pptx';
+ const makeObjects=count=>Array.from({length:count},(_,index)=>({
+  index,slideIndex:index+1,shapeId:index+1,shapeName:`Eq ${index}`,
+  nativeSha256:index.toString(16).padStart(64,'0'),latex:`x_{${index}}`,readOnly:false,
+ }));
+ const ppt=context.window.createPowerPointWorkspace({
+  now:Date.now,
+  state:()=>({source:deck}),
+  changed(){},
+  message(){},
+  invalidateSidebar(){},
+  showDeck:d=>{deck=d;},
+  async native(action,payload){
+   if(action==='pptWorkspaceStatus')return {connected:true,presentations:[{identity,name:'large.pptx'}]};
+   if(action==='pptDocumentOpen')return {ok:true,identity,name:'large.pptx',snapshotRevision:1,objects:makeObjects(270)};
+   if(action==='pptDocumentThumbnails'){
+    const indices=[...payload.indices];
+    batchLog.push(indices);
+    if(failFirstBatch&&indices[0]===0){
+     failFirstBatch=false;
+     throw Error('transient rpc error');
+    }
+    return {ok:true,images:indices.map(index=>({index,image:`data:image/png;base64,img-${index}`}))};
+   }
+   return {};
+  },
+ });
+
+ await ppt.refreshList();
+ await ppt.openPresentation(identity);
+ // Queue a second visible batch right away so we verify batch 1 error does not stop batch 2.
+ ppt.thumbnailVisibility(deck,20,true);
+ await new Promise(r=>setTimeout(r,30));
+ assert.equal(deck.objects[20].image,'data:image/png;base64,img-20','second batch must still succeed after batch 1 RPC failure');
+ assert.equal(deck.objects[0].image,'data:image/png;base64,img-0','still-visible rows from failed batch 1 must retry and recover');
+ assert.ok(batchLog.length>=3);
+
+ // Populate >256 distinct thumbnails and confirm frontend LRU cache caps at 256 entries.
+ for(let i=8;i<270;i++)ppt.thumbnailVisibility(deck,i,true);
+ await new Promise(r=>setTimeout(r,80));
+ assert.ok(ppt.thumbnailCacheSize<=256,`frontend thumbnailCacheSize=${ppt.thumbnailCacheSize} must stay <= 256`);
+ assert.equal(ppt.thumbnailCacheSize,256);
 });

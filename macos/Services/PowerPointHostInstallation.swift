@@ -30,30 +30,47 @@ struct PowerPointHostInstallation {
 extension DesktopBridge {
     @discardableResult
     func refreshPowerPointApplication() -> Bool {
+        let generation = invalidatePowerPointHostProbes()
         let preferred = UserDefaults.standard.string(forKey: "EquationLab.PowerPointApplicationPath")
             .map { URL(fileURLWithPath: $0) }
         let host = PowerPointHostInstallation.detect(preferredURL: preferred)
         let registryInstalled = FileManager.default.fileExists(atPath: PowerPointHostInstallation.registryPath)
-        return applyPowerPointHostInstallation(host, registryInstalled: registryInstalled)
+        return applyPowerPointHostInstallation(host, registryInstalled: registryInstalled, expectedGeneration: generation)
     }
 
-    func refreshPowerPointApplicationAsync(completion: @escaping @MainActor (Bool) -> Void) {
-        let preferred = UserDefaults.standard.string(forKey: "EquationLab.PowerPointApplicationPath")
-            .map { URL(fileURLWithPath: $0) }
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: PowerPointHostInstallation.bundleIdentifier)
-            .compactMap(\.bundleURL)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+    func refreshPowerPointApplicationAsync(
+        detect: @escaping @Sendable (URL?, [URL]) -> (PowerPointHostInstallation?, Bool) = { preferred, running in
             let host = PowerPointHostInstallation.detect(preferredURL: preferred, runningBundleURLs: running)
             let registryInstalled = FileManager.default.fileExists(atPath: PowerPointHostInstallation.registryPath)
+            return (host, registryInstalled)
+        },
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        let generation = invalidatePowerPointHostProbes()
+        let preferred = UserDefaults.standard.string(forKey: "EquationLab.PowerPointApplicationPath")
+            .map { URL(fileURLWithPath: $0) }
+        let runningApps = NSRunningApplication.runningApplications(withBundleIdentifier: PowerPointHostInstallation.bundleIdentifier)
+        let running = runningApps.compactMap(\.bundleURL)
+        let startedPID = runningApps.first?.processIdentifier
+        lastObservedPowerPointPID = startedPID
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (host, registryInstalled) = detect(preferred, running)
             DispatchQueue.main.async {
-                guard let self else { return }
-                completion(self.applyPowerPointHostInstallation(host, registryInstalled: registryInstalled))
+                guard let self, self.powerPointHostProbeGeneration == generation else { return }
+                let currentPID = NSRunningApplication.runningApplications(withBundleIdentifier: PowerPointHostInstallation.bundleIdentifier).first?.processIdentifier
+                guard currentPID == startedPID else {
+                    self.lastObservedPowerPointPID = currentPID
+                    self.invalidatePowerPointHostProbes()
+                    return
+                }
+                completion(self.applyPowerPointHostInstallation(host, registryInstalled: registryInstalled, expectedGeneration: generation))
             }
         }
     }
 
     @discardableResult
-    private func applyPowerPointHostInstallation(_ host: PowerPointHostInstallation?, registryInstalled: Bool) -> Bool {
+    func applyPowerPointHostInstallation(_ host: PowerPointHostInstallation?, registryInstalled: Bool, expectedGeneration: UInt64) -> Bool {
+        guard powerPointHostProbeGeneration == expectedGeneration else { return false }
         let nextPath = host?.applicationURL.path ?? ""
         let nextVersion = host?.version ?? ""
         if powerPointApplicationPath != nextPath { powerPointApplicationPath = nextPath }
@@ -78,6 +95,7 @@ extension DesktopBridge {
             return
         }
         UserDefaults.standard.set(host.applicationURL.path, forKey: "EquationLab.PowerPointApplicationPath")
+        lastPowerPointPluginVerification = nil
         refreshPowerPointApplication()
         verifyPowerPointPlugin()
     }

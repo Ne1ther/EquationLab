@@ -203,6 +203,8 @@ test('Preview backdrop toggle sits left of zoom in valid panel markup and dark b
  assert.match(css,/\.native-layout #desktop-font-preview\[data-backdrop="dark"\]\{--word-preview-paper:#1b1e24;color-scheme:dark;/);
  assert.match(css,/\.native-layout #desktop-font-preview\[data-backdrop="dark"\]\[data-dark-ink="true"\] img\{filter:invert\(0\.92\) hue-rotate\(180deg\)\}/);
  assert.match(css,/\.native-layout #desktop-font-preview\[data-backdrop="dark"\]\[data-dark-ink="false"\] img,\.native-layout #desktop-font-preview\[data-backdrop="light"\] img\{filter:none\}/);
+ assert.match(css,/\.native-layout #desktop-font-preview\[data-backdrop="dark"\]\[data-ink-mode="mixed"\]\{--word-preview-paper:#7c828d;background:#7c828d\}/);
+ assert.match(css,/\.native-layout #desktop-font-preview\[data-backdrop="dark"\]\[data-ink-mode="mixed"\] img\{filter:none\}/);
 });
 
 test('PowerPoint live insertion session shows PowerPoint copy, passes nativeHost, omits layout, and skips Word workspace calls',async()=>{
@@ -438,7 +440,32 @@ test('decodedPreviewSwap classifies dark vs light ink via offscreen canvas lumin
  await swap('data:image/png;base64,yellow');
  assert.equal(paper.dataset.darkInk,'false');
 
- // Clearing preview removes darkInk attribute.
+ // Clearing preview removes darkInk and inkMode attributes.
  await swap(null);
  assert.equal(paper.dataset.darkInk,undefined);
+ assert.equal(paper.dataset.inkMode,undefined);
+
+ // P2-2: Mixed bicolor ink (both dark and light strokes on transparent background) -> inkMode="mixed", darkInk="false", neutral gray paper.
+ sampledPixels=new Uint8ClampedArray([
+  0,0,0,0,
+  10,10,10,255,
+  20,20,20,255,
+  245,245,245,255,
+  255,255,255,255,
+ ]);
+ await swap('data:image/png;base64,bicolor');
+ assert.equal(paper.dataset.inkMode,'mixed');
+ assert.equal(paper.dataset.darkInk,'false');
+ assert.equal(paper.style.getPropertyValue('--word-preview-paper'),'#777');
+
+ // P2-2: Opaque dark-background bitmap (no transparent pixels) -> never mis-inverted on dark backdrop.
+ sampledPixels=new Uint8ClampedArray([
+  20,20,20,255,
+  25,25,25,255,
+  240,240,240,255,
+  20,20,20,255,
+ ]);
+ await swap('data:image/png;base64,opaque-dark');
+ assert.equal(paper.dataset.darkInk,'false');
+ assert.equal(paper.dataset.inkMode,'light');
 });

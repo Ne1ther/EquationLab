@@ -107,7 +107,51 @@ test('inspectPptx marks corrupt Equation.DSMT4 as readOnly and rejects malformed
  assert.equal(result.objects[0].readOnly,true);
  assert.ok(result.objects[0].error);
  assert.equal(result.objects[0].nativeSha256,null);
+ assert.equal(result.objects[0].oleBytes,null,'corrupt error rows must not retain raw OLE bytes');
 
  await assert.rejects(()=>inspectPptx(Buffer.alloc(0)),/Invalid PowerPoint file/);
  await assert.rejects(()=>inspectPptx(Buffer.from('not-a-zip')),/Can't find end of central directory|Corrupted zip/);
+});
+
+test('P1-6: inspectPptx counts failed equation rows toward MAX_EQUATIONS and enforces XML DTD and expansion budgets',async()=>{
+ // 1. >1000 corrupt declared Equation.DSMT4 objects must hit unified equation limit (not bypass it).
+ {
+  const zip=new JSZip();
+  zip.file('ppt/presentation.xml','<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rIdSlide1"/></p:sldIdLst></p:presentation>');
+  zip.file('ppt/_rels/presentation.xml.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdSlide1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>');
+  zip.file('ppt/embeddings/bad.bin',Buffer.from('bad-ole'));
+  zip.file('ppt/slides/_rels/slide1.xml.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdBad" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="../embeddings/bad.bin"/></Relationships>');
+  const frame='<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="1" name="Bad"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><a:graphic><a:graphicData><p:oleObj progId="Equation.DSMT4" r:id="rIdBad"/></a:graphicData></a:graphic></p:graphicFrame>';
+  zip.file('ppt/slides/slide1.xml',`<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree>${frame.repeat(1001)}</p:spTree></p:cSld></p:sld>`);
+  const bytes=await zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
+  await assert.rejects(()=>inspectPptx(bytes),/equation limit/);
+ }
+
+ // 2. XML DOCTYPE declarations are rejected.
+ {
+  const zip=new JSZip();
+  zip.file('ppt/presentation.xml','<!DOCTYPE foo [<!ENTITY bar "baz">]><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>');
+  zip.file('ppt/_rels/presentation.xml.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>');
+  const bytes=await zip.generateAsync({type:'nodebuffer'});
+  await assert.rejects(()=>inspectPptx(bytes),/document type declarations/);
+ }
+
+ // 3. Cumulative OLE expansion budget (>64 MB across multiple compressed entries) is rejected mid-stream.
+ {
+  const zip=new JSZip();
+  const rels=[];
+  const frames=[];
+  const tenMb=Buffer.alloc(10*1024*1024,0x41);
+  for(let i=1;i<=7;i++){
+   zip.file(`ppt/embeddings/oleObject${i}.bin`,tenMb);
+   rels.push(`<Relationship Id="rIdOle${i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="../embeddings/oleObject${i}.bin"/>`);
+   frames.push(`<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="${i}" name="Obj ${i}"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><a:graphic><a:graphicData><p:oleObj progId="Equation.DSMT4" r:id="rIdOle${i}"/></a:graphicData></a:graphic></p:graphicFrame>`);
+  }
+  zip.file('ppt/presentation.xml','<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rIdSlide1"/></p:sldIdLst></p:presentation>');
+  zip.file('ppt/_rels/presentation.xml.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdSlide1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>');
+  zip.file('ppt/slides/slide1.xml',`<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree>${frames.join('')}</p:spTree></p:cSld></p:sld>`);
+  zip.file('ppt/slides/_rels/slide1.xml.rels',`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rels.join('')}</Relationships>`);
+  const bytes=await zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
+  await assert.rejects(()=>inspectPptx(bytes),/size budget/);
+ }
 });

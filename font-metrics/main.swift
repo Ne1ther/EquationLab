@@ -338,69 +338,161 @@ func process(_ bytes: Data) throws -> [String: Any] {
             throw NSError(domain: "EquationFont", code: 3, userInfo: [NSLocalizedDescriptionKey: "Font unavailable: \(face.font) (system resolved \(actual))"])
         }
         let metricsFont = candidates.first ?? styled(base)
-        var usedFont: CTFont?, usesSyntheticItalic = false, usesSyntheticBold = false
+        let primaryFont = preferred.first ?? metricsFont
+        let primaryTraits = CTFontGetSymbolicTraits(primaryFont)
+        let primarySyntheticItalic = face.style & 2 != 0 && !primaryTraits.contains(.traitItalic)
+        let primarySyntheticBold = face.style & 1 != 0 && !primaryTraits.contains(.traitBold)
+        var extraMonochromeFallbacks: [CTFont]?
+        func monochromeFallbackList() -> [CTFont] {
+            if let cached = extraMonochromeFallbacks { return cached }
+            var seen = Set<String>(candidates.map { CTFontCopyPostScriptName($0) as String })
+            var list: [CTFont] = []
+            func appendIfMonochrome(_ font: CTFont) {
+                let styledFont = styled(font)
+                let ps = CTFontCopyPostScriptName(styledFont) as String
+                if seen.contains(ps) || ps.lowercased().contains("lastresort") || isColorFont(styledFont) { return }
+                seen.insert(ps)
+                list.append(styledFont)
+            }
+            if let cascade = CTFontCopyDefaultCascadeListForLanguages(metricsFont, nil) as? [CTFontDescriptor] {
+                for descriptor in cascade {
+                    appendIfMonochrome(CTFontCreateWithFontDescriptor(descriptor, 1000, nil))
+                }
+            }
+            for family in ["Apple Symbols", "Zapf Dingbats", "STIX Two Math", "Arial Unicode MS", "Menlo", "Hiragino Sans", "PingFang SC", "Songti SC", "Symbol", "Lucida Grande"] {
+                let font = namedFont(family)
+                if (CTFontCopyFamilyName(font) as String).caseInsensitiveCompare(family) == .orderedSame {
+                    appendIfMonochrome(font)
+                }
+            }
+            extraMonochromeFallbacks = list
+            return list
+        }
         var glyphs: [String: Any] = [:]
         for code in Set(face.characters).sorted() {
             guard code > 0, let scalar = UnicodeScalar(code) else { throw NSError(domain: "EquationFont", code: 5) }
             let text = String(scalar)
+            let requireOutline = !isWhitespaceScalar(scalar)
             var match: (CTFont, CGGlyph)?
+            var nonOutlineMatch: (CTFont, CGGlyph)?
+            func tryCandidate(_ font: CTFont) -> Bool {
+                guard let glyph = glyphForText(text, font) else { return false }
+                if !requireOutline {
+                    match = (font, glyph)
+                    return true
+                }
+                if !isColorFont(font), glyphHasOutline(glyph, in: font) {
+                    match = (font, glyph)
+                    return true
+                }
+                if nonOutlineMatch == nil { nonOutlineMatch = (font, glyph) }
+                return false
+            }
             for font in candidates {
-                if let glyph = glyphForText(text, font) { match = (font, glyph); break }
+                if tryCandidate(font) { break }
             }
             if match == nil, face.fallbackFonts != nil {
                 let fallback = CTFontCreateForString(metricsFont, text as CFString, CFRange(location: 0, length: text.utf16.count))
                 let font = styled(fallback)
-                if let glyph = glyphForText(text, font) { match = (font, glyph) }
+                if !tryCandidate(font) {
+                    for monoFont in monochromeFallbackList() {
+                        if tryCandidate(monoFont) { break }
+                    }
+                }
             }
-            guard let (font, position) = match else {
+            if let (font, position) = match {
+                let actualTraits = CTFontGetSymbolicTraits(font)
+                let syntheticItalic = face.style & 2 != 0 && !actualTraits.contains(.traitItalic)
+                let syntheticBold = face.style & 1 != 0 && !actualTraits.contains(.traitBold)
+                var glyph = position
+                var advance = CGSize.zero
+                CTFontGetAdvancesForGlyphs(font, .horizontal, &glyph, &advance, 1)
+                var transform = CGAffineTransform(a: 1, b: 0, c: syntheticItalic ? 0.2 : 0, d: 1, tx: 0, ty: 0)
+                let raw = CTFontCreatePathForGlyph(font, glyph, &transform)
+                var outline = raw
+                if syntheticBold, let raw = raw {
+                    let combined = CGMutablePath(); combined.addPath(raw)
+                    combined.addPath(raw.copy(strokingWithWidth: 20, lineCap: .round, lineJoin: .round, miterLimit: 4))
+                    outline = combined
+                }
+                let rect = outline?.boundingBoxOfPath ?? .zero
+                let pathString = outline.map(pathData) ?? ""
+                let glyphPostscript = CTFontCopyPostScriptName(font) as String
+                let trueType: Bool
+                if !syntheticBold, !pathString.isEmpty, glyph > 0,
+                   let resolved = resolveTrueTypeFont(glyphPostscript, cache: &trueTypeCache),
+                   Int(glyph) < CTFontGetGlyphCount(resolved),
+                   glyphForText(text, resolved) == glyph {
+                    trueType = true
+                } else {
+                    trueType = false
+                }
+                glyphs[String(code)] = [
+                    "advance": advance.width,
+                    "height": max(0, rect.maxY),
+                    "depth": max(0, -rect.minY),
+                    "bottom": rect.minY,
+                    "left": rect.minX,
+                    "right": rect.maxX,
+                    "path": pathString,
+                    "postscript": glyphPostscript,
+                    "glyphId": Int(glyph),
+                    "trueType": trueType,
+                    "syntheticItalic": syntheticItalic,
+                    "syntheticBold": syntheticBold
+                ]
+            } else if requireOutline, let (fallbackFont, _) = nonOutlineMatch {
+                // Non-whitespace character only resolved to a color bitmap or
+                // empty-outline glyph. Emit a visible placeholder outline and
+                // flag missingOutline so callers surface a codepoint warning.
+                let placeholder = missingOutlinePlaceholder()
+                glyphs[String(code)] = [
+                    "advance": placeholder.advance,
+                    "height": max(0, placeholder.rect.maxY),
+                    "depth": max(0, -placeholder.rect.minY),
+                    "bottom": placeholder.rect.minY,
+                    "left": placeholder.rect.minX,
+                    "right": placeholder.rect.maxX,
+                    "path": placeholder.path,
+                    "postscript": CTFontCopyPostScriptName(fallbackFont) as String,
+                    "glyphId": 0,
+                    "trueType": false,
+                    "syntheticItalic": false,
+                    "syntheticBold": false,
+                    "missingOutline": true
+                ]
+            } else {
                 throw NSError(domain: "EquationFont", code: 6, userInfo: [NSLocalizedDescriptionKey: "Missing glyph U+\(String(code, radix: 16)) in \(face.font)"])
             }
-            if usedFont == nil { usedFont = font }
-            let actualTraits = CTFontGetSymbolicTraits(font)
-            let syntheticItalic = face.style & 2 != 0 && !actualTraits.contains(.traitItalic)
-            let syntheticBold = face.style & 1 != 0 && !actualTraits.contains(.traitBold)
-            usesSyntheticItalic = usesSyntheticItalic || syntheticItalic
-            usesSyntheticBold = usesSyntheticBold || syntheticBold
-            var glyph = position
-            var advance = CGSize.zero
-            CTFontGetAdvancesForGlyphs(font, .horizontal, &glyph, &advance, 1)
-            var transform = CGAffineTransform(a: 1, b: 0, c: syntheticItalic ? 0.2 : 0, d: 1, tx: 0, ty: 0)
-            let raw = CTFontCreatePathForGlyph(font, glyph, &transform)
-            var outline = raw
-            if syntheticBold, let raw = raw {
-                let combined = CGMutablePath(); combined.addPath(raw)
-                combined.addPath(raw.copy(strokingWithWidth: 20, lineCap: .round, lineJoin: .round, miterLimit: 4))
-                outline = combined
-            }
-            let rect = outline?.boundingBoxOfPath ?? .zero
-            let pathString = outline.map(pathData) ?? ""
-            let glyphPostscript = CTFontCopyPostScriptName(font) as String
-            let trueType: Bool
-            if !syntheticBold, !pathString.isEmpty, glyph > 0,
-               let resolved = resolveTrueTypeFont(glyphPostscript, cache: &trueTypeCache),
-               Int(glyph) < CTFontGetGlyphCount(resolved),
-               glyphForText(text, resolved) == glyph {
-                trueType = true
-            } else {
-                trueType = false
-            }
-            glyphs[String(code)] = [
-                "advance": advance.width,
-                "height": max(0, rect.maxY),
-                "depth": max(0, -rect.minY),
-                "left": rect.minX,
-                "right": rect.maxX,
-                "path": pathString,
-                "postscript": glyphPostscript,
-                "glyphId": Int(glyph),
-                "trueType": trueType,
-                "syntheticItalic": syntheticItalic
-            ]
         }
-        let font = preferred.first ?? usedFont ?? metricsFont
-        result.append(["font": face.font, "style": face.style, "postscript": CTFontCopyPostScriptName(font) as String, "syntheticItalic": usesSyntheticItalic, "syntheticBold": usesSyntheticBold, "glyphs": glyphs, "metrics": ["ascent": CTFontGetAscent(font), "descent": CTFontGetDescent(font), "xHeight": CTFontGetXHeight(font), "capHeight": CTFontGetCapHeight(font)]])
+        result.append(["font": face.font, "style": face.style, "postscript": CTFontCopyPostScriptName(primaryFont) as String, "syntheticItalic": primarySyntheticItalic, "syntheticBold": primarySyntheticBold, "glyphs": glyphs, "metrics": ["ascent": CTFontGetAscent(primaryFont), "descent": CTFontGetDescent(primaryFont), "xHeight": CTFontGetXHeight(primaryFont), "capHeight": CTFontGetCapHeight(primaryFont)]])
     }
     return ["faces": result]
+}
+private func isWhitespaceScalar(_ scalar: UnicodeScalar) -> Bool {
+    scalar.properties.isWhitespace || scalar.properties.isDefaultIgnorableCodePoint
+}
+private func isColorFont(_ font: CTFont) -> Bool {
+    CTFontGetSymbolicTraits(font).contains(.traitColorGlyphs)
+}
+private func glyphHasOutline(_ glyph: CGGlyph, in font: CTFont) -> Bool {
+    guard let path = CTFontCreatePathForGlyph(font, glyph, nil) else { return false }
+    return !path.isEmpty
+}
+private let cachedPlaceholderOutline: (path: String, advance: Double, rect: CGRect) = {
+    if let descriptor = shippedMathDescriptor {
+        let font = CTFontCreateWithFontDescriptor(descriptor, 1000, nil)
+        if var glyph = glyphForText("\u{25A1}", font),
+           let path = CTFontCreatePathForGlyph(font, glyph, nil), !path.isEmpty {
+            var advance = CGSize.zero
+            CTFontGetAdvancesForGlyphs(font, .horizontal, &glyph, &advance, 1)
+            return (pathData(path), Double(advance.width), path.boundingBoxOfPath)
+        }
+    }
+    return ("M80.000 0.000L80.000 700.000L620.000 700.000L620.000 0.000ZM140.000 60.000L560.000 60.000L560.000 640.000L140.000 640.000Z", 700, CGRect(x: 80, y: 0, width: 540, height: 700))
+}()
+private func missingOutlinePlaceholder() -> (path: String, advance: Double, rect: CGRect) {
+    cachedPlaceholderOutline
 }
 private func namedFont(_ family: String) -> CTFont {
     if family.caseInsensitiveCompare("STIX Two Math") == .orderedSame, let descriptor = shippedMathDescriptor {

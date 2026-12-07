@@ -121,13 +121,81 @@ final class PowerPointSessionTests: XCTestCase {
         XCTAssertFalse(PowerPointPrivilegedRegistryInstaller.isUserCancelledAppleScriptError("permission denied"))
     }
 
-    func testPowerPointVerifyRefreshesEvenWhileWordInstallationFlagIsBusy() {
+    func testPowerPointVerifyIsExcludedWhileInstallationIsRunning() {
         let bridge = DesktopBridge()
         bridge.installationRunning = true
         bridge.verifyPowerPointPlugin(showResult: false)
-        // Refresh runs unconditionally even when Word verify holds installationRunning.
+        // P1-8: verifyPowerPointPlugin excludes installationRunning so background checks never race install/uninstall.
         XCTAssertTrue(bridge.installationRunning)
         XCTAssertEqual(bridge.powerPointPluginChecking, false)
+        XCTAssertNil(bridge.lastPowerPointPluginVerification)
+    }
+
+    func testHostProbeGenerationsDropStaleOutOfOrderAsyncCompletions() {
+        let bridge = DesktopBridge()
+
+        // Word host probe generation drops stale async completion after manual pick / invalidation.
+        let wordOldStarted = expectation(description: "word old probe started")
+        let wordReleaseOld = DispatchSemaphore(value: 0)
+        var oldWordCompletionCalled = false
+        bridge.refreshWordApplicationAsync(
+            detect: { _, _ in
+                wordOldStarted.fulfill()
+                wordReleaseOld.wait()
+                return WordHostInstallation(applicationURL: URL(fileURLWithPath: "/Applications/OldWord.app"), version: "16.0")
+            },
+            completion: { _ in oldWordCompletionCalled = true }
+        )
+        wait(for: [wordOldStarted], timeout: 2.0)
+
+        // Newer manual selection / sync invalidates the old generation and sets newer host state.
+        let newerWordGen = bridge.invalidateWordHostProbes()
+        XCTAssertTrue(bridge.applyWordHostInstallation(
+            WordHostInstallation(applicationURL: URL(fileURLWithPath: "/Applications/NewWord.app"), version: "16.95"),
+            expectedGeneration: newerWordGen
+        ))
+        wordReleaseOld.signal()
+
+        let wordDrain = expectation(description: "word main queue drained")
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.08) {
+            DispatchQueue.main.async { wordDrain.fulfill() }
+        }
+        wait(for: [wordDrain], timeout: 2.0)
+        XCTAssertFalse(oldWordCompletionCalled)
+        XCTAssertEqual(bridge.wordApplicationPath, "/Applications/NewWord.app")
+        XCTAssertEqual(bridge.wordApplicationVersion, "16.95")
+
+        // PowerPoint host probe generation drops stale async completion after invalidation.
+        let pptOldStarted = expectation(description: "ppt old probe started")
+        let pptReleaseOld = DispatchSemaphore(value: 0)
+        var oldPptCompletionCalled = false
+        bridge.refreshPowerPointApplicationAsync(
+            detect: { _, _ in
+                pptOldStarted.fulfill()
+                pptReleaseOld.wait()
+                return (PowerPointHostInstallation(applicationURL: URL(fileURLWithPath: "/Applications/OldPPT.app"), version: "16.0"), false)
+            },
+            completion: { _ in oldPptCompletionCalled = true }
+        )
+        wait(for: [pptOldStarted], timeout: 2.0)
+
+        let newerPptGen = bridge.invalidatePowerPointHostProbes()
+        XCTAssertTrue(bridge.applyPowerPointHostInstallation(
+            PowerPointHostInstallation(applicationURL: URL(fileURLWithPath: "/Applications/NewPPT.app"), version: "16.95"),
+            registryInstalled: true,
+            expectedGeneration: newerPptGen
+        ))
+        pptReleaseOld.signal()
+
+        let pptDrain = expectation(description: "ppt main queue drained")
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.08) {
+            DispatchQueue.main.async { pptDrain.fulfill() }
+        }
+        wait(for: [pptDrain], timeout: 2.0)
+        XCTAssertFalse(oldPptCompletionCalled)
+        XCTAssertEqual(bridge.powerPointApplicationPath, "/Applications/NewPPT.app")
+        XCTAssertEqual(bridge.powerPointApplicationVersion, "16.95")
+        XCTAssertTrue(bridge.powerPointRegistryInstalled)
     }
 
     func testEffectiveOfficeHostAutoDetectionAndDualHostStatus() throws {

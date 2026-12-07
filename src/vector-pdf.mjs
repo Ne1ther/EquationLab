@@ -150,6 +150,7 @@ export function vectorPdfRequest(svg,width,height,{textGlyphs}={}){
    else if(el.tagName==='polyline'||el.tagName==='polygon'){const p=numbers(el.getAttribute('points'));if(p.length<4||p.length%2)throw Error('Invalid vector polygon');commands=outlineCommands('M'+p.slice(0,2).join(' ')+'L'+p.slice(2).join(' ')+(el.tagName==='polygon'?'Z':''));}
    else commands=rectangleCommands(el);
    if(![...matrix,strokeWidth,...commands.flatMap(c=>c.values)].every(Number.isFinite))throw Error('Invalid vector geometry');
+   if(el.tagName==='path'&&commands.length===0)return;
    const resolvedFill=color(fill),resolvedStroke=color(stroke);
    let glyph;
    if(textGlyphs&&el.tagName==='path'&&commands.length>0&&resolvedFill!=='none'&&(resolvedStroke==='none'||strokeWidth===0)){

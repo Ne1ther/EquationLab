@@ -11,7 +11,7 @@
     canvas.width=Math.max(1,Math.round(width*scale));
     canvas.height=Math.max(1,Math.round(height*scale));
     const context=canvas.getContext('2d',{willReadFrequently:true});
-    if(!context)return {paper:'#fff',darkInk:true};
+    if(!context)return {paper:'#fff',darkInk:true,inkMode:'dark'};
     context.drawImage(next,0,0,canvas.width,canvas.height);
     const pixels=context.getImageData(0,0,canvas.width,canvas.height).data;
     let covered=0,light=0,dark=0,transparent=false;
@@ -30,29 +30,41 @@
       inkWeight+=alpha;
      }
     }
-    // Opaque pictures already carry their own backdrop. A tiny opaque mark
-    // still needs contrasting paper so its boundary can be seen.
-    let paper='#fff';
-    if((transparent||next.naturalWidth*next.naturalHeight<=16)&&light*8>covered){
-     paper=dark*8>covered?'#777':'#25272a';
+    const supportsInkSwap=transparent||next.naturalWidth*next.naturalHeight<=16;
+    const hasLight=covered>0&&light*8>covered;
+    const hasDark=covered>0&&dark*8>covered;
+    // Opaque pictures already carry their own backdrop; never invert them.
+    // Mixed bicolor ink (both dark and light strokes) keeps original colors on
+    // a soft neutral gray backdrop instead of mis-inverting either side.
+    if(!supportsInkSwap){
+     return {paper:'#fff',darkInk:false,inkMode:'light'};
+    }
+    if(hasLight&&hasDark){
+     return {paper:'#777',darkInk:false,inkMode:'mixed'};
     }
     const darkInk=inkWeight>0?(luminanceSum/inkWeight)<0.45:true;
-    return {paper,darkInk};
+    if(!darkInk){
+     return {paper:hasLight?'#25272a':'#fff',darkInk:false,inkMode:'light'};
+    }
+    return {paper:'#fff',darkInk:true,inkMode:'dark'};
    }catch{/* The image is still valid when pixel sampling is unavailable. */}
-   return {paper:'#fff',darkInk:true};
+   return {paper:'#fff',darkInk:true,inkMode:'dark'};
   }
   return async (url,stillCurrent=()=>true)=>{
    if(!stillCurrent())return false;
    const current=++generation;
-   if(!url){displayed='';image.removeAttribute('src');if(image.parentElement?.dataset)delete image.parentElement.dataset.darkInk;visibility(false);return false;}
+   if(!url){displayed='';image.removeAttribute('src');if(image.parentElement?.dataset){delete image.parentElement.dataset.darkInk;delete image.parentElement.dataset.inkMode;}visibility(false);return false;}
    if(url===displayed){visibility(true);return true;}
    const next=makeImage();next.decoding='async';next.src=url;
    try{await next.decode();if(next.naturalWidth===0||next.naturalHeight===0)throw Error('Invalid image dimensions');}
-   catch{if(current===generation&&stillCurrent()){displayed='';image.removeAttribute('src');if(image.parentElement?.dataset)delete image.parentElement.dataset.darkInk;visibility(false);}return false;}
+   catch{if(current===generation&&stillCurrent()){displayed='';image.removeAttribute('src');if(image.parentElement?.dataset){delete image.parentElement.dataset.darkInk;delete image.parentElement.dataset.inkMode;}visibility(false);}return false;}
    if(current!==generation||!stillCurrent())return false;
-   const {paper,darkInk}=analyzePreviewInk(next);
+   const {paper,darkInk,inkMode}=analyzePreviewInk(next);
    image.style.setProperty('--word-preview-natural-width',next.naturalWidth+'px');
-   if(image.parentElement?.dataset)image.parentElement.dataset.darkInk=darkInk?'true':'false';
+   if(image.parentElement?.dataset){
+    image.parentElement.dataset.darkInk=darkInk?'true':'false';
+    image.parentElement.dataset.inkMode=inkMode;
+   }
    if(!image.parentElement?.dataset?.backdrop)image.parentElement?.style.setProperty('--word-preview-paper',paper);
    image.src=url;displayed=url;visibility(true);return true;
   };

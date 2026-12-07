@@ -31,6 +31,7 @@ extension DesktopBridge {
 
     func installWordPlugin() {
         guard !installationRunning else { return }
+        invalidateWordHostProbes()
         lastWordPluginVerification = nil
         restoreWordOfficeAccess()
         guard refreshWordApplication() else {
@@ -62,6 +63,7 @@ extension DesktopBridge {
             installationMessage = "此构建未包含 Word 插件安装器。"
             return
         }
+        invalidateWordHostProbes()
         installationRunning = true
         wordPluginInstallationPending = false
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -109,6 +111,7 @@ extension DesktopBridge {
     }
 
     func uninstallWordPlugin() {
+        invalidateWordHostProbes()
         wordPluginInstallationPending = false
         lastWordPluginVerification = nil
         openWordPackage(removing: true)
@@ -213,13 +216,19 @@ extension DesktopBridge {
     func verifyWordPlugin(showResult: Bool = false) {
         guard !installationRunning else { return }
         let wordPID = NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word").first?.processIdentifier
+        if lastObservedWordPID != wordPID {
+            lastObservedWordPID = wordPID
+            invalidateWordHostProbes()
+        }
         if !showResult, let previous = lastWordPluginVerification,
            previous.wordPID == wordPID, Date().timeIntervalSince(previous.date) < 30 { return }
         lastWordPluginVerification = (Date(), wordPID)
+        let verifyGeneration = invalidateWordHostProbes()
         restoreWordOfficeAccessAsync { [weak self] in
-            guard let self, !self.installationRunning else { return }
+            guard let self, !self.installationRunning, self.wordHostProbeGeneration == verifyGeneration else { return }
             self.refreshWordApplicationAsync { [weak self] found in
                 guard let self, !self.installationRunning else { return }
+                let probeGeneration = self.wordHostProbeGeneration
                 guard found else {
                     self.wordPluginDiagnosticInput = ["installation": ["phase": "failed", "error": ["code": "WORD_NOT_FOUND"]]]
                     if self.wordPluginConnected { self.wordPluginConnected = false }
@@ -232,13 +241,14 @@ extension DesktopBridge {
                 }
                 self.performNativeInstallation([
                     "schema": "equationlab.word-plugin-request.v1", "action": "verify", "installationScope": "user"
-                ], showResult: showResult)
+                ], showResult: showResult, expectedProbeGeneration: probeGeneration)
             }
         }
     }
 
     func uninstallWordPluginManually() {
         guard !installationRunning else { return }
+        invalidateWordHostProbes()
         guard NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word").isEmpty else {
             installationMessage = "请先保存文档并完全退出 Word，再移除插件。"
             return
@@ -248,13 +258,16 @@ extension DesktopBridge {
         ], showResult: true)
     }
 
-    private func performNativeInstallation(_ request: [String: Any], installAfterPlan: Bool = false, showResult: Bool = true) {
+    private func performNativeInstallation(_ request: [String: Any], installAfterPlan: Bool = false, showResult: Bool = true, expectedProbeGeneration: UInt64? = nil) {
         guard let node = bundledNodeURL(), let installer = nativeInstallerURL,
               FileManager.default.fileExists(atPath: installer.path) else {
             wordPluginDiagnosticInput = ["installation": ["phase": "failed", "error": ["code": "INSTALLER_UNAVAILABLE"]]]
             if showResult { installationMessage = "此构建未包含 Word 插件安装器。" }
             return
         }
+        let isReadOnlyVerify = (request["action"] as? String) == "verify"
+        let capturedGeneration = expectedProbeGeneration ?? wordHostProbeGeneration
+        if !isReadOnlyVerify { invalidateWordHostProbes() }
         installationRunning = true
         let started = DispatchTime.now().uptimeNanoseconds
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -281,6 +294,7 @@ extension DesktopBridge {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.installationRunning = false
+                if isReadOnlyVerify && self.wordHostProbeGeneration != capturedGeneration { return }
                 let success = completed["ok"] as? Bool == true
                 let phase = completed["phase"] as? String ?? "failed"
                 let errorCode = (completed["error"] as? [String: Any])?["code"] as? String

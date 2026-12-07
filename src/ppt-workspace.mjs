@@ -363,15 +363,18 @@ export function createPptWorkspace({
   });
  }
 
- function storeDeckSnapshot(identity,fallbackName,parsed){
+ function storeDeckSnapshot(identity,fallbackName,parsed,{source='live-capture'}={}){
   const meta=presentations.find(p=>p.identity===identity);
   const snapshotRevision=++snapshotCounter;
+  const captureFallback=source!=='live-capture';
   const entry={
    identity,
    name:meta?.name??fallbackName??'PowerPoint Presentation',
    readOnly:meta?.readOnly===true,
    slideCount:parsed.slideCount,
    snapshotRevision,
+   snapshotSource:source,
+   captureFallback,
    objects:parsed.objects,
    capturedAt:now(),
   };
@@ -383,6 +386,8 @@ export function createPptWorkspace({
    readOnly:entry.readOnly,
    slideCount:entry.slideCount,
    snapshotRevision:entry.snapshotRevision,
+   snapshotSource:entry.snapshotSource,
+   ...(entry.captureFallback?{captureFallback:true}:{}),
    objects:serializeObjects(entry.objects,thumbnailCache),
   };
  }
@@ -429,7 +434,7 @@ export function createPptWorkspace({
    if(!ok){
     settleCommand(command,protocolError(errText||'PowerPoint could not activate equation',502));
    }else{
-    settleCommand(command,null,{ok:true});
+    settleCommand(command,null,{ok:true,requestId:command.requestId});
    }
    return {ok:true};
   }
@@ -464,7 +469,7 @@ export function createPptWorkspace({
     if(!isConnected()||!presentations.some(p=>p.identity===identity)){
      throw captureError;
     }
-    return storeDeckSnapshot(identity,meta.name,parsed);
+    return storeDeckSnapshot(identity,meta.name,parsed,{source:'disk-fallback'});
    }catch{
     throw captureError;
    }finally{
