@@ -106,6 +106,7 @@ extension DesktopBridge {
                 }
                 self.nativeWordStatus = completedSuccess || accessDenied ? completedMessage : "Word 插件安装未完成。"
                 self.installationMessage = completedMessage
+                self.drainPendingPluginVerifications()
             }
         }
     }

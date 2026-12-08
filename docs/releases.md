@@ -1,5 +1,17 @@
 # 版本记录
 
+## 0.8.3 · build121
+
+- **与 Windows MathType 7.8 视觉深度对齐与渲染修复**。定积分与多重积分改用内置开源 `STIXTwoMath-Regular` 直立光学大号造型，消除分式与根式的双重缩字，统一数学中轴、矩阵行距与 `LineBox` 基线（同文档 12 pt 实测更贴齐 Windows MathType 7.8，细微间距仍非逐像素等价）；同步修复字体缓存污染与无轮廓字符静默留白。
+- **Word 原生插件与工作区可靠性加固**。修复首次自动发现文档失败后的锁死并加入有界退避重试；目录拉取遇到瞬时 RPC 报错时保留已有列表不误清；支持从单公式会话重新绑定所属文档的全文公式目录，同时严格校验原文档锚点防止误绑到另一份同字节文档；消除自动切换文档覆盖未保存草稿的竞态，并隔离重开编辑器失败以免覆盖已成功的保存回执。
+- **PowerPoint 原生插件加固与写回状态一致性**。PowerPoint 插入与双击激活绑定当前打开的文稿实例与 `SlideID`（叠加 `shapeId`、`requestId` 与内容 SHA-256 核验），抗幻灯片重排、防跨文稿或重开同名文件错绑；大文稿改用 64 MiB 前置大小校验与后台快照读取。Word 与 PowerPoint 的 `SaveObject` 写回失败时先尝试完整回滚，若已通知宿主或无法确认完整回滚则诚实回报未确认状态，同时修复 PPT 失败分支的会话清理。本版包含新版 Word 与可选 PowerPoint 原生组件，安装后请退出 Office 并更新对应插件。
+
+- **Deeper Windows MathType 7.8 visual parity and rendering fixes.** Definite and multiple integrals now use bundled open-source `STIXTwoMath-Regular` upright optical glyphs, eliminating double shrinking in fractions and radicals while aligning the math axis, matrix row spacing, and `LineBox` baselines closer to Windows MathType 7.8 (same-document 12 pt checks; minor spacing differences remain and it is not a pixel-for-pixel clone). Also fixes font cache pollution and silent blank glyphs when outlines are missing.
+- **Word native plugin and workspace hardening.** Fixes initial document auto-discovery stalls with bounded backoff retries, preserves the existing equation catalog on transient RPC errors, and allows rebinding single-equation sessions to the full document list while strictly verifying the original document anchor against same-byte copies in another file. Eliminates auto-switch races that could clear unsaved drafts and isolates editor reopen failures from prior successful save acknowledgements.
+- **PowerPoint native plugin hardening and save-state honesty.** PowerPoint insertion and double-click activation now bind to the open presentation instance and `SlideID` (with `shapeId`, `requestId`, and content SHA-256 checks) to survive slide reordering and prevent cross-deck or reopened-file mismatches, with 64 MiB pre-checks and background snapshot reads for large decks. Both Word and PowerPoint attempt full rollback on `SaveObject` failure and honestly report an unconfirmed state whenever rollback cannot be guaranteed, alongside fixing PowerPoint session cleanup on failure. Both Word and optional PowerPoint native components are updated in 0.8.3—quit Office and update your plugins after installing.
+
+[下载 0.8.3 · Download 0.8.3](https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.3)
+
 ## 0.8.2 · build120
 
 - **大文档加载、批量排版与界面零卡顿优化**。Word 100 公式缩略图加载约快 4×，PowerPoint 缩略图改为首屏 8 张按需懒加载；批量改字号/样式复用字体表并复写预检阶段已生成的预览，耗时约降为原来的 1/1.7；单条写回确认改为文件事件唤醒（ACK 感知约 1 ms），Swift 管道接收大响应优化为线性时间；右侧栏 `样式 | 排版 | 文档` 切换、顶部外观菜单与 Office 插件窗口完成状态解耦与惰性挂载，长文档下切换与弹层不再牵连侧栏重绘。

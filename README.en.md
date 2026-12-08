@@ -9,14 +9,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.2"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.3"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-2f3437?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Office-Word%20%2B%20Optional%20PowerPoint-1f6feb?style=flat-square" alt="Word and optional PowerPoint for Mac">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.8.2/Equation-Lab-0.8.2.pkg"><strong>⬇ Download v0.8.2 Installer (build 120)</strong></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.8.3/Equation-Lab-0.8.3.pkg"><strong>⬇ Download v0.8.3 Installer (build 121)</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4">▶ 29s Walkthrough</a>
   &nbsp;·&nbsp;
@@ -46,7 +46,7 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
   <tr>
     <td width="50%" valign="top">
       <strong>In-place Word editing &amp; optional PowerPoint plugin</strong><br><br>
-      Use the <strong>Equation Lab</strong> ribbon in Word to insert inline, centered, or left/right-numbered equations, or <strong>double-click an existing MathType equation</strong> to edit in place — with equation padding, superscript alignment, and STIX Two Math stretched delimiters aligned to Windows MathType 7.8, plus System / Light / Dark appearance switching and smart dark-ink adaptation on the charcoal preview backdrop. You can also opt in to the <strong>PowerPoint plugin</strong> from the <strong>Office Plugins</strong> panel for dark-slide transparent equations, automatic discovery of open <code>.pptx</code> decks with a slide-by-slide formula list, double-click editing, and ribbon insertion.<br><br>
+      Use the <strong>Equation Lab</strong> ribbon in Word to insert inline, centered, or left/right-numbered equations, or <strong>double-click an existing MathType equation</strong> to edit in place — with bundled open-source STIX Two Math upright optical integrals and stretched delimiters, fraction/radical scaling, baseline and padding aligned closer to Windows MathType 7.8, System / Light / Dark appearance switching, smart charcoal dark-backdrop preview, and hardened document discovery, single-equation rebinding, and honest save-failure reporting. You can also opt in to the <strong>PowerPoint plugin</strong> from the <strong>Office Plugins</strong> panel for dark-slide transparent equations, slide-reorder-safe <code>SlideID</code> and deck-instance targeting, slide-by-slide formula lists, double-click editing, and ribbon insertion.<br><br>
       <a href="docs/features.md">Editor guide</a> · <a href="docs/draft-recovery.md">Draft recovery</a>
     </td>
     <td width="50%" valign="top">
@@ -73,8 +73,8 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
 ## Side-by-side layout comparison (Word OMML vs MathType vs Equation Lab)
 
 <p align="center">
-  <a href="docs/preview/word-comparison-0.8.2.png"><img src="docs/preview/word-comparison-0.8.2.png" alt="Same-document 12 pt comparison: Word native OMML (Cambria Math) vs Windows MathType 7.8 (WMF+OLE) vs Equation Lab v0.8.2" width="100%"></a><br>
-  <sub>Same-document 12 pt capture: Word native OMML (Cambria Math) on the left, Windows MathType 7.8 (WMF+OLE) in the middle, and Equation Lab v0.8.2 on the right</sub>
+  <a href="docs/preview/word-comparison-0.8.3.png"><img src="docs/preview/word-comparison-0.8.3.png" alt="Same-document 12 pt comparison: Word native OMML (Cambria Math) vs Windows MathType 7.8 (WMF+OLE) vs Equation Lab v0.8.3" width="100%"></a><br>
+  <sub>Same-document 12 pt capture (Word native PDF at 300 DPI): Word native OMML (Cambria Math) on the left, Windows MathType 7.8 (WMF+OLE) in the middle, and Equation Lab v0.8.3 on the right</sub>
 </p>
 
 - Word’s built-in equations use **Cambria Math** (heavier, more modern strokes), while original MathType and Equation Lab follow classic **Times New Roman + Symbol / STIX Two Math** proportions. Both write standard `Equation.DSMT4` native OLE objects, so files sent to Windows MathType can be double-clicked and edited as usual.
@@ -111,7 +111,7 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
 ## Quick start
 
 1. Save your open documents and quit both **Word** and **Equation Lab**.
-2. Download `Equation-Lab-0.8.2.pkg` from [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) (verify against `SHA256SUMS.txt`) and run the installer.
+2. Download `Equation-Lab-0.8.3.pkg` from [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) (verify against `SHA256SUMS.txt`) and run the installer.
 3. Open **Equation Lab** first, grant Office folder access if prompted, and run **Install / Update Word plugin**.
 4. Reopen **Word** to use the **Equation Lab** ribbon at the top, or double-click an existing MathType equation. To also enable **PowerPoint**, open the **Office Plugins** panel in the top-right toolbar and review its permissions and risks first (see [Install &amp; Troubleshooting](docs/install.md)).
 

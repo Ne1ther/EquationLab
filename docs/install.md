@@ -1,6 +1,6 @@
 # 安装与使用
 
-**[下载 Equation Lab 0.8.2（build120）](https://github.com/Ne1ther/EquationLab/releases/download/v0.8.2/Equation-Lab-0.8.2.pkg)**
+**[下载 Equation Lab 0.8.3（build121）](https://github.com/Ne1ther/EquationLab/releases/download/v0.8.3/Equation-Lab-0.8.3.pkg)**
 
 适用 M 系列 Mac、macOS 14 及以上；Word 联动需要桌面版 Word for Mac（可选 PowerPoint 联动需要桌面版 PowerPoint for Mac）。App、插件、字体资源和运行时已打包在一起，不用另外安装开发工具。
 
@@ -88,7 +88,7 @@
 
 # Installation and use
 
-**[Download Equation Lab 0.8.2 (build120)](https://github.com/Ne1ther/EquationLab/releases/download/v0.8.2/Equation-Lab-0.8.2.pkg)**
+**[Download Equation Lab 0.8.3 (build121)](https://github.com/Ne1ther/EquationLab/releases/download/v0.8.3/Equation-Lab-0.8.3.pkg)**
 
 Use an Apple Silicon Mac with macOS 14 or later. Word integration requires desktop Word for Mac (optional PowerPoint integration requires desktop PowerPoint for Mac). The package includes the app, plugin, fonts, and runtime.
 

@@ -9,14 +9,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.2"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.3"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-2f3437?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Office-Word%20%2B%20Optional%20PowerPoint-1f6feb?style=flat-square" alt="Word and optional PowerPoint for Mac">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.8.2/Equation-Lab-0.8.2.pkg"><strong>⬇ 下载 v0.8.2 安装包（build 120）</strong></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.8.3/Equation-Lab-0.8.3.pkg"><strong>⬇ 下载 v0.8.3 安装包（build 121）</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4">▶ 29 秒演示</a>
   &nbsp;·&nbsp;
@@ -46,7 +46,7 @@
   <tr>
     <td width="50%" valign="top">
       <strong>Word 原地编辑 &amp; 可选 PowerPoint 插件</strong><br><br>
-      在 Word 顶部 <strong>Equation Lab</strong> 功能区插入行内、居中或左右编号公式，或直接<strong>双击已有 MathType 公式</strong>写回原位；排版边界留白、上标位置与 STIX Two Math 可拉伸定界符已向 Windows MathType 7.8 对齐，支持跟随系统 / 浅色 / 深色三态外观与预览深炭底智能暗墨适配。也可在 <strong>Office 插件</strong> 面板按需安装可选 <strong>PowerPoint 插件</strong>，支持深色幻灯片透明公式、自动发现已打开的 <code>.pptx</code> 并列出全幻灯片公式目录、双击编辑与顶栏新建。<br><br>
+      在 Word 顶部 <strong>Equation Lab</strong> 功能区插入行内、居中或左右编号公式，或直接<strong>双击已有 MathType 公式</strong>写回原位；内置开源 STIX Two Math 直立光学大号积分号与可拉伸定界符，分式、根式、基线与边界留白进一步贴齐 Windows MathType 7.8，支持跟随系统 / 浅色 / 深色三态外观与预览深炭底智能暗墨适配，并加固了文档自动发现、单公式重绑全文列表与写回失败状态回报。也可在 <strong>Office 插件</strong> 面板按需安装可选 <strong>PowerPoint 插件</strong>，支持深色幻灯片透明公式、按文稿实例与 <code>SlideID</code> 抗重排定位、全幻灯片公式目录、双击编辑与顶栏新建。<br><br>
       <a href="docs/features.md">编辑与样式说明</a> · <a href="docs/draft-recovery.md">草稿恢复说明</a>
     </td>
     <td width="50%" valign="top">
@@ -73,8 +73,8 @@
 ## 排版效果实拍对比（Word 原生公式 vs 原版 MathType vs Equation Lab）
 
 <p align="center">
-  <a href="docs/preview/word-comparison-0.8.2.png"><img src="docs/preview/word-comparison-0.8.2.png" alt="同文档 12 pt 真机三方对比：Word 原生公式 OMML (Cambria Math) vs Windows 原版 MathType 7.8 (WMF+OLE) vs Equation Lab v0.8.2" width="100%"></a><br>
-  <sub>同文档 12 pt 实拍：左为 Word 原生公式（OMML · Cambria Math），中为 Windows 原版 MathType 7.8（WMF+OLE），右为 Equation Lab v0.8.2</sub>
+  <a href="docs/preview/word-comparison-0.8.3.png"><img src="docs/preview/word-comparison-0.8.3.png" alt="同文档 12 pt 真机三方对比：Word 原生公式 OMML (Cambria Math) vs Windows 原版 MathType 7.8 (WMF+OLE) vs Equation Lab v0.8.3" width="100%"></a><br>
+  <sub>同文档 12 pt 实拍（Word 原生 PDF 300 DPI）：左为 Word 原生公式（OMML · Cambria Math），中为 Windows 原版 MathType 7.8（WMF+OLE），右为 Equation Lab v0.8.3</sub>
 </p>
 
 - Word 自带公式走 **Cambria Math**，字重更粗、偏现代风格；原版 MathType 与 Equation Lab 遵循传统论文常见的 **Times New Roman + Symbol / STIX Two Math** 比例，底层写入的都是标准 `Equation.DSMT4` 原生对象，发给 Windows MathType 双击即可接着改。
@@ -111,7 +111,7 @@
 ## 快速上手
 
 1. 保存正在写的文档，完全退出 **Word** 和 **Equation Lab**。
-2. 从 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) 下载 `Equation-Lab-0.8.2.pkg`（可对照同版本 `SHA256SUMS.txt` 核对校验和）并双击安装。
+2. 从 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) 下载 `Equation-Lab-0.8.3.pkg`（可对照同版本 `SHA256SUMS.txt` 核对校验和）并双击安装。
 3. 先打开 **Equation Lab**，按提示授予 Office 文件夹访问权限并完成 **安装 / 更新 Word 插件**。
 4. 重新打开 **Word**，顶部即出现 **Equation Lab** 功能区，可直接插入或双击编辑已有 MathType 公式。如需搭配 **PowerPoint**，可在右上角 **Office 插件** 面板阅读权限与风险说明后按需单独开启（详见 [安装与排查](docs/install.md)）。
 
