@@ -74,6 +74,7 @@
  try{defaults=JSON.parse(localStorage.getItem('equationlab.native-defaults')||'null');}catch{}
  const styleLabels=['文本','函数','变量','小写希腊','大写希腊','符号','向量矩阵','数字','用户 1','用户 2','MT Extra','东亚文本'];
  const sizeLabels=['完整','上下标','次级上下标','符号','次级符号'];
+ const typographyChanged=()=>{window.markWorkbenchDirty?.('typography');changed();};
  function dimensionRows(container,values,labels,kind,preset){
   container.replaceChildren();
   labels.forEach((descriptor,index)=>{
@@ -88,21 +89,21 @@
     for(const u of descriptor.units){const option=document.createElement('option');option.value=u;option.textContent=u;select.append(option);}
     row.dataset.originalValue=value;row.dataset.originalUnit=unit;
     input.value=preset?.[index]?.value??value;select.value=preset?.[index]?.unit??unit;
-    input.oninput=changed;select.onchange=changed;
+    input.oninput=typographyChanged;select.onchange=typographyChanged;
    }
    row.append(title,input,select);container.append(row);
   });
  }
  function render(profile,preset=null){
-  if(!profile)return;base=profile;$('desktop-fonts').replaceChildren();
+  if(!profile)return;base=profile;window.markWorkbenchDirty?.('typography');$('desktop-fonts').replaceChildren();
   $('desktop-factory-fonts').disabled=!!selected;
   profile.styles.forEach(style=>{
    const row=document.createElement('label');row.className='preference-font';row.dataset.id=style.id;
    const title=document.createElement('span');title.textContent=styleLabels[style.id-1]||style.label;
-   const input=document.createElement('input');input.value=preset?.styles?.[style.id]?.font??style.font;input.placeholder='未定义';input.setAttribute('list','desktop-font-families');input.setAttribute('aria-label',title.textContent+'字体');input.onchange=changed;
+   const input=document.createElement('input');input.value=preset?.styles?.[style.id]?.font??style.font;input.placeholder='未定义';input.setAttribute('list','desktop-font-families');input.setAttribute('aria-label',title.textContent+'字体');input.onchange=typographyChanged;
    const select=document.createElement('select');select.setAttribute('aria-label',title.textContent+'样式');
    for(const [value,text]of [[0,'正体'],[1,'粗体'],[2,'斜体'],[3,'粗斜体']]){const option=document.createElement('option');option.value=value;option.textContent=text;select.append(option);}
-   select.value=preset?.styles?.[style.id]?.style??style.style;select.onchange=changed;row.append(title,input,select);$('desktop-fonts').append(row);
+   select.value=preset?.styles?.[style.id]?.style??style.style;select.onchange=typographyChanged;row.append(title,input,select);$('desktop-fonts').append(row);
   });
   dimensionRows($('desktop-sizes'),profile.sizes,sizeLabels.map((label,id)=>({label,units:id===0?['pt']:['pt','%']})),'sizes',preset?.sizes);
   if(descriptors){dimensionRows($('desktop-extra-sizes'),profile.extraSizes,descriptors.extraSizes,'extraSizes',preset?.extraSizes);dimensionRows($('desktop-spaces'),profile.spaces,descriptors.spaces,'spaces',preset?.spaces);}
@@ -114,6 +115,7 @@
   return {styles,sizes,spaces,extraSizes};
  }
  function load(profile,preset=null){
+  window.markWorkbenchDirty?.('typography');
   if(!profile){base=null;original=null;return;}
   render(profile,preset);original=base?snapshot():null;
  }

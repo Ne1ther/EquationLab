@@ -9,14 +9,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.3"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.4"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-2f3437?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Office-Word%20%2B%20Optional%20PowerPoint-1f6feb?style=flat-square" alt="Word and optional PowerPoint for Mac">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.8.3/Equation-Lab-0.8.3.pkg"><strong>⬇ 下载 v0.8.3 安装包（build 121）</strong></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.8.4/Equation-Lab-0.8.4.pkg"><strong>⬇ 下载 v0.8.4 安装包（build 122）</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4">▶ 29 秒演示</a>
   &nbsp;·&nbsp;
@@ -111,7 +111,7 @@
 ## 快速上手
 
 1. 保存正在写的文档，完全退出 **Word** 和 **Equation Lab**。
-2. 从 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) 下载 `Equation-Lab-0.8.3.pkg`（可对照同版本 `SHA256SUMS.txt` 核对校验和）并双击安装。
+2. 从 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) 下载 `Equation-Lab-0.8.4.pkg`（可对照同版本 `SHA256SUMS.txt` 核对校验和）并双击安装。
 3. 先打开 **Equation Lab**，按提示授予 Office 文件夹访问权限并完成 **安装 / 更新 Word 插件**。
 4. 重新打开 **Word**，顶部即出现 **Equation Lab** 功能区，可直接插入或双击编辑已有 MathType 公式。如需搭配 **PowerPoint**，可在右上角 **Office 插件** 面板阅读权限与风险说明后按需单独开启（详见 [安装与排查](docs/install.md)）。
 

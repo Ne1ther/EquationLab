@@ -10,6 +10,11 @@ struct EquationRuler: View {
     private let names = ["左对齐", "居中", "右对齐", "关系对齐", "小数点对齐"]
     private let marks = ["└", "┴", "┘", "=", "·"]
     private static let unitsPerPoint = 32
+    static let trailingLabelClearance: CGFloat = 26
+
+    static func shouldDrawMajorLabel(at x: CGFloat, canvasWidth: CGFloat) -> Bool {
+        x.isFinite && canvasWidth.isFinite && x >= 0 && x + trailingLabelClearance <= canvasWidth
+    }
     private var scale: CGFloat {
         let full = Double(bridge.state.sizes.first?.value ?? "12") ?? 12
         let points = full.isFinite ? max(2, full) : 12
@@ -90,7 +95,9 @@ struct EquationRuler: View {
                             let x = CGFloat(tick * minorStep) * scale, major = tick % 5 == 0
                             var path = Path(); path.move(to: CGPoint(x: x, y: major ? 19 : 24)); path.addLine(to: CGPoint(x: x, y: 29))
                             context.stroke(path, with: .color(.secondary.opacity(0.6)), lineWidth: 0.5)
-                            if major { context.draw(Text("\(tick * minorStep)").font(.system(size: 9).monospacedDigit()).foregroundColor(.secondary), at: CGPoint(x: x + 2, y: 9), anchor: .leading) }
+                            if major && Self.shouldDrawMajorLabel(at: x, canvasWidth: size.width) {
+                                context.draw(Text("\(tick * minorStep)").font(.system(size: 9).monospacedDigit()).foregroundColor(.secondary), at: CGPoint(x: x + 2, y: 9), anchor: .leading)
+                            }
                         }
                     }.contentShape(Rectangle()).onTapGesture { location in
                         guard let position = Self.tabPosition(at: location.x, scale: scale),

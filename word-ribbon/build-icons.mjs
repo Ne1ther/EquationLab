@@ -8,8 +8,8 @@ await fs.mkdir(path.join(directory,'svg'),{recursive:true});
 for(const name of Object.keys(ribbonArtwork)){
  await fs.writeFile(path.join(directory,'svg',name+'.svg'),ribbonSvg(name));
  for(const size of [16,32,80]){
-  // Small marks get a stronger optical weight; all sizes render from vectors.
-  await sharp(Buffer.from(ribbonSvg(name,{small:size===16})),{density:96*size/24})
+  // 80 px large Ribbon buttons use the 1.75 stroke export; 16/32 px use stroke 2 for crispness.
+  await sharp(Buffer.from(ribbonSvg(name,{large:size===80})),{density:96*size/24})
    .resize(size,size).png().toFile(path.join(directory,`${name}-${size}.png`));
  }
 }

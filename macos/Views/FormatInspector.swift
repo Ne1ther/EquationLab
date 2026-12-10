@@ -42,25 +42,153 @@ enum DocumentToolAvailability: Equatable {
     }
 }
 
+struct SceneSizeFieldTarget: Equatable {
+    let fieldID: String
+    let value: String
+    let unit: String
+}
+
+struct SceneSizeBridgeAction: Equatable {
+    let action: String
+    let id: String
+    let value: String
+}
+
+enum SceneSizePreset: String, CaseIterable, Identifiable {
+    case standardPaper
+    case compactChinese
+    case ieeeTwoColumn
+    case presentationSlide
+
+    var id: String { rawValue }
+
+    var fullPointSize: Double {
+        switch self {
+        case .standardPaper: 12
+        case .compactChinese: 10.5
+        case .ieeeTwoColumn: 10
+        case .presentationSlide: 20
+        }
+    }
+
+    var fullSizeValue: String {
+        switch self {
+        case .standardPaper: "12"
+        case .compactChinese: "10.5"
+        case .ieeeTwoColumn: "10"
+        case .presentationSlide: "20"
+        }
+    }
+
+    var fullSizeDisplay: String {
+        "\(fullSizeValue) pt"
+    }
+
+    var iconKind: WorkbenchIconKind {
+        switch self {
+        case .standardPaper: .presetPaper
+        case .compactChinese: .presetCompactPaper
+        case .ieeeTwoColumn: .presetTwoColumn
+        case .presentationSlide: .presetSlide
+        }
+    }
+
+    var titleKey: String {
+        switch self {
+        case .standardPaper: "国标论文"
+        case .compactChinese: "中文五号"
+        case .ieeeTwoColumn: "IEEE 双栏"
+        case .presentationSlide: "PPT 演示"
+        }
+    }
+
+    func title(english: Bool) -> String {
+        switch self {
+        case .standardPaper: english ? "Standard Paper" : "国标论文"
+        case .compactChinese: english ? "Compact 10.5" : "中文五号"
+        case .ieeeTwoColumn: english ? "IEEE Two-Col" : "IEEE 双栏"
+        case .presentationSlide: english ? "Slide 20 pt" : "PPT 演示"
+        }
+    }
+
+    var targetFields: [SceneSizeFieldTarget] {
+        [
+            SceneSizeFieldTarget(fieldID: "sizes-0", value: fullSizeValue, unit: "pt"),
+            SceneSizeFieldTarget(fieldID: "sizes-1", value: "58", unit: "%"),
+            SceneSizeFieldTarget(fieldID: "sizes-2", value: "42", unit: "%"),
+            SceneSizeFieldTarget(fieldID: "sizes-3", value: "150", unit: "%"),
+            SceneSizeFieldTarget(fieldID: "sizes-4", value: "100", unit: "%")
+        ]
+    }
+
+    static func currentFullPointSize(in sizes: [EditorField]) -> Double? {
+        guard let full = sizes.first(where: { $0.id == "sizes-0" }) ?? sizes.first else { return nil }
+        let trimmed = full.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Double(trimmed), value.isFinite, value > 0 else { return nil }
+        return value
+    }
+
+    static func matching(sizes: [EditorField]) -> SceneSizePreset? {
+        guard let current = currentFullPointSize(in: sizes) else { return nil }
+        return allCases.first { abs($0.fullPointSize - current) < 0.05 }
+    }
+
+    func plannedActions(for currentSizes: [EditorField]) -> [SceneSizeBridgeAction] {
+        var actions: [SceneSizeBridgeAction] = []
+        for target in targetFields {
+            guard let field = currentSizes.first(where: { $0.id == target.fieldID }), !field.disabled else { continue }
+            var unitChanged = false
+            if !target.unit.isEmpty, field.unit != target.unit, field.units.contains(target.unit) {
+                actions.append(SceneSizeBridgeAction(action: "unit", id: target.fieldID, value: target.unit))
+                unitChanged = true
+            }
+            let currentTrimmed = field.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if unitChanged || currentTrimmed != target.value {
+                actions.append(SceneSizeBridgeAction(action: "field", id: target.fieldID, value: target.value))
+            }
+        }
+        return actions
+    }
+
+    static func shouldShowPowerPointSizeHint(
+        effectiveHost: OfficeHostProduct,
+        sizes: [EditorField],
+        readOnly: Bool
+    ) -> Bool {
+        guard effectiveHost == .powerpoint, !readOnly else { return false }
+        guard let full = currentFullPointSize(in: sizes) else { return false }
+        return full < 16.0
+    }
+}
+
 struct FormatInspector: View {
-    @ObservedObject var bridge: DesktopBridge
+    let bridge: DesktopBridge
+    @ObservedObject private var store: InspectorRenderStore
     @ObservedObject private var navigation: InspectorNavigationState
+    @Environment(\.colorScheme) private var colorScheme
     @State private var mountedTabs: Set<InspectorTab> = [.style]
     @State private var showAllFonts = false
     @State private var showExtraSizes = false
+    @State private var numberingFormatInvalid = false
     private let documentToolsAnchor = "document-tools"
-    private var english: Bool { bridge.language.usesEnglish }
+    private var snapshot: InspectorRenderSnapshot { store.snapshot }
+    private var english: Bool { snapshot.language.usesEnglish }
+    private func t(_ source: String) -> String { snapshot.language.text(source) }
     private func label(_ zh: String, _ en: String) -> String { english ? en : zh }
+    private var sizePresetsDisabled: Bool {
+        snapshot.readOnly || snapshot.busy || snapshot.sizes.isEmpty || snapshot.sizes.allSatisfy(\.disabled)
+    }
 
     init(bridge: DesktopBridge) {
         self.bridge = bridge
+        _store = ObservedObject(wrappedValue: bridge.inspectorStore)
         _navigation = ObservedObject(wrappedValue: bridge.inspectorNavigation)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker(bridge.t("检查器"), selection: $navigation.selectedTab) {
-                ForEach(InspectorTab.allCases) { Text(bridge.t($0.rawValue)).tag($0) }
+            Picker(t("检查器"), selection: $navigation.selectedTab) {
+                ForEach(InspectorTab.allCases) { Text(t($0.rawValue)).tag($0) }
             }.pickerStyle(.segmented).labelsHidden().padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 10)
             Divider()
             ScrollViewReader { scroll in
@@ -108,9 +236,9 @@ struct FormatInspector: View {
                         }
                         .buttonStyle(WorkbenchButtonStyle(surface: true))
                         .fixedSize()
-                        .help(bridge.t("文档检查与批量处理"))
+                        .help(t("文档检查与批量处理"))
 
-                        presetMenu
+                        InspectorPresetMenuView(bridge: bridge)
                     }
                     .font(.caption)
                     .padding(.horizontal, 16)
@@ -147,41 +275,146 @@ struct FormatInspector: View {
             .zIndex(isSelected ? 1 : 0)
     }
 
-    private var presetMenu: some View {
-        Menu {
-            Button(bridge.t("恢复 MathType 默认")) { bridge.action("click", ["id": "desktop-factory-fonts"]) }.disabled(!bridge.state.canFactoryReset)
-            Button(bridge.t("恢复此公式原始设置")) { bridge.action("click", ["id": "desktop-reset-fonts"]) }
-            Button(bridge.t("设为新公式默认")) { bridge.action("click", ["id": "desktop-default-fonts"]) }.disabled(!bridge.state.valid)
-        } label: {
-            Label(bridge.t("原版默认与预设"), systemImage: "slider.horizontal.3").frame(maxWidth: .infinity)
+    private func applySizePreset(_ preset: SceneSizePreset) {
+        guard !sizePresetsDisabled else { return }
+        let actions = preset.plannedActions(for: snapshot.sizes)
+        for step in actions {
+            if let index = bridge.state.sizes.firstIndex(where: { $0.id == step.id }) {
+                if step.action == "unit" {
+                    bridge.state.sizes[index].unit = step.value
+                } else if step.action == "field" {
+                    bridge.state.sizes[index].value = step.value
+                }
+            }
+            bridge.action(step.action, ["id": step.id, "value": step.value])
         }
-        .menuStyle(.borderlessButton).controlSize(.small)
-        .disabled(bridge.state.busy)
-        .modifier(WorkbenchMenuSurface())
+    }
+
+    @ViewBuilder
+    private var sceneSizePresetSection: some View {
+        let matchedPreset = SceneSizePreset.matching(sizes: snapshot.sizes)
+        let showPowerPointHint = SceneSizePreset.shouldShowPowerPointSizeHint(
+            effectiveHost: snapshot.effectiveOfficeHost,
+            sizes: snapshot.sizes,
+            readOnly: snapshot.readOnly
+        )
+        let coralTint = WorkbenchIconPalette.color(for: .presetSlide, colorScheme: colorScheme)
+
+        InspectorSection("场景字号预设", icon: "textformat.size.larger", language: snapshot.language) {
+            if showPowerPointHint {
+                let bannerShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
+                HStack(spacing: 8) {
+                    Image(systemName: "play.rectangle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(coralTint)
+                        .accessibilityHidden(true)
+                    Text(label("已连接 PowerPoint，建议切演示字号", "PowerPoint connected · Slide size recommended"))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button {
+                        applySizePreset(.presentationSlide)
+                    } label: {
+                        Text(label("切 20 pt", "Use 20 pt"))
+                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(coralTint, in: Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .disabled(sizePresetsDisabled)
+                    .accessibilityLabel(label("切换为 PowerPoint 演示字号 20 pt", "Switch to PowerPoint slide size 20 pt"))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(coralTint.opacity(colorScheme == .dark ? 0.14 : 0.09), in: bannerShape)
+                .overlay {
+                    bannerShape
+                        .strokeBorder(coralTint.opacity(colorScheme == .dark ? 0.34 : 0.28), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
+            }
+
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: 7),
+                    GridItem(.flexible(), spacing: 7)
+                ],
+                spacing: 7
+            ) {
+                ForEach(SceneSizePreset.allCases) { preset in
+                    let isMatched = matchedPreset == preset
+                    let chipTint = WorkbenchIconPalette.color(for: preset.iconKind, colorScheme: colorScheme)
+                    Button {
+                        applySizePreset(preset)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 5) {
+                                WorkbenchIcon(kind: preset.iconKind, tint: chipTint, size: 14)
+                                Spacer(minLength: 2)
+                                Text(preset.fullSizeDisplay)
+                                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(isMatched ? chipTint : .secondary)
+                                    .lineLimit(1)
+                            }
+                            Text(preset.title(english: english))
+                                .font(.system(size: 11, weight: isMatched ? .semibold : .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 6)
+                    }
+                    .buttonStyle(WorkbenchButtonStyle(
+                        tint: chipTint,
+                        selected: isMatched,
+                        surface: true,
+                        horizontalPadding: 8,
+                        cornerRadius: WorkbenchMetrics.cardCornerRadius
+                    ))
+                    .disabled(sizePresetsDisabled)
+                    .accessibilityLabel("\(preset.title(english: english)), \(preset.fullSizeDisplay)")
+                    .accessibilityAddTraits(isMatched ? .isSelected : [])
+                    .help(label(
+                        "完整 \(preset.fullSizeDisplay) · 上下标 58% · 次级 42% · 符号 150% · 次级符号 100%",
+                        "Full \(preset.fullSizeDisplay) · Sub 58% · Sub-sub 42% · Symbol 150% · Sub-symbol 100%"
+                    ))
+                }
+            }
+        }
     }
 
     private var styleSections: some View {
         Group {
-            InspectorSection("字体与样式") {
-                Picker(bridge.t("样式"), selection: $bridge.fontRole) {
-                    ForEach(bridge.state.fonts) { Text(bridge.t($0.label)).tag($0.id) }
+            sceneSizePresetSection
+            Divider()
+            InspectorSection("字体与样式", language: snapshot.language) {
+                Picker(t("样式"), selection: Binding(get: { snapshot.fontRole }, set: { bridge.fontRole = $0 })) {
+                    ForEach(snapshot.fonts) { Text(t($0.label)).tag($0.id) }
                 }.controlSize(.small)
-                if let field = bridge.state.fonts.first(where: { $0.id == bridge.fontRole }) ?? bridge.state.fonts.first {
-                    FontEditorRow(bridge: bridge, field: field, language: bridge.language, showLabel: false).equatable()
+                if let field = snapshot.fonts.first(where: { $0.id == snapshot.fontRole }) ?? snapshot.fonts.first {
+                    FontEditorRow(bridge: bridge, field: field, language: snapshot.language, showLabel: false).equatable()
                 }
-                InspectorDisclosure("全部 \(bridge.state.fonts.count) 类字体", isExpanded: $showAllFonts) {
+                InspectorDisclosure("全部 \(snapshot.fonts.count) 类字体", language: snapshot.language, isExpanded: $showAllFonts) {
                     LazyVStack(spacing: 14) {
-                        ForEach(bridge.state.fonts) { FontEditorRow(bridge: bridge, field: $0, language: bridge.language, showLabel: true).equatable() }
+                        ForEach(snapshot.fonts) { FontEditorRow(bridge: bridge, field: $0, language: snapshot.language, showLabel: true).equatable() }
                     }.padding(.top, 10)
-                }.font(.caption)
-                Text(bridge.t("每类字体与字形写入原生公式设置。")).font(.caption2).foregroundStyle(.secondary)
+                }.font(.caption).monospacedDigit()
+                Text(t("每类字体与字形写入原生公式设置。")).font(.caption2).foregroundStyle(.secondary)
             }
             Divider()
-            InspectorSection("标准字号") {
-                ForEach(bridge.state.sizes) { DimensionEditorRow(bridge: bridge, field: $0, language: bridge.language).equatable() }
-                InspectorDisclosure("额外字号", isExpanded: $showExtraSizes) {
+            InspectorSection("标准字号", language: snapshot.language) {
+                ForEach(snapshot.sizes) { DimensionEditorRow(bridge: bridge, field: $0, language: snapshot.language).equatable() }
+                InspectorDisclosure("额外字号", language: snapshot.language, isExpanded: $showExtraSizes) {
                     VStack(spacing: 8) {
-                        ForEach(bridge.state.extraSizes) { DimensionEditorRow(bridge: bridge, field: $0, language: bridge.language).equatable() }
+                        ForEach(snapshot.extraSizes) { DimensionEditorRow(bridge: bridge, field: $0, language: snapshot.language).equatable() }
                     }.padding(.top, 8)
                 }.font(.caption)
             }
@@ -190,86 +423,111 @@ struct FormatInspector: View {
 
     private var spacingSections: some View {
         Group {
-            InspectorSection("原生间距", lazy: true) {
-                Text(bridge.t("30 项原版间距可分别定义；预览尚未完全复现所有间距。")).font(.caption).foregroundStyle(.secondary)
-                ForEach(bridge.state.spaces) { DimensionEditorRow(bridge: bridge, field: $0, language: bridge.language).equatable() }
+            InspectorSection("原生间距", lazy: true, language: snapshot.language) {
+                Text(t("30 项原版间距可分别定义；预览尚未完全复现所有间距。")).font(.caption).foregroundStyle(.secondary)
+                ForEach(snapshot.spaces) { DimensionEditorRow(bridge: bridge, field: $0, language: snapshot.language).equatable() }
             }
             Divider()
-            InspectorSection("矩阵与多行") {
-                Button(bridge.t("浏览矩阵与对齐模板")) { bridge.action("category", ["name": "矩阵"]) }
+            InspectorSection("矩阵与多行", language: snapshot.language) {
+                Button(t("浏览矩阵与对齐模板")) { bridge.action("category", ["name": "矩阵"]) }
                     .controlSize(.small)
-                Text(bridge.t("选择模板后，在画布中逐格编辑；Tab 前往下一个位置。")).font(.caption2).foregroundStyle(.secondary)
+                Text(t("选择模板后，在画布中逐格编辑；Tab 前往下一个位置。")).font(.caption2).foregroundStyle(.secondary)
             }
         }
     }
 
     private var documentSections: some View {
-        let availability = DocumentToolAvailability(state: bridge.state)
+        let availability = snapshot.documentToolAvailability
+        let modeField = snapshot.layout.first(where: { $0.id == "layout-mode" })
+        let chapterField = snapshot.layout.first(where: { $0.id == "layout-chapter" })
+        let sectionField = snapshot.layout.first(where: { $0.id == "layout-section" })
+        let formatField = snapshot.layout.first(where: { $0.id == "layout-format" })
         return Group {
+            if let formatField {
+                NumberingFormatEditor(
+                    bridge: bridge,
+                    field: formatField,
+                    documentTools: availability,
+                    modeField: modeField,
+                    chapterField: chapterField,
+                    sectionField: sectionField,
+                    formatInvalid: $numberingFormatInvalid
+                ).id(snapshot.selected)
+            } else {
+                compactDocumentStatusFallback(availability)
+            }
             documentTools(availability).id(documentToolsAnchor)
             Divider()
-            InspectorSection("Word 编排") {
-                ForEach(bridge.state.layout.filter { $0.id != "layout-format" }) { field in
-                    if field.disabled && bridge.wordSessionActive {
-                        LabeledContent(bridge.t(field.label)) {
-                            Text(bridge.t(field.options.first(where: { $0.value == field.value })?.label ?? field.value))
-                                .font(.system(.body, design: .rounded).weight(.semibold)).monospacedDigit()
-                                .foregroundStyle(.primary).padding(.horizontal, 9).padding(.vertical, 4)
-                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
-                        }
-                    } else if !field.options.isEmpty {
-                        Picker(bridge.t(field.label), selection: bridge.fieldBinding(field.id, fallback: field.value)) {
-                            ForEach(field.options) { Text(bridge.t($0.label)).tag($0.value) }
-                        }.controlSize(.small).disabled(field.disabled)
-                    } else {
-                        LabeledContent(bridge.t(field.label)) {
-                            TextField(bridge.t(field.label), text: bridge.fieldBinding(field.id, fallback: field.value))
-                                .textFieldStyle(.roundedBorder).frame(maxWidth: 160).disabled(field.disabled)
-                        }
-                    }
-                }
-                if let format = bridge.state.layout.first(where: { $0.id == "layout-format" }) {
-                    NumberingFormatEditor(bridge: bridge, field: format, documentTools: availability).id(bridge.state.selected)
-                }
-                if bridge.state.canArrange {
-                    Toggle(bridge.t("应用到文档全部独立公式"), isOn: Binding(get: { bridge.state.arrangeAll }, set: { bridge.action("arrangeAll", ["value": $0]) }))
-                        .font(.caption).toggleStyle(.checkbox)
-                    Button(bridge.t("另存编排后的 Word 副本…")) { bridge.action("click", ["id": "arrange"]) }
-                        .controlSize(.small).disabled(bridge.state.busy)
-                }
-            }
+            InspectorCopyExportSection(bridge: bridge)
             Divider()
-            InspectorSection("复制与导出") {
-                Button { bridge.action("click", ["id": "copy-latex"]) } label: { Label(bridge.t("复制 LaTeX"), systemImage: "doc.on.doc") }
-                    .disabled(bridge.state.busy || bridge.state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Button { bridge.action("click", ["id": "copy-png"]) } label: { Label(bridge.t("复制公式图片"), systemImage: "photo") }
-                    .disabled(bridge.state.busy || !bridge.state.canExport)
-                Button { bridge.invoke("nativeExport") } label: { Label(bridge.t("导出 MathType Word…"), systemImage: "square.and.arrow.up") }
-                    .disabled(!bridge.state.canExport || bridge.state.busy || bridge.wordSessionActive)
-            }.buttonStyle(WorkbenchButtonStyle()).font(.caption)
-            Divider()
-            InspectorSection("Word 插件") {
-                Label(bridge.t(bridge.nativeWordStatus), systemImage: "puzzlepiece.extension")
+            InspectorSection("Word 插件", language: snapshot.language) {
+                Label(t(snapshot.nativeWordStatus), systemImage: "puzzlepiece.extension")
                     .font(.caption2).foregroundStyle(.secondary)
-                Button(bridge.t(bridge.installationRunning ? "正在安装…" : "安装 Word 插件…")) { bridge.installWordPlugin() }
-                    .controlSize(.small).disabled(bridge.installationRunning)
-                Button(bridge.t("检查连接")) { bridge.verifyWordPlugin(showResult: true) }
-                    .controlSize(.small).disabled(bridge.installationRunning)
+                Button(t(snapshot.installationRunning ? "正在安装…" : "安装 Word 插件…")) { bridge.installWordPlugin() }
+                    .controlSize(.small).disabled(snapshot.installationRunning)
+                Button(t("检查连接")) { bridge.verifyWordPlugin(showResult: true) }
+                    .controlSize(.small).disabled(snapshot.installationRunning)
             }
-            Button(bridge.t("查看兼容性说明…")) { bridge.showCompatibility = true }.buttonStyle(.borderless).font(.caption)
+            Button(t("查看兼容性说明…")) { bridge.showCompatibility = true }.buttonStyle(.borderless).font(.caption)
+        }
+    }
+
+    private func compactDocumentStatusFallback(_ availability: DocumentToolAvailability) -> some View {
+        let cardShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
+        return VStack(alignment: .leading, spacing: 8) {
+            Label {
+                Text(label("当前公式编号", "Current equation"))
+            } icon: {
+                Image(systemName: "number.square")
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.tint)
+            }
+            .font(.system(size: 12, weight: .semibold))
+            Text(availability.message(english: english) ?? label("在 Word 中打开文档或打开 DOCX 副本后可查看编号。", "Open a Word document or DOCX copy to inspect numbering."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let action = availability.refreshAction {
+                Button(availability == .contextMissing
+                    ? label("重新读取所属文档", "Read Document")
+                    : availability == .loadFailed
+                    ? label("重试载入", "Retry loading")
+                    : label("刷新文档快照", "Refresh snapshot")) {
+                    bridge.invoke(action)
+                }
+                .controlSize(.small)
+            } else if availability == .noDocument && !snapshot.wordSessionActive {
+                Button(t("打开文件副本…")) { bridge.invoke("nativeOpen") }
+                    .controlSize(.small)
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(colorScheme == .dark ? 0.36 : 0.42), in: cardShape)
+        .overlay {
+            cardShape
+                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), lineWidth: 0.5)
+                .allowsHitTesting(false)
         }
     }
 
     private func documentTools(_ availability: DocumentToolAvailability) -> some View {
-        InspectorSection("文档检查与批量处理", icon: "doc.text.magnifyingglass") {
+        let cardShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
+        let batchNumberingDisabled = availability != .ready || numberingFormatInvalid
+        return InspectorSection("文档检查与批量处理", icon: "doc.text.magnifyingglass", language: snapshot.language) {
             if let message = availability.message(english: english) {
                 Text(message)
-                    .font(.caption)
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if numberingFormatInvalid {
+                Text(label("请先修正上方编号格式，再进行批量编号预检。", "Fix the number format above before previewing batch numbering."))
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text(label("检查读取文档快照。批量修改先预检，再另存副本。", "Checks read the document snapshot. Preview batch changes before saving a copy."))
-                    .font(.caption)
+                Text(label("批量修改会先预检受影响公式，再另存新副本；原文档保持不变。", "Batch changes preview affected equations first and save a copy without modifying the original."))
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -279,10 +537,11 @@ struct FormatInspector: View {
                     toolLabel(label("检查编号与引用…", "Check numbering and references…"), icon: "checklist")
                 }
                 .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 8))
+                .disabled(availability != .ready)
 
                 Menu {
                     Button(label("当前公式", "Current equation")) { bridge.invoke("nativeDocumentTypographyPlan", argument: "current") }
-                        .disabled(bridge.state.selected == nil)
+                        .disabled(snapshot.selected == nil)
                     Button(label("全文公式（另存副本）", "All equations in a copy")) { bridge.invoke("nativeDocumentTypographyPlan", argument: "all") }
                     Button(label("保存文档预设（另存副本）", "Store document preset in a copy")) { bridge.invoke("nativeDocumentTypographyPlan", argument: "future") }
                     Divider()
@@ -292,21 +551,22 @@ struct FormatInspector: View {
                 }
                 .menuStyle(.borderlessButton)
                 .modifier(WorkbenchMenuSurface())
+                .disabled(availability != .ready)
 
                 Menu {
                     Button(label("当前公式", "Current equation")) { bridge.invoke("nativeDocumentNumberingPlan", argument: "current") }
-                        .disabled(bridge.state.selected == nil)
-                    Button(label("全部已有编号", "Existing numbered equations")) { bridge.invoke("nativeDocumentNumberingPlan", argument: "all") }
-                    Button(label("仅后续新增公式", "Future equations only")) { bridge.invoke("nativeDocumentNumberingPlan", argument: "future") }
+                        .disabled(snapshot.selected == nil)
+                    Button(label("全部已有编号（另存副本）", "All existing numbers (copy)")) { bridge.invoke("nativeDocumentNumberingPlan", argument: "all") }
+                    Button(label("仅设为后续新增默认（另存副本）", "Future equations default only (copy)")) { bridge.invoke("nativeDocumentNumberingPlan", argument: "future") }
                 } label: {
                     toolLabel(label("将编号格式应用到副本…", "Apply numbering format to a copy…"), icon: "list.number")
                 }
                 .menuStyle(.borderlessButton)
                 .modifier(WorkbenchMenuSurface())
-                .help(label("编号格式在下方 Word 编排中设置。", "Set the number format under Word layout below."))
+                .disabled(batchNumberingDisabled)
+                .help(label("使用上方“位置与编号”中设置的编号格式。", "Uses the number format set under Placement & numbering above."))
             }
             .font(.caption)
-            .disabled(availability != .ready)
 
             if let action = availability.refreshAction {
                 Button(availability == .contextMissing
@@ -317,13 +577,18 @@ struct FormatInspector: View {
                     bridge.invoke(action)
                 }
                 .controlSize(.small)
-            } else if availability == .noDocument && !bridge.wordSessionActive {
-                Button(bridge.t("打开文件副本…")) { bridge.invoke("nativeOpen") }
+            } else if availability == .noDocument && !snapshot.wordSessionActive {
+                Button(t("打开文件副本…")) { bridge.invoke("nativeOpen") }
                     .controlSize(.small)
             }
         }
-        .padding(10)
-        .background(.quaternary.opacity(0.38), in: RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius))
+        .padding(11)
+        .background(.quaternary.opacity(colorScheme == .dark ? 0.30 : 0.36), in: cardShape)
+        .overlay {
+            cardShape
+                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
     }
 
     private func toolLabel(_ title: String, icon: String) -> some View {
@@ -334,46 +599,145 @@ struct FormatInspector: View {
     }
 }
 
-private struct InspectorDisclosure<Content: View>: View {
-    @EnvironmentObject private var bridge: DesktopBridge
+private struct InspectorPresetMenuView: View {
+    let bridge: DesktopBridge
+    @ObservedObject private var store: EditorActionStore
+
+    init(bridge: DesktopBridge) {
+        self.bridge = bridge
+        _store = ObservedObject(wrappedValue: bridge.editorActionStore)
+    }
+
+    private var snapshot: EditorActionSnapshot { store.snapshot }
+    private func t(_ source: String) -> String { snapshot.language.text(source) }
+
+    var body: some View {
+        Menu {
+            Button(t("恢复 MathType 默认")) { bridge.action("click", ["id": "desktop-factory-fonts"]) }.disabled(!snapshot.canFactoryReset)
+            Button(t("恢复此公式原始设置")) { bridge.action("click", ["id": "desktop-reset-fonts"]) }
+            Button(t("设为新公式默认")) { bridge.action("click", ["id": "desktop-default-fonts"]) }.disabled(!snapshot.valid)
+        } label: {
+            Label(t("原版默认与预设"), systemImage: "slider.horizontal.3").frame(maxWidth: .infinity)
+        }
+        .menuStyle(.borderlessButton).controlSize(.small)
+        .disabled(snapshot.busy)
+        .modifier(WorkbenchMenuSurface())
+    }
+}
+
+private struct InspectorCopyExportSection: View {
+    let bridge: DesktopBridge
+    @ObservedObject private var store: EditorActionStore
+
+    init(bridge: DesktopBridge) {
+        self.bridge = bridge
+        _store = ObservedObject(wrappedValue: bridge.editorActionStore)
+    }
+
+    private var snapshot: EditorActionSnapshot { store.snapshot }
+    private func t(_ source: String) -> String { snapshot.language.text(source) }
+
+    var body: some View {
+        InspectorSection("复制与导出", language: snapshot.language) {
+            Button { bridge.action("click", ["id": "copy-latex"]) } label: { Label(t("复制 LaTeX"), systemImage: "doc.on.doc") }
+                .disabled(snapshot.busy || !snapshot.hasLatex)
+            Button { bridge.action("click", ["id": "copy-png"]) } label: { Label(t("复制公式图片"), systemImage: "photo") }
+                .disabled(snapshot.busy || !snapshot.canExport)
+            Button { bridge.invoke("nativeExport") } label: { Label(t("导出 MathType Word…"), systemImage: "square.and.arrow.up") }
+                .disabled(!snapshot.canExport || snapshot.busy || snapshot.wordSessionActive)
+        }.buttonStyle(WorkbenchButtonStyle()).font(.caption)
+    }
+}
+
+struct NumberingHelpPopoverButton: View {
     let title: String
+    let helpTooltip: String
+    let items: [(title: String, text: String)]
+    let footnote: String?
+    @State private var isPresented = false
+
+    var body: some View {
+        Button {
+            isPresented.toggle()
+        } label: {
+            Image(systemName: "questionmark.circle")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 20, height: 20)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(helpTooltip)
+        .accessibilityLabel(helpTooltip)
+        .popover(isPresented: $isPresented, arrowEdge: .leading) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(title)
+                    .font(.headline)
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text(item.text)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if let footnote {
+                    Text(footnote)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(14)
+            .frame(width: 286, alignment: .leading)
+        }
+    }
+}
+
+private struct InspectorDisclosure<Content: View>: View {
+    let title: String
+    let language: InterfaceLanguage
     @Binding var isExpanded: Bool
     @ViewBuilder let content: () -> Content
-    init(_ title: String, isExpanded: Binding<Bool>, @ViewBuilder content: @escaping () -> Content) {
-        self.title = title; _isExpanded = isExpanded; self.content = content
+    init(_ title: String, language: InterfaceLanguage, isExpanded: Binding<Bool>, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title; self.language = language; _isExpanded = isExpanded; self.content = content
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button { isExpanded.toggle() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).frame(width: 12)
-                    Text(bridge.t(title))
+                    Text(language.text(title))
                     Spacer(minLength: 0)
                 }.frame(maxWidth: .infinity, minHeight: 28, alignment: .leading).contentShape(Rectangle())
             }
             .buttonStyle(WorkbenchButtonStyle(horizontalPadding: 4))
-            .accessibilityLabel(bridge.t(title))
-            .accessibilityValue(bridge.language.usesEnglish ? (isExpanded ? "Expanded" : "Collapsed") : (isExpanded ? "已展开" : "已折叠"))
-            .accessibilityHint(bridge.t("展开或折叠设置"))
+            .accessibilityLabel(language.text(title))
+            .accessibilityValue(language.usesEnglish ? (isExpanded ? "Expanded" : "Collapsed") : (isExpanded ? "已展开" : "已折叠"))
+            .accessibilityHint(language.text("展开或折叠设置"))
             if isExpanded { content() }
         }
     }
 }
 
 private struct InspectorSection<Content: View>: View {
-    @EnvironmentObject private var bridge: DesktopBridge
     let title: String
     let icon: String?
     let lazy: Bool
+    let language: InterfaceLanguage
     @ViewBuilder var content: Content
-    init(_ title: String, icon: String? = nil, lazy: Bool = false, @ViewBuilder content: () -> Content) {
+    init(_ title: String, icon: String? = nil, lazy: Bool = false, language: InterfaceLanguage, @ViewBuilder content: () -> Content) {
         self.title = title
         self.icon = icon
         self.lazy = lazy
+        self.language = language
         self.content = content()
     }
     private var header: some View {
-        Label { Text(bridge.t(title)) } icon: {
+        Label { Text(language.text(title)) } icon: {
             Image(systemName: icon ?? (title.contains("字体") ? "textformat" : title.contains("字号") ? "textformat.size" : title.contains("Word") ? "doc.text" : title.contains("复制") ? "square.and.arrow.up" : title.contains("矩阵") ? "square.grid.2x2" : "arrow.left.and.right"))
                 .symbolRenderingMode(.hierarchical).foregroundStyle(.tint)
         }.font(.system(size: 12, weight: .semibold))

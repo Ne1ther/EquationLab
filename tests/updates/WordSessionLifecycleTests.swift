@@ -167,4 +167,25 @@ final class WordSessionLifecycleTests: XCTestCase {
         bridge.completeDeferredReturnHideIfNeeded()
         XCTAssertTrue(bridge.hasWordSessionOrRequest)
     }
+    func testDeferredReturnHideTimeoutAndRedundantRevealSkip() {
+        XCTAssertEqual(DesktopBridge.deferredReturnHideTimeout, 0.45, accuracy: 0.001)
+        XCTAssertTrue(DesktopBridge.shouldSkipRedundantWindowReveal(
+            isVisible: true, isKeyWindow: true, isMiniaturized: false, isAppActive: true, editorIsFrontmost: true
+        ))
+        XCTAssertTrue(DesktopBridge.shouldSkipRedundantWindowReveal(
+            isVisible: true, isKeyWindow: true, isMiniaturized: false, isAppActive: true, editorIsFrontmost: false
+        ))
+        XCTAssertFalse(DesktopBridge.shouldSkipRedundantWindowReveal(
+            isVisible: false, isKeyWindow: true, isMiniaturized: false, isAppActive: true, editorIsFrontmost: true
+        ))
+        XCTAssertFalse(DesktopBridge.shouldSkipRedundantWindowReveal(
+            isVisible: true, isKeyWindow: false, isMiniaturized: false, isAppActive: true, editorIsFrontmost: true
+        ))
+        XCTAssertFalse(DesktopBridge.shouldSkipRedundantWindowReveal(
+            isVisible: true, isKeyWindow: true, isMiniaturized: true, isAppActive: true, editorIsFrontmost: true
+        ))
+        XCTAssertFalse(DesktopBridge.shouldSkipRedundantWindowReveal(
+            isVisible: true, isKeyWindow: true, isMiniaturized: false, isAppActive: false, editorIsFrontmost: false
+        ))
+    }
 }

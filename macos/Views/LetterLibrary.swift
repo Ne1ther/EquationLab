@@ -1,13 +1,29 @@
 import SwiftUI
 
-struct CommonLetters: View {
-    @ObservedObject var bridge: DesktopBridge
+struct CommonLetters: View, Equatable {
+    let bridge: DesktopBridge
+    let readOnly: Bool
+    let lowercaseGreekFont: String
+    let language: InterfaceLanguage
+
+    static func == (lhs: CommonLetters, rhs: CommonLetters) -> Bool {
+        lhs.readOnly == rhs.readOnly &&
+        lhs.lowercaseGreekFont == rhs.lowercaseGreekFont &&
+        lhs.language == rhs.language
+    }
+
     var body: some View {
         HStack(spacing: 4) {
             ForEach(Array(LetterCatalog.common.enumerated()), id: \.offset) { _, pair in
                 VStack(spacing: 3) {
                     ForEach(pair) { item in
-                        LetterButton(item: item, bridge: bridge).frame(maxWidth: .infinity)
+                        LetterButton(
+                            item: item,
+                            bridge: bridge,
+                            readOnly: readOnly,
+                            lowercaseGreekFont: lowercaseGreekFont,
+                            language: language
+                        ).frame(maxWidth: .infinity)
                     }
                 }.frame(maxWidth: .infinity)
             }
@@ -18,12 +34,36 @@ struct CommonLetters: View {
 
 struct LetterButton: View {
     let item: EquationLetter
-    @ObservedObject var bridge: DesktopBridge
+    let bridge: DesktopBridge
+    let readOnly: Bool
+    let lowercaseGreekFont: String
+    let language: InterfaceLanguage
     var selected = false
     var onInsert: (() -> Void)? = nil
     var keepPanelOpen = false
+
+    init(
+        item: EquationLetter,
+        bridge: DesktopBridge,
+        readOnly: Bool? = nil,
+        lowercaseGreekFont: String? = nil,
+        language: InterfaceLanguage? = nil,
+        selected: Bool = false,
+        onInsert: (() -> Void)? = nil,
+        keepPanelOpen: Bool = false
+    ) {
+        self.item = item
+        self.bridge = bridge
+        self.readOnly = readOnly ?? bridge.state.readOnly
+        self.lowercaseGreekFont = lowercaseGreekFont ?? (bridge.state.fonts.first { $0.id == "font-4" }?.value ?? "Symbol")
+        self.language = language ?? bridge.language
+        self.selected = selected
+        self.onInsert = onInsert
+        self.keepPanelOpen = keepPanelOpen
+    }
+
     private var missingGlyph: Bool {
-        !item.isAvailable(lowercaseGreekFont: bridge.state.fonts.first { $0.id == "font-4" }?.value ?? "Symbol")
+        !item.isAvailable(lowercaseGreekFont: lowercaseGreekFont)
     }
     var body: some View {
         Button {
@@ -35,9 +75,9 @@ struct LetterButton: View {
                 .frame(maxWidth: .infinity, minHeight: 35)
         }
         .buttonStyle(WorkbenchButtonStyle(selected: selected, surface: true, horizontalPadding: 0, cornerRadius: 7))
-        .disabled(bridge.state.readOnly || missingGlyph)
-        .help(missingGlyph ? bridge.t("Symbol 字体缺少此变体，请先更改小写希腊字母字体。") : "\(item.symbol) · \(item.name) · \(bridge.t(item.caseName)) · \(item.unicode)")
-        .accessibilityLabel("\(bridge.t("插入")) \(item.symbol)，\(item.name)，\(bridge.t(item.caseName))")
+        .disabled(readOnly || missingGlyph)
+        .help(missingGlyph ? language.text("Symbol 字体缺少此变体，请先更改小写希腊字母字体。") : "\(item.symbol) · \(item.name) · \(language.text(item.caseName)) · \(item.unicode)")
+        .accessibilityLabel("\(language.text("插入")) \(item.symbol)，\(item.name)，\(language.text(item.caseName))")
     }
 }
 
@@ -58,7 +98,7 @@ struct LetterLibrary: View {
         VStack(alignment: .leading, spacing: 13) {
             HStack {
                 HStack(spacing: 7) {
-                    WorkbenchIcon(kind: .letterCatalog, tint: .purple, size: 17)
+                    WorkbenchIcon(kind: .letterCatalog, size: 17)
                     Text(bridge.t("全部字母")).font(.headline)
                 }
                 Spacer()

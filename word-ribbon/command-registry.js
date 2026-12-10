@@ -2,9 +2,9 @@
 (() => {
  const groups=[
   {id:'Insert',label:'插入公式',icon:'inline',commands:['insert-inline','insert-display','insert-right','insert-left','edit-selected','symbols']},
-  {id:'Numbering',label:'编号与引用',icon:'number',commands:['insert-number','insert-reference','update-fields','number-format']},
+  {id:'Numbering',label:'编号与引用',icon:'number',commands:['insert-reference','update-fields','insert-number','number-format']},
   {id:'Navigate',label:'章节与导航',icon:'chapter',commands:['chapter-section','previous-equation','next-equation']},
-  {id:'Format',label:'格式与工具',icon:'typography',commands:['typography','spacing','document-equations','conversion-export']},
+  {id:'Format',label:'格式与工具',icon:'typography',commands:['document-equations','typography','spacing','conversion-export']},
   {id:'Help',label:'帮助',icon:'help',commands:['help','capabilities']}
  ];
  const definitions=[

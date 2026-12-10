@@ -9,6 +9,250 @@ final class InspectorNavigationState: ObservableObject {
     @Published var selectedTab: InspectorTab = .style
 }
 
+private func arraysEqualFast<T: Equatable>(_ lhs: [T], _ rhs: [T]) -> Bool {
+    guard lhs.count == rhs.count else { return false }
+    if lhs.isEmpty { return true }
+    let sameStorage = lhs.withUnsafeBufferPointer { left in
+        rhs.withUnsafeBufferPointer { right in
+            left.baseAddress == right.baseAddress
+        }
+    }
+    return sameStorage || lhs == rhs
+}
+
+struct SidebarRenderSnapshot: Equatable {
+    var activeHost = "standalone"
+    var documentName = "新建公式"
+    var documentPath = ""
+    var fileCopyGeneration: Int? = nil
+    var openWordDocuments: [OpenWordDocument] = []
+    var wordWorkspaceConnected = false
+    var wordAppInsertionSupported = false
+    var wordDocumentIdentity: String? = nil
+    var openPowerPointPresentations: [OpenPowerPointPresentation] = []
+    var powerPointWorkspaceConnected = false
+    var powerPointSnapshotRevision: Int? = nil
+    var powerPointDocumentIdentity: String? = nil
+    var selected: Int? = nil
+    var objects: [SidebarFormula] = []
+    var favorites: [SidebarFormula] = []
+    var hasStaleNumbers = false
+    var wordDocumentLoading = false
+    var wordDocumentLoadFailed = false
+    var wordDocumentContextMissing = false
+    var wordDocumentRebinding = false
+    var wordDocumentRebindFailed = false
+    var wordDocumentReadState: WordDocumentReadState? = nil
+    var wordCatalogAvailable = false
+    var wordDocumentTotal = 0
+    var wordDocumentUnavailable = false
+    var wordOutcomeUnknown = false
+    var busy = false
+    var readOnly = false
+    var messageError = false
+    var language: InterfaceLanguage = .system
+    var wordSessionActive = false
+    var wordSessionIsInsertion = false
+    var activeNativeHost = "word"
+    var wordPresentationRevision = 0
+    var wordDocumentRequestPending = false
+
+    var canRevealWordFormula: Bool {
+        wordDocumentIdentity != nil && fileCopyGeneration == nil && !busy &&
+        !wordOutcomeUnknown && !wordSessionIsInsertion && !wordDocumentRequestPending
+    }
+
+    static func == (lhs: SidebarRenderSnapshot, rhs: SidebarRenderSnapshot) -> Bool {
+        lhs.activeHost == rhs.activeHost &&
+        lhs.documentName == rhs.documentName &&
+        lhs.documentPath == rhs.documentPath &&
+        lhs.fileCopyGeneration == rhs.fileCopyGeneration &&
+        lhs.wordWorkspaceConnected == rhs.wordWorkspaceConnected &&
+        lhs.wordAppInsertionSupported == rhs.wordAppInsertionSupported &&
+        lhs.wordDocumentIdentity == rhs.wordDocumentIdentity &&
+        lhs.powerPointWorkspaceConnected == rhs.powerPointWorkspaceConnected &&
+        lhs.powerPointSnapshotRevision == rhs.powerPointSnapshotRevision &&
+        lhs.powerPointDocumentIdentity == rhs.powerPointDocumentIdentity &&
+        lhs.selected == rhs.selected &&
+        lhs.hasStaleNumbers == rhs.hasStaleNumbers &&
+        lhs.wordDocumentLoading == rhs.wordDocumentLoading &&
+        lhs.wordDocumentLoadFailed == rhs.wordDocumentLoadFailed &&
+        lhs.wordDocumentContextMissing == rhs.wordDocumentContextMissing &&
+        lhs.wordDocumentRebinding == rhs.wordDocumentRebinding &&
+        lhs.wordDocumentRebindFailed == rhs.wordDocumentRebindFailed &&
+        lhs.wordDocumentReadState == rhs.wordDocumentReadState &&
+        lhs.wordCatalogAvailable == rhs.wordCatalogAvailable &&
+        lhs.wordDocumentTotal == rhs.wordDocumentTotal &&
+        lhs.wordDocumentUnavailable == rhs.wordDocumentUnavailable &&
+        lhs.wordOutcomeUnknown == rhs.wordOutcomeUnknown &&
+        lhs.busy == rhs.busy &&
+        lhs.readOnly == rhs.readOnly &&
+        lhs.messageError == rhs.messageError &&
+        lhs.language == rhs.language &&
+        lhs.wordSessionActive == rhs.wordSessionActive &&
+        lhs.wordSessionIsInsertion == rhs.wordSessionIsInsertion &&
+        lhs.activeNativeHost == rhs.activeNativeHost &&
+        lhs.wordPresentationRevision == rhs.wordPresentationRevision &&
+        lhs.wordDocumentRequestPending == rhs.wordDocumentRequestPending &&
+        arraysEqualFast(lhs.openWordDocuments, rhs.openWordDocuments) &&
+        arraysEqualFast(lhs.openPowerPointPresentations, rhs.openPowerPointPresentations) &&
+        arraysEqualFast(lhs.objects, rhs.objects) &&
+        arraysEqualFast(lhs.favorites, rhs.favorites)
+    }
+}
+
+@MainActor
+final class SidebarRenderStore: ObservableObject {
+    @Published private(set) var snapshot = SidebarRenderSnapshot()
+
+    func updateIfNeeded(_ next: SidebarRenderSnapshot) {
+        if snapshot != next {
+            snapshot = next
+        }
+    }
+}
+
+struct InspectorRenderSnapshot: Equatable {
+    var fonts: [EditorField] = []
+    var sizes: [EditorField] = []
+    var extraSizes: [EditorField] = []
+    var spaces: [EditorField] = []
+    var layout: [EditorField] = []
+    var fontRole = "font-3"
+    var language: InterfaceLanguage = .system
+    var effectiveOfficeHost: OfficeHostProduct = .word
+    var readOnly = false
+    var busy = false
+    var selected: Int? = nil
+    var numbering: DocumentNumbering? = nil
+    var documentNumberFormat: String? = nil
+    var wordNumberingRestarts = false
+    var wordNumberingMayMigrate = false
+    var wordInsertionEquation: Int? = nil
+    var canArrange = false
+    var arrangeAll = false
+    var wordDocumentLoading = false
+    var wordDocumentLoadFailed = false
+    var documentToolAvailability: DocumentToolAvailability = .noDocument
+    var wordSessionActive = false
+    var wordSessionIsInsertion = false
+    var nativeWordStatus = "尚未安装 Word 插件"
+    var installationRunning = false
+
+    static func == (lhs: InspectorRenderSnapshot, rhs: InspectorRenderSnapshot) -> Bool {
+        lhs.fontRole == rhs.fontRole &&
+        lhs.language == rhs.language &&
+        lhs.effectiveOfficeHost == rhs.effectiveOfficeHost &&
+        lhs.readOnly == rhs.readOnly &&
+        lhs.busy == rhs.busy &&
+        lhs.selected == rhs.selected &&
+        lhs.numbering == rhs.numbering &&
+        lhs.documentNumberFormat == rhs.documentNumberFormat &&
+        lhs.wordNumberingRestarts == rhs.wordNumberingRestarts &&
+        lhs.wordNumberingMayMigrate == rhs.wordNumberingMayMigrate &&
+        lhs.wordInsertionEquation == rhs.wordInsertionEquation &&
+        lhs.canArrange == rhs.canArrange &&
+        lhs.arrangeAll == rhs.arrangeAll &&
+        lhs.wordDocumentLoading == rhs.wordDocumentLoading &&
+        lhs.wordDocumentLoadFailed == rhs.wordDocumentLoadFailed &&
+        lhs.documentToolAvailability == rhs.documentToolAvailability &&
+        lhs.wordSessionActive == rhs.wordSessionActive &&
+        lhs.wordSessionIsInsertion == rhs.wordSessionIsInsertion &&
+        lhs.nativeWordStatus == rhs.nativeWordStatus &&
+        lhs.installationRunning == rhs.installationRunning &&
+        arraysEqualFast(lhs.fonts, rhs.fonts) &&
+        arraysEqualFast(lhs.sizes, rhs.sizes) &&
+        arraysEqualFast(lhs.extraSizes, rhs.extraSizes) &&
+        arraysEqualFast(lhs.spaces, rhs.spaces) &&
+        arraysEqualFast(lhs.layout, rhs.layout)
+    }
+}
+
+@MainActor
+final class InspectorRenderStore: ObservableObject {
+    @Published private(set) var snapshot = InspectorRenderSnapshot()
+
+    func updateIfNeeded(_ next: InspectorRenderSnapshot) {
+        if snapshot != next {
+            snapshot = next
+        }
+    }
+}
+
+struct EditorActionSnapshot: Equatable {
+    var hasLatex = false
+    var valid = false
+    var canExport = false
+    var busy = false
+    var canFactoryReset = false
+    var wordSessionActive = false
+    var language: InterfaceLanguage = .system
+}
+
+@MainActor
+final class EditorActionStore: ObservableObject {
+    @Published private(set) var snapshot = EditorActionSnapshot()
+
+    func updateIfNeeded(_ next: EditorActionSnapshot) {
+        if snapshot != next {
+            snapshot = next
+        }
+    }
+}
+
+struct TemplateShelfRenderSnapshot: Equatable {
+    var categories: [String] = []
+    var templates: [FormulaTemplate] = []
+    var activeCategory = "常用结构"
+    var favorites: [SidebarFormula] = []
+    var canUndo = false
+    var canRedo = false
+    var busy = false
+    var readOnly = false
+    var zoom = 0
+    var showRuler = false
+    var showLetterLibrary = false
+    var showFeatureLibrary = false
+    var hasLatex = false
+    var isWordInlineInsertion = false
+    var favoritesDisabled = false
+    var lowercaseGreekFont = "Symbol"
+    var language: InterfaceLanguage = .system
+    var favoriteSuccessCount = 0
+
+    static func == (lhs: TemplateShelfRenderSnapshot, rhs: TemplateShelfRenderSnapshot) -> Bool {
+        lhs.activeCategory == rhs.activeCategory &&
+        lhs.canUndo == rhs.canUndo &&
+        lhs.canRedo == rhs.canRedo &&
+        lhs.busy == rhs.busy &&
+        lhs.readOnly == rhs.readOnly &&
+        lhs.zoom == rhs.zoom &&
+        lhs.showRuler == rhs.showRuler &&
+        lhs.showLetterLibrary == rhs.showLetterLibrary &&
+        lhs.showFeatureLibrary == rhs.showFeatureLibrary &&
+        lhs.hasLatex == rhs.hasLatex &&
+        lhs.isWordInlineInsertion == rhs.isWordInlineInsertion &&
+        lhs.favoritesDisabled == rhs.favoritesDisabled &&
+        lhs.lowercaseGreekFont == rhs.lowercaseGreekFont &&
+        lhs.language == rhs.language &&
+        lhs.favoriteSuccessCount == rhs.favoriteSuccessCount &&
+        arraysEqualFast(lhs.categories, rhs.categories) &&
+        arraysEqualFast(lhs.templates, rhs.templates) &&
+        arraysEqualFast(lhs.favorites, rhs.favorites)
+    }
+}
+
+@MainActor
+final class TemplateShelfRenderStore: ObservableObject {
+    @Published private(set) var snapshot = TemplateShelfRenderSnapshot()
+
+    func updateIfNeeded(_ next: TemplateShelfRenderSnapshot) {
+        if snapshot != next {
+            snapshot = next
+        }
+    }
+}
+
 @MainActor
 final class OfficePluginPresentationState: ObservableObject {
     @Published var isPresented = false
@@ -32,12 +276,157 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     weak var webView: WKWebView?
     weak var editorWindow: NSWindow?
     var updateInstallInputSuspended = false
+    let sidebarStore = SidebarRenderStore()
+    let inspectorStore = InspectorRenderStore()
+    let editorActionStore = EditorActionStore()
+    let templateShelfStore = TemplateShelfRenderStore()
+    private var pendingFavoriteLatex: String?
+    private var favoriteSuccessCount = 0
+    private static let favoriteAddedMessage = "已收藏当前公式"
+
+    func noteFavoriteAddRequested() {
+        let currentLatex = state.latex.trimmingCharacters(in: .whitespacesAndNewlines)
+        let alreadyTopFavorite = state.favorites.first?.latex.trimmingCharacters(in: .whitespacesAndNewlines) == currentLatex
+        let hasHistoricalSuccessMessage = !state.messageError && state.message == Self.favoriteAddedMessage
+        if !currentLatex.isEmpty && !state.busy && !(alreadyTopFavorite && hasHistoricalSuccessMessage) {
+            pendingFavoriteLatex = currentLatex
+        } else {
+            pendingFavoriteLatex = nil
+        }
+    }
+
+    private func updateFavoriteConfirmation(oldValue: WorkbenchState, newValue: WorkbenchState) {
+        guard let expected = pendingFavoriteLatex else { return }
+        if oldValue.latex != newValue.latex ||
+            oldValue.selected != newValue.selected ||
+            oldValue.documentPath != newValue.documentPath ||
+            oldValue.wordDocumentIdentity != newValue.wordDocumentIdentity ||
+            newValue.messageError {
+            pendingFavoriteLatex = nil
+            return
+        }
+        if newValue.message == Self.favoriteAddedMessage,
+           newValue.favorites.first?.latex.trimmingCharacters(in: .whitespacesAndNewlines) == expected {
+            pendingFavoriteLatex = nil
+            favoriteSuccessCount += 1
+        }
+    }
+
+    func syncIsolatedStores() {
+        let hasLatex = !state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        sidebarStore.updateIfNeeded(SidebarRenderSnapshot(
+            activeHost: state.activeHost,
+            documentName: state.documentName,
+            documentPath: state.documentPath,
+            fileCopyGeneration: state.fileCopyGeneration,
+            openWordDocuments: state.openWordDocuments,
+            wordWorkspaceConnected: state.wordWorkspaceConnected,
+            wordAppInsertionSupported: state.wordAppInsertionSupported,
+            wordDocumentIdentity: state.wordDocumentIdentity,
+            openPowerPointPresentations: state.openPowerPointPresentations,
+            powerPointWorkspaceConnected: state.powerPointWorkspaceConnected,
+            powerPointSnapshotRevision: state.powerPointSnapshotRevision,
+            powerPointDocumentIdentity: state.powerPointDocumentIdentity,
+            selected: state.selected,
+            objects: state.objects,
+            favorites: state.favorites,
+            hasStaleNumbers: state.hasStaleNumbers,
+            wordDocumentLoading: state.wordDocumentLoading,
+            wordDocumentLoadFailed: state.wordDocumentLoadFailed,
+            wordDocumentContextMissing: state.wordDocumentContextMissing,
+            wordDocumentRebinding: state.wordDocumentRebinding,
+            wordDocumentRebindFailed: state.wordDocumentRebindFailed,
+            wordDocumentReadState: state.wordDocumentReadState,
+            wordCatalogAvailable: state.wordCatalogAvailable,
+            wordDocumentTotal: state.wordDocumentTotal,
+            wordDocumentUnavailable: state.wordDocumentUnavailable,
+            wordOutcomeUnknown: state.wordOutcomeUnknown,
+            busy: state.busy,
+            readOnly: state.readOnly,
+            messageError: state.messageError,
+            language: language,
+            wordSessionActive: wordSessionActive,
+            wordSessionIsInsertion: wordSessionIsInsertion,
+            activeNativeHost: activeNativeHost,
+            wordPresentationRevision: wordPresentationRevision,
+            wordDocumentRequestPending: wordDocumentRequestPending
+        ))
+        inspectorStore.updateIfNeeded(InspectorRenderSnapshot(
+            fonts: state.fonts,
+            sizes: state.sizes,
+            extraSizes: state.extraSizes,
+            spaces: state.spaces,
+            layout: state.layout,
+            fontRole: fontRole,
+            language: language,
+            effectiveOfficeHost: effectiveOfficeHost,
+            readOnly: state.readOnly,
+            busy: state.busy,
+            selected: state.selected,
+            numbering: state.numbering,
+            documentNumberFormat: state.documentNumberFormat,
+            wordNumberingRestarts: state.wordNumberingRestarts,
+            wordNumberingMayMigrate: state.wordNumberingMayMigrate,
+            wordInsertionEquation: state.wordInsertionEquation,
+            canArrange: state.canArrange,
+            arrangeAll: state.arrangeAll,
+            wordDocumentLoading: state.wordDocumentLoading,
+            wordDocumentLoadFailed: state.wordDocumentLoadFailed,
+            documentToolAvailability: DocumentToolAvailability(state: state),
+            wordSessionActive: wordSessionActive,
+            wordSessionIsInsertion: wordSessionIsInsertion,
+            nativeWordStatus: nativeWordStatus,
+            installationRunning: installationRunning
+        ))
+        editorActionStore.updateIfNeeded(EditorActionSnapshot(
+            hasLatex: hasLatex,
+            valid: state.valid,
+            canExport: state.canExport,
+            busy: state.busy,
+            canFactoryReset: state.canFactoryReset,
+            wordSessionActive: wordSessionActive,
+            language: language
+        ))
+        templateShelfStore.updateIfNeeded(TemplateShelfRenderSnapshot(
+            categories: state.categories,
+            templates: state.templates,
+            activeCategory: state.activeCategory,
+            favorites: state.favorites,
+            canUndo: state.canUndo,
+            canRedo: state.canRedo,
+            busy: state.busy,
+            readOnly: state.readOnly,
+            zoom: state.zoom,
+            showRuler: showRuler,
+            showLetterLibrary: showLetterLibrary,
+            showFeatureLibrary: showFeatureLibrary,
+            hasLatex: hasLatex,
+            isWordInlineInsertion: TemplateShelfOrder.isWordInlineInsertion(
+                wordSessionActive: wordSessionActive,
+                wordSessionIsInsertion: wordSessionIsInsertion,
+                layout: state.layout
+            ),
+            favoritesDisabled: state.busy || (wordSessionActive && (state.readOnly || state.wordOutcomeUnknown || state.wordDocumentUnavailable)),
+            lowercaseGreekFont: state.fonts.first { $0.id == "font-4" }?.value ?? "Symbol",
+            language: language,
+            favoriteSuccessCount: favoriteSuccessCount
+        ))
+    }
+
+    func applyWorkbenchStatePayload(_ payload: [String: Any]) throws {
+        var next = state
+        try next.apply(payload)
+        state = next
+    }
+
     @Published var state = WorkbenchState() {
         didSet {
             if oldValue.categories != state.categories { scheduleMenuLocalization() }
             if oldValue.valid != state.valid || oldValue.canExport != state.canExport {
                 EditorLifecycleLog.logger.info("validation valid=\(self.state.valid, privacy: .public) export_available=\(self.state.canExport, privacy: .public)")
             }
+            updateFavoriteConfirmation(oldValue: oldValue, newValue: state)
+            syncIsolatedStores()
         }
     }
     private let engine = EquationEngine()
@@ -47,19 +436,29 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     @Published var showDocumentTools = false
     @Published var documentToolKind = "audit"
     @Published var documentToolResult: [String: Any] = [:]
-    @Published var showLetterLibrary = false
-    @Published var showFeatureLibrary = false
+    @Published var showLetterLibrary = false { didSet { syncIsolatedStores() } }
+    @Published var showFeatureLibrary = false { didSet { syncIsolatedStores() } }
     @Published var showMatrixBuilder = false
     var matrixInitialRows = 3
     var matrixInitialColumns = 3
     var matrixBuilderPending = false
-    @Published var showRuler = UserDefaults.standard.object(forKey: "showEquationRuler") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(showRuler, forKey: "showEquationRuler") }
+    static let showRulerDefaultsKey = "showEquationRuler"
+
+    static func defaultShowRuler(from defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: showRulerDefaultsKey) as? Bool ?? false
+    }
+
+    @Published var showRuler = DesktopBridge.defaultShowRuler() {
+        didSet {
+            UserDefaults.standard.set(showRuler, forKey: Self.showRulerDefaultsKey)
+            syncIsolatedStores()
+        }
     }
     @Published var language = InterfaceLanguage(rawValue: UserDefaults.standard.string(forKey: "interfaceLanguage") ?? "system") ?? .system {
         didSet {
             UserDefaults.standard.set(language.rawValue, forKey: "interfaceLanguage")
             syncInterfaceLanguage()
+            syncIsolatedStores()
         }
     }
     let appearanceState = InterfaceAppearanceState()
@@ -125,7 +524,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             }
         }
     }
-    @Published var fontRole = "font-3"
+    @Published var fontRole = "font-3" { didSet { syncIsolatedStores() } }
     @Published var showCommands = false
     @Published var showCompatibility = false
     let officePluginPresentation = OfficePluginPresentationState()
@@ -138,9 +537,9 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         }
     }
     @Published var installationMessage = ""
-    @Published var installationRunning = false
+    @Published var installationRunning = false { didSet { syncIsolatedStores() } }
     @Published var powerPointPluginChecking = false
-    @Published var nativeWordStatus = "尚未安装 Word 插件"
+    @Published var nativeWordStatus = "尚未安装 Word 插件" { didSet { syncIsolatedStores() } }
     @Published var wordApplicationPath = ""
     @Published var wordApplicationVersion = ""
     @Published var wordPluginConnected = false
@@ -152,18 +551,18 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     @Published var powerPointRegistryInstalled = false
     @Published var powerPointPluginConnected = false
     @Published var powerPointPluginPhase = ""
-    @Published var isWordRunning = false
-    @Published var isPowerPointRunning = false
-    @Published var activeNativeHost = "word"
+    @Published var isWordRunning = false { didSet { syncIsolatedStores() } }
+    @Published var isPowerPointRunning = false { didSet { syncIsolatedStores() } }
+    @Published var activeNativeHost = "word" { didSet { syncIsolatedStores() } }
     @Published var wordOfficeAccessRequired = false
     @Published var wordPluginSetupPending = false
     @Published var wordPluginInstallationPending = false
     var deferredWordSetupPresented = false
     var wordOfficeAccessURL: URL?
-    @Published var wordSessionActive = false
-    @Published private(set) var wordPresentationRevision = 0
-    @Published var wordSessionIsInsertion = false
-    @Published var wordDocumentRequestPending = false
+    @Published var wordSessionActive = false { didSet { syncIsolatedStores() } }
+    @Published private(set) var wordPresentationRevision = 0 { didSet { syncIsolatedStores() } }
+    @Published var wordSessionIsInsertion = false { didSet { syncIsolatedStores() } }
+    @Published var wordDocumentRequestPending = false { didSet { syncIsolatedStores() } }
     var lastWordPluginVerification: (date: Date, wordPID: pid_t?)?
     var lastPowerPointPluginVerification: (date: Date, pptPID: pid_t?)?
     var wordHostProbeGeneration: UInt64 = 0
@@ -243,6 +642,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             self?.applyInterfaceAppearance()
         }
         refreshRunningOfficeHosts()
+        syncIsolatedStores()
     }
 
     var effectiveOfficeHost: OfficeHostProduct {
@@ -568,6 +968,18 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         pendingWordTickets = [ticket]
         if editorReady { deliverWordSession() }
     }
+    static let deferredReturnHideTimeout: TimeInterval = 0.45
+
+    static func shouldSkipRedundantWindowReveal(
+        isVisible: Bool,
+        isKeyWindow: Bool,
+        isMiniaturized: Bool,
+        isAppActive: Bool,
+        editorIsFrontmost: Bool
+    ) -> Bool {
+        isVisible && !isMiniaturized && isKeyWindow && (editorIsFrontmost || isAppActive)
+    }
+
     func showEditorWindow(reason: String = "user") {
         cancelPendingReturnHide()
         // A retained SwiftUI sidebar may already exist with the same selection;
@@ -588,7 +1000,16 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             recordWindowEvent("reveal_background_skipped", reason: reason)
             return
         }
-        guard !editorWindow.isVisible || !editorWindow.isKeyWindow || !editorIsFrontmost else { recordWindowEvent("reveal_unchanged", reason: reason); return }
+        if Self.shouldSkipRedundantWindowReveal(
+            isVisible: editorWindow.isVisible,
+            isKeyWindow: editorWindow.isKeyWindow,
+            isMiniaturized: editorWindow.isMiniaturized,
+            isAppActive: NSApp.isActive,
+            editorIsFrontmost: editorIsFrontmost
+        ) {
+            recordWindowEvent("reveal_unchanged", reason: reason)
+            return
+        }
         recordWindowEvent("reveal", reason: reason)
         EditorLifecycleLog.logger.info("editor_presentation front_pid=\(front?.processIdentifier ?? 0, privacy: .public) editor_active=\(NSApp.isActive, privacy: .public) hidden=\(NSApp.isHidden, privacy: .public)")
         if NSApp.isHidden { NSApp.unhideWithoutActivation() }
@@ -764,6 +1185,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         waitingForResignHide = false
         pendingReturnHideGeneration &+= 1
         guard !hasWordSessionOrRequest else { return }
+        (webView as? EquationWKWebView)?.markHidden()
         editorWindow?.orderOut(nil)
         updateWorkspacePollingSchedule()
         EditorLifecycleLog.logger.info("word_editor_hidden")
@@ -772,6 +1194,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         // When saving back to Word already scheduled a resign-triggered hide,
         // wait for Word to take the foreground before ordering the window out.
         guard !waitingForResignHide else { return }
+        (webView as? EquationWKWebView)?.markHidden()
         sender?.orderOut(nil)
         updateWorkspacePollingSchedule()
     }
@@ -801,12 +1224,13 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
                     self.pendingReturnHideGeneration &+= 1
                     let generation = self.pendingReturnHideGeneration
                     self.waitingForResignHide = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.deferredReturnHideTimeout) { [weak self] in
                         guard let self, self.waitingForResignHide, self.pendingReturnHideGeneration == generation else { return }
                         self.completeDeferredReturnHideIfNeeded()
                     }
                 } else {
                     self.cancelPendingReturnHide()
+                    (self.webView as? EquationWKWebView)?.markHidden()
                     self.editorWindow?.orderOut(nil)
                     EditorLifecycleLog.logger.info("word_editor_hidden")
                 }
@@ -1044,7 +1468,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         }
         if action == "workbenchState" {
             guard let payload = body["payload"] as? [String: Any] else { return }
-            do { var next = state; try next.apply(payload); state = next }
+            do { try applyWorkbenchStatePayload(payload) }
             catch { invoke("nativeResetSidebar"); state.message = "工作台状态读取失败：\(error.localizedDescription)"; state.messageError = true }
             return
         }

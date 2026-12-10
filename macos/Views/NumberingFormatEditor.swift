@@ -1,183 +1,211 @@
 import SwiftUI
 
+struct NumberingBadgeStyle: Equatable {
+    let usesDarkAdaptiveSurface: Bool
+    let fillOpacity: Double
+    let borderOpacity: Double
+
+    static func resolve(colorScheme: ColorScheme, emphasized: Bool = false) -> NumberingBadgeStyle {
+        if colorScheme == .dark {
+            return NumberingBadgeStyle(
+                usesDarkAdaptiveSurface: true,
+                fillOpacity: emphasized ? 0.24 : 0.16,
+                borderOpacity: emphasized ? 0.42 : 0.28
+            )
+        }
+        return NumberingBadgeStyle(
+            usesDarkAdaptiveSurface: false,
+            fillOpacity: emphasized ? 0.14 : 0.09,
+            borderOpacity: emphasized ? 0.28 : 0.16
+        )
+    }
+}
+
+struct DocumentNumberingPresentation: Equatable {
+    enum BadgeDisplay: Equatable {
+        case current(String)
+        case transition(from: String, to: String)
+        case preview(String)
+        case status(String)
+    }
+
+    let badge: BadgeDisplay
+    let metadataLine: String?
+    let originalFormat: String?
+    let showsRestoreDefault: Bool
+    let canRunBatchNumbering: Bool
+
+    static func resolve(
+        numbering: DocumentNumbering?,
+        draft: String,
+        preview: String,
+        invalid: Bool,
+        fieldDisabled: Bool,
+        documentNumberFormat: String?,
+        wordDocumentLoading: Bool,
+        wordDocumentLoadFailed: Bool,
+        english: Bool
+    ) -> DocumentNumberingPresentation {
+        let trimmedDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPreview = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        let actual = numbering?.actualNumber?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let badge: BadgeDisplay
+        if let actual, !actual.isEmpty {
+            if !invalid && !fieldDisabled && !trimmedPreview.isEmpty && trimmedPreview != actual {
+                badge = .transition(from: actual, to: trimmedPreview)
+            } else {
+                badge = .current(actual)
+            }
+        } else if fieldDisabled && (wordDocumentLoading || wordDocumentLoadFailed) {
+            badge = .status(
+                wordDocumentLoadFailed
+                    ? (english ? "Reload to preview" : "重试载入后预览")
+                    : (english ? "Loading…" : "正在读取…")
+            )
+        } else if !invalid && !trimmedPreview.isEmpty {
+            badge = .preview(trimmedPreview)
+        } else if let numbering {
+            let status: String
+            if numbering.mode != "unknown" {
+                status = english ? "Unnumbered" : "未编号"
+            } else if wordDocumentLoading {
+                status = english ? "Loading" : "载入中"
+            } else {
+                status = english ? "Not read" : "未读取"
+            }
+            badge = .status(status)
+        } else {
+            badge = .status(english ? "Preview pending" : "待预览")
+        }
+
+        let metadataLine: String?
+        if let numbering {
+            if numbering.hasDocumentContext {
+                var parts = [
+                    english
+                        ? "Eq. \(numbering.position) / \(numbering.total)"
+                        : "第 \(numbering.position) / \(numbering.total) 个"
+                ]
+                if let refs = numbering.referenceCount {
+                    parts.append(
+                        english
+                            ? "\(refs) \(refs == 1 ? "ref" : "refs")"
+                            : "正文引用 \(refs) 处"
+                    )
+                }
+                metadataLine = parts.joined(separator: " · ")
+            } else if !wordDocumentLoading {
+                metadataLine = english ? "Single-equation mode" : "未读取整篇文档信息"
+            } else {
+                metadataLine = nil
+            }
+        } else {
+            metadataLine = nil
+        }
+
+        let originalFormat: String?
+        if let actual, !actual.isEmpty, let fmt = numbering?.format, !fmt.isEmpty {
+            originalFormat = fmt
+        } else {
+            originalFormat = nil
+        }
+
+        let showsRestoreDefault: Bool
+        if let defaultFormat = documentNumberFormat, !defaultFormat.isEmpty, !fieldDisabled, draft != defaultFormat {
+            showsRestoreDefault = true
+        } else {
+            showsRestoreDefault = false
+        }
+
+        return DocumentNumberingPresentation(
+            badge: badge,
+            metadataLine: metadataLine,
+            originalFormat: originalFormat,
+            showsRestoreDefault: showsRestoreDefault,
+            canRunBatchNumbering: !invalid && !trimmedDraft.isEmpty
+        )
+    }
+}
+
 struct NumberingFormatEditor: View {
-    @ObservedObject var bridge: DesktopBridge
+    let bridge: DesktopBridge
+    @ObservedObject private var store: InspectorRenderStore
     let field: EditorField
     let documentTools: DocumentToolAvailability
+    var modeField: EditorField? = nil
+    var chapterField: EditorField? = nil
+    var sectionField: EditorField? = nil
+    @Binding var formatInvalid: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
     @State private var draft = ""
     @State private var preview = ""
     @State private var invalid = false
     @State private var requestID = UUID()
     @State private var lastPreviewKey = ""
 
+    init(
+        bridge: DesktopBridge,
+        field: EditorField,
+        documentTools: DocumentToolAvailability,
+        modeField: EditorField? = nil,
+        chapterField: EditorField? = nil,
+        sectionField: EditorField? = nil,
+        formatInvalid: Binding<Bool> = .constant(false)
+    ) {
+        self.bridge = bridge
+        _store = ObservedObject(wrappedValue: bridge.inspectorStore)
+        self.field = field
+        self.documentTools = documentTools
+        self.modeField = modeField
+        self.chapterField = chapterField
+        self.sectionField = sectionField
+        self._formatInvalid = formatInvalid
+    }
+
+    private var snapshot: InspectorRenderSnapshot { store.snapshot }
+    private func t(_ source: String) -> String { snapshot.language.text(source) }
+
     private let presets = [
         ("(#E1)", "(1)"), ("(#C1.#E1)", "(1.1)"),
         ("(#C1.#S1.#E1)", "(1.1.1)"), ("[#E1]", "[1]"),
         ("(#C1-#E1)", "(1-1)"), ("(#EI)", "(I)")
     ]
-    private var english: Bool { bridge.language.usesEnglish }
+    private var english: Bool { snapshot.language.usesEnglish }
     private func label(_ zh: String, _ en: String) -> String { english ? en : zh }
-    private var chapter: Int { counter("layout-chapter", fallback: bridge.state.numbering?.chapter ?? 1) }
-    private var section: Int { counter("layout-section", fallback: bridge.state.numbering?.section ?? 1) }
-    private var equation: Int { bridge.state.wordNumberingRestarts ? 1 : bridge.state.numbering?.equation ?? bridge.state.wordInsertionEquation ?? 1 }
+    private var chapter: Int { counter("layout-chapter", fallback: snapshot.numbering?.chapter ?? 1) }
+    private var section: Int { counter("layout-section", fallback: snapshot.numbering?.section ?? 1) }
+    private var equation: Int { snapshot.wordNumberingRestarts ? 1 : snapshot.numbering?.equation ?? snapshot.wordInsertionEquation ?? 1 }
     private var hasPendingNumberingChange: Bool {
-        guard bridge.wordSessionActive, !bridge.wordSessionIsInsertion, !field.disabled, let number = bridge.state.numbering else { return false }
-        return draft != (number.format ?? field.value) || bridge.state.wordNumberingRestarts
-    }
-    private var hasLoadedDocument: Bool { !bridge.state.documentPath.isEmpty }
-    private var canInspectDocument: Bool { documentTools == .ready }
-    private var canRunBatchNumbering: Bool { canInspectDocument && !invalid && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    private var batchUnavailableReason: String? {
-        if let reason = documentTools.message(english: english) { return reason }
-        if invalid {
-            return label("请先修正上方编号格式，再进行批量预检。", "Fix the number format above before running a batch preview.")
-        }
-        return nil
+        guard snapshot.wordSessionActive, !snapshot.wordSessionIsInsertion, !field.disabled, let number = snapshot.numbering else { return false }
+        return draft != (number.format ?? field.value) || snapshot.wordNumberingRestarts
     }
     private var previewKey: String { "\(draft)|\(chapter)|\(section)|\(equation)" }
     private func counter(_ id: String, fallback: Int) -> Int {
-        guard let value = bridge.state.layout.first(where: { $0.id == id })?.value, !value.isEmpty else { return fallback }
+        guard let value = snapshot.layout.first(where: { $0.id == id })?.value, !value.isEmpty else { return fallback }
         return Int(value) ?? 0
     }
 
+    private var presentation: DocumentNumberingPresentation {
+        DocumentNumberingPresentation.resolve(
+            numbering: snapshot.numbering,
+            draft: draft,
+            preview: preview,
+            invalid: invalid,
+            fieldDisabled: field.disabled,
+            documentNumberFormat: snapshot.documentNumberFormat,
+            wordDocumentLoading: snapshot.wordDocumentLoading,
+            wordDocumentLoadFailed: snapshot.wordDocumentLoadFailed,
+            english: english
+        )
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let format = bridge.state.documentNumberFormat {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(bridge.t("文档默认格式"))
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 4)
-                        Text(format)
-                            .font(.caption.monospaced().weight(.medium))
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                            .textSelection(.enabled)
-                    }
-                    HStack(alignment: .center, spacing: 6) {
-                        Text(label("仅用于本篇后续新增的编号公式。", "Used for new numbered equations in this document."))
-                            .font(.caption2).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 4)
-                        Button(bridge.t("使用文档默认格式")) { bridge.invoke("nativeUseDocumentNumberFormat") }
-                            .controlSize(.mini)
-                            .disabled(field.disabled)
-                    }
-                }
-                .padding(9)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
-                        .allowsHitTesting(false)
-                }
-            }
-
-            Picker(bridge.t("常用编号"), selection: Binding(get: {
-                presets.contains(where: { $0.0 == draft }) ? draft : "custom"
-            }, set: { value in if value != "custom" { editFormat(value) } })) {
-                ForEach(presets, id: \.0) { Text($0.1).tag($0.0) }
-                Text(bridge.t("自定义")).tag("custom")
-            }.controlSize(.small).disabled(field.disabled)
-
-            TextField(bridge.t("自定义编号格式"), text: Binding(get: { draft }, set: editFormat), prompt: Text("(#C1.#E1)"))
-                .textFieldStyle(.roundedBorder).font(.system(.body, design: .monospaced))
-                .accessibilityLabel(bridge.t("自定义编号格式"))
-                .disabled(field.disabled)
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(bridge.t("格式预览")).font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    if !field.disabled { scopeTag }
-                }
-                if invalid {
-                    Text(bridge.t("格式无效：包含一个 #E 序号，章、节和序号各用一次；数字需在 1–32767 之间。"))
-                        .font(.caption).foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if field.disabled && (bridge.state.wordDocumentLoading || bridge.state.wordDocumentLoadFailed) {
-                    Text(bridge.state.wordDocumentLoadFailed
-                         ? label("重试载入后，可预览当前公式的编号。", "Reload the document to preview this equation’s number.")
-                         : label("正在读取 Word 编号…", "Loading numbers from Word…"))
-                        .font(.caption).foregroundStyle(.secondary)
-                } else {
-                    numberBadge(preview.isEmpty ? "…" : preview)
-                        .accessibilityLabel(bridge.t("格式预览")).accessibilityValue(preview)
-                    counters(chapter, section, equation)
-                    if bridge.state.numbering?.equation == nil && bridge.state.wordInsertionEquation == nil {
-                        Text(bridge.t("以上为示例计数，实际序号由 Word 更新。")).font(.caption2).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(11)
-            .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-            if hasPendingNumberingChange {
-                Label(bridge.t("尚未写入 Word：请点击“更新公式”。"), systemImage: "exclamationmark.circle.fill")
-                    .font(.caption).foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if !field.disabled { scopeConsequenceNote }
-
-            if bridge.state.layout.contains(where: { ($0.id == "layout-chapter" || $0.id == "layout-section") && !$0.disabled }) {
-                Text(bridge.t("章、节来自当前位置的编号字段；修改后从当前公式重新起号，无需先给 Word 标题分章。"))
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if let number = bridge.state.numbering {
-                VStack(alignment: .leading, spacing: 6) {
-                    documentNumberLine(number)
-                    if number.hasDocumentContext {
-                        HStack(spacing: 4) {
-                            Text(english ? "Equation" : "文档中的第").foregroundStyle(.secondary)
-                            Text("\(number.position)").foregroundStyle(.blue).fontWeight(.semibold)
-                            Text("/ \(number.total)" + (english ? "" : " 个公式")).foregroundStyle(.secondary)
-                        }.font(.callout).monospacedDigit().accessibilityElement(children: .combine)
-                    } else if !bridge.state.wordDocumentLoading {
-                        Text(bridge.t("未读取整篇文档信息")).font(.caption).foregroundStyle(.secondary)
-                    }
-                    if number.actualNumber != nil {
-                        counters(number.chapter, number.section, number.equation)
-                        if let references = number.referenceCount {
-                            HStack(spacing: 4) {
-                                Text(english ? "References" : "当前正文引用").foregroundStyle(.secondary)
-                                Text("\(references)").foregroundStyle(.blue).fontWeight(.semibold)
-                                if !english { Text("处").foregroundStyle(.secondary) }
-                            }.font(.callout).accessibilityElement(children: .combine)
-                        }
-                        if let format = number.format {
-                            Text(bridge.t("原格式") + "  " + format)
-                                .font(.caption.monospaced()).foregroundStyle(.primary).textSelection(.enabled)
-                        }
-                    }
-                    if bridge.wordSessionActive && !bridge.wordSessionIsInsertion && number.actualNumber == nil {
-                        Button(bridge.t("为当前公式添加编号")) { bridge.invoke("nativeApplyNumberingFormat") }
-                            .controlSize(.small)
-                            .disabled(field.disabled)
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
-                        .allowsHitTesting(false)
-                }
-            }
-
-            if hasLoadedDocument {
-                batchNumberingCard
-            }
-
-            Text(bridge.t("#C 为章、#S 为节、#E 为公式；1 为数字，A/a 为字母，I/i 为罗马数字。"))
-                .font(.caption2).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+        let model = presentation
+        VStack(alignment: .leading, spacing: 12) {
+            statusCard(model)
+            placementAndNumberingCard(model)
         }
         .onAppear {
             let initial = field.value.isEmpty ? "(#E1)" : field.value
@@ -186,6 +214,345 @@ struct NumberingFormatEditor: View {
         }
         .onChange(of: field.value) { _, value in let next = value.isEmpty ? "(#E1)" : value; if next != draft { draft = next } }
         .onChange(of: previewKey) { _, _ in refreshPreview() }
+        .onChange(of: invalid) { _, newValue in
+            if formatInvalid != newValue { formatInvalid = newValue }
+        }
+    }
+
+    private func statusCard(_ model: DocumentNumberingPresentation) -> some View {
+        let cardShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 6) {
+                Label {
+                    Text(label("当前公式编号", "Current equation"))
+                } icon: {
+                    Image(systemName: "number.square")
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.tint)
+                }
+                .font(.system(size: 12, weight: .semibold))
+                Spacer(minLength: 4)
+                if !field.disabled { scopeTag }
+            }
+
+            if invalid {
+                Text(bridge.t("格式无效：包含一个 #E 序号，章、节和序号各用一次；数字需在 1–32767 之间。"))
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                badgeView(for: model.badge)
+            }
+
+            if model.metadataLine != nil || model.originalFormat != nil {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if let metadata = model.metadataLine {
+                        Text(metadata)
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.88)
+                    }
+                    Spacer(minLength: 4)
+                    if let originalFormat = model.originalFormat {
+                        Text(originalFormat)
+                            .font(.caption2.monospaced().weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .textSelection(.enabled)
+                            .help(bridge.t("原格式"))
+                    }
+                }
+            }
+
+            if hasPendingNumberingChange {
+                Label(bridge.t("尚未写入 Word：请点击“更新公式”。"), systemImage: "exclamationmark.circle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let number = snapshot.numbering,
+               snapshot.wordSessionActive && !snapshot.wordSessionIsInsertion && number.actualNumber == nil {
+                Button(t("为当前公式添加编号")) { bridge.invoke("nativeApplyNumberingFormat") }
+                    .controlSize(.small)
+                    .disabled(field.disabled)
+            }
+
+            if documentTools != .ready, let reason = documentTools.message(english: english) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(reason)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    if let action = documentTools.refreshAction {
+                        Button(documentTools == .contextMissing
+                            ? label("重新读取所属文档", "Read Document")
+                            : documentTools == .loadFailed
+                            ? label("重试载入", "Retry")
+                            : label("刷新", "Refresh")) {
+                            bridge.invoke(action)
+                        }
+                        .controlSize(.mini)
+                    } else if documentTools == .noDocument && !snapshot.wordSessionActive {
+                        Button(t("打开文件副本…")) { bridge.invoke("nativeOpen") }
+                            .controlSize(.mini)
+                    }
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(colorScheme == .dark ? 0.36 : 0.42), in: cardShape)
+        .overlay {
+            cardShape
+                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func placementAndNumberingCard(_ model: DocumentNumberingPresentation) -> some View {
+        let cardShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 6) {
+                Label {
+                    Text(label("位置与编号", "Placement & numbering"))
+                } icon: {
+                    Image(systemName: "list.number")
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.tint)
+                }
+                .font(.system(size: 12, weight: .semibold))
+                Spacer(minLength: 4)
+                NumberingHelpPopoverButton(
+                    title: label("编号与格式说明", "Numbering & format guide"),
+                    helpTooltip: label("查看编号与格式说明", "Numbering & format guide"),
+                    items: helpItems,
+                    footnote: (snapshot.numbering?.equation == nil && snapshot.wordInsertionEquation == nil)
+                        ? t("以上为示例计数，实际序号由 Word 更新。")
+                        : nil
+                )
+            }
+
+            if let modeField {
+                placementRow(modeField)
+            }
+
+            if chapterField != nil || sectionField != nil {
+                HStack(spacing: 10) {
+                    if let chapterField {
+                        counterField(chapterField)
+                    }
+                    if let sectionField {
+                        counterField(sectionField)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Picker(bridge.t("常用编号"), selection: Binding(get: {
+                    presets.contains(where: { $0.0 == draft }) ? draft : "custom"
+                }, set: { value in if value != "custom" { editFormat(value) } })) {
+                    ForEach(presets, id: \.0) { Text($0.1).tag($0.0) }
+                    Text(bridge.t("自定义")).tag("custom")
+                }
+                .controlSize(.small)
+                .disabled(field.disabled)
+
+                TextField(bridge.t("自定义编号格式"), text: Binding(get: { draft }, set: editFormat), prompt: Text("(#C1.#E1)"))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.callout, design: .monospaced))
+                    .accessibilityLabel(bridge.t("自定义编号格式"))
+                    .disabled(field.disabled)
+
+                if model.showsRestoreDefault, let defaultFormat = snapshot.documentNumberFormat {
+                    HStack(spacing: 6) {
+                        Text(label("文档默认", "Default") + " " + defaultFormat)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button(label("恢复文档默认", "Use default")) {
+                            bridge.invoke("nativeUseDocumentNumberFormat")
+                        }
+                        .controlSize(.mini)
+                        .disabled(field.disabled)
+                    }
+                }
+            }
+
+            if snapshot.canArrange {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle(t("应用到文档全部独立公式"), isOn: Binding(get: { snapshot.arrangeAll }, set: { bridge.action("arrangeAll", ["value": $0]) }))
+                        .font(.caption)
+                        .toggleStyle(.checkbox)
+                    Button(t("另存编排后的 Word 副本…")) { bridge.action("click", ["id": "arrange"]) }
+                        .controlSize(.small)
+                        .disabled(snapshot.busy)
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(colorScheme == .dark ? 0.30 : 0.34), in: cardShape)
+        .overlay {
+            cardShape
+                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private func placementRow(_ modeField: EditorField) -> some View {
+        if modeField.disabled && snapshot.wordSessionActive {
+            let resolvedLabel = t(modeField.options.first(where: { $0.value == modeField.value })?.label ?? modeField.value)
+            LabeledContent(t(modeField.label)) {
+                Text(resolvedLabel)
+                    .font(.system(.caption, design: .rounded).weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07), in: Capsule())
+            }
+            .font(.caption)
+        } else if !modeField.options.isEmpty {
+            Picker(t(modeField.label), selection: bridge.fieldBinding(modeField.id, fallback: modeField.value)) {
+                ForEach(modeField.options) { Text(t($0.label)).tag($0.value) }
+            }
+            .controlSize(.small)
+            .disabled(modeField.disabled)
+        } else {
+            LabeledContent(t(modeField.label)) {
+                TextField(t(modeField.label), text: bridge.fieldBinding(modeField.id, fallback: modeField.value))
+                    .textFieldStyle(.roundedBorder)
+                    .monospacedDigit()
+                    .frame(maxWidth: 140)
+                    .disabled(modeField.disabled)
+            }
+            .font(.caption)
+        }
+    }
+
+    private func counterField(_ counter: EditorField) -> some View {
+        HStack(spacing: 6) {
+            Text(bridge.t(counter.label))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize()
+            TextField(bridge.t(counter.label), text: bridge.fieldBinding(counter.id, fallback: counter.value))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(.callout, design: .rounded))
+                .monospacedDigit()
+                .multilineTextAlignment(.trailing)
+                .disabled(counter.disabled)
+                .accessibilityLabel(bridge.t(counter.label))
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func badgeView(for badge: DocumentNumberingPresentation.BadgeDisplay) -> some View {
+        switch badge {
+        case .current(let value):
+            adaptiveNumberCapsule(value, emphasized: false)
+                .accessibilityLabel(bridge.t("文档中的编号"))
+                .accessibilityValue(value)
+        case .transition(let from, let to):
+            HStack(spacing: 7) {
+                adaptiveNumberCapsule(from, emphasized: false, muted: true)
+                Image(systemName: "arrow.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                adaptiveNumberCapsule(to, emphasized: true)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(bridge.t("格式预览"))
+            .accessibilityValue("\(from) → \(to)")
+        case .preview(let value):
+            adaptiveNumberCapsule(value, emphasized: true)
+                .accessibilityLabel(bridge.t("格式预览"))
+                .accessibilityValue(value)
+        case .status(let text):
+            Text(text)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06), in: Capsule())
+        }
+    }
+
+    private func adaptiveNumberCapsule(_ value: String, emphasized: Bool, muted: Bool = false) -> some View {
+        let style = NumberingBadgeStyle.resolve(colorScheme: colorScheme, emphasized: emphasized)
+        let fill: Color = muted
+            ? Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06)
+            : Color.accentColor.opacity(style.fillOpacity)
+        let border: Color = muted
+            ? Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10)
+            : Color.accentColor.opacity(style.borderOpacity)
+        return Text(value)
+            .font(.system(size: muted ? 16 : 19, weight: .semibold, design: .rounded).monospacedDigit())
+            .foregroundStyle(muted ? .secondary : .primary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(fill, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(border, lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+            .textSelection(.enabled)
+    }
+
+    private var helpItems: [(title: String, text: String)] {
+        var result: [(title: String, text: String)] = []
+        if !field.disabled {
+            result.append((label("生效范围", "Scope"), scopeConsequenceText))
+        }
+        result.append((
+            label("章与节计数", "Chapter & section"),
+            bridge.t("章、节来自当前位置的编号字段；修改后从当前公式重新起号，无需先给 Word 标题分章。")
+        ))
+        result.append((
+            label("格式占位符", "Format tokens"),
+            bridge.t("#C 为章、#S 为节、#E 为公式；1 为数字，A/a 为字母，I/i 为罗马数字。")
+        ))
+        if let defaultFormat = snapshot.documentNumberFormat {
+            result.append((
+                t("文档默认格式") + "  " + defaultFormat,
+                label("仅用于本篇后续新增的编号公式。", "Used for new numbered equations in this document.")
+            ))
+        }
+        return result
+    }
+
+    private var scopeConsequenceText: String {
+        if snapshot.wordSessionIsInsertion {
+            return label(
+                "带编号的公式使用此格式，并将其设为本文档后续新增编号的默认格式。",
+                "A numbered insertion uses this format and sets it as the default for future numbered equations in this document."
+            )
+        } else if snapshot.wordSessionActive {
+            if field.disabled && !snapshot.wordDocumentLoading {
+                return t("文档编号信息尚不可用，暂不能更改编号格式。")
+            }
+            return snapshot.wordNumberingMayMigrate ? label(
+                "保存编号修改前，Word 会将整篇文档的旧 Equation Lab 编号转换为共享 MathType 编号。现有引用仍指向原公式。",
+                "Saving a numbering change converts legacy Equation Lab numbering throughout the document to shared MathType numbering. Existing references keep their original targets."
+            ) : label(
+                "点击“更新公式”仅改当前公式，并将此格式设为后续新增公式默认；不会自动重编文档中其他已有编号。",
+                "Update Equation changes only this equation and sets the default for future equations. Other existing numbers in Word are not renumbered."
+            )
+        } else if snapshot.canArrange {
+            return t("更改格式后，另存编排后的 Word 副本即可应用。")
+        }
+        return t("这里可试用格式；保存公式会保留 Word 中现有的编号。")
     }
 
     private func editFormat(_ value: String) {
@@ -198,153 +565,12 @@ struct NumberingFormatEditor: View {
 
     @ViewBuilder
     private var scopeTag: some View {
-        if bridge.wordSessionIsInsertion {
+        if snapshot.wordSessionIsInsertion {
             statusPill(label("本次插入", "This insertion"), tint: .blue)
-        } else if bridge.wordSessionActive {
+        } else if snapshot.wordSessionActive {
             statusPill(label("当前公式 + 后续默认", "This eq. + new default"), tint: .blue)
-        } else if bridge.state.canArrange {
+        } else if snapshot.canArrange {
             statusPill(label("副本编排", "Copy layout"), tint: .secondary)
-        }
-    }
-
-    @ViewBuilder
-    private var scopeConsequenceNote: some View {
-        if bridge.wordSessionIsInsertion {
-            Text(label(
-                "带编号的公式使用此格式，并将其设为本文档后续新增编号的默认格式。",
-                "A numbered insertion uses this format and sets it as the default for future numbered equations in this document."
-            ))
-            .font(.caption2).foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-        } else if bridge.wordSessionActive {
-            if field.disabled && !bridge.state.wordDocumentLoading {
-                Text(bridge.t("文档编号信息尚不可用，暂不能更改编号格式。"))
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if !field.disabled {
-                Text(bridge.state.wordNumberingMayMigrate ? label(
-                    "保存编号修改前，Word 会将整篇文档的旧 Equation Lab 编号转换为共享 MathType 编号。现有引用仍指向原公式。",
-                    "Saving a numbering change converts legacy Equation Lab numbering throughout the document to shared MathType numbering. Existing references keep their original targets."
-                ) : label(
-                    "点击“更新公式”仅改当前公式，并将此格式设为后续新增公式默认；不会自动重编文档中其他已有编号。",
-                    "Update Equation changes only this equation and sets the default for future equations. Other existing numbers in Word are not renumbered."
-                ))
-                .font(.caption2).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-        } else if bridge.state.canArrange {
-            Text(bridge.t("更改格式后，另存编排后的 Word 副本即可应用。"))
-                .font(.caption2).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private var batchNumberingCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "doc.badge.gearshape")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tint)
-                Text(label("批量重编与新公式默认（另存副本）", "Batch renumber & default (copy)"))
-                    .font(.caption.weight(.semibold))
-            }
-            Text(label(
-                "如需统一重编全文已有编号，或只更新文档新公式默认，可先预检受影响公式再另存新副本；原 Word 文档不会被直接改写。",
-                "To renumber existing equations across the document or update the future-formula default, preview affected items first and save a new copy. The original Word document stays untouched."
-            ))
-            .font(.caption2).foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-
-            VStack(alignment: .leading, spacing: 5) {
-                Button {
-                    bridge.invoke("nativeDocumentNumberingPlan", argument: "all")
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "list.number")
-                        Text(label("预检重编全部已有编号（副本）…", "Preview renumbering all existing (copy)…"))
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                        Spacer(minLength: 0)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(WorkbenchButtonStyle(tint: .accentColor, surface: true, horizontalPadding: 8))
-                .disabled(!canRunBatchNumbering)
-
-                Button {
-                    bridge.invoke("nativeDocumentNumberingPlan", argument: "future")
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "text.badge.plus")
-                        Text(label("仅设为后续新公式默认（副本）…", "Set default for future formulas only (copy)…"))
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                        Spacer(minLength: 0)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(WorkbenchButtonStyle(tint: .accentColor, surface: true, horizontalPadding: 8))
-                .disabled(!canRunBatchNumbering)
-
-                if !bridge.wordSessionActive && bridge.state.selected != nil {
-                    Button {
-                        bridge.invoke("nativeDocumentNumberingPlan", argument: "current")
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "number.square")
-                            Text(label("仅预检当前公式编号（副本）…", "Preview current equation only (copy)…"))
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                            Spacer(minLength: 0)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .buttonStyle(WorkbenchButtonStyle(tint: .accentColor, surface: true, horizontalPadding: 8))
-                    .disabled(!canRunBatchNumbering)
-                }
-
-                Button {
-                    bridge.invoke("nativeDocumentAudit")
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "checklist")
-                        Text(label("检查全文编号与正文引用…", "Check numbers & references…"))
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                        Spacer(minLength: 0)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(WorkbenchButtonStyle(tint: .secondary, horizontalPadding: 8))
-                .disabled(!canInspectDocument)
-            }
-            .font(.caption)
-
-            if let reason = batchUnavailableReason {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(reason)
-                        .font(.caption2).foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let action = documentTools.refreshAction {
-                        Button(documentTools == .contextMissing
-                            ? label("重新读取所属文档", "Read Document")
-                            : documentTools == .loadFailed
-                            ? label("重试载入", "Retry loading")
-                            : label("刷新文档快照", "Refresh snapshot")) {
-                            bridge.invoke(action)
-                        }
-                        .controlSize(.mini)
-                    }
-                }
-            }
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(0.42), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
-                .allowsHitTesting(false)
         }
     }
 
@@ -352,50 +578,9 @@ struct NumberingFormatEditor: View {
         Text(text)
             .font(.caption2.weight(.medium))
             .foregroundStyle(tint)
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(tint.opacity(0.12), in: Capsule())
-    }
-
-    private func numberBadge(_ value: String) -> some View {
-        Text(value).font(.system(size: 21, weight: .semibold, design: .rounded).monospacedDigit())
-            .foregroundStyle(.black).padding(.horizontal, 9).padding(.vertical, 3)
-            .background(Color.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 6, style: .continuous)).textSelection(.enabled)
-    }
-
-    private func documentNumberLine(_ number: DocumentNumbering) -> some View {
-        let title = Text(bridge.t("文档中的编号")).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-        let value = documentNumberValue(number)
-        return ViewThatFits(in: .horizontal) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                title.fixedSize()
-                Spacer(minLength: 0)
-                value.fixedSize()
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                title.fixedSize(horizontal: false, vertical: true)
-                value.fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    @ViewBuilder private func documentNumberValue(_ number: DocumentNumbering) -> some View {
-        if let actualNumber = number.actualNumber {
-            numberBadge(actualNumber)
-        } else {
-            let status = number.mode != "unknown" ? label("未编号", "No number")
-                : bridge.state.wordDocumentLoading ? label("载入中", "Loading") : label("未读取", "Not read")
-            Text(status).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-        }
-    }
-
-    private func counters(_ chapter: Int?, _ section: Int?, _ equation: Int?) -> some View {
-        HStack(spacing: 10) {
-            ForEach(Array([(bridge.t("章"), chapter), (bridge.t("节"), section), (bridge.t("公式序号"), equation)].enumerated()), id: \.offset) { _, item in
-                if let value = item.1 {
-                    HStack(spacing: 4) { Text(item.0).foregroundStyle(.secondary); Text("\(value)").foregroundStyle(.blue).fontWeight(.semibold) }
-                }
-            }
-        }.font(.caption).monospacedDigit().accessibilityElement(children: .combine)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(tint.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
     }
 
     private func refreshPreview() {

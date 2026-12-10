@@ -180,6 +180,7 @@ window.createWordDocumentWorkspace = api => {
   if(!stale&&change.numberingLocal===true)trackLocalNumberingSave(document,index,layout,change,numbering,cached.objects.length);
   remember({...cached,objects,documentNumberingRevision:revision,confirmedNumberingChange:!!stale,numberingSaveAwaitingRevision:!!stale,numberingRefreshNeeded:!!stale},
    null,nextNumberingRevision(revision),index,change.documentSnapshot);
+  if(cached&&Number.isInteger(index)&&index>=0&&index<cached.objects.length)cached.retainedSelectedIndex=index;
   return true;
  }
  function savedThumbnail(change,thumbnail){
@@ -227,6 +228,7 @@ window.createWordDocumentWorkspace = api => {
    const formatSaveSnapshot=keepFormatBinding?cached.formatSaveSnapshot:cached.documentSnapshot;
    const numberingSaveAwaitingRevision=cached.numberingSaveAwaitingRevision||!insertion&&originalNumberingChanged;
    remember({...cached,objects,confirmedNumberingChange,numberingSaveAwaitingRevision,numberingRefreshNeeded},null,formatSaveRevision,formatSaveIndex,formatSaveSnapshot,true);
+   if(cached)cached.retainedSelectedIndex=!insertion&&Number.isInteger(partialIndex)&&partialIndex>=0&&partialIndex<objects.length?partialIndex:null;
    savedPresentation=document;
    return;
   }
@@ -262,6 +264,7 @@ window.createWordDocumentWorkspace = api => {
   const formatSaveRevision=formatOnly?nextNumberingRevision(revision):null;
   const numberingSaveAwaitingRevision=!!(document.numberingSaveAwaitingRevision||!insertion&&!localNumbering&&(numbering||originalNumberingChanged));
   remember({...document,objects,confirmedNumberingChange,numberingSaveAwaitingRevision,numberingRefreshNeeded},confirmedContentSave?index:null,formatSaveRevision,formatOnly?index:null,document.documentSnapshot,!confirmed);
+  if(cached)cached.retainedSelectedIndex=!insertion&&Number.isInteger(index)&&index>=0&&index<objects.length?index:null;
   savedPresentation=document;
  }
  async function cancelPending(){
@@ -771,8 +774,11 @@ window.createWordDocumentWorkspace = api => {
   visibleSource,
   get wordDocumentUnavailable(){return wordDocumentUnavailable;},
   get pending(){return pending!==null||selecting;},
+  get switching(){return selecting||!!(pending&&!pending.autoRefresh);},
   get revealing(){return revealRequest!==null;},
   get hasDocument(){return cached!==null;},
+  get retainedSelectedIndex(){return cached&&Number.isInteger(cached.retainedSelectedIndex)?cached.retainedSelectedIndex:null;},
+  clearRetainedSelection(){if(cached&&cached.retainedSelectedIndex!=null){cached.retainedSelectedIndex=null;changed();}},
   get openDocuments(){return documents.map(item=>({...item}));},
   get connected(){return connected;},
   get insertionSupported(){return insertionSupported;},
@@ -1121,6 +1127,7 @@ window.createPowerPointWorkspace = api => {
   deck.thumbnailLoading=true;
   try{
    while(deck===cachedDeck&&activeDeckIdentity===deck.documentIdentity&&deck.thumbnailQueue.size){
+    if(api.isTypingActive?.())return;
     const requested=new Map();
     for(const index of deck.thumbnailQueue){
      deck.thumbnailQueue.delete(index);
@@ -1226,6 +1233,7 @@ window.createPowerPointWorkspace = api => {
     snapshotRevision:result.snapshotRevision??1,
     snapshotSource:result.snapshotSource??'live-capture',
     captureFallback:result.captureFallback===true,
+    retainedSelectedIndex:null,
     path:'',
     thumbnailQueue:new Set(),
     visibleIndices:new Set(),
@@ -1360,6 +1368,7 @@ window.createPowerPointWorkspace = api => {
 
  function attachLiveSession(sessionDoc){
   if(sessionDoc?.host!=='powerpoint')return;
+  if(cachedDeck)cachedDeck.retainedSelectedIndex=null;
   if(sessionDoc.insertion){
    if(cachedDeck&&deckMatchesSession(cachedDeck,sessionDoc)){
     activeDeckIdentity=cachedDeck.documentIdentity;
@@ -1422,14 +1431,23 @@ window.createPowerPointWorkspace = api => {
    savedAfterCapture:row.savedAfterCapture||nextSha!==row.nativeSha256,
    image:nextImage,
   };
+  cachedDeck.retainedSelectedIndex=idx;
   api.invalidateSidebar?.(cachedDeck,[idx]);
   return cachedDeck;
  }
 
  function clearActiveDeck(){
+  if(cachedDeck)cachedDeck.retainedSelectedIndex=null;
   activeDeckIdentity=null;
   pendingActivation=null;
   changed();
+ }
+
+ function clearRetainedSelection(){
+  if(cachedDeck&&cachedDeck.retainedSelectedIndex!=null){
+   cachedDeck.retainedSelectedIndex=null;
+   changed();
+  }
  }
 
  function visibleDeck(currentSource){
@@ -1444,17 +1462,21 @@ window.createPowerPointWorkspace = api => {
   openPresentation,
   refreshCurrentPresentation,
   thumbnailVisibility,
+  resumeThumbnails(){if(cachedDeck?.thumbnailQueue.size&&!api.isTypingActive?.())void loadThumbnails(cachedDeck);},
   activateRow,
   attachLiveSession,
   rememberAfterSave,
   clearActiveDeck,
+  clearRetainedSelection,
   visibleDeck,
   get connected(){return connected;},
   get presentations(){return presentations.map(p=>({...p}));},
   get active(){return active?{...active}:null;},
   get activeDeckIdentity(){return activeDeckIdentity;},
   get cachedDeck(){return cachedDeck;},
+  get retainedSelectedIndex(){return cachedDeck&&Number.isInteger(cachedDeck.retainedSelectedIndex)?cachedDeck.retainedSelectedIndex:null;},
   get pending(){return pending;},
+  get switching(){return pending||pendingActivation!==null;},
   get thumbnailCacheSize(){return thumbnailCache.size;},
   get thumbnailCacheBytes(){return thumbnailCacheBytes;},
  };

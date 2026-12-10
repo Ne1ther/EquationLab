@@ -383,6 +383,12 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "PowerPoint 公式":"PowerPoint equation",
         "打开 Word 或 PowerPoint 公式":"Open a Word or PowerPoint equation",
         "文档或幻灯片中的 MathType 公式会显示在这里。":"MathType equations from Word or PowerPoint appear here.",
-        "切换文档":"Switch document"
+        "切换文档":"Switch document",
+        "场景字号预设":"Size presets",
+        "国标论文":"Standard Paper",
+        "中文五号":"Compact 10.5",
+        "IEEE 双栏":"IEEE Two-Col",
+        "PPT 演示":"Slide 20 pt",
+        "已自动去除首尾 LaTeX 定界符":"Trimmed outer LaTeX delimiters on paste"
     ]
 }

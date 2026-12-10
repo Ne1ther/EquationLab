@@ -35,6 +35,10 @@
     if(document!==current)return;
     for(let index=start;index<end;index++)previewDirty.add(index);
    },
+   isDirty(document){
+    const nextFreshness=document?.numberingRefreshNeeded?'stale':document?.documentLoading||document?.catalogProof?'loading':'snapshot';
+    return reset||document!==current||nextFreshness!==numberFreshness||dirty.size>0||previewDirty.size>0;
+   },
    snapshot(document){
     const nextFreshness=document?.numberingRefreshNeeded?'stale':document?.documentLoading||document?.catalogProof?'loading':'snapshot';
     const freshnessChanged=nextFreshness!==numberFreshness;

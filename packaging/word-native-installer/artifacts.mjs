@@ -75,7 +75,7 @@ export async function validateCurrentRibbonArtwork(zip){
   const doc=xmlDocument(await zip.file('customUI/customUI.xml').async('string'),'customUI');
   const buttons=Array.from(doc.getElementsByTagNameNS(CUSTOM_UI_NS,'button'));
   const commands=[...globalThis.EquationLabCommands.commands,{id:'open-pane',icon:'app'}];
-  const large=new Set(['insert-inline','insert-display','insert-right','open-pane']);
+  const large=new Set(['insert-inline','insert-display','insert-right','insert-reference','update-fields','document-equations','open-pane']);
   for(const command of commands){
     const button=buttons.find(node=>node.getAttribute('tag')===command.id);
     const size=large.has(command.id)?80:32;

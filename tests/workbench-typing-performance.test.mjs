@@ -1,0 +1,506 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { readFile } from 'node:fs/promises';
+
+const appSource = await readFile(new URL('../desktop/app.js', import.meta.url), 'utf8');
+const sidebarStateSource = await readFile(new URL('../desktop/sidebar-state.js', import.meta.url), 'utf8');
+const workspaceSource = await readFile(new URL('../desktop/word-document-workspace.js', import.meta.url), 'utf8');
+
+function createTypingWorkbenchHarness({ equationCount = 150 } = {}) {
+ let now = 10_000;
+ let nextTimerId = 0;
+ const timers = new Map();
+ const messages = [];
+ const nativeCalls = [];
+ const workbenchFieldCalls = [];
+ let layoutOptionReads = 0;
+
+ const objects = Array.from({ length: equationCount }, (_, index) => ({
+  index,
+  latex: `x_${index} + ${index}`,
+  application: 'MathType',
+  progId: 'Equation.DSMT4',
+  nativeSha256: String(index).padStart(64, 'a'),
+  image: index < 5 ? `data:image/png;base64,img${index}` : null,
+  layout: { mode: 'numbered-right', numberText: `(${index + 1})`, numberFormat: '(#E1)', chapter: 1, section: 1, equation: index + 1 },
+  editorBaseline: `x_${index} + ${index}`
+ }));
+
+ const docSource = {
+  path: '/tmp/large-thesis.docx',
+  documentName: 'large-thesis.docx',
+  documentIdentity: 'word:large-150',
+  documentSnapshot: 1,
+  documentNumberingRevision: 1,
+  liveNumberingRevision: 1,
+  sourceSha256: 'b'.repeat(64),
+  hasDocumentContext: true,
+  documentLoading: false,
+  documentLoadFailed: false,
+  documentTotal: equationCount,
+  activeIndex: 0,
+  objects
+ };
+
+ function makeRow(kind, id, value, unitOrStyle) {
+  const input = { value, disabled: false, tagName: 'INPUT', dispatchEvent() {} };
+  const optionList = kind === 'font'
+   ? [{ value: '0', textContent: '正体' }, { value: '2', textContent: '斜体' }]
+   : [{ value: 'pt', textContent: 'pt' }, { value: '%', textContent: '%' }];
+  const select = { value: unitOrStyle, disabled: false, tagName: 'SELECT', options: optionList, dispatchEvent() {} };
+  const label = { textContent: `${kind} ${id}` };
+  return {
+   dataset: { kind, id: String(id) },
+   input,
+   select,
+   querySelector(sel) {
+    if (sel === 'input') return input;
+    if (sel === 'select') return select;
+    if (sel === 'span') return label;
+    return null;
+   }
+  };
+ }
+
+ const fontRows = Array.from({ length: 12 }, (_, i) => makeRow('font', i + 1, 'Times New Roman', i === 2 ? '2' : '0'));
+ const sizeRows = Array.from({ length: 5 }, (_, i) => makeRow('sizes', i, i === 0 ? '12' : '58', i === 0 ? 'pt' : '%'));
+ const extraSizeRows = Array.from({ length: 6 }, (_, i) => makeRow('extraSizes', i, '10', 'pt'));
+ const spaceRows = Array.from({ length: 30 }, (_, i) => makeRow('spaces', i, '100', '%'));
+
+ const elements = new Map();
+ const makeEl = (id, overrides = {}) => ({
+  id,
+  value: '',
+  textContent: '',
+  disabled: false,
+  hidden: false,
+  checked: false,
+  children: [],
+  options: [],
+  tagName: 'DIV',
+  classList: { contains: () => false, toggle() {} },
+  setAttribute() {},
+  addEventListener() {},
+  dispatchEvent() {},
+  querySelectorAll: () => [],
+  ...overrides
+ });
+
+ elements.set('desktop-fonts', makeEl('desktop-fonts', { children: fontRows }));
+ elements.set('desktop-sizes', makeEl('desktop-sizes', { children: sizeRows }));
+ elements.set('desktop-extra-sizes', makeEl('desktop-extra-sizes', { children: extraSizeRows }));
+ elements.set('desktop-spaces', makeEl('desktop-spaces', { children: spaceRows }));
+ elements.set('categories', makeEl('categories', { children: [{ textContent: '常用结构', classList: { contains: c => c === 'selected' } }] }));
+ const layoutModeEl = makeEl('layout-mode', { tagName: 'SELECT', value: 'numbered-right' });
+ Object.defineProperty(layoutModeEl, 'options', {
+  get() { layoutOptionReads++; return [{ value: 'inline', textContent: '行内' }, { value: 'numbered-right', textContent: '右侧编号' }]; }
+ });
+ elements.set('layout-mode', layoutModeEl);
+ elements.set('layout-format', makeEl('layout-format', { tagName: 'INPUT', value: '(#E1)' }));
+ elements.set('layout-chapter', makeEl('layout-chapter', { tagName: 'INPUT', value: '1' }));
+ elements.set('layout-section', makeEl('layout-section', { tagName: 'INPUT', value: '1' }));
+ elements.set('status-title', makeEl('status-title', { textContent: '原生 MathType 数据检查通过' }));
+ elements.set('status-detail', makeEl('status-detail', { textContent: '' }));
+ elements.set('native-status', makeEl('native-status'));
+ elements.set('native-bytes', makeEl('native-bytes'));
+ elements.set('message', makeEl('message'));
+ elements.set('save-edit', makeEl('save-edit', { hidden: true }));
+ elements.set('arrange-source', makeEl('arrange-source', { hidden: true }));
+ elements.set('desktop-factory-fonts', makeEl('desktop-factory-fonts', { disabled: true }));
+ elements.set('arrange-all', makeEl('arrange-all', { checked: false }));
+ elements.set('latex', makeEl('latex', { value: objects[0].latex }));
+ elements.set('character-editor', makeEl('character-editor'));
+ elements.set('editor-card', makeEl('editor-card'));
+ elements.set('export', makeEl('export'));
+ elements.set('copy-png', makeEl('copy-png'));
+ elements.set('copy-latex', makeEl('copy-latex'));
+ elements.set('word-session-save', makeEl('word-session-save'));
+ elements.set('word-session-cancel', makeEl('word-session-cancel'));
+ elements.set('word-session-actions', makeEl('word-session-actions'));
+ elements.set('source-panel', makeEl('source-panel'));
+ elements.set('mode-rebuild', makeEl('mode-rebuild'));
+ elements.set('mode-characters', makeEl('mode-characters'));
+
+ let selectionReads = 0;
+ const mf = {
+  value: objects[0].latex,
+  readOnly: false,
+  get selection() { selectionReads++; return { ranges: [[0, 0]] }; },
+  set selection(_) {},
+  focus() {},
+  insert() {},
+  addEventListener() {}
+ };
+ elements.set('formula', mf);
+
+ const $ = id => {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+ };
+
+ const FakeDate = Object.assign(function FakeDate() { return new Date(now); }, {
+  now: () => now
+ });
+
+ const win = {
+  wordSessionGeneration: 0,
+  syncEquationMacros() {},
+  webkit: {
+   messageHandlers: {
+    native: {
+     postMessage(msg) { messages.push(msg); }
+    }
+   }
+  }
+ };
+
+ const context = vm.createContext({
+  window: win,
+  globalThis: win,
+  Date: FakeDate,
+  Set,
+  Map,
+  Number,
+  Math,
+  Array,
+  Object,
+  JSON,
+  Promise,
+  Error,
+  Event: class Event { constructor(type, opts) { this.type = type; this.bubbles = !!opts?.bubbles; } },
+  document: {
+   body: { classList: { toggle() {} }, dataset: {} },
+   getElementById: $,
+   querySelector(sel) {
+    if (sel === '.editor-card') return $('editor-card');
+    const fontMatch = /^\.preference-font\[data-id="(\d+)"\]$/.exec(sel);
+    if (fontMatch) return fontRows.find(r => r.dataset.id === fontMatch[1]) ?? null;
+    const dimMatch = /^\.preference-dimension\[data-kind="(\w+)"\]\[data-id="(\d+)"\]$/.exec(sel);
+    if (dimMatch) {
+     const map = { sizes: sizeRows, extraSizes: extraSizeRows, spaces: spaceRows };
+     return map[dimMatch[1]]?.find(r => r.dataset.id === dimMatch[2]) ?? null;
+    }
+    return null;
+   }
+  },
+  $,
+  mf,
+  source: docSource,
+  selected: objects[0],
+  wordTicket: 'a'.repeat(64),
+  wordNavigating: false,
+  wordOutcomeUnknown: false,
+  wordCommitRunning: null,
+  busy: false,
+  valid: true,
+  mode: 'rebuild',
+  editingRuler: undefined,
+  editorHistory: [],
+  editorHistoryIndex: -1,
+  restoringHistory: false,
+  timer: undefined,
+  revision: 0,
+  validationRunning: null,
+  validationRequested: false,
+  validationPending: false,
+  validatedFormulaKey: null,
+  favorites: [],
+  groups: { '常用结构': [['a/b', '\\frac{#0}{#?}', '分式']] },
+  workbenchScheduled: false,
+  workbenchZoom: 0,
+  workbenchLastFields: new Map(),
+  workbenchFavoriteImages: new Map(),
+  workbenchFavoriteRenderRunning: false,
+  editorViewport: { effectiveZoom: 100, refresh() {} },
+  matrixContext: () => null,
+  rulerPatch: () => ({}),
+  wordCounterContextRestarts: () => false,
+  editorCompositions: new Set(),
+  compositionCommitTimer: undefined,
+  compositionCommitPending: false,
+  setTimeout(fn, delay = 0) {
+   const id = ++nextTimerId;
+   timers.set(id, { fn, at: now + Math.max(0, Number(delay) || 0) });
+   return id;
+  },
+  clearTimeout(id) { timers.delete(id); },
+  native: async (action, payload) => {
+   nativeCalls.push({ at: now, action, payload });
+   if (action === 'wordDocumentThumbnail') return { image: `data:image/png;base64,thumb-${payload.index}` };
+   if (action === 'wordSessionThumbnails') return { images: payload.indices.map(index => ({ index, image: `data:image/png;base64,thumb-${index}` })) };
+   if (action === 'editPreview' || action === 'validate') return { svg: '<svg/>', nativeBytes: 42 };
+   return {};
+  }
+ });
+
+ // Load sidebar-state.js into the context and spy on snapshot() calls.
+ vm.runInContext(sidebarStateSource, context);
+ const publisher = context.window.createSidebarPublisher();
+ let sidebarSnapshotCalls = 0;
+ const origSnapshot = publisher.snapshot.bind(publisher);
+ publisher.snapshot = doc => { sidebarSnapshotCalls++; return origSnapshot(doc); };
+ context.window.sidebarPublisher = publisher;
+
+ // Load typing cooldown, history, controls/validate/changed, thumbnails, and workbench sync slices from desktop/app.js.
+ const slice = (from, to) => {
+  const start = appSource.indexOf(from);
+  const end = to ? appSource.indexOf(to, start) : appSource.length;
+  assert.ok(start >= 0 && end > start, `slice failed: ${from} -> ${to}`);
+  return appSource.slice(start, end);
+ };
+ const line = prefix => {
+  const found = appSource.split('\n').find(l => l.startsWith(prefix));
+  assert.ok(found, `line not found: ${prefix}`);
+  return found;
+ };
+
+ vm.runInContext([
+  slice('window.editorIsComposing=', 'var editorViewport;'),
+  slice('function historySnapshot(', 'function handleEditorHistoryKey('),
+  line('function sourceEditMode('),
+  line('function wordSourceUnavailable('),
+  line('function message('),
+  line('function status('),
+  line('function formulaKey('),
+  line('function exportAvailable('),
+  line('function controls('),
+  slice('async function validate(){', 'for(const target of [mf,'),
+  slice('async function loadWordThumbnails(', 'async function bindSelectedWordFormula('),
+  slice('function requestWorkbenchSync(){', "document.body.classList.add('workbench-canvas');")
+ ].join('\n'), context);
+
+ // Wrap workbenchFields to count DOM scans.
+ const origWorkbenchFields = context.workbenchFields;
+ context.workbenchFields = (container, kind) => {
+  workbenchFieldCalls.push({ container, kind });
+  return origWorkbenchFields(container, kind);
+ };
+
+ // Initialize history baseline.
+ context.window.resetEditorHistory();
+
+ async function flushMicrotasks() {
+  for (let i = 0; i < 12; i++) await Promise.resolve();
+ }
+
+ async function advance(ms) {
+  const end = now + ms;
+  while (true) {
+   const due = [...timers].filter(([, t]) => t.at <= end).sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
+   if (!due) break;
+   now = due[1].at;
+   timers.delete(due[0]);
+   due[1].fn();
+   await flushMicrotasks();
+  }
+  now = end;
+  await flushMicrotasks();
+ }
+
+ return {
+  context,
+  win,
+  mf,
+  docSource,
+  objects,
+  fontRows,
+  sizeRows,
+  spaceRows,
+  messages,
+  nativeCalls,
+  workbenchFieldCalls,
+  get layoutOptionReads() { return layoutOptionReads; },
+  get sidebarSnapshotCalls() { return sidebarSnapshotCalls; },
+  get selectionReads() { return selectionReads; },
+  advance,
+  flushMicrotasks,
+  now: () => now,
+  $
+ };
+}
+
+test('Rapid typing suppresses background thumbnail restarts during 16ms syncs and resumes only after cooldown', async () => {
+ const h = createTypingWorkbenchHarness({ equationCount: 120 });
+
+ // Initial publish establishes baseline without starting thumbnails during active typing.
+ h.context.publishWorkbenchState();
+ assert.equal(h.messages.length, 1);
+
+ // Simulate rapid typing: 10 keystrokes spaced 70ms apart (total ~700ms of active typing).
+ for (let i = 0; i < 10; i++) {
+  h.mf.value = `x_0 + ${i}`;
+  h.context.changed();
+  // Advance 70ms: passes the 16ms requestWorkbenchSync timer, stays below 140ms validate debounce.
+  await h.advance(70);
+ }
+
+ // During the entire rapid typing burst:
+ // 1. Zero background thumbnail RPCs were issued (requestWorkbenchSync did NOT restart updateWordThumbnails!).
+ const thumbsDuringTyping = h.nativeCalls.filter(c => c.action === 'wordDocumentThumbnail' || c.action === 'wordSessionThumbnails');
+ assert.deepEqual(thumbsDuringTyping, [], 'background thumbnails must not start while user is actively typing');
+
+ // 2. Debounced validation did not fire prematurely between 70ms keystrokes.
+ const validationsDuringTyping = h.nativeCalls.filter(c => c.action === 'editPreview' || c.action === 'validate');
+ assert.equal(validationsDuringTyping.length, 0, 'rapid 70ms keystrokes should coalesce under 140ms validation debounce');
+
+ // Advance 140ms after the last keystroke -> single validation runs, still inside 600ms thumbnail cooldown!
+ await h.advance(140);
+ const validationsAfterBurst = h.nativeCalls.filter(c => c.action === 'editPreview' || c.action === 'validate');
+ assert.equal(validationsAfterBurst.length, 1, 'exactly one validation should run after typing pauses');
+ const thumbsBeforeCooldown = h.nativeCalls.filter(c => c.action === 'wordDocumentThumbnail' || c.action === 'wordSessionThumbnails');
+ assert.deepEqual(thumbsBeforeCooldown, [], 'thumbnails must remain paused until typing cooldown completes');
+
+ // Advance past the 600ms cooldown -> background thumbnails automatically resume!
+ await h.advance(600);
+ const thumbsAfterCooldown = h.nativeCalls.filter(c => c.action === 'wordDocumentThumbnail' || c.action === 'wordSessionThumbnails');
+ assert.ok(thumbsAfterCooldown.length > 0, 'background thumbnails should resume automatically after cooldown');
+
+ // Stop background loop cleanly.
+ h.win.nativeStopWordThumbnails();
+});
+
+test('Pure typing publishWorkbenchState skips 50+ typography DOM scans and 150-row sidebar scans, while edits mark dirty immediately', async () => {
+ const h = createTypingWorkbenchHarness({ equationCount: 150 });
+
+ // Initial full publish scans typography (4 containers), layout options, and sidebar snapshot once.
+ h.context.publishWorkbenchState();
+ assert.equal(h.workbenchFieldCalls.length, 4);
+ assert.equal(h.layoutOptionReads, 1);
+ assert.equal(h.sidebarSnapshotCalls, 1);
+
+ // Simulate 20 pure typing updates (only latex / status / valid / canExport change).
+ for (let i = 1; i <= 20; i++) {
+  h.mf.value = `\\sum_{k=1}^{${i}} k^2`;
+  h.$('status-title').textContent = i % 2 ? '正在检查原生数据…' : '原生 MathType 数据检查通过';
+  h.context.valid = i % 2 === 0;
+  h.context.publishWorkbenchState();
+ }
+
+ assert.equal(h.workbenchFieldCalls.length, 4, 'pure typing must not re-scan typography DOM rows');
+ assert.equal(h.layoutOptionReads, 1, 'pure typing must not re-scan layout <option> elements');
+ assert.equal(h.sidebarSnapshotCalls, 1, 'pure typing must not re-scan 150 sidebar rows');
+
+ // Every typing delta payload must contain only typing-relevant keys, never typography/layout/objects.
+ const typingPayloads = h.messages.slice(1).map(m => m.payload);
+ assert.equal(typingPayloads.length, 20);
+ for (const payload of typingPayloads) {
+  for (const heavyKey of ['fonts', 'sizes', 'extraSizes', 'spaces', 'layout', 'objects', 'objectsDelta']) {
+   assert.equal(Object.hasOwn(payload, heavyKey), false, `typing delta must not resend ${heavyKey}`);
+  }
+ }
+
+ // Now edit a size via workbenchAction -> must mark typography dirty and publish updated sizes!
+ await h.win.workbenchAction('field', { id: 'sizes-0', value: '20' });
+ h.context.publishWorkbenchState();
+ assert.equal(h.workbenchFieldCalls.length, 8, 'editing a size field must re-scan typography');
+ const sizeDelta = h.messages.at(-1).payload;
+ assert.ok(Array.isArray(sizeDelta.sizes), 'sizes change must be published immediately');
+ assert.equal(sizeDelta.sizes[0].value, '20');
+
+ // Edit a layout field via workbenchAction -> must mark layout dirty and publish updated layout!
+ await h.win.workbenchAction('field', { id: 'layout-format', value: '(#C1.#E1)' });
+ h.context.publishWorkbenchState();
+ assert.equal(h.layoutOptionReads, 2, 'editing a layout field must re-scan layout');
+ const layoutDelta = h.messages.at(-1).payload;
+ assert.ok(Array.isArray(layoutDelta.layout), 'layout change must be published immediately');
+ assert.equal(layoutDelta.layout.find(f => f.id === 'layout-format').value, '(#C1.#E1)');
+
+ // Invalidate a single sidebar row thumbnail -> must re-scan sidebar and emit compact objectsDelta!
+ h.objects[42].image = 'data:image/png;base64,new-thumb-42';
+ h.win.sidebarPublisher.invalidate(h.docSource, [42]);
+ h.context.publishWorkbenchState();
+ assert.equal(h.sidebarSnapshotCalls, 2, 'sidebar invalidation must trigger sidebar snapshot');
+ const sidebarDelta = h.messages.at(-1).payload;
+ assert.equal(sidebarDelta.objectsDelta.upserts.length, 1);
+ assert.equal(sidebarDelta.objectsDelta.upserts[0].id, 42);
+});
+
+test('Empty formula and immediate paste validate at 0ms without waiting for the 140ms typing debounce', async () => {
+ const h = createTypingWorkbenchHarness({ equationCount: 20 });
+
+ // Empty formula clears immediately (0ms).
+ h.mf.value = '';
+ h.context.changed();
+ await h.advance(0);
+ assert.equal(h.$('status-title').textContent, '公式为空');
+
+ // Immediate paste validates at 0ms without waiting 140ms.
+ h.mf.value = '\\frac{a}{b}';
+ h.context.changed('immediate');
+ await h.advance(0);
+ const pasteValidations = h.nativeCalls.filter(c => c.action === 'editPreview' || c.action === 'validate');
+ assert.equal(pasteValidations.length, 1);
+ assert.equal(pasteValidations[0].payload.latex, '\\frac{a}{b}');
+
+ h.win.nativeStopWordThumbnails();
+});
+
+test('recordEditorHistory skips reading mf.selection when latex and ruler are unchanged', () => {
+ const h = createTypingWorkbenchHarness({ equationCount: 10 });
+ const readsBefore = h.selectionReads;
+ h.context.recordEditorHistory();
+ h.context.recordEditorHistory();
+ assert.equal(h.selectionReads, readsBefore, 'unchanged latex and ruler must not read mf.selection');
+
+ h.mf.value = 'y = mx + b';
+ h.context.recordEditorHistory();
+ assert.equal(h.selectionReads, readsBefore + 1, 'changed latex records one snapshot');
+});
+
+test('PowerPoint workspace thumbnails yield during active typing and resume after cooldown', async () => {
+ let typingActive = true;
+ const nativeCalls = [];
+ const context = vm.createContext({ window: {}, Map, Set, Number, Array, Object, Promise });
+ vm.runInContext(workspaceSource, context);
+
+ const ppt = context.window.createPowerPointWorkspace({
+  isTypingActive: () => typingActive,
+  now: () => 1000,
+  message() {},
+  changed() {},
+  invalidateSidebar() {},
+  showDeck() {},
+  state: () => ({ source: null, wordTicket: null, busy: false, outcomeUnknown: false, draftChanged: false }),
+  native: async (action, payload) => {
+   nativeCalls.push({ action, payload });
+   if (action === 'pptWorkspaceStatus') {
+    return { connected: true, presentations: [{ identity: 'ppt:1', name: 'deck.pptx', readOnly: false, slideCount: 10 }] };
+   }
+   if (action === 'pptDocumentOpen') {
+    return {
+     name: 'deck.pptx',
+     identity: 'ppt:1',
+     snapshotRevision: 1,
+     objects: Array.from({ length: 10 }, (_, index) => ({
+      index,
+      latex: `p_${index}`,
+      nativeSha256: String(index).padStart(64, 'c'),
+      image: null
+     }))
+    };
+   }
+   if (action === 'pptDocumentThumbnails') {
+    return { images: payload.indices.map(index => ({ index, image: `data:image/png;base64,ppt-${index}` })) };
+   }
+   return {};
+  }
+ });
+
+ await ppt.openPresentation('ppt:1');
+ const deck = ppt.cachedDeck;
+ assert.ok(deck);
+ // Initial visible rows queued while typing is active -> must not invoke pptDocumentThumbnails yet.
+ ppt.thumbnailVisibility(deck, 0, true);
+ ppt.thumbnailVisibility(deck, 1, true);
+ await Promise.resolve();
+ assert.equal(nativeCalls.filter(c => c.action === 'pptDocumentThumbnails').length, 0);
+
+ // Once typing cooldown finishes, resumeThumbnails drains the queued visible rows.
+ typingActive = false;
+ ppt.resumeThumbnails();
+ for (let i = 0; i < 6; i++) await Promise.resolve();
+ const thumbCalls = nativeCalls.filter(c => c.action === 'pptDocumentThumbnails');
+ assert.equal(thumbCalls.length, 1);
+ assert.ok(thumbCalls[0].payload.indices.includes(0) && thumbCalls[0].payload.indices.includes(1));
+});

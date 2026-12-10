@@ -1,6 +1,96 @@
 import AppKit
 import SwiftUI
 
+enum AIClientBadgeKind: Hashable, CaseIterable {
+    case codex
+    case antigravity
+    case claude
+    case dsh
+    case workbuddy
+
+    var isFullBleed: Bool { self == .workbuddy }
+    var usesTemplateRendering: Bool { self == .codex }
+    var badgeSize: CGFloat { 28 }
+    var cornerRadius: CGFloat { WorkbenchMetrics.cornerRadius }
+    var artworkSize: CGFloat { isFullBleed ? 28 : 18 }
+}
+
+struct AIClientBadgeAppearance: Equatable {
+    let badgeSize: CGFloat
+    let cornerRadius: CGFloat
+    let artworkSize: CGFloat
+    let isFullBleed: Bool
+    let usesTemplateRendering: Bool
+    let fillColor: Color
+    let borderColor: Color
+
+    static func resolve(for kind: AIClientBadgeKind, colorScheme: ColorScheme) -> AIClientBadgeAppearance {
+        let dark = colorScheme == .dark
+        let fill: Color
+        let border: Color
+        switch kind {
+        case .workbuddy:
+            fill = .clear
+            border = dark ? Color.white.opacity(0.14) : Color.black.opacity(0.10)
+        case .codex:
+            fill = Color.primary.opacity(dark ? 0.11 : 0.06)
+            border = dark ? Color.white.opacity(0.14) : Color.black.opacity(0.09)
+        case .antigravity:
+            let tint = Color(red: 0.24, green: 0.52, blue: 0.96)
+            fill = tint.opacity(dark ? 0.19 : 0.10)
+            border = tint.opacity(dark ? 0.30 : 0.18)
+        case .claude:
+            let tint = Color(red: 0.85, green: 0.47, blue: 0.34)
+            fill = tint.opacity(dark ? 0.19 : 0.11)
+            border = tint.opacity(dark ? 0.30 : 0.20)
+        case .dsh:
+            let tint = Color(red: 0.31, green: 0.44, blue: 0.94)
+            fill = tint.opacity(dark ? 0.19 : 0.10)
+            border = tint.opacity(dark ? 0.30 : 0.18)
+        }
+        return AIClientBadgeAppearance(
+            badgeSize: kind.badgeSize,
+            cornerRadius: kind.cornerRadius,
+            artworkSize: kind.artworkSize,
+            isFullBleed: kind.isFullBleed,
+            usesTemplateRendering: kind.usesTemplateRendering,
+            fillColor: fill,
+            borderColor: border
+        )
+    }
+}
+
+struct AIClientBadgeIcon: View {
+    let kind: AIClientBadgeKind
+    let image: NSImage?
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let spec = AIClientBadgeAppearance.resolve(for: kind, colorScheme: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: spec.cornerRadius, style: .continuous)
+        ZStack {
+            if !spec.isFullBleed {
+                shape.fill(spec.fillColor)
+            }
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .renderingMode(spec.usesTemplateRendering ? .template : .original)
+                    .scaledToFit()
+                    .frame(width: spec.artworkSize, height: spec.artworkSize)
+                    .foregroundStyle(.primary)
+            }
+        }
+        .frame(width: spec.badgeSize, height: spec.badgeSize)
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(spec.borderColor, lineWidth: 0.5)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 struct SkillInstallationCard: View {
     let english: Bool
     @Environment(\.colorScheme) private var colorScheme
@@ -44,6 +134,16 @@ struct SkillInstallationCard: View {
             case .claude: WorkbenchArtwork.claudeCode
             case .dsh: dark ? WorkbenchArtwork.deepSeekHarnessDark : WorkbenchArtwork.deepSeekHarness
             case .workbuddy: WorkbenchArtwork.workBuddy
+            }
+        }
+
+        var badgeKind: AIClientBadgeKind {
+            switch self {
+            case .codex: .codex
+            case .antigravity: .antigravity
+            case .claude: .claude
+            case .dsh: .dsh
+            case .workbuddy: .workbuddy
             }
         }
 
@@ -202,19 +302,10 @@ struct SkillInstallationCard: View {
             }
         } label: {
             HStack(spacing: 8) {
-                Group {
-                    if let icon = client.icon(dark: colorScheme == .dark) {
-                        Image(nsImage: icon)
-                            .resizable()
-                            .interpolation(.high)
-                            .renderingMode(client == .codex ? .template : .original)
-                            .scaledToFit()
-                            .frame(width: 22, height: 22)
-                    }
-                }
-                .frame(width: 28, height: 28)
-                .foregroundStyle(.primary)
-                .accessibilityHidden(true)
+                AIClientBadgeIcon(
+                    kind: client.badgeKind,
+                    image: client.icon(dark: colorScheme == .dark)
+                )
                 VStack(alignment: .leading, spacing: 2) {
                     Text(client.name)
                         .font(.callout.weight(.semibold))
@@ -233,7 +324,7 @@ struct SkillInstallationCard: View {
             .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
             .padding(.vertical, 5)
         }
-        .buttonStyle(WorkbenchButtonStyle(tint: .accentColor, surface: true, horizontalPadding: 9, cornerRadius: 9))
+        .buttonStyle(WorkbenchButtonStyle(tint: .accentColor, surface: true, horizontalPadding: 9, cornerRadius: WorkbenchMetrics.cardCornerRadius))
         .disabled(installer == nil || operationInFlight)
         .accessibilityLabel(client.name + ", " + action)
         .accessibilityHint(status == .ready ? label("显示用法并提供可复制的指令", "Show usage and a command to copy") : action)
@@ -295,11 +386,18 @@ struct SkillInstallationCard: View {
             showingOtherClients.toggle()
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: "terminal")
-                    .font(.system(size: 16, weight: .medium))
-                    .frame(width: 28, height: 28)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
+                let badgeShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
+                ZStack {
+                    badgeShape.fill(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.055))
+                    Image(systemName: "terminal")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(width: 28, height: 28)
+                .overlay {
+                    badgeShape.strokeBorder(colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.08), lineWidth: 0.5)
+                }
+                .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(label("其他客户端", "Other clients"))
                         .font(.callout.weight(.semibold))
@@ -318,7 +416,7 @@ struct SkillInstallationCard: View {
             .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
             .padding(.vertical, 5)
         }
-        .buttonStyle(WorkbenchButtonStyle(tint: .pink, surface: true, horizontalPadding: 9, cornerRadius: 9))
+        .buttonStyle(WorkbenchButtonStyle(tint: .pink, surface: true, horizontalPadding: 9, cornerRadius: WorkbenchMetrics.cardCornerRadius))
         .disabled(installer == nil || operationInFlight)
         .popover(isPresented: $showingOtherClients, arrowEdge: .bottom) {
             if let installer {

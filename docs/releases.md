@@ -1,5 +1,17 @@
 # 版本记录
 
+## 0.8.4 · build122
+
+- **原生 macOS 界面精修与编辑体验打磨**。顶部工具栏、侧栏与模板栏换装 16×16 双色矢量图标、渐进连续圆角与柔和悬浮微动效；顶栏启用与 `e²Lab` 图标呼应的 6 条横纹 `Equation Lab` 字标；预览画布支持自动跟随深浅色外观，新增底部 4 模式视图切换（分栏 / 预览 / LaTeX / 专注）与粘贴自动去 LaTeX 定界符；右侧「文档」面板合并重复编号卡片、精简帮助文案，并统一 5 家 AI 客户端官方图标为圆角徽章；保存写回 Word 后保留当前选中公式定位，并减少切公式与回写时的窗口闪烁。
+- **大文档公式编辑区流畅度优化**。将 SwiftUI 侧栏、右侧检查器与顶部模板栏拆分为细粒度状态源，连续打字时 100+ 公式文档侧栏与 30 项间距面板 0 重绘；打字期与校验期自动暂停后台缩略图渲染，停打 600 ms 后平滑恢复；用脏标记缓存消除 `publishWorkbenchState()` 按键期 O(N) 扫描与重复 DOM 查询。
+- **Word 插件功能区 Kubai 线性双色升级与模板更新检测**。19 枚 Word Ribbon 功能按钮按 `kubai-line` 线性双色规范重绘（克制单主色蓝，深浅色 Word 同时清晰耐看），主按钮保留原版 `e²Lab` 品牌圆角标；将高频的「插入引用」「更新编号」「文档公式」升为大图标，消除两个 `3+1` 落单列（保留原 `vbaProject.bin` 字节不变）。同时增强 App 侧 Word 插件状态检测，能自动识别 `.dotm` 模板或原生组件哈希落后并提醒一键更新。本版更新了 Word 插件模板，建议退出 Word 后安装。
+
+- **Native macOS workbench polish and editing ergonomics.** Upgrades toolbar, sidebar, and shelf controls with 16×16 duotone vector icons, progressive continuous corners, and subtle hover motion; adds the 6-bar striped `Equation Lab` wordmark matching the `e²Lab` icon; adds light/dark adaptive preview backdrop, a 4-mode bottom canvas switcher (Split / Preview / LaTeX / Focus), and smart `⌘V` LaTeX delimiter stripping; streamlines the right-hand Document inspector and unifies all 5 official AI client icons into continuous-corner badges; retains the selected equation after saving back to Word while reducing switching flicker.
+- **Large-document formula typing performance.** Splits SwiftUI sidebar, inspector, and template shelf subscriptions into granular stores so typing in 100+ equation manuscripts triggers zero sidebar/inspector redraws; pauses background thumbnail rendering during active typing/validation and resumes after a 600 ms cooldown; replaces keystroke-path O(N) sidebar and typography DOM scans with dirty-flag caching.
+- **Kubai line-duo Word Ribbon refresh and template update detection.** Redraws all 19 Word Ribbon functional buttons in `kubai-line` dual-tone blue calibrated for both Dark and Light Word while keeping the original `e²Lab` mark on the main button; promotes Insert Reference, Update Numbers, and Document Equations to large buttons to eliminate orphan `3+1` columns (with `vbaProject.bin` preserved byte-for-byte). Also upgrades Word add-in update detection to check both bundle tree and `.dotm` template SHA-256 hashes so outdated Ribbon templates are flagged automatically. Quit Word before installing so the updated Ribbon template syncs cleanly.
+
+[下载 0.8.4 · Download 0.8.4](https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.4)
+
 ## 0.8.3 · build121
 
 - **与 Windows MathType 7.8 视觉深度对齐与渲染修复**。定积分与多重积分改用内置开源 `STIXTwoMath-Regular` 直立光学大号造型，消除分式与根式的双重缩字，统一数学中轴、矩阵行距与 `LineBox` 基线（同文档 12 pt 实测更贴齐 Windows MathType 7.8，细微间距仍非逐像素等价）；同步修复字体缓存污染与无轮廓字符静默留白。

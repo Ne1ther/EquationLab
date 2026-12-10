@@ -37,4 +37,33 @@ final class WordPluginSetupTests: XCTestCase {
             XCTAssertNil(WordPluginSetupRequest.load(from: file, for: app))
         }
     }
+
+    func testWordPluginUpdateCheckDetectsHelperVersionBundleTreeAndTemplateShaDrift() {
+        let manifest: [String: Any] = [
+            "nativeVersion": "0.0.44",
+            "bundle": ["treeSha256": "new-bundle-tree-sha"],
+            "template": ["sha256": "new-kubai-template-sha"]
+        ]
+        let matchingInstalled: [[String: Any]] = [
+            ["role": "native-bundle", "version": "0.0.44", "sha256": "new-bundle-tree-sha"],
+            ["role": "startup-template", "version": "0.0.44", "sha256": "new-kubai-template-sha"]
+        ]
+        let staleTemplateInstalled: [[String: Any]] = [
+            ["role": "native-bundle", "version": "0.0.44", "sha256": "new-bundle-tree-sha"],
+            ["role": "startup-template", "version": "0.0.44", "sha256": "old-083-template-sha"]
+        ]
+        let staleBundleInstalled: [[String: Any]] = [
+            ["role": "native-bundle", "version": "0.0.44", "sha256": "old-bundle-tree-sha"],
+            ["role": "startup-template", "version": "0.0.44", "sha256": "new-kubai-template-sha"]
+        ]
+        let staleHelperInstalled: [[String: Any]] = [
+            ["role": "native-bundle", "version": "0.0.43", "sha256": "new-bundle-tree-sha"],
+            ["role": "startup-template", "version": "0.0.43", "sha256": "new-kubai-template-sha"]
+        ]
+        XCTAssertFalse(WordPluginUpdateCheck.needsUpdate(expectedManifest: manifest, installedFiles: matchingInstalled))
+        XCTAssertTrue(WordPluginUpdateCheck.needsUpdate(expectedManifest: manifest, installedFiles: staleTemplateInstalled))
+        XCTAssertTrue(WordPluginUpdateCheck.needsUpdate(expectedManifest: manifest, installedFiles: staleBundleInstalled))
+        XCTAssertTrue(WordPluginUpdateCheck.needsUpdate(expectedManifest: manifest, installedFiles: staleHelperInstalled))
+        XCTAssertFalse(WordPluginUpdateCheck.needsUpdate(expectedManifest: manifest, installedFiles: []))
+    }
 }

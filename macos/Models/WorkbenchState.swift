@@ -6,16 +6,94 @@ enum FormulaThumbnailBackdrop: Equatable {
     case light, dark, neutral
 }
 
+enum FormulaThumbnailInkClassification: Equatable {
+    case opaque
+    case monochromeDark
+    case chromaticDark
+    case light
+    case mixed
+}
+
+enum SidebarThumbnailSurface: String, CaseIterable, Identifiable {
+    case soft
+    case paper
+
+    static let defaultsKey = "sidebarThumbnailSurface"
+    var id: String { rawValue }
+
+    static func load(from defaults: UserDefaults = .standard) -> SidebarThumbnailSurface {
+        guard let raw = defaults.string(forKey: defaultsKey),
+              let value = SidebarThumbnailSurface(rawValue: raw) else {
+            return .soft
+        }
+        return value
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: Self.defaultsKey)
+    }
+
+    func toggled() -> SidebarThumbnailSurface {
+        self == .soft ? .paper : .soft
+    }
+}
+
+enum FormulaThumbnailCardBackdrop: Equatable {
+    case lightPaper
+    case darkPaper
+    case softDark
+    case softChromaticGray
+    case neutralMixed
+}
+
+struct FormulaThumbnailCardStyle: Equatable {
+    let cardBackdrop: FormulaThumbnailCardBackdrop
+    let invertInk: Bool
+
+    static func resolve(
+        backdrop: FormulaThumbnailBackdrop,
+        inkClassification: FormulaThumbnailInkClassification,
+        darkMode: Bool,
+        surfacePreference: SidebarThumbnailSurface
+    ) -> FormulaThumbnailCardStyle {
+        switch backdrop {
+        case .dark:
+            return FormulaThumbnailCardStyle(cardBackdrop: .softDark, invertInk: false)
+        case .neutral:
+            return FormulaThumbnailCardStyle(cardBackdrop: .neutralMixed, invertInk: false)
+        case .light:
+            guard darkMode else {
+                return FormulaThumbnailCardStyle(cardBackdrop: .lightPaper, invertInk: false)
+            }
+            guard surfacePreference == .soft else {
+                return FormulaThumbnailCardStyle(cardBackdrop: .darkPaper, invertInk: false)
+            }
+            switch inkClassification {
+            case .monochromeDark:
+                return FormulaThumbnailCardStyle(cardBackdrop: .softDark, invertInk: true)
+            case .chromaticDark:
+                return FormulaThumbnailCardStyle(cardBackdrop: .softChromaticGray, invertInk: false)
+            case .opaque:
+                return FormulaThumbnailCardStyle(cardBackdrop: .darkPaper, invertInk: false)
+            case .light:
+                return FormulaThumbnailCardStyle(cardBackdrop: .softDark, invertInk: false)
+            case .mixed:
+                return FormulaThumbnailCardStyle(cardBackdrop: .neutralMixed, invertInk: false)
+            }
+        }
+    }
+}
+
 enum InspectorTab: String, CaseIterable, Identifiable {
     case style = "样式", spacing = "排版", document = "文档"
     var id: String { rawValue }
 }
 
-enum WordDocumentReadState: String, Decodable {
+enum WordDocumentReadState: String, Decodable, Equatable {
     case loading, failed, empty
 }
 
-struct DraftRecoveryState: Decodable {
+struct DraftRecoveryState: Decodable, Equatable {
     var available = false
     var restored: Bool? = nil
     var updatedAt: Double? = nil
@@ -23,7 +101,7 @@ struct DraftRecoveryState: Decodable {
     var error: String? = nil
 }
 
-struct SidebarFormula: Identifiable, Decodable {
+struct SidebarFormula: Identifiable, Decodable, Equatable {
     let id: Int
     var label: String = ""
     var detail: String = ""
@@ -100,6 +178,25 @@ struct SidebarFormula: Identifiable, Decodable {
         guard let image else { return nil }
         return (image, imageCacheKey ?? FormulaImageCache.cacheKey(for: image))
     }
+
+    static func == (lhs: SidebarFormula, rhs: SidebarFormula) -> Bool {
+        lhs.id == rhs.id &&
+        lhs.label == rhs.label &&
+        lhs.detail == rhs.detail &&
+        lhs.detailEnglish == rhs.detailEnglish &&
+        lhs.latex == rhs.latex &&
+        (lhs.image == nil) == (rhs.image == nil) &&
+        lhs.imageCacheKey == rhs.imageCacheKey &&
+        lhs.readOnly == rhs.readOnly &&
+        lhs.imageDeferred == rhs.imageDeferred &&
+        lhs.position == rhs.position &&
+        lhs.numberText == rhs.numberText &&
+        lhs.numberStatus == rhs.numberStatus &&
+        lhs.slideIndex == rhs.slideIndex &&
+        lhs.slideOrdinal == rhs.slideOrdinal &&
+        lhs.slideEquationCount == rhs.slideEquationCount &&
+        lhs.revealToken == rhs.revealToken
+    }
 }
 
 private enum SidebarNumberFreshness: String, Decodable {
@@ -127,40 +224,64 @@ final class FormulaThumbnail {
     let image: NSImage
     let pixelSize: CGSize
     let backdrop: FormulaThumbnailBackdrop
+    let inkClassification: FormulaThumbnailInkClassification
 
     init(image: NSImage) {
         self.image = image
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             pixelSize = image.size
             backdrop = .light
+            inkClassification = .opaque
             return
         }
         pixelSize = CGSize(width: cg.width, height: cg.height)
-        backdrop = Self.contrastingBackdrop(for: cg)
+        let analysis = Self.analyze(image: cg)
+        backdrop = analysis.backdrop
+        inkClassification = analysis.inkClassification
     }
 
-    private static func contrastingBackdrop(for image: CGImage) -> FormulaThumbnailBackdrop {
+    private static func analyze(image: CGImage) -> (backdrop: FormulaThumbnailBackdrop, inkClassification: FormulaThumbnailInkClassification) {
         let width = min(96, image.width), height = min(48, image.height)
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                      bytesPerRow: width * 4, space: space,
                                      bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
-              let data = bitmap.data else { return .light }
+              let data = bitmap.data else { return (.light, .opaque) }
         bitmap.setBlendMode(.copy)
         bitmap.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         let pixels = data.assumingMemoryBound(to: UInt8.self)
-        var covered = 0, light = 0, dark = 0, transparent = false
+        var covered = 0, light = 0, dark = 0, chromatic = 0, weightedLuminance = 0, transparent = false
         for offset in stride(from: 0, to: width * height * 4, by: 4) {
             let alpha = Int(pixels[offset + 3])
             if alpha < 249 { transparent = true }
             if alpha < 8 { continue }
-            let value = (2126 * Int(pixels[offset]) + 7152 * Int(pixels[offset + 1]) + 722 * Int(pixels[offset + 2])) / 10_000
+            let r = Int(pixels[offset])
+            let g = Int(pixels[offset + 1])
+            let b = Int(pixels[offset + 2])
+            let value = (2126 * r + 7152 * g + 722 * b) / 10_000
             covered += alpha
+            weightedLuminance += value
             if value * 255 >= alpha * 170 { light += alpha }
             if value * 255 <= alpha * 80 { dark += alpha }
+            let spread = max(r, max(g, b)) - min(r, min(g, b))
+            if spread * 255 > alpha * 38 { chromatic += alpha }
         }
-        guard (transparent || image.width * image.height <= 16), light * 8 > covered else { return .light }
-        return dark * 8 > covered ? .neutral : .dark
+        let supportsInkSwap = transparent || image.width * image.height <= 16
+        guard supportsInkSwap else {
+            return (.light, .opaque)
+        }
+        if light * 8 > covered {
+            if dark * 8 > covered {
+                return (.neutral, .mixed)
+            }
+            return (.dark, .light)
+        }
+        let isChromatic = covered > 0 && chromatic * 20 > covered
+        let isDarkInk = covered > 0 && weightedLuminance * 100 < covered * 45
+        if !isChromatic && isDarkInk {
+            return (.light, .monochromeDark)
+        }
+        return (.light, .chromaticDark)
     }
 }
 
@@ -168,7 +289,7 @@ final class FormulaImageCache {
     static let shared = FormulaImageCache()
     static let maxPrewarmBatch = 32
     static let maxPendingPrewarms = 64
-    private let cache: NSCache<NSString, FormulaThumbnail> = { let result = NSCache<NSString, FormulaThumbnail>(); result.totalCostLimit = 48 * 1024 * 1024; result.countLimit = 192; return result }()
+    private let cache: NSCache<NSString, FormulaThumbnail> = { let result = NSCache<NSString, FormulaThumbnail>(); result.totalCostLimit = 64 * 1024 * 1024; result.countLimit = 384; return result }()
     private let decodeQueue = DispatchQueue(label: "app.equationlab.formula-image-cache", qos: .utility)
     private let lock = NSLock()
     private var pendingKeys = Set<String>()
@@ -255,7 +376,7 @@ struct RulerTab: Identifiable, Codable, Equatable {
     var type: Int
     var id: Int { position }
 }
-struct MatrixContext: Decodable { let rows: Int; let columns: Int }
+struct MatrixContext: Decodable, Equatable { let rows: Int; let columns: Int }
 
 struct OpenWordDocument: Decodable, Identifiable, Equatable {
     let identity: String
@@ -306,7 +427,7 @@ struct EditorField: Identifiable, Decodable, Equatable {
     var style: String = "0"
 }
 
-struct FormulaTemplate: Identifiable, Decodable {
+struct FormulaTemplate: Identifiable, Decodable, Equatable {
     let id: String
     let label: String
     let hint: String
@@ -314,7 +435,7 @@ struct FormulaTemplate: Identifiable, Decodable {
     let latex: String
 }
 
-struct DocumentNumbering: Decodable {
+struct DocumentNumbering: Decodable, Equatable {
     var hasDocumentContext: Bool
     var actualNumber: String?
     var chapter: Int?

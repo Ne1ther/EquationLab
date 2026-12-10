@@ -43,7 +43,7 @@ function harness({old=false}={}){
   evaluate:s=>vm.runInContext(s,context),history:()=>JSON.parse(vm.runInContext('JSON.stringify(editorHistory)',context))};
 }
 
-async function finishValidation(h){await h.advance(90);const request=h.requests.filter(r=>r.action==='validate').at(-1);assert.ok(request,'native validation was requested');const result=await desktopRequest({action:'validate',payload:request.payload});h.reply(request,result);await microtasks();return request;}
+async function finishValidation(h){await h.advance(140);const request=h.requests.filter(r=>r.action==='validate').at(-1);assert.ok(request,'native validation was requested');const result=await desktopRequest({action:'validate',payload:request.payload});h.reply(request,result);await microtasks();return request;}
 
 test('negative control: old input listeners immediately overwrite both editors and run editor side effects',()=>{
  const h=harness({old:true});h.latex.dispatch('compositionstart');h.latex.userValue('zhong',2);h.latex.dispatch('input',{isComposing:true});
@@ -59,7 +59,7 @@ test('textarea long pinyin preserves MathLive, marked text and selection until f
 });
 
 test('MathLive composition suppresses editor side effects and invalidates an outstanding native response',async()=>{
- const h=harness();h.mf.userValue('old');h.mf.dispatch('input');await h.advance(90);const stale=h.requests[0];assert.equal(stale.payload.latex,'old');
+ const h=harness();h.mf.userValue('old');h.mf.dispatch('input');await h.advance(140);const stale=h.requests[0];assert.equal(stale.payload.latex,'old');
  const syncCount=h.syncs.length,historyCount=h.history().length,viewCount=h.viewport.length;h.mf.dispatch('compositionstart');h.mf.userValue('zhong');h.mf.dispatch('input',{isComposing:true});
  h.reply(stale,{svg:'stale',nativeBytes:99});await microtasks();await h.advance(300);
  assert.equal(h.evaluate('valid'),false);assert.equal(h.element('export').disabled,true);assert.deepEqual(h.previews,[]);assert.equal(h.syncs.length,syncCount);assert.equal(h.history().length,historyCount);assert.equal(h.viewport.length,viewCount);assert.equal(h.requests.length,1);assert.equal(h.latex.value,'old');

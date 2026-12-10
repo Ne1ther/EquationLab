@@ -1,11 +1,25 @@
 import SwiftUI
 import AppKit
 
+struct DraftRecoveryBannerPresentation: Equatable {
+    let showsRecoveryPill: Bool
+    let errorMessage: String?
+    let actionsDisabled: Bool
+
+    init(recovery: DraftRecoveryState, busy: Bool, wordOutcomeUnknown: Bool) {
+        self.showsRecoveryPill = recovery.available && recovery.restored != true
+        let trimmed = recovery.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.errorMessage = (trimmed?.isEmpty == false) ? trimmed : nil
+        self.actionsDisabled = busy || wordOutcomeUnknown
+    }
+}
+
 struct WorkbenchView: View {
     @ObservedObject var bridge: DesktopBridge
     @ObservedObject var updater: AppUpdater
     @State private var columns: NavigationSplitViewVisibility = .all
     @StateObject private var skillStatus = SkillToolbarStatusMonitor()
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -117,31 +131,125 @@ struct WorkbenchView: View {
     }
 
     private var editorPane: some View {
-            VStack(spacing: 0) {
-                TemplateShelf(bridge: bridge)
-                if bridge.state.draftRecovery.available && bridge.state.draftRecovery.restored != true {
-                    HStack(spacing: 10) {
-                        Label(bridge.language.usesEnglish ? "A previous draft is available" : "有上次编辑的恢复草稿", systemImage: "clock.arrow.circlepath")
-                            .lineLimit(2)
-                        Spacer(minLength: 8)
-                        Button(bridge.language.usesEnglish ? "Restore draft" : "恢复草稿") { bridge.invoke("nativeRestoreDraft") }
-                            .fixedSize()
-                        Button(bridge.language.usesEnglish ? "Delete old draft" : "删除旧草稿") { bridge.invoke("nativeDiscardRecovery") }
-                            .fixedSize()
-                    }
-                    .font(.callout).padding(.horizontal, 18).padding(.vertical, 8)
-                    .disabled(bridge.state.busy || bridge.state.wordOutcomeUnknown)
-                    .help(bridge.language.usesEnglish ? "Stored on this Mac for 14 days; up to 10 recent editor drafts. Recovery never writes to Word automatically." : "仅在本机保留最近 10 份草稿，保存 14 天；恢复后不会自动写入 Word。")
-                }
-                if let error = bridge.state.draftRecovery.error, !error.isEmpty {
-                    Text(bridge.language.usesEnglish ? "Local draft backup is incomplete. Save or export this equation." : error)
-                        .font(.caption).foregroundStyle(.orange).padding(.horizontal, 18).padding(.vertical, 6)
-                }
-                if bridge.showRuler { EquationRuler(bridge: bridge).frame(height: 39).padding(.horizontal, 18).padding(.top, 8) }
-                EquationWebView(bridge: bridge)
-                    .frame(minHeight: 280)
-                WorkbenchStatusBar(bridge: bridge)
+        let recovery = DraftRecoveryBannerPresentation(
+            recovery: bridge.state.draftRecovery,
+            busy: bridge.state.busy,
+            wordOutcomeUnknown: bridge.state.wordOutcomeUnknown
+        )
+        return VStack(spacing: 0) {
+            TemplateShelf(bridge: bridge)
+            if bridge.showRuler {
+                EquationRuler(bridge: bridge)
+                    .frame(height: 39)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 8)
             }
+            EquationWebView(bridge: bridge)
+                .frame(minHeight: 280)
+                .overlay(alignment: .topTrailing) {
+                    if recovery.showsRecoveryPill || recovery.errorMessage != nil {
+                        VStack(alignment: .trailing, spacing: 6) {
+                            if recovery.showsRecoveryPill {
+                                draftRecoveryCapsule(disabled: recovery.actionsDisabled)
+                            }
+                            if let error = recovery.errorMessage {
+                                draftRecoveryErrorCapsule(error)
+                            }
+                        }
+                        .padding(.top, 24)
+                        .padding(.trailing, 28)
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                    }
+                }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: recovery)
+            WorkbenchStatusBar(bridge: bridge)
+        }
+    }
+
+    private func draftRecoveryCapsule(disabled: Bool) -> some View {
+        let english = bridge.language.usesEnglish
+        let amberTint = WorkbenchIconPalette.color(for: .favorite, colorScheme: colorScheme)
+        let shape = Capsule(style: .continuous)
+        return HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(amberTint)
+                    .accessibilityHidden(true)
+                Text(english ? "Previous draft" : "有上次草稿")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+
+            Rectangle()
+                .fill(amberTint.opacity(0.28))
+                .frame(width: 1, height: 12)
+                .accessibilityHidden(true)
+
+            Button {
+                bridge.invoke("nativeRestoreDraft")
+            } label: {
+                Text(english ? "Restore" : "恢复")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(amberTint)
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .accessibilityLabel(english ? "Restore draft" : "恢复草稿")
+
+            Text("·")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary.opacity(0.6))
+                .accessibilityHidden(true)
+
+            Button {
+                bridge.invoke("nativeDiscardRecovery")
+            } label: {
+                Text(english ? "Dismiss" : "忽略")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .accessibilityLabel(english ? "Delete old draft" : "删除旧草稿")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: shape)
+        .background(amberTint.opacity(colorScheme == .dark ? 0.14 : 0.09), in: shape)
+        .overlay {
+            shape.strokeBorder(amberTint.opacity(colorScheme == .dark ? 0.36 : 0.28), lineWidth: 0.75)
+        }
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.10), radius: 8, y: 3)
+        .disabled(disabled)
+        .opacity(disabled ? 0.55 : 1)
+        .help(english
+            ? "Stored on this Mac for 14 days; up to 10 recent editor drafts. Recovery never writes to Word automatically."
+            : "仅在本机保留最近 10 份草稿，保存 14 天；恢复后不会自动写入 Word。")
+    }
+
+    private func draftRecoveryErrorCapsule(_ error: String) -> some View {
+        let english = bridge.language.usesEnglish
+        let shape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
+        return HStack(spacing: 5) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            Text(english ? "Local draft backup is incomplete. Save or export this equation." : error)
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .lineLimit(2)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial, in: shape)
+        .background(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.09), in: shape)
+        .overlay {
+            shape.strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.75)
+        }
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.08), radius: 6, y: 2)
     }
 
 }

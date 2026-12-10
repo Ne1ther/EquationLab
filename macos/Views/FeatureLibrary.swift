@@ -16,7 +16,7 @@ struct FeatureLibrary: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 HStack(spacing: 7) {
-                    WorkbenchIcon(kind: .featureCatalog, tint: .purple, size: 17)
+                    WorkbenchIcon(kind: .featureCatalog, size: 17)
                     Text(bridge.t(FeatureCatalog.title(bridge.state.activeCategory)))
                         .font(.headline)
                 }
@@ -44,7 +44,7 @@ struct FeatureLibrary: View {
             if bridge.state.activeCategory == "矩阵" {
                 Button { bridge.openMatrixBuilder() } label: {
                     HStack(spacing: 6) {
-                        WorkbenchIcon(kind: .customMatrix, tint: .accentColor, size: 15)
+                        WorkbenchIcon(kind: .customMatrix, size: 15)
                         Text(bridge.t("自定义行数 × 列数…"))
                             .font(.callout.weight(.medium))
                     }
@@ -136,7 +136,7 @@ struct MatrixBuilder: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 8) {
-                WorkbenchIcon(kind: .customMatrix, tint: .accentColor, size: 18)
+                WorkbenchIcon(kind: .customMatrix, size: 18)
                 Text(bridge.t("自定义矩阵")).font(.title3.bold())
             }
             HStack(spacing: 24) {

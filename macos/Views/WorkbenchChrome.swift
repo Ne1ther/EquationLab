@@ -3,7 +3,9 @@ import SwiftUI
 enum WorkbenchMetrics {
     static let footerHeight: CGFloat = 44
     static let controlHeight: CGFloat = 28
-    static let cornerRadius: CGFloat = 8
+    static let panelCornerRadius: CGFloat = 12
+    static let cardCornerRadius: CGFloat = 9
+    static let cornerRadius: CGFloat = 7
 }
 
 enum WorkbenchMotion {
@@ -83,15 +85,19 @@ struct WorkbenchButtonStyle: ButtonStyle {
 
         private var topSpecularOpacity: Double {
             if style.selected && style.filledSelection {
-                return 0.18
+                return colorScheme == .dark ? 0.22 : 0.28
             }
-            guard colorScheme == .dark else { return 0 }
-            if emphasized { return 0.14 }
-            return style.surface ? 0.07 : 0
+            if colorScheme == .dark {
+                if emphasized { return 0.15 }
+                return style.surface ? 0.08 : 0
+            }
+            if emphasized { return 0.52 }
+            return style.surface ? 0.42 : 0
         }
 
         var body: some View {
             configuration.label
+                .environment(\.workbenchControlHovering, enabled && hovering)
                 .padding(.horizontal, style.horizontalPadding)
                 .frame(minHeight: WorkbenchMetrics.controlHeight)
                 .background {

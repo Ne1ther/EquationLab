@@ -243,16 +243,21 @@ struct AICoordinationControl: View {
             showingPanel.toggle()
             if showingPanel && !reduceMotion { sweep += 1 }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 4.5) {
                 Image(systemName: "sparkles")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(LinearGradient(colors: spectrum, startPoint: .bottomLeading, endPoint: .topTrailing))
                 aiTitle
             }
-            .frame(height: 26)
+            .frame(height: WorkbenchMetrics.controlHeight)
             .fixedSize()
         }
-        .buttonStyle(WorkbenchButtonStyle(tint: .purple, selected: showingPanel, horizontalPadding: 5))
+        .buttonStyle(WorkbenchButtonStyle(
+            tint: WorkbenchIconPalette.color(for: .featureCatalog, colorScheme: colorScheme),
+            selected: showingPanel,
+            horizontalPadding: 6,
+            cornerRadius: WorkbenchMetrics.cornerRadius
+        ))
         .overlay(alignment: .topTrailing) {
             if skillStatus.badgeState != .none {
                 Circle()
@@ -378,11 +383,11 @@ struct AICoordinationControl: View {
         }
         .padding(10)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
                 .fill(Color.blue.opacity(colorScheme == .dark ? 0.14 : 0.08))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
                 .strokeBorder(Color.blue.opacity(colorScheme == .dark ? 0.28 : 0.18), lineWidth: 0.75)
         )
     }
@@ -402,11 +407,11 @@ struct AICoordinationControl: View {
         }
         .padding(10)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
                 .fill(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.09))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
                 .strokeBorder(Color.orange.opacity(colorScheme == .dark ? 0.30 : 0.20), lineWidth: 0.75)
         )
     }

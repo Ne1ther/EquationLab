@@ -8,7 +8,7 @@ const zip=await JSZip.loadAsync(await fs.readFile(input));
 // The VBA project is retained byte-for-byte; only the Ribbon parts change.
 for(const name of Object.keys(zip.files))if(/^customUI\/icons\/[^/]+\.png$/.test(name))zip.remove(name);
 const escape=value=>String(value).replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll('<','&lt;');
-const images=new Map(),button=(id,label,icon)=>{const large=['insert-inline','insert-display','insert-right','open-pane'].includes(id);images.set(icon,Math.max(images.get(icon)||0,large?80:32));return `<button id="EL.${id}" label="${escape(label)}" tag="${id}" image="${icon}" onAction="EquationLabRibbon.ELRibbonAction"${large?' size="large"':''}/>`;};
+const images=new Map(),button=(id,label,icon)=>{const large=['insert-inline','insert-display','insert-right','insert-reference','update-fields','document-equations','open-pane'].includes(id);images.set(icon,Math.max(images.get(icon)||0,large?80:32));return `<button id="EL.${id}" label="${escape(label)}" tag="${id}" image="${icon}" onAction="EquationLabRibbon.ELRibbonAction"${large?' size="large"':''}/>`;};
 const registry=globalThis.EquationLabCommands;
 // Keep `open-pane` as the frozen template ABI tag; it routes to the native editor.
 const xml=`<?xml version="1.0" encoding="UTF-8"?><customUI xmlns="http://schemas.microsoft.com/office/2009/07/customui"><ribbon><tabs><tab id="EquationLab.Native.Tab" label="Equation Lab">${registry.groups.map(group=>`<group id="EL.${group.id}" label="${escape(group.label)}">${group.id==='Help'?button('open-pane','Equation Lab','app'):''}${group.commands.map(id=>{const command=registry.get(id);return button(id,command.label,command.icon);}).join('')}</group>`).join('')}</tab></tabs></ribbon></customUI>`;

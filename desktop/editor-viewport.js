@@ -7,7 +7,7 @@
  }
  window.equationFitZoom=fittedZoom;
  window.createEquationViewport=(field,{getZoom,onScaleChange})=>{
-  const wrap=field.closest('.math-wrap'),rail=wrap.parentElement.querySelector('.equation-scrollbar');let effectiveZoom=maximum,frame=null,content=null;
+  const wrap=field.closest('.math-wrap'),rail=wrap.parentElement.querySelector('.equation-scrollbar');let effectiveZoom=maximum,frame=null,content=null,lastRailHidden=null,lastRailWidth='';
   const emptyHint=wrap.parentElement.querySelector('.editor-empty-hint');
   const padding=(element,axis)=>{const style=getComputedStyle(element);return axis==='x'?parseFloat(style.paddingLeft)+parseFloat(style.paddingRight):parseFloat(style.paddingTop)+parseFloat(style.paddingBottom);};
   function apply(zoom){
@@ -17,8 +17,13 @@
   function syncRail(){
    if(!content)return;
    const overflow=Math.max(0,content.scrollWidth-content.clientWidth);
-   rail.hidden=overflow<2;
-   if(!rail.hidden){rail.firstElementChild.style.width=(rail.clientWidth+overflow)+'px';rail.scrollLeft=content.scrollLeft;}
+   const hide=overflow<2;
+   if(hide!==lastRailHidden){rail.hidden=hide;lastRailHidden=hide;}
+   if(!hide){
+    const width=(rail.clientWidth+overflow)+'px';
+    if(width!==lastRailWidth){rail.firstElementChild.style.width=width;lastRailWidth=width;}
+    rail.scrollLeft=content.scrollLeft;
+   }
   }
   rail.addEventListener('scroll',()=>{if(content&&Math.abs(content.scrollLeft-rail.scrollLeft)>.5)content.scrollLeft=rail.scrollLeft;},{passive:true});
   wrap.addEventListener('click',event=>{if(event.target===wrap&&!field.readOnly)field.focus();});
@@ -39,20 +44,23 @@
     const adjusted=effectiveZoom!==maximum,property='--formula-size';
     const previous=adjusted?field.style.getPropertyValue(property):'';
     if(adjusted)field.style.setProperty(property,maximum*pixelsPerPercent+'px');
-    let zoom;
+    let zoom,measured=false;
     try{
      const box=base.getBoundingClientRect();
      const width=Math.max(1,content.clientWidth-12);
      const height=Math.max(1,wrap.clientHeight-padding(wrap,'y')-padding(field,'y')-12);
      zoom=fittedZoom(width,height,box.width+padding(content,'x'),box.height+padding(content,'y'),maximum);
+     measured=true;
     }finally{
-     // Restore before the frame is drawn, even if measurement fails.
-     if(adjusted){
+     // Restore before the frame is drawn if measurement failed or zoom is unchanged.
+     if(adjusted&&(!measured||zoom===effectiveZoom)){
       if(previous)field.style.setProperty(property,previous);
       else field.style.removeProperty(property);
      }
     }
-    apply(zoom);
+    if(adjusted&&zoom===maximum&&effectiveZoom!==maximum){
+     effectiveZoom=maximum;onScaleChange();
+    }else apply(zoom);
     syncRail();
   }
   function refresh(){

@@ -2,8 +2,13 @@ import SwiftUI
 
 enum SidebarFormulaPresentation {
     static func documentTitle(documentName: String, isPowerPoint: Bool, english: Bool) -> String {
-        guard isPowerPoint else { return documentName }
         let trimmed = documentName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isPowerPoint else {
+            if english && (trimmed.isEmpty || trimmed == "新建公式") {
+                return "New equation"
+            }
+            return documentName
+        }
         if trimmed.isEmpty || trimmed == "未命名" || trimmed == "PowerPoint 公式" || trimmed == "PowerPoint 演示文稿" || trimmed == "PowerPoint Presentation" {
             return english ? "PowerPoint Presentation" : "PowerPoint 演示文稿"
         }
@@ -56,7 +61,7 @@ struct FormulaSidebar: View {
             Color.clear
                 .keyframeAnimator(initialValue: SelectionMarkFrame(), trigger: trigger) { _, frame in
                     ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 7)
+                        RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
                             .fill(Color.accentColor.opacity(0.15 + frame.fillBoost))
                         Capsule(style: .continuous)
                             .fill(Color.accentColor)
@@ -97,9 +102,11 @@ struct FormulaSidebar: View {
         }
     }
 
-    @ObservedObject var bridge: DesktopBridge
+    let bridge: DesktopBridge
+    @ObservedObject private var store: SidebarRenderStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(SidebarThumbnailSurface.defaultsKey) private var thumbnailSurfaceRaw: String = SidebarThumbnailSurface.soft.rawValue
     @State private var showingFavorites = false
     @State private var documentQuery = ""
     @State private var favoritesQuery = ""
@@ -109,46 +116,58 @@ struct FormulaSidebar: View {
     @State private var activeSelectionPulseCount = 0
     @State private var consumedSelectionPulseCount = 0
 
+    init(bridge: DesktopBridge) {
+        self.bridge = bridge
+        _store = ObservedObject(wrappedValue: bridge.sidebarStore)
+    }
+
+    private var snapshot: SidebarRenderSnapshot { store.snapshot }
+    private func t(_ source: String) -> String { snapshot.language.text(source) }
+
+    private var thumbnailSurface: SidebarThumbnailSurface {
+        SidebarThumbnailSurface(rawValue: thumbnailSurfaceRaw) ?? .soft
+    }
+
     private var currentSelectionDocumentKey: SelectionDocumentKey? {
-        if isPowerPointDocument, let identity = bridge.state.powerPointDocumentIdentity, !identity.isEmpty {
+        if isPowerPointDocument, let identity = snapshot.powerPointDocumentIdentity, !identity.isEmpty {
             return .powerpoint(identity)
         }
-        if let identity = bridge.state.wordDocumentIdentity, !identity.isEmpty {
+        if let identity = snapshot.wordDocumentIdentity, !identity.isEmpty {
             return .word(identity)
         }
-        if !bridge.state.documentPath.isEmpty {
-            return .standalone(bridge.state.documentPath)
+        if !snapshot.documentPath.isEmpty {
+            return .standalone(snapshot.documentPath)
         }
         return nil
     }
 
-    private var english: Bool { bridge.language.usesEnglish }
+    private var english: Bool { snapshot.language.usesEnglish }
     private func label(_ zh: String, _ en: String) -> String { english ? en : zh }
     private var isPowerPointDocument: Bool {
-        (bridge.wordSessionActive && bridge.activeNativeHost == "powerpoint") || bridge.state.activeHost == "powerpoint"
+        (snapshot.wordSessionActive && snapshot.activeNativeHost == "powerpoint") || snapshot.activeHost == "powerpoint"
     }
     private var sidebarDocumentTitle: String {
-        SidebarFormulaPresentation.documentTitle(documentName: bridge.state.documentName, isPowerPoint: isPowerPointDocument, english: english)
+        SidebarFormulaPresentation.documentTitle(documentName: snapshot.documentName, isPowerPoint: isPowerPointDocument, english: english)
     }
-    private var allItems: [SidebarFormula] { showingFavorites ? bridge.state.favorites : bridge.state.objects }
+    private var allItems: [SidebarFormula] { showingFavorites ? snapshot.favorites : snapshot.objects }
     private var searchQuery: Binding<String> { showingFavorites ? $favoritesQuery : $documentQuery }
     private var canRefreshWorkspace: Bool {
-        !bridge.state.busy && !bridge.state.wordDocumentLoading && !bridge.state.wordOutcomeUnknown && !bridge.state.wordDocumentUnavailable
+        !snapshot.busy && !snapshot.wordDocumentLoading && !snapshot.wordOutcomeUnknown && !snapshot.wordDocumentUnavailable
     }
     private var selectionUnavailable: Bool {
-        bridge.state.busy || showingFavorites && bridge.wordSessionActive && (bridge.state.readOnly || bridge.state.wordOutcomeUnknown || bridge.state.wordDocumentUnavailable) ||
-            !showingFavorites && (bridge.state.wordDocumentUnavailable || bridge.state.wordOutcomeUnknown ||
-                !bridge.state.wordCatalogAvailable && (bridge.state.wordDocumentLoading || bridge.state.wordDocumentLoadFailed))
+        snapshot.busy || showingFavorites && snapshot.wordSessionActive && (snapshot.readOnly || snapshot.wordOutcomeUnknown || snapshot.wordDocumentUnavailable) ||
+            !showingFavorites && (snapshot.wordDocumentUnavailable || snapshot.wordOutcomeUnknown ||
+                !snapshot.wordCatalogAvailable && (snapshot.wordDocumentLoading || snapshot.wordDocumentLoadFailed))
     }
-    private var documentSwitchUnavailable: Bool { bridge.state.busy || bridge.state.wordOutcomeUnknown }
+    private var documentSwitchUnavailable: Bool { snapshot.busy || snapshot.wordOutcomeUnknown }
     private var wordListLoading: Bool {
-        !showingFavorites && !bridge.state.wordDocumentUnavailable &&
-            (bridge.state.wordDocumentLoading || bridge.state.wordDocumentReadState == .loading)
+        !showingFavorites && !snapshot.wordDocumentUnavailable &&
+            (snapshot.wordDocumentLoading || snapshot.wordDocumentReadState == .loading)
     }
     private var documentOrdinals: [String: Int] {
         var counts: [String: Int] = [:]
         var ordinals: [String: Int] = [:]
-        for document in bridge.state.openWordDocuments {
+        for document in snapshot.openWordDocuments {
             counts[document.name, default: 0] += 1
             ordinals[document.identity] = counts[document.name]
         }
@@ -158,7 +177,7 @@ struct FormulaSidebar: View {
     private var presentationOrdinals: [String: Int] {
         var counts: [String: Int] = [:]
         var ordinals: [String: Int] = [:]
-        for presentation in bridge.state.openPowerPointPresentations {
+        for presentation in snapshot.openPowerPointPresentations {
             counts[presentation.name, default: 0] += 1
             ordinals[presentation.identity] = counts[presentation.name]
         }
@@ -170,27 +189,27 @@ struct FormulaSidebar: View {
         let terms = SidebarFormula.searchTerms(in: searchQuery.wrappedValue)
         let isFiltering = !terms.isEmpty
         let items = isFiltering ? allItems.filter { $0.matchesSearch(terms: terms) } : allItems
-        let totalCount = showingFavorites ? allItems.count : max(allItems.count, bridge.state.wordDocumentTotal)
+        let totalCount = showingFavorites ? allItems.count : max(allItems.count, snapshot.wordDocumentTotal)
         let countLabel = isFiltering ? "\(items.count) / \(totalCount)" : "\(totalCount)"
-        let hasStaleNumbers = !showingFavorites && allItems.contains { $0.numberStatus == "stale" }
-        let listComplete = !showingFavorites && !wordListLoading && !bridge.state.wordDocumentUnavailable &&
-            !bridge.state.wordDocumentLoadFailed && bridge.state.wordDocumentReadState == nil &&
-            !bridge.state.wordCatalogAvailable && bridge.state.wordDocumentIdentity != nil &&
-            bridge.state.fileCopyGeneration == nil && !hasStaleNumbers && allItems.count == totalCount && totalCount > 0
+        let hasStaleNumbers = !showingFavorites && snapshot.hasStaleNumbers
+        let listComplete = !showingFavorites && !wordListLoading && !snapshot.wordDocumentUnavailable &&
+            !snapshot.wordDocumentLoadFailed && snapshot.wordDocumentReadState == nil &&
+            !snapshot.wordCatalogAvailable && snapshot.wordDocumentIdentity != nil &&
+            snapshot.fileCopyGeneration == nil && !hasStaleNumbers && allItems.count == totalCount && totalCount > 0
         // Word can publish one clickable placeholder for every position before
         // reading its contents. Only use rows with data in the progress count.
         let availableCount = wordListLoading ? allItems.lazy.filter { item in
             item.numberStatus == "catalogue" || item.numberStatus == "snapshot" ||
                 item.readOnly || !item.latex.isEmpty || item.numberText != nil || item.image != nil
         }.count : allItems.count
-        let selectedID = showingFavorites ? nil : bridge.state.selected
+        let selectedID = showingFavorites ? nil : snapshot.selected
         let selectionIsLoaded = selectedID.map { id in allItems.contains { $0.id == id } } ?? false
         let selectionIsInResults = isFiltering ? (selectedID.map { id in items.contains { $0.id == id } } ?? false) : selectionIsLoaded
 
         VStack(spacing: 0) {
-            Picker(bridge.t("公式来源"), selection: $showingFavorites) {
-                Text(bridge.t("文档")).tag(false)
-                Text(bridge.t("收藏夹")).tag(true)
+            Picker(t("公式来源"), selection: $showingFavorites) {
+                Text(t("文档")).tag(false)
+                Text(t("收藏夹")).tag(true)
             }.pickerStyle(.segmented).labelsHidden().padding(14)
             if !showingFavorites {
                 VStack(alignment: .leading, spacing: 5) {
@@ -202,19 +221,19 @@ struct FormulaSidebar: View {
                                 powerPointPresentationMenuItems
                             }
                             Divider()
-                            Button(bridge.t("刷新文档列表")) {
+                            Button(t("刷新文档列表")) {
                                 bridge.invoke("nativeRefreshWordDocumentList")
                             }
                         } label: {
                             HStack(alignment: .center, spacing: 8) {
-                                OfficeProductLabel(bridge: bridge, product: isPowerPointDocument ? .powerpoint : .word, showsTitle: false)
+                                OfficeProductIcon(product: isPowerPointDocument ? .powerpoint : .word)
+                                    .equatable()
                                     .frame(width: 24, height: 24)
                                     .fixedSize()
                                 Text(sidebarDocumentTitle)
                                     .font(.headline.weight(.semibold))
-                                    .lineLimit(2)
+                                    .lineLimit(1)
                                     .truncationMode(.middle)
-                                    .multilineTextAlignment(.leading)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 11, weight: .semibold))
@@ -230,23 +249,23 @@ struct FormulaSidebar: View {
                         .buttonStyle(.plain)
                         .menuIndicator(.hidden)
                         .help(sidebarDocumentTitle)
-                        .accessibilityLabel(bridge.t(isPowerPointDocument ? "切换文档" : "切换 Word 文档"))
+                        .accessibilityLabel(t(isPowerPointDocument ? "切换文档" : "切换 Word 文档"))
                         .accessibilityValue(sidebarDocumentTitle)
-                        if !isPowerPointDocument && bridge.state.wordDocumentUnavailable {
-                            Label(bridge.t("文档连接已结束，草稿已保留。"), systemImage: "exclamationmark.circle.fill")
+                        if !isPowerPointDocument && snapshot.wordDocumentUnavailable {
+                            Label(t("文档连接已结束，草稿已保留。"), systemImage: "exclamationmark.circle.fill")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .labelStyle(.titleAndIcon)
                                 .fixedSize(horizontal: false, vertical: true)
-                                .accessibilityLabel(bridge.t("文档连接已结束，草稿已保留。"))
+                                .accessibilityLabel(t("文档连接已结束，草稿已保留。"))
                         }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.quaternary.opacity(0.42), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(.quaternary.opacity(0.42), in: RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
                         .strokeBorder(.primary.opacity(0.05), lineWidth: 1)
                         .allowsHitTesting(false)
                 }
@@ -254,7 +273,7 @@ struct FormulaSidebar: View {
                 .padding(.bottom, 5)
             }
             HStack(spacing: 6) {
-                Text(bridge.t(showingFavorites ? "模板收藏" : "当前文档的公式"))
+                Text(t(showingFavorites ? "模板收藏" : "当前文档的公式"))
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
@@ -267,7 +286,7 @@ struct FormulaSidebar: View {
                     .accessibilityLabel(isFiltering
                         ? label("\(items.count) 项匹配，共 \(totalCount) 项", "\(items.count) \(items.count == 1 ? "match" : "matches") out of \(totalCount)")
                         : countLabel)
-                if !showingFavorites && bridge.state.fileCopyGeneration == nil && (!isPowerPointDocument || bridge.state.powerPointDocumentIdentity != nil) {
+                if !showingFavorites && snapshot.fileCopyGeneration == nil && (!isPowerPointDocument || snapshot.powerPointDocumentIdentity != nil) {
                     Button {
                         if isPowerPointDocument {
                             bridge.invoke("nativeRefreshPowerPointPresentation")
@@ -276,25 +295,25 @@ struct FormulaSidebar: View {
                         }
                     } label: {
                         Image(systemName: "arrow.clockwise")
-                            .foregroundStyle(!isPowerPointDocument && hasStaleNumbers && !bridge.state.wordDocumentLoading ? .orange : .secondary)
+                            .foregroundStyle(!isPowerPointDocument && hasStaleNumbers && !snapshot.wordDocumentLoading ? .orange : .secondary)
                             .frame(width: 20, height: 20)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .fixedSize()
                     .disabled(!canRefreshWorkspace)
-                    .accessibilityLabel(bridge.t(isPowerPointDocument ? "刷新当前 PowerPoint 演示文稿" : "刷新当前 Word 文档"))
+                    .accessibilityLabel(t(isPowerPointDocument ? "刷新当前 PowerPoint 演示文稿" : "刷新当前 Word 文档"))
                     .help(isPowerPointDocument
-                        ? bridge.t("刷新当前 PowerPoint 演示文稿")
+                        ? t("刷新当前 PowerPoint 演示文稿")
                         : hasStaleNumbers
                         ? label("Word 中的编号已更新；点击重新读取文档快照。", "Numbers changed in Word. Click to reload the document snapshot.")
-                        : bridge.t(allItems.isEmpty ? "刷新当前 Word 文档" : "编号来自文档快照；在 Word 更新后请刷新。"))
+                        : t(allItems.isEmpty ? "刷新当前 Word 文档" : "编号来自文档快照；在 Word 更新后请刷新。"))
                 }
             }.padding(.horizontal, 14).padding(.vertical, 8)
             if !isPowerPointDocument && (wordListLoading || listComplete) {
                 wordListProgress(availableCount: availableCount, totalCount: totalCount, complete: listComplete)
                     .id(currentSelectionDocumentKey)
-            } else if !showingFavorites && !isPowerPointDocument && (!allItems.isEmpty || bridge.state.wordDocumentContextMissing) {
+            } else if !showingFavorites && !isPowerPointDocument && (!allItems.isEmpty || snapshot.wordDocumentContextMissing) {
                 freshnessBanner(allItems: allItems, hasStaleNumbers: hasStaleNumbers)
             }
             if !allItems.isEmpty || isFiltering {
@@ -303,8 +322,8 @@ struct FormulaSidebar: View {
             if items.isEmpty {
                 if allItems.isEmpty && wordListLoading {
                     Spacer(minLength: 0)
-                } else if !showingFavorites && allItems.isEmpty && !bridge.state.wordDocumentUnavailable &&
-                            (bridge.state.wordDocumentReadState == .failed || bridge.state.wordDocumentLoadFailed) {
+                } else if !showingFavorites && allItems.isEmpty && !snapshot.wordDocumentUnavailable &&
+                            (snapshot.wordDocumentReadState == .failed || snapshot.wordDocumentLoadFailed) {
                     ContentUnavailableView {
                         Label(label("未能读取当前文档", "Couldn't Read This Document"), systemImage: "exclamationmark.triangle")
                     } actions: {
@@ -314,24 +333,24 @@ struct FormulaSidebar: View {
                         .disabled(!canRefreshWorkspace)
                     }
                     .font(.callout)
-                } else if !showingFavorites && allItems.isEmpty && bridge.state.wordDocumentReadState == .empty {
+                } else if !showingFavorites && allItems.isEmpty && snapshot.wordDocumentReadState == .empty {
                     ContentUnavailableView(label("当前文档暂无公式", "No Equations in This Document"), systemImage: "function")
                         .font(.callout)
                 } else if isFiltering {
                     ContentUnavailableView {
                         Label(wordListLoading
                             ? label("已读取内容中没有匹配", "No matches in loaded content")
-                            : bridge.t("没有匹配的公式"), systemImage: "magnifyingglass")
+                            : t("没有匹配的公式"), systemImage: "magnifyingglass")
                     } description: {
                         Text(showingFavorites
                             ? label("试试公式中的 LaTeX，可用空格组合搜索。", "Search within the LaTeX. Use spaces to combine terms.")
-                            : bridge.t("试试正文编号、LaTeX 或位置序号；空格可组合搜索。"))
+                            : t("试试正文编号、LaTeX 或位置序号；空格可组合搜索。"))
                     } actions: {
-                        Button(bridge.t("清除搜索"), action: clearSearch)
+                        Button(t("清除搜索"), action: clearSearch)
                     }
                     .font(.callout)
                     Spacer(minLength: 0)
-                } else if !showingFavorites && isPowerPointDocument && bridge.wordSessionIsInsertion {
+                } else if !showingFavorites && isPowerPointDocument && snapshot.wordSessionIsInsertion {
                     ContentUnavailableView {
                         Label(label("新建 PowerPoint 公式", "New PowerPoint Equation"), systemImage: "function")
                     } description: {
@@ -341,9 +360,9 @@ struct FormulaSidebar: View {
                     Spacer(minLength: 0)
                 } else {
                     ContentUnavailableView {
-                        Label(bridge.t(showingFavorites ? "暂无收藏" : "打开 Word 或 PowerPoint 公式"), systemImage: showingFavorites ? "star" : "doc.text")
+                        Label(t(showingFavorites ? "暂无收藏" : "打开 Word 或 PowerPoint 公式"), systemImage: showingFavorites ? "star" : "doc.text")
                     } description: {
-                        Text(bridge.t(showingFavorites ? "将常用公式加入收藏。" : "文档或幻灯片中的 MathType 公式会显示在这里。"))
+                        Text(t(showingFavorites ? "将常用公式加入收藏。" : "文档或幻灯片中的 MathType 公式会显示在这里。"))
                     }
                     .font(.callout)
                     Spacer(minLength: 0)
@@ -352,32 +371,46 @@ struct FormulaSidebar: View {
                 ScrollViewReader { scroll in
                 List {
                     ForEach(items) { item in
-                        let catalogPlaceholder = !showingFavorites && bridge.state.wordCatalogAvailable &&
+                        let catalogPlaceholder = !showingFavorites && snapshot.wordCatalogAvailable &&
                             item.latex.isEmpty && item.image == nil && item.numberText == nil &&
                             item.numberStatus == "pending" && !item.readOnly
+                        let isSelected = selectedID == item.id
                         Button {
                             if !showingFavorites,
-                               bridge.state.selected != item.id,
+                               (snapshot.selected != item.id || !snapshot.wordSessionActive),
                                let document = currentSelectionDocumentKey {
                                 pendingSelection = PendingRowSelection(id: item.id, document: document)
                             }
                             bridge.invoke(showingFavorites ? "nativeFavorite" : "nativeSelectObject", argument: item.id)
                         } label: {
-                            formulaRow(item, catalogPlaceholder: catalogPlaceholder, selected: selectedID == item.id)
+                            SidebarFormulaRowView(
+                                item: item,
+                                showingFavorites: showingFavorites,
+                                isPowerPointDocument: isPowerPointDocument,
+                                catalogPlaceholder: catalogPlaceholder,
+                                selected: isSelected,
+                                selectionUnavailable: selectionUnavailable,
+                                wordSessionActive: snapshot.wordSessionActive,
+                                language: snapshot.language,
+                                colorScheme: colorScheme,
+                                thumbnailSurface: thumbnailSurface,
+                                reduceMotion: reduceMotion
+                            )
+                            .equatable()
                         }
                         .buttonStyle(.plain)
                         .disabled(selectionUnavailable)
-                        .accessibilityLabel(rowAccessibilityLabel(item, selected: selectedID == item.id))
+                        .accessibilityLabel(rowAccessibilityLabel(item, selected: isSelected))
                         .accessibilityValue(item.latex)
                         .accessibilityHint(item.readOnly ? rowDetail(item) : "")
-                        .accessibilityAddTraits(selectedID == item.id ? .isSelected : [])
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                         .background {
-                            let thumbnailDocument = bridge.state.documentPath
-                            let fileCopyGeneration = bridge.state.fileCopyGeneration
-                            let documentIdentity = fileCopyGeneration == nil ? (isPowerPointDocument ? bridge.state.powerPointDocumentIdentity : bridge.state.wordDocumentIdentity) : nil
-                            let deckRevision = isPowerPointDocument ? bridge.state.powerPointSnapshotRevision : nil
-                            let canRequest = fileCopyGeneration != nil || bridge.wordSessionActive || documentIdentity != nil
-                            FormulaThumbnailVisibility(key: "\(thumbnailDocument):\(documentIdentity ?? ""):\(fileCopyGeneration ?? 0):\(deckRevision ?? 0):\(item.id)", enabled: canRequest && !showingFavorites && !bridge.state.wordCatalogAvailable && item.image == nil && (item.imageDeferred || !item.readOnly || !item.latex.isEmpty)) {
+                            let thumbnailDocument = snapshot.documentPath
+                            let fileCopyGeneration = snapshot.fileCopyGeneration
+                            let documentIdentity = fileCopyGeneration == nil ? (isPowerPointDocument ? snapshot.powerPointDocumentIdentity : snapshot.wordDocumentIdentity) : nil
+                            let deckRevision = isPowerPointDocument ? snapshot.powerPointSnapshotRevision : nil
+                            let canRequest = fileCopyGeneration != nil || snapshot.wordSessionActive || documentIdentity != nil
+                            FormulaThumbnailVisibility(key: "\(thumbnailDocument):\(documentIdentity ?? ""):\(fileCopyGeneration ?? 0):\(deckRevision ?? 0):\(item.id)", enabled: canRequest && !showingFavorites && !snapshot.wordCatalogAvailable && item.image == nil && (item.imageDeferred || !item.readOnly || !item.latex.isEmpty)) {
                                 thumbnailVisibility(item.id, document: thumbnailDocument, documentIdentity: documentIdentity, fileCopyGeneration: fileCopyGeneration, deckRevision: deckRevision, visible: true)
                             } onHidden: {
                                 thumbnailVisibility(item.id, document: thumbnailDocument, documentIdentity: documentIdentity, fileCopyGeneration: fileCopyGeneration, deckRevision: deckRevision, visible: false)
@@ -385,20 +418,20 @@ struct FormulaSidebar: View {
                         }
                         .listRowBackground(rowSelectionBackground(for: item.id))
                         .contextMenu {
-                            Button(bridge.t(showingFavorites ? "使用此收藏" : item.readOnly ? "查看公式" : "编辑公式")) {
+                            Button(t(showingFavorites ? "使用此收藏" : item.readOnly ? "查看公式" : "编辑公式")) {
                                 bridge.invoke(showingFavorites ? "nativeFavorite" : "nativeSelectObject", argument: item.id)
                             }.disabled(selectionUnavailable)
-                            Button(bridge.t("复制 LaTeX")) {
+                            Button(t("复制 LaTeX")) {
                                 bridge.invoke("nativeCopyEquationLatex", argument: item.latex)
                             }.disabled(item.latex.isEmpty)
                             if !showingFavorites {
-                                if !isPowerPointDocument, bridge.state.fileCopyGeneration == nil, let documentIdentity = bridge.state.wordDocumentIdentity {
+                                if !isPowerPointDocument, snapshot.fileCopyGeneration == nil, let documentIdentity = snapshot.wordDocumentIdentity {
                                     Button(bridge.t("定位原文位置")) {
                                         bridge.revealWordFormula(item.id, documentIdentity: documentIdentity, revealToken: item.revealToken)
                                     }
-                                        .disabled(!bridge.canRevealWordFormula)
+                                        .disabled(!snapshot.canRevealWordFormula)
                                 }
-                                Button(bridge.t("查看原生设置")) { bridge.invoke("nativeSelectObject", argument: item.id); bridge.inspectorTab = .style; bridge.showInspector = true }.disabled(selectionUnavailable)
+                                Button(t("查看原生设置")) { bridge.invoke("nativeSelectObject", argument: item.id); bridge.inspectorTab = .style; bridge.showInspector = true }.disabled(selectionUnavailable)
                             }
                         }
                         .help(rowDetail(item))
@@ -410,7 +443,7 @@ struct FormulaSidebar: View {
                 .onAppear {
                     if !isFiltering { revealSelection(using: scroll, selectionIsInResults: selectionIsInResults) }
                 }
-                .onChange(of: bridge.state.selected) { _, selected in
+                .onChange(of: snapshot.selected) { _, selected in
                     if !showingFavorites,
                        let selected,
                        let pending = pendingSelection,
@@ -438,7 +471,7 @@ struct FormulaSidebar: View {
                 .onChange(of: showingFavorites) { _, favorites in
                     if !favorites && !isFiltering { revealSelection(using: scroll, selectionIsInResults: selectionIsInResults) }
                 }
-                .onChange(of: bridge.wordPresentationRevision) { _, _ in
+                .onChange(of: snapshot.wordPresentationRevision) { _, _ in
                     // A retained window can be hidden while its list is being
                     // populated. Retry after it has had a layout pass, even if
                     // the selected id is the same as in the previous session.
@@ -452,7 +485,7 @@ struct FormulaSidebar: View {
                     .modifier(WorkbenchMenuSurface())
             }
             .font(.system(size: 11))
-            .disabled(bridge.state.busy || bridge.state.wordOutcomeUnknown).padding(.horizontal, 12)
+            .disabled(snapshot.busy || snapshot.wordOutcomeUnknown).padding(.horizontal, 12)
             .modifier(WorkbenchFooter())
         }
         .onChange(of: showingFavorites) { _, _ in
@@ -462,50 +495,80 @@ struct FormulaSidebar: View {
             pendingSelection = nil
             activeSelectionPulseID = nil
         }
-        .onChange(of: bridge.state.messageError) { _, isError in
+        .onChange(of: snapshot.messageError) { _, isError in
             if isError { pendingSelection = nil }
         }
-        .onChange(of: bridge.state.wordDocumentUnavailable) { _, unavailable in
+        .onChange(of: snapshot.wordDocumentUnavailable) { _, unavailable in
             if unavailable { pendingSelection = nil }
         }
-        .onChange(of: bridge.state.wordOutcomeUnknown) { _, unknown in
+        .onChange(of: snapshot.wordOutcomeUnknown) { _, unknown in
             if unknown { pendingSelection = nil }
         }
-        .onChange(of: bridge.wordSessionIsInsertion) { _, isInsertion in
+        .onChange(of: snapshot.wordSessionIsInsertion) { _, isInsertion in
             if isInsertion { pendingSelection = nil }
         }
     }
 
     private func searchField(isFiltering: Bool) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            TextField(showingFavorites ? label("搜索收藏", "Find favorites") : label("搜索公式", "Find equations"), text: searchQuery)
-                .textFieldStyle(.plain)
-                .focused($searchFocused)
-                .accessibilityLabel(showingFavorites ? label("搜索收藏", "Search favorites") : bridge.t("搜索编号、公式或 LaTeX"))
-            if isFiltering {
-                Button(action: clearSearch) {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                        .frame(width: 20, height: 20)
-                        .contentShape(Rectangle())
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                TextField(showingFavorites ? label("搜索收藏", "Find favorites") : label("搜索公式", "Find equations"), text: searchQuery)
+                    .textFieldStyle(.plain)
+                    .focused($searchFocused)
+                    .accessibilityLabel(showingFavorites ? label("搜索收藏", "Search favorites") : t("搜索编号、公式或 LaTeX"))
+                if isFiltering {
+                    Button(action: clearSearch) {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(t("清除搜索"))
+                    .accessibilityLabel(t("清除搜索"))
                 }
-                .buttonStyle(.plain)
-                .help(bridge.t("清除搜索"))
-                .accessibilityLabel(bridge.t("清除搜索"))
             }
-        }
-        .font(.callout)
-        .frame(height: 28)
-        .padding(.horizontal, 8)
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 7))
-        .overlay {
-            RoundedRectangle(cornerRadius: 7)
-                .strokeBorder(searchFocused ? Color.accentColor : Color.primary.opacity(0.08))
-                .allowsHitTesting(false)
+            .font(.callout)
+            .frame(height: 28)
+            .padding(.horizontal, 8)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
+                    .strokeBorder(searchFocused ? Color.accentColor : Color.primary.opacity(0.08))
+                    .allowsHitTesting(false)
+            }
+
+            if colorScheme == .dark {
+                let isSoft = thumbnailSurface == .soft
+                Button {
+                    thumbnailSurfaceRaw = thumbnailSurface.toggled().rawValue
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(isSoft ? Color(red: 0.16, green: 0.17, blue: 0.20) : Color(red: 0.94, green: 0.94, blue: 0.93))
+                            .overlay {
+                                Circle().strokeBorder(Color.white.opacity(isSoft ? 0.35 : 0.15), lineWidth: 0.75)
+                            }
+                            .frame(width: 8, height: 8)
+                            .accessibilityHidden(true)
+                        Text(isSoft ? label("柔底", "Soft") : label("纸面", "Paper"))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 7, cornerRadius: WorkbenchMetrics.cornerRadius))
+                .fixedSize()
+                .help(label(
+                    "切换深色模式下缩略图卡片底面（柔底 / 纸面），仅影响目录预览显示，不改变公式导出颜色。",
+                    "Switch dark-mode thumbnail card surface (Soft / Paper). Affects sidebar preview only; exported colors stay unchanged."
+                ))
+                .accessibilityLabel(label("深色目录卡片底面", "Dark sidebar card surface"))
+                .accessibilityValue(isSoft ? label("柔底", "Soft") : label("纸面", "Paper"))
+            }
         }
         .padding(.horizontal, 14)
         .padding(.bottom, 8)
@@ -518,20 +581,20 @@ struct FormulaSidebar: View {
 
     @ViewBuilder
     private var wordDocumentMenuItems: some View {
-        if bridge.state.openWordDocuments.isEmpty {
-            Text(bridge.t(bridge.state.wordWorkspaceConnected ? "没有打开的 Word 文档" : "尚未连接 Word"))
+        if snapshot.openWordDocuments.isEmpty {
+            Text(t(snapshot.wordWorkspaceConnected ? "没有打开的 Word 文档" : "尚未连接 Word"))
                 .foregroundStyle(.secondary)
         } else {
-            ForEach(bridge.state.openWordDocuments) { document in
-                let selected = !isPowerPointDocument && document.identity == bridge.state.wordDocumentIdentity
-                let duplicate = bridge.state.openWordDocuments.filter { $0.name == document.name }.count > 1
+            ForEach(snapshot.openWordDocuments) { document in
+                let selected = !isPowerPointDocument && document.identity == snapshot.wordDocumentIdentity
+                let duplicate = snapshot.openWordDocuments.filter { $0.name == document.name }.count > 1
                 let title = duplicate ? "\(document.name) (\(documentOrdinals[document.identity] ?? 1))" : document.name
                 Button {
                     bridge.invoke("nativeChooseWordDocument", argument: document.identity)
                 } label: {
                     HStack {
                         Text(title)
-                        if document.readOnly { Text("· " + bridge.t("只读")) }
+                        if document.readOnly { Text("· " + t("只读")) }
                         Spacer()
                         if selected { Image(systemName: "checkmark") }
                     }
@@ -543,7 +606,7 @@ struct FormulaSidebar: View {
 
     @ViewBuilder
     private var powerPointPresentationMenuItems: some View {
-        if bridge.state.openPowerPointPresentations.isEmpty {
+        if snapshot.openPowerPointPresentations.isEmpty {
             if isPowerPointDocument {
                 Button {} label: {
                     HStack {
@@ -554,20 +617,20 @@ struct FormulaSidebar: View {
                 }
                 .disabled(true)
             } else {
-                Text(bridge.t(bridge.state.powerPointWorkspaceConnected ? "没有打开的 PowerPoint 演示文稿" : "尚未连接 PowerPoint"))
+                Text(t(snapshot.powerPointWorkspaceConnected ? "没有打开的 PowerPoint 演示文稿" : "尚未连接 PowerPoint"))
                     .foregroundStyle(.secondary)
             }
         } else {
-            ForEach(bridge.state.openPowerPointPresentations) { presentation in
-                let selected = isPowerPointDocument && presentation.identity == bridge.state.powerPointDocumentIdentity
-                let duplicate = bridge.state.openPowerPointPresentations.filter { $0.name == presentation.name }.count > 1
+            ForEach(snapshot.openPowerPointPresentations) { presentation in
+                let selected = isPowerPointDocument && presentation.identity == snapshot.powerPointDocumentIdentity
+                let duplicate = snapshot.openPowerPointPresentations.filter { $0.name == presentation.name }.count > 1
                 let title = duplicate ? "\(presentation.name) (\(presentationOrdinals[presentation.identity] ?? 1))" : presentation.name
                 Button {
                     bridge.invoke("nativeChoosePowerPointPresentation", argument: presentation.identity)
                 } label: {
                     HStack {
                         Text(title)
-                        if presentation.readOnly { Text("· " + bridge.t("只读")) }
+                        if presentation.readOnly { Text("· " + t("只读")) }
                         Spacer()
                         if selected { Image(systemName: "checkmark") }
                     }
@@ -578,12 +641,12 @@ struct FormulaSidebar: View {
     }
 
     private func numberText(for item: SidebarFormula) -> String {
-        SidebarFormulaPresentation.rowBadgeText(for: item, isPowerPoint: isPowerPointDocument, localize: bridge.t, english: english)
+        SidebarFormulaPresentation.rowBadgeText(for: item, isPowerPoint: isPowerPointDocument, localize: t, english: english)
     }
 
     private func rowDetail(_ item: SidebarFormula) -> String {
-        if bridge.language.usesEnglish, let detailEnglish = item.detailEnglish { return detailEnglish }
-        return bridge.t(item.detail)
+        if snapshot.language.usesEnglish, let detailEnglish = item.detailEnglish { return detailEnglish }
+        return t(item.detail)
     }
 
     private func rowAccessibilityLabel(_ item: SidebarFormula, selected: Bool) -> String {
@@ -596,99 +659,10 @@ struct FormulaSidebar: View {
         } else {
             parts.append(numberText(for: item))
         }
-        if item.numberStatus == "stale" { parts.append(bridge.t("待刷新")) }
-        if item.readOnly { parts.append(bridge.t("只读")) }
+        if item.numberStatus == "stale" { parts.append(t("待刷新")) }
+        if item.readOnly { parts.append(t("只读")) }
         if selected { parts.append(label("已选中", "Selected")) }
         return parts.joined(separator: label("，", ", "))
-    }
-
-    private func formulaRow(_ item: SidebarFormula, catalogPlaceholder: Bool, selected: Bool) -> some View {
-        HStack(spacing: 8) {
-            if !showingFavorites {
-                Text("\(item.position ?? item.id + 1)")
-                    .font(.caption.weight(selected ? .semibold : .regular))
-                    .monospacedDigit()
-                    .foregroundStyle(selected ? .primary : .secondary)
-                    .fixedSize()
-                    .frame(minWidth: 22, alignment: .trailing)
-                    .help(bridge.t("文档位置序号"))
-            }
-            if catalogPlaceholder {
-                Text(label("打开公式", "Open equation"))
-                    .font(.callout)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-            } else {
-                VStack(alignment: .leading, spacing: 4) {
-                    if !showingFavorites {
-                        HStack(spacing: 5) {
-                            let isStale = !isPowerPointDocument && item.numberStatus == "stale"
-                            Text(numberText(for: item))
-                                .font(.caption.weight(item.numberText == nil ? .regular : .semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(item.numberText == nil || isStale ? .secondary : .primary)
-                                .lineLimit(1)
-                            if isStale {
-                                Text(bridge.t("待刷新"))
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(.orange)
-                                    .lineLimit(1)
-                            }
-                            Spacer(minLength: 0)
-                            if item.readOnly {
-                                Image(systemName: "lock")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .accessibilityHidden(true)
-                            } else if item.numberStatus == "catalogue" && !selectionUnavailable {
-                                Image(systemName: "chevron.right")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                    }
-                    Group {
-                        if let imageDataURI = item.image, let cacheKey = item.resolvedImageCacheKey {
-                            FormulaThumbnailAsyncView(
-                                dataURI: imageDataURI,
-                                cacheKey: cacheKey,
-                                latex: item.latex,
-                                placeholderText: item.numberStatus == "catalogue"
-                                    ? label("打开公式", "Open equation")
-                                    : bridge.t(item.readOnly || !bridge.wordSessionActive ? "未能预览" : "正在生成预览"),
-                                colorScheme: colorScheme,
-                                reduceMotion: reduceMotion
-                            )
-                        } else {
-                            HStack(spacing: 6) {
-                                Image(systemName: "function").font(.callout)
-                                if item.latex.isEmpty {
-                                    Text(item.numberStatus == "catalogue"
-                                        ? label("打开公式", "Open equation")
-                                        : bridge.t(item.readOnly || !bridge.wordSessionActive ? "未能预览" : "正在生成预览"))
-                                        .font(.caption)
-                                } else {
-                                    Text(item.latex)
-                                        .font(.system(.caption, design: .monospaced))
-                                        .lineLimit(2)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .frame(height: 45)
-                            .foregroundStyle(.secondary)
-                        }
-                    }
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: item.image != nil)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, minHeight: showingFavorites ? 50 : 66, alignment: .leading)
-        .contentShape(Rectangle())
     }
 
     private func wordListProgress(availableCount: Int, totalCount: Int, complete: Bool) -> some View {
@@ -709,14 +683,14 @@ struct FormulaSidebar: View {
     @ViewBuilder
     private func freshnessBanner(allItems: [SidebarFormula], hasStaleNumbers: Bool) -> some View {
         let pendingCount = allItems.lazy.filter { $0.numberStatus == "pending" }.count
-        if bridge.state.wordDocumentContextMissing {
+        if snapshot.wordDocumentContextMissing {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "link.badge.plus")
                         .font(.caption).foregroundStyle(.orange).padding(.top, 1)
-                    Text(bridge.state.wordDocumentRebinding
+                    Text(snapshot.wordDocumentRebinding
                         ? label("正在重新读取此公式所属文档… 当前草稿已保留。", "Reading the Word document for this equation… Your draft is kept.")
-                        : bridge.state.wordDocumentRebindFailed
+                        : snapshot.wordDocumentRebindFailed
                         ? label("未能绑定所属文档，已保持单公式模式且保留当前草稿。", "Could not verify the Word document; kept single-equation mode and your draft.")
                         : label("未读取此公式所属文档，当前仅编辑单条公式；重新读取不会丢失草稿。", "Document context was not captured; editing this equation only. Re-reading keeps your draft."))
                         .font(.caption).foregroundStyle(.primary)
@@ -724,13 +698,13 @@ struct FormulaSidebar: View {
                 }
                 HStack {
                     Spacer()
-                    Button(bridge.state.wordDocumentRebinding
+                    Button(snapshot.wordDocumentRebinding
                         ? label("正在读取…", "Reading…")
                         : label("重新读取所属文档", "Read Document")) {
                         bridge.invoke("nativeRebindWordDocument")
                     }
                     .controlSize(.mini)
-                    .disabled(!canRefreshWorkspace || bridge.state.wordDocumentRebinding)
+                    .disabled(!canRefreshWorkspace || snapshot.wordDocumentRebinding)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -742,14 +716,14 @@ struct FormulaSidebar: View {
                     .allowsHitTesting(false)
             }
             .padding(.horizontal, 14).padding(.bottom, 8)
-        } else if bridge.state.wordDocumentLoadFailed {
+        } else if snapshot.wordDocumentLoadFailed {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.caption).foregroundStyle(.orange).padding(.top, 1)
-                    Text(bridge.state.wordCatalogAvailable
+                    Text(snapshot.wordCatalogAvailable
                         ? label("全文数据未能载入，仍可按位置打开公式。", "Full document data could not load. Open equations by position.")
-                        : bridge.t("列表未能载入，当前公式仍可编辑。"))
+                        : t("列表未能载入，当前公式仍可编辑。"))
                         .font(.caption).foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -786,7 +760,7 @@ struct FormulaSidebar: View {
                     .disabled(!canRefreshWorkspace)
                 }
                 Text(
-                    bridge.wordSessionActive
+                    snapshot.wordSessionActive
                         ? label("Word 中已有编号更新；列表暂留旧快照。保存或取消当前编辑后会自动同步，草稿无改动时可直接刷新。", "Numbers changed in Word; previous rows stay visible. Syncs after this edit, or refresh when clean.")
                         : label("Word 中已有编号更新；列表暂留旧快照，点击刷新可重新同步。", "Numbers changed in Word; previous rows stay visible until refreshed.")
                 )
@@ -812,7 +786,7 @@ struct FormulaSidebar: View {
 
     private var staticSelectionBackground: some View {
         ZStack(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 7)
+            RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
                 .fill(Color.accentColor.opacity(0.15))
             Capsule(style: .continuous)
                 .fill(Color.accentColor)
@@ -825,7 +799,7 @@ struct FormulaSidebar: View {
 
     @ViewBuilder
     private func rowSelectionBackground(for itemID: Int) -> some View {
-        if !showingFavorites && bridge.state.selected == itemID {
+        if !showingFavorites && snapshot.selected == itemID {
             if reduceMotion {
                 staticSelectionBackground
             } else {
@@ -840,13 +814,13 @@ struct FormulaSidebar: View {
     }
 
     private func revealSelection(using scroll: ScrollViewProxy, selectionIsInResults: Bool, after delay: DispatchTimeInterval = .milliseconds(0)) {
-        guard !showingFavorites, selectionIsInResults, let selected = bridge.state.selected else { return }
-        let document = currentSelectionDocumentKey, path = bridge.state.documentPath
-        let query = documentQuery, revision = bridge.wordPresentationRevision
+        guard !showingFavorites, selectionIsInResults, let selected = snapshot.selected else { return }
+        let document = currentSelectionDocumentKey, path = snapshot.documentPath
+        let query = documentQuery, revision = snapshot.wordPresentationRevision
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             guard !showingFavorites, currentSelectionDocumentKey == document, documentQuery == query,
-                  bridge.state.documentPath == path, bridge.wordPresentationRevision == revision,
-                  bridge.state.selected == selected else { return }
+                  snapshot.documentPath == path, snapshot.wordPresentationRevision == revision,
+                  snapshot.selected == selected else { return }
             scroll.scrollTo(selected, anchor: .center)
         }
     }
@@ -858,6 +832,115 @@ struct FormulaSidebar: View {
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
               let argument = String(data: data, encoding: .utf8) else { return }
         bridge.invoke("nativeWordThumbnailVisibility", argument: argument)
+    }
+}
+
+private struct SidebarFormulaRowView: View, Equatable {
+    let item: SidebarFormula
+    let showingFavorites: Bool
+    let isPowerPointDocument: Bool
+    let catalogPlaceholder: Bool
+    let selected: Bool
+    let selectionUnavailable: Bool
+    let wordSessionActive: Bool
+    let language: InterfaceLanguage
+    let colorScheme: ColorScheme
+    let thumbnailSurface: SidebarThumbnailSurface
+    let reduceMotion: Bool
+
+    private var english: Bool { language.usesEnglish }
+    private func label(_ zh: String, _ en: String) -> String { english ? en : zh }
+    private func t(_ source: String) -> String { language.text(source) }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if !showingFavorites {
+                Text("\(item.position ?? item.id + 1)")
+                    .font(.caption.weight(selected ? .semibold : .regular))
+                    .monospacedDigit()
+                    .foregroundStyle(selected ? .primary : .secondary)
+                    .fixedSize()
+                    .frame(minWidth: 22, alignment: .trailing)
+                    .help(t("文档位置序号"))
+            }
+            if catalogPlaceholder {
+                Text(label("打开公式", "Open equation"))
+                    .font(.callout)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    if !showingFavorites {
+                        HStack(spacing: 5) {
+                            let isStale = !isPowerPointDocument && item.numberStatus == "stale"
+                            Text(SidebarFormulaPresentation.rowBadgeText(for: item, isPowerPoint: isPowerPointDocument, localize: t, english: english))
+                                .font(.caption.weight(item.numberText == nil ? .regular : .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(item.numberText == nil || isStale ? .secondary : .primary)
+                                .lineLimit(1)
+                            if isStale {
+                                Text(t("待刷新"))
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.orange)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                            if item.readOnly {
+                                Image(systemName: "lock")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            } else if item.numberStatus == "catalogue" && !selectionUnavailable {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                    }
+                    Group {
+                        if let imageDataURI = item.image, let cacheKey = item.resolvedImageCacheKey {
+                            FormulaThumbnailAsyncView(
+                                dataURI: imageDataURI,
+                                cacheKey: cacheKey,
+                                latex: item.latex,
+                                placeholderText: item.numberStatus == "catalogue"
+                                    ? label("打开公式", "Open equation")
+                                    : t(item.readOnly || !wordSessionActive ? "未能预览" : "正在生成预览"),
+                                colorScheme: colorScheme,
+                                surfacePreference: thumbnailSurface,
+                                selected: selected,
+                                reduceMotion: reduceMotion
+                            )
+                        } else {
+                            HStack(spacing: 6) {
+                                Image(systemName: "function").font(.callout)
+                                if item.latex.isEmpty {
+                                    Text(item.numberStatus == "catalogue"
+                                        ? label("打开公式", "Open equation")
+                                        : t(item.readOnly || !wordSessionActive ? "未能预览" : "正在生成预览"))
+                                        .font(.caption)
+                                } else {
+                                    Text(item.latex)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .lineLimit(2)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(height: 45)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: item.image != nil)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: showingFavorites ? 50 : 66, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }
 
@@ -1044,10 +1127,13 @@ private struct FormulaThumbnailAsyncView: View {
     let latex: String
     let placeholderText: String
     let colorScheme: ColorScheme
+    let surfacePreference: SidebarThumbnailSurface
+    let selected: Bool
     let reduceMotion: Bool
 
     @State private var decodedThumbnail: FormulaThumbnail?
     @State private var decodedKey: NSString?
+    @State private var hovering = false
 
     private var activeThumbnail: FormulaThumbnail? {
         if let hit = FormulaImageCache.shared.cachedThumbnail(for: dataURI, cacheKey: cacheKey) {
@@ -1056,30 +1142,77 @@ private struct FormulaThumbnailAsyncView: View {
         return decodedKey == cacheKey ? decodedThumbnail : nil
     }
 
+    private func cardFill(for backdrop: FormulaThumbnailCardBackdrop) -> Color {
+        switch backdrop {
+        case .lightPaper:
+            return .white
+        case .darkPaper:
+            return Color(red: 0.94, green: 0.94, blue: 0.93)
+        case .softDark:
+            return hovering
+                ? Color(red: 0.175, green: 0.184, blue: 0.206)
+                : Color(red: 0.145, green: 0.153, blue: 0.172)
+        case .softChromaticGray:
+            return hovering
+                ? Color(red: 0.81, green: 0.83, blue: 0.86)
+                : Color(red: 0.77, green: 0.79, blue: 0.82)
+        case .neutralMixed:
+            return hovering ? Color(white: 0.50) : Color(white: 0.467)
+        }
+    }
+
+    private func cardBorder(for backdrop: FormulaThumbnailCardBackdrop) -> Color {
+        switch backdrop {
+        case .softDark:
+            if selected { return Color.accentColor.opacity(0.36) }
+            return Color.white.opacity(hovering ? 0.16 : 0.085)
+        case .softChromaticGray, .neutralMixed:
+            if selected { return Color.accentColor.opacity(0.42) }
+            return Color.white.opacity(hovering ? 0.22 : 0.12)
+        case .lightPaper, .darkPaper:
+            if selected { return Color.accentColor.opacity(0.34) }
+            return Color.black.opacity(hovering ? 0.14 : 0.09)
+        }
+    }
+
     var body: some View {
         Group {
             if let thumbnail = activeThumbnail {
-                let paper: Color = switch thumbnail.backdrop {
-                case .light: colorScheme == .dark ? Color(red: 0.94, green: 0.94, blue: 0.93) : .white
-                case .dark: Color(red: 0.145, green: 0.153, blue: 0.165)
-                case .neutral: Color(white: 0.467)
-                }
-                Image(nsImage: thumbnail.image)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .frame(maxWidth: thumbnail.pixelSize.width * 2, maxHeight: min(39, thumbnail.pixelSize.height * 2))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 39)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(paper, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 6)
-                            .strokeBorder(Color.black.opacity(0.09), lineWidth: 0.5)
+                let style = FormulaThumbnailCardStyle.resolve(
+                    backdrop: thumbnail.backdrop,
+                    inkClassification: thumbnail.inkClassification,
+                    darkMode: colorScheme == .dark,
+                    surfacePreference: surfacePreference
+                )
+                let cardShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
+                Group {
+                    if style.invertInk {
+                        Image(nsImage: thumbnail.image)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFit()
+                            .colorInvert()
+                            .opacity(0.92)
+                    } else {
+                        Image(nsImage: thumbnail.image)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFit()
                     }
-                    .transition(.opacity)
-                    .accessibilityHidden(true)
+                }
+                .frame(maxWidth: thumbnail.pixelSize.width * 2, maxHeight: min(39, thumbnail.pixelSize.height * 2))
+                .frame(maxWidth: .infinity)
+                .frame(height: 39)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(cardFill(for: style.cardBackdrop), in: cardShape)
+                .overlay {
+                    cardShape.strokeBorder(cardBorder(for: style.cardBackdrop), lineWidth: selected ? 0.75 : 0.5)
+                }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
+                .onHover { hovering = $0 }
+                .transition(.opacity)
+                .accessibilityHidden(true)
             } else {
                 HStack(spacing: 6) {
                     Image(systemName: "function").font(.callout)

@@ -54,49 +54,49 @@ enum TemplateShelfOrder {
 }
 
 struct TemplateShelf: View {
-    private static let favoriteAddedMessage = "已收藏当前公式"
-
-    @ObservedObject var bridge: DesktopBridge
+    let bridge: DesktopBridge
+    @ObservedObject private var store: TemplateShelfRenderStore
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shelf = "模板"
     @State private var categoryTapCounts: [String: Int] = [:]
-    @State private var pendingFavoriteLatex: String?
-    @State private var favoriteSuccessCount = 0
-    private var isWordInlineInsertion: Bool {
-        TemplateShelfOrder.isWordInlineInsertion(
-            wordSessionActive: bridge.wordSessionActive,
-            wordSessionIsInsertion: bridge.wordSessionIsInsertion,
-            layout: bridge.state.layout
-        )
+
+    init(bridge: DesktopBridge) {
+        self.bridge = bridge
+        _store = ObservedObject(wrappedValue: bridge.templateShelfStore)
     }
+
+    private var snapshot: TemplateShelfRenderSnapshot { store.snapshot }
+    private func t(_ source: String) -> String { snapshot.language.text(source) }
+    private var isWordInlineInsertion: Bool { snapshot.isWordInlineInsertion }
     private var visibleCategories: [String] {
-        shelf == "符号" ? bridge.state.categories.filter { ["希腊字母", "运算与关系", "标记与函数"].contains($0) } : bridge.state.categories
+        shelf == "符号" ? snapshot.categories.filter { ["希腊字母", "运算与关系", "标记与函数"].contains($0) } : snapshot.categories
     }
     private var currentTemplates: [FormulaTemplate] {
         TemplateShelfOrder.templates(
-            for: bridge.state.activeCategory,
-            from: bridge.state.templates,
+            for: snapshot.activeCategory,
+            from: snapshot.templates,
             prioritizeInlineSmallFraction: isWordInlineInsertion
         )
     }
     private func templateHelp(_ item: FormulaTemplate) -> String {
         if isWordInlineInsertion {
             if TemplateShelfOrder.isSmallFraction(item) {
-                return bridge.language.usesEnglish
+                return snapshot.language.usesEnglish
                     ? "Small fraction · Compact height for inline Word text"
                     : "小分式 · 紧凑高度，行内插入不易撑开行距"
             }
             if TemplateShelfOrder.isRegularFraction(item) {
-                return bridge.language.usesEnglish
+                return snapshot.language.usesEnglish
                     ? "Fraction · Standard full height"
                     : "分式 · 标准完整高度"
             }
         }
-        return bridge.t(item.hint.isEmpty ? item.label : item.hint)
+        return t(item.hint.isEmpty ? item.label : item.hint)
     }
     private func templateAccessibilityHint(_ item: FormulaTemplate) -> String {
         guard isWordInlineInsertion, TemplateShelfOrder.isSmallFraction(item) else { return "" }
-        return bridge.language.usesEnglish
+        return snapshot.language.usesEnglish
             ? "Compact height for inline Word text"
             : "紧凑高度，行内插入不易撑开行距"
     }
@@ -108,18 +108,23 @@ struct TemplateShelf: View {
 
     @ViewBuilder
     private func shelfTopBar(_ density: ShelfTopBarDensity) -> some View {
-        let catalogTitle = bridge.t(FeatureCatalog.title(bridge.state.activeCategory))
-        let catalogIconKind: WorkbenchIconKind = bridge.state.activeCategory == "希腊字母" ? .letterCatalog : .featureCatalog
+        let catalogTitle = t(FeatureCatalog.title(snapshot.activeCategory))
+        let catalogIconKind: WorkbenchIconKind = snapshot.activeCategory == "希腊字母" ? .letterCatalog : .featureCatalog
         let showActionLabels = density == .full
         let actionPadding: CGFloat = showActionLabels ? 8 : (density == .tight ? 4 : 5)
         let iconPadding: CGFloat = density == .tight ? 3 : 4
         let iconWidth: CGFloat = density == .tight ? 16 : 18
 
+        let favoriteTint = WorkbenchIconPalette.color(for: .favorite, colorScheme: colorScheme)
+        let catalogTint = WorkbenchIconPalette.color(for: catalogIconKind, colorScheme: colorScheme)
+        let rulerTint = WorkbenchIconPalette.color(for: .ruler, colorScheme: colorScheme)
+        let formulaMenuTint = WorkbenchIconPalette.color(for: .formulaMenu, colorScheme: colorScheme)
+
         HStack(spacing: density == .tight ? 3 : (density == .compactActions ? 5 : 6)) {
-            Picker(bridge.t("工具类型"), selection: $shelf) {
-                Text(bridge.t("符号")).tag("符号")
-                Text(bridge.t("模板")).tag("模板")
-                Text(bridge.t("收藏")).tag("收藏")
+            Picker(t("工具类型"), selection: $shelf) {
+                Text(t("符号")).tag("符号")
+                Text(t("模板")).tag("模板")
+                Text(t("收藏")).tag("收藏")
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -129,52 +134,45 @@ struct TemplateShelf: View {
             Spacer(minLength: density == .tight ? 2 : 4)
 
             Button {
-                let currentLatex = bridge.state.latex.trimmingCharacters(in: .whitespacesAndNewlines)
-                let alreadyTopFavorite = bridge.state.favorites.first?.latex.trimmingCharacters(in: .whitespacesAndNewlines) == currentLatex
-                let hasHistoricalSuccessMessage = !bridge.state.messageError && bridge.state.message == Self.favoriteAddedMessage
-                if !currentLatex.isEmpty && !bridge.state.busy && !(alreadyTopFavorite && hasHistoricalSuccessMessage) {
-                    pendingFavoriteLatex = currentLatex
-                } else {
-                    pendingFavoriteLatex = nil
-                }
+                bridge.noteFavoriteAddRequested()
                 bridge.action("click", ["id": "add-favorite"])
             } label: {
                 if showActionLabels {
                     HStack(spacing: 5) {
-                        WorkbenchIcon(kind: .favorite, tint: .orange, size: 14)
-                            .workbenchIconBounce(trigger: favoriteSuccessCount)
-                        Text(bridge.t("收藏公式")).lineLimit(1)
+                        WorkbenchIcon(kind: .favorite, tint: favoriteTint, size: 14)
+                            .workbenchIconBounce(trigger: snapshot.favoriteSuccessCount)
+                        Text(t("收藏公式")).lineLimit(1)
                     }
                 } else {
-                    WorkbenchIcon(kind: .favorite, tint: .orange, size: 14)
+                    WorkbenchIcon(kind: .favorite, tint: favoriteTint, size: 14)
                         .frame(width: iconWidth)
-                        .workbenchIconBounce(trigger: favoriteSuccessCount)
+                        .workbenchIconBounce(trigger: snapshot.favoriteSuccessCount)
                 }
             }
             .font(.system(size: 11, weight: .medium))
-            .buttonStyle(WorkbenchButtonStyle(tint: .orange, surface: true, horizontalPadding: actionPadding))
-            .workbenchConfirmationFlash(trigger: favoriteSuccessCount, tint: .orange)
+            .buttonStyle(WorkbenchButtonStyle(tint: favoriteTint, surface: true, horizontalPadding: actionPadding))
+            .workbenchConfirmationFlash(trigger: snapshot.favoriteSuccessCount, tint: favoriteTint)
             .fixedSize()
-            .disabled(bridge.state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || bridge.state.busy)
-            .help(bridge.t("收藏公式"))
-            .accessibilityLabel(bridge.t("收藏公式"))
+            .disabled(!snapshot.hasLatex || snapshot.busy)
+            .help(t("收藏公式"))
+            .accessibilityLabel(t("收藏公式"))
 
             Button {
-                if bridge.state.activeCategory == "希腊字母" { bridge.showLetterLibrary.toggle() }
+                if snapshot.activeCategory == "希腊字母" { bridge.showLetterLibrary.toggle() }
                 else { bridge.showFeatureLibrary.toggle() }
             } label: {
                 if showActionLabels {
                     HStack(spacing: 5) {
-                        WorkbenchIcon(kind: catalogIconKind, tint: .purple, size: 14)
+                        WorkbenchIcon(kind: catalogIconKind, tint: catalogTint, size: 14)
                         Text(catalogTitle).lineLimit(1)
                     }
                 } else {
-                    WorkbenchIcon(kind: catalogIconKind, tint: .purple, size: 14)
+                    WorkbenchIcon(kind: catalogIconKind, tint: catalogTint, size: 14)
                         .frame(width: iconWidth)
                 }
             }
             .font(.system(size: 11, weight: .medium))
-            .buttonStyle(WorkbenchButtonStyle(tint: .purple, selected: bridge.showLetterLibrary || bridge.showFeatureLibrary, surface: true, horizontalPadding: actionPadding))
+            .buttonStyle(WorkbenchButtonStyle(tint: catalogTint, selected: snapshot.showLetterLibrary || snapshot.showFeatureLibrary, surface: true, horizontalPadding: actionPadding))
             .fixedSize()
             .help(catalogTitle)
             .accessibilityLabel(catalogTitle)
@@ -183,51 +181,51 @@ struct TemplateShelf: View {
 
             HStack(spacing: density == .tight ? 1 : 2) {
                 Button { bridge.showRuler.toggle() } label: {
-                    WorkbenchIcon(kind: .ruler, tint: .blue, size: 14, muted: !bridge.showRuler)
+                    WorkbenchIcon(kind: .ruler, tint: rulerTint, size: 14, muted: !snapshot.showRuler)
                         .frame(width: iconWidth)
                 }
-                .buttonStyle(WorkbenchButtonStyle(selected: bridge.showRuler, horizontalPadding: iconPadding))
-                .help(bridge.t("显示或隐藏标尺"))
-                .accessibilityLabel(bridge.t("显示或隐藏标尺"))
+                .buttonStyle(WorkbenchButtonStyle(tint: rulerTint, selected: snapshot.showRuler, horizontalPadding: iconPadding))
+                .help(t("显示或隐藏标尺"))
+                .accessibilityLabel(t("显示或隐藏标尺"))
 
                 Button { bridge.showEditorMenu() } label: {
-                    WorkbenchIcon(kind: .formulaMenu, tint: .indigo, size: 14)
+                    WorkbenchIcon(kind: .formulaMenu, tint: formulaMenuTint, size: 14)
                         .frame(width: iconWidth)
                 }
-                .buttonStyle(WorkbenchButtonStyle(tint: .indigo, horizontalPadding: iconPadding))
-                .help(bridge.t("公式菜单"))
-                .accessibilityLabel(bridge.t("公式菜单"))
+                .buttonStyle(WorkbenchButtonStyle(tint: formulaMenuTint, horizontalPadding: iconPadding))
+                .help(t("公式菜单"))
+                .accessibilityLabel(t("公式菜单"))
 
                 Button { bridge.action("editorCommand", ["command": "undo"]) } label: {
                     Image(systemName: "arrow.uturn.backward").frame(width: iconWidth)
                 }
                 .buttonStyle(WorkbenchButtonStyle(horizontalPadding: iconPadding))
-                .help(bridge.t("撤销"))
-                .accessibilityLabel(bridge.t("撤销"))
-                .disabled(bridge.state.busy || !bridge.state.canUndo)
+                .help(t("撤销"))
+                .accessibilityLabel(t("撤销"))
+                .disabled(snapshot.busy || !snapshot.canUndo)
 
                 Button { bridge.action("editorCommand", ["command": "redo"]) } label: {
                     Image(systemName: "arrow.uturn.forward").frame(width: iconWidth)
                 }
                 .buttonStyle(WorkbenchButtonStyle(horizontalPadding: iconPadding))
-                .help(bridge.t("重做"))
-                .accessibilityLabel(bridge.t("重做"))
-                .disabled(bridge.state.busy || !bridge.state.canRedo)
+                .help(t("重做"))
+                .accessibilityLabel(t("重做"))
+                .disabled(snapshot.busy || !snapshot.canRedo)
             }
             .foregroundStyle(.secondary)
             .fixedSize()
 
-            Picker(bridge.t("缩放"), selection: Binding(get: { bridge.state.zoom }, set: { bridge.action("zoom", ["value": $0]) })) {
-                Text(bridge.t("适合窗口")).tag(0)
+            Picker(t("缩放"), selection: Binding(get: { snapshot.zoom }, set: { bridge.action("zoom", ["value": $0]) })) {
+                Text(t("适合窗口")).tag(0)
                 ForEach([50, 75, 100, 125, 150, 200, 250, 300], id: \.self) { Text("\($0)%").tag($0) }
             }
             .labelsHidden()
             .controlSize(.small)
-            .frame(minWidth: bridge.language.usesEnglish ? 106 : 82, alignment: .trailing)
+            .frame(minWidth: snapshot.language.usesEnglish ? 106 : 82, alignment: .trailing)
             .fixedSize()
             .layoutPriority(1)
-            .help(bridge.t("画布缩放"))
-            .accessibilityLabel(bridge.t("画布缩放"))
+            .help(t("画布缩放"))
+            .accessibilityLabel(t("画布缩放"))
         }
     }
 
@@ -239,38 +237,40 @@ struct TemplateShelf: View {
                 shelfTopBar(.tight)
             }
             .onChange(of: shelf) { _, value in
-                if value == "符号" && !["希腊字母", "运算与关系", "标记与函数"].contains(bridge.state.activeCategory) {
+                if value == "符号" && !["希腊字母", "运算与关系", "标记与函数"].contains(snapshot.activeCategory) {
                     bridge.action("category", ["name": "希腊字母"])
                 }
             }
-            .onChange(of: bridge.state.activeCategory) { _, category in
+            .onChange(of: snapshot.activeCategory) { _, category in
                 if shelf == "符号" && !["希腊字母", "运算与关系", "标记与函数"].contains(category) { shelf = "模板" }
             }
-            .popover(isPresented: $bridge.showLetterLibrary, arrowEdge: .bottom) { LetterLibrary(bridge: bridge) }
-            .popover(isPresented: $bridge.showFeatureLibrary, arrowEdge: .bottom) { FeatureLibrary(bridge: bridge) }
+            .popover(isPresented: Binding(get: { snapshot.showLetterLibrary }, set: { bridge.showLetterLibrary = $0 }), arrowEdge: .bottom) { LetterLibrary(bridge: bridge) }
+            .popover(isPresented: Binding(get: { snapshot.showFeatureLibrary }, set: { bridge.showFeatureLibrary = $0 }), arrowEdge: .bottom) { FeatureLibrary(bridge: bridge) }
             if shelf == "收藏" {
-                if bridge.state.favorites.isEmpty {
-                    Text(bridge.t("收藏常用公式后，可在这里快速插入。")).font(.caption).foregroundStyle(.secondary).frame(height: 100)
+                if snapshot.favorites.isEmpty {
+                    Text(t("收藏常用公式后，可在这里快速插入。")).font(.caption).foregroundStyle(.secondary).frame(height: 100)
                 } else {
-                    HorizontalToolStrip(title: bridge.t("收藏"), items: bridge.state.favorites, height: 100, itemWidth: 117,
-                                        previousLabel: bridge.t("向左翻页"), nextLabel: bridge.t("向右翻页")) { item in
+                    HorizontalToolStrip(title: t("收藏"), items: snapshot.favorites, height: 100, itemWidth: 117,
+                                        previousLabel: t("向左翻页"), nextLabel: t("向右翻页")) { item in
                             Button { bridge.invoke("nativeFavorite", argument: item.id) } label: {
                                 VStack(spacing: 6) {
                                     if let thumbnail = item.thumbnail {
                                         Image(nsImage: thumbnail).resizable().scaledToFit().frame(width: 85, height: 46)
                                     } else { Image(systemName: "function").font(.title2).frame(width: 85, height: 46) }
-                                    Text(bridge.t("收藏 \(item.id + 1)")).font(.caption2).foregroundStyle(.secondary)
+                                    Text(t("收藏 \(item.id + 1)")).font(.caption2).foregroundStyle(.secondary)
                                 }.padding(10)
                             }.buttonStyle(WorkbenchButtonStyle(surface: true))
-                                .disabled(bridge.state.busy || bridge.wordSessionActive && (bridge.state.readOnly || bridge.state.wordOutcomeUnknown || bridge.state.wordDocumentUnavailable))
+                                .disabled(snapshot.favoritesDisabled)
                     }
                 }
             } else {
-                HorizontalToolStrip(title: bridge.t("工具分类"), items: visibleCategories.map { ShelfCategory(id: $0) }, height: 30, itemWidth: 90, spacing: 4, revealID: bridge.state.activeCategory,
-                                    previousLabel: bridge.t("向左翻页"), nextLabel: bridge.t("向右翻页")) { item in
+                HorizontalToolStrip(title: t("工具分类"), items: visibleCategories.map { ShelfCategory(id: $0) }, height: 30, itemWidth: 90, spacing: 4, revealID: snapshot.activeCategory,
+                                    previousLabel: t("向左翻页"), nextLabel: t("向右翻页")) { item in
                             let category = item.id
-                            let isSelected = bridge.state.activeCategory == category
+                            let isSelected = snapshot.activeCategory == category
                             let tapCount = categoryTapCounts[category] ?? 0
+                            let iconKind = WorkbenchIconKind.forCategory(category)
+                            let categoryTint = WorkbenchIconPalette.color(for: iconKind, colorScheme: colorScheme)
                             Button {
                                 if !isSelected {
                                     categoryTapCounts[category, default: 0] += 1
@@ -279,27 +279,33 @@ struct TemplateShelf: View {
                             } label: {
                                 HStack(spacing: 5) {
                                     WorkbenchIcon(
-                                        kind: .forCategory(category),
-                                        tint: .accentColor,
+                                        kind: iconKind,
+                                        tint: categoryTint,
                                         size: 14,
                                         inverted: isSelected
                                     )
                                     .workbenchIconBounce(trigger: tapCount)
-                                    Text(bridge.t(category)).lineLimit(1)
+                                    Text(t(category)).lineLimit(1)
                                 }.font(.system(size: 11, weight: .medium)).padding(.horizontal, 4).fixedSize()
                             }
-                            .buttonStyle(WorkbenchButtonStyle(selected: isSelected, filledSelection: true, cornerRadius: 7))
-                            .workbenchOneShotSheen(trigger: reduceMotion ? 0 : tapCount, tint: .white, cornerRadius: 7)
+                            .buttonStyle(WorkbenchButtonStyle(tint: isSelected ? .accentColor : categoryTint, selected: isSelected, filledSelection: true, cornerRadius: WorkbenchMetrics.cornerRadius))
+                            .workbenchOneShotSheen(trigger: reduceMotion ? 0 : tapCount, tint: .white, cornerRadius: WorkbenchMetrics.cornerRadius)
                             .foregroundStyle(isSelected ? .white : .primary)
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
-                if bridge.state.activeCategory == "希腊字母" {
-                    CommonLetters(bridge: bridge)
+                if snapshot.activeCategory == "希腊字母" {
+                    CommonLetters(
+                        bridge: bridge,
+                        readOnly: snapshot.readOnly,
+                        lowercaseGreekFont: snapshot.lowercaseGreekFont,
+                        language: snapshot.language
+                    )
+                    .equatable()
                 } else {
-                    HorizontalToolStrip(title: bridge.t("模板"), items: currentTemplates, height: 82, itemWidth: 72,
-                                        previousLabel: bridge.t("向左翻页"), nextLabel: bridge.t("向右翻页")) { item in
+                    HorizontalToolStrip(title: t("模板"), items: currentTemplates, height: 82, itemWidth: 72,
+                                        previousLabel: t("向左翻页"), nextLabel: t("向右翻页")) { item in
                             let prioritizedInlineFraction = isWordInlineInsertion && TemplateShelfOrder.isSmallFraction(item)
-                            let tileShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            let tileShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
                             Button {
                                 if item.id == "matrix:custom" { bridge.openMatrixBuilder() }
                                 else { bridge.action("template", ["id": item.id]) }
@@ -310,7 +316,7 @@ struct TemplateShelf: View {
                                     } else {
                                         TemplateGlyph(item: item).frame(height: 37)
                                     }
-                                    Text(bridge.t(item.hint.isEmpty ? item.label : item.hint))
+                                    Text(t(item.hint.isEmpty ? item.label : item.hint))
                                         .font(.system(size: 11, weight: prioritizedInlineFraction ? .semibold : .regular))
                                         .foregroundStyle(prioritizedInlineFraction ? Color.accentColor : Color.primary.opacity(0.74))
                                         .lineLimit(1)
@@ -326,8 +332,8 @@ struct TemplateShelf: View {
                                     }
                                 }
                             }
-                            .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 0, cornerRadius: 9))
-                            .disabled(bridge.state.readOnly)
+                            .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 0, cornerRadius: WorkbenchMetrics.cardCornerRadius))
+                            .disabled(snapshot.readOnly)
                             .help(templateHelp(item))
                             .accessibilityHint(templateAccessibilityHint(item))
                     }
@@ -337,30 +343,6 @@ struct TemplateShelf: View {
         .padding(.horizontal, 18).padding(.top, 10).padding(.bottom, 10)
         .background(.regularMaterial)
         .overlay(alignment: .bottom) { Divider() }
-        .onChange(of: bridge.state.latex) { _, _ in
-            pendingFavoriteLatex = nil
-        }
-        .onChange(of: bridge.state.selected) { _, _ in
-            pendingFavoriteLatex = nil
-        }
-        .onChange(of: bridge.state.documentPath) { _, _ in
-            pendingFavoriteLatex = nil
-        }
-        .onChange(of: bridge.state.wordDocumentIdentity) { _, _ in
-            pendingFavoriteLatex = nil
-        }
-        .onReceive(bridge.$state) { state in
-            guard let expected = pendingFavoriteLatex else { return }
-            if state.messageError {
-                pendingFavoriteLatex = nil
-                return
-            }
-            if state.message == Self.favoriteAddedMessage,
-               state.favorites.first?.latex.trimmingCharacters(in: .whitespacesAndNewlines) == expected {
-                pendingFavoriteLatex = nil
-                favoriteSuccessCount += 1
-            }
-        }
     }
 }
 

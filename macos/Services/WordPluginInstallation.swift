@@ -10,6 +10,28 @@ enum WordPluginInstallationInterruption {
     }
 }
 
+enum WordPluginUpdateCheck {
+    static func needsUpdate(expectedManifest: [String: Any]?, installedFiles: [[String: Any]]?) -> Bool {
+        guard let expectedManifest, let installedFiles, !installedFiles.isEmpty else { return false }
+        let expectedVersion = expectedManifest["nativeVersion"] as? String
+        let installedVersion = installedFiles.first?["version"] as? String
+        if let expectedVersion, let installedVersion, expectedVersion != installedVersion {
+            return true
+        }
+        let expectedBundleSha = (expectedManifest["bundle"] as? [String: Any])?["treeSha256"] as? String
+        let installedBundleSha = installedFiles.first(where: { ($0["role"] as? String) == "native-bundle" })?["sha256"] as? String
+        if let expectedBundleSha, let installedBundleSha, expectedBundleSha != installedBundleSha {
+            return true
+        }
+        let expectedTemplateSha = (expectedManifest["template"] as? [String: Any])?["sha256"] as? String
+        let installedTemplateSha = installedFiles.first(where: { ($0["role"] as? String) == "startup-template" })?["sha256"] as? String
+        if let expectedTemplateSha, let installedTemplateSha, expectedTemplateSha != installedTemplateSha {
+            return true
+        }
+        return false
+    }
+}
+
 extension DesktopBridge {
     func presentDeferredWordSetup() {
         guard !deferredWordSetupPresented else { return }
@@ -335,17 +357,22 @@ extension DesktopBridge {
                     let errorCode = (completed["error"] as? [String: Any])?["code"] as? String
                     let nextOfficeAccess = ["WORD_SETTINGS_ACCESS_DENIED", "WORD_STARTUP_ACCESS_DENIED"].contains(errorCode ?? "")
                     if self.wordOfficeAccessRequired != nextOfficeAccess { self.wordOfficeAccessRequired = nextOfficeAccess }
-                    let expectedVersion = self.nativeArtifactURL?
+                    let expectedManifestURL = self.nativeArtifactURL?
                         .appendingPathComponent("artifact-manifest.json")
-                    let expected = expectedVersion.flatMap { try? Data(contentsOf: $0) }
-                        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["nativeVersion"] as? String
-                    let installedVersion = (completed["installedFiles"] as? [[String: Any]])?.first?["version"] as? String
+                    let expectedManifest = expectedManifestURL
+                        .flatMap { try? Data(contentsOf: $0) }
+                        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                    let expected = expectedManifest?["nativeVersion"] as? String
+                    let installedFiles = completed["installedFiles"] as? [[String: Any]]
                     // Kept only in this process. The export helper applies a fixed
                     // whitelist; error messages, paths and receipt IDs never leave it.
                     self.wordPluginDiagnosticInput["installation"] = completed
                     self.wordPluginDiagnosticInput["installationElapsedMs"] = elapsedMs
                     if let expected { self.wordPluginDiagnosticInput["expectedHelperVersion"] = expected }
-                    let needsUpdate = success && expected != nil && installedVersion != nil && expected != installedVersion
+                    let needsUpdate = success && WordPluginUpdateCheck.needsUpdate(
+                        expectedManifest: expectedManifest,
+                        installedFiles: installedFiles
+                    )
                     let nextPhase = success ? phase : ""
                     if self.wordPluginPhase != nextPhase { self.wordPluginPhase = nextPhase }
                     if self.wordPluginNeedsUpdate != needsUpdate { self.wordPluginNeedsUpdate = needsUpdate }

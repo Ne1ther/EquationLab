@@ -17,6 +17,10 @@ enum WorkbenchIconKind: Hashable {
     case ruler
     case formulaMenu
     case customMatrix
+    case presetPaper
+    case presetCompactPaper
+    case presetTwoColumn
+    case presetSlide
 
     static func forCategory(_ category: String) -> WorkbenchIconKind {
         switch category {
@@ -30,25 +34,141 @@ enum WorkbenchIconKind: Hashable {
     }
 }
 
+struct WorkbenchIconColorSpec: Equatable {
+    let red: Double
+    let green: Double
+    let blue: Double
+    let secondaryOpacity: Double
+
+    var color: Color {
+        Color(red: red, green: green, blue: blue)
+    }
+}
+
+/// Harmonious light/dark jewel-tone palette for workbench 16×16 duotone icons.
+/// Light mode uses calm, high-contrast jewel pigments (secondary fill ~0.17);
+/// dark mode lifts luminance for soft translucency (secondary fill ~0.24).
+enum WorkbenchIconPalette {
+    static let lightSecondaryOpacity: Double = 0.17
+    static let darkSecondaryOpacity: Double = 0.24
+    static let invertedSecondaryOpacity: Double = 0.30
+
+    static func spec(for kind: WorkbenchIconKind, colorScheme: ColorScheme) -> WorkbenchIconColorSpec {
+        let isDark = colorScheme == .dark
+        let secondary = isDark ? darkSecondaryOpacity : lightSecondaryOpacity
+        let rgb: (Double, Double, Double) = switch kind {
+        case .commonStructures, .presetPaper:
+            // Cobalt Blue
+            isDark ? (0.42, 0.68, 0.99) : (0.13, 0.41, 0.86)
+        case .integralsAndSums, .formulaMenu, .presetTwoColumn:
+            // Indigo
+            isDark ? (0.56, 0.58, 0.99) : (0.31, 0.30, 0.80)
+        case .matrices, .customMatrix, .presetCompactPaper:
+            // Teal
+            isDark ? (0.28, 0.80, 0.78) : (0.05, 0.53, 0.56)
+        case .greekLetters, .featureCatalog, .letterCatalog:
+            // Violet
+            isDark ? (0.74, 0.56, 0.99) : (0.50, 0.28, 0.82)
+        case .operatorsAndRelations:
+            // Sky
+            isDark ? (0.31, 0.76, 0.98) : (0.05, 0.49, 0.77)
+        case .accentsAndFunctions:
+            // Rose
+            isDark ? (0.98, 0.50, 0.65) : (0.79, 0.22, 0.43)
+        case .favorite:
+            // Amber
+            isDark ? (0.99, 0.72, 0.28) : (0.82, 0.48, 0.04)
+        case .ruler:
+            // Blue
+            isDark ? (0.43, 0.71, 0.99) : (0.13, 0.46, 0.86)
+        case .presetSlide:
+            // Coral-Orange (harmonizes with PowerPoint host accents)
+            isDark ? (0.99, 0.57, 0.38) : (0.84, 0.34, 0.14)
+        }
+        return WorkbenchIconColorSpec(red: rgb.0, green: rgb.1, blue: rgb.2, secondaryOpacity: secondary)
+    }
+
+    static func color(for kind: WorkbenchIconKind, colorScheme: ColorScheme) -> Color {
+        spec(for: kind, colorScheme: colorScheme).color
+    }
+
+    static func secondaryOpacity(for colorScheme: ColorScheme, inverted: Bool, muted: Bool) -> Double {
+        if inverted { return invertedSecondaryOpacity }
+        if muted { return colorScheme == .dark ? 0.20 : 0.13 }
+        return colorScheme == .dark ? darkSecondaryOpacity : lightSecondaryOpacity
+    }
+}
+
+struct WorkbenchIconHoverPose: Equatable {
+    let offsetY: CGFloat
+    let rotationDegrees: Double
+    let scale: CGFloat
+
+    static let resting = WorkbenchIconHoverPose(offsetY: 0, rotationDegrees: 0, scale: 1)
+
+    static func pose(for kind: WorkbenchIconKind, hovering: Bool, reduceMotion: Bool) -> WorkbenchIconHoverPose {
+        guard hovering, !reduceMotion else { return .resting }
+        switch kind {
+        case .favorite:
+            return WorkbenchIconHoverPose(offsetY: -0.5, rotationDegrees: 9.0, scale: 1.07)
+        case .commonStructures, .accentsAndFunctions:
+            return WorkbenchIconHoverPose(offsetY: -1.1, rotationDegrees: 0, scale: 1.04)
+        case .matrices, .customMatrix, .featureCatalog:
+            return WorkbenchIconHoverPose(offsetY: 0, rotationDegrees: 0, scale: 1.08)
+        case .integralsAndSums, .greekLetters, .operatorsAndRelations:
+            return WorkbenchIconHoverPose(offsetY: -0.75, rotationDegrees: 0, scale: 1.04)
+        case .letterCatalog, .ruler, .formulaMenu:
+            return WorkbenchIconHoverPose(offsetY: 0, rotationDegrees: -4.0, scale: 1.05)
+        case .presetPaper, .presetCompactPaper, .presetTwoColumn, .presetSlide:
+            return WorkbenchIconHoverPose(offsetY: -0.75, rotationDegrees: 0, scale: 1.05)
+        }
+    }
+}
+
+private struct WorkbenchControlHoveringKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var workbenchControlHovering: Bool {
+        get { self[WorkbenchControlHoveringKey.self] }
+        set { self[WorkbenchControlHoveringKey.self] = newValue }
+    }
+}
+
 struct WorkbenchIcon: View {
     let kind: WorkbenchIconKind
-    var tint: Color = .accentColor
+    var tint: Color? = nil
     var size: CGFloat = 14
     var inverted = false
     var muted = false
+    var hovering = false
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.workbenchControlHovering) private var controlHovering
+
+    private var resolvedTint: Color {
+        tint ?? WorkbenchIconPalette.color(for: kind, colorScheme: colorScheme)
+    }
 
     private var primaryColor: Color {
         if inverted { return .white }
-        if muted { return Color.primary.opacity(colorScheme == .dark ? 0.68 : 0.58) }
-        return tint
+        if muted { return Color.primary.opacity(colorScheme == .dark ? 0.64 : 0.56) }
+        return resolvedTint
     }
 
     private var secondaryColor: Color {
-        if inverted { return Color.white.opacity(0.34) }
-        if muted { return Color.primary.opacity(colorScheme == .dark ? 0.24 : 0.14) }
-        return tint.opacity(colorScheme == .dark ? 0.38 : 0.24)
+        let opacity = WorkbenchIconPalette.secondaryOpacity(for: colorScheme, inverted: inverted, muted: muted)
+        if inverted { return Color.white.opacity(opacity) }
+        if muted { return Color.primary.opacity(opacity) }
+        return resolvedTint.opacity(opacity)
+    }
+
+    private var isHovering: Bool { hovering || controlHovering }
+
+    private var hoverPose: WorkbenchIconHoverPose {
+        WorkbenchIconHoverPose.pose(for: kind, hovering: isHovering, reduceMotion: reduceMotion)
     }
 
     var body: some View {
@@ -63,6 +183,10 @@ struct WorkbenchIcon: View {
             draw(kind, in: &context)
         }
         .frame(width: size, height: size)
+        .scaleEffect(hoverPose.scale)
+        .rotationEffect(.degrees(hoverPose.rotationDegrees))
+        .offset(y: hoverPose.offsetY)
+        .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.72), value: isHovering)
         .accessibilityHidden(true)
     }
 
@@ -252,6 +376,52 @@ struct WorkbenchIcon: View {
             plus.move(to: CGPoint(x: 11.65, y: 9.55))
             plus.addLine(to: CGPoint(x: 11.65, y: 13.95))
             context.stroke(plus, with: primary, style: StrokeStyle(lineWidth: 1.65, lineCap: .round))
+
+        case .presetPaper:
+            // Classic academic paper page with title rule and formula line
+            context.fill(roundedRect(2.4, 1.4, 11.2, 13.2, r: 2.5), with: secondary)
+            var lines = Path()
+            lines.move(to: CGPoint(x: 4.8, y: 4.8))
+            lines.addLine(to: CGPoint(x: 11.2, y: 4.8))
+            lines.move(to: CGPoint(x: 4.8, y: 8.0))
+            lines.addLine(to: CGPoint(x: 11.2, y: 8.0))
+            lines.move(to: CGPoint(x: 4.8, y: 11.2))
+            lines.addLine(to: CGPoint(x: 8.8, y: 11.2))
+            context.stroke(lines, with: primary, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+
+        case .presetCompactPaper:
+            // Compact manuscript page with dense type lines
+            context.fill(roundedRect(2.4, 1.4, 11.2, 13.2, r: 2.5), with: secondary)
+            var lines = Path()
+            for y in [4.2, 6.8, 9.4, 12.0] {
+                lines.move(to: CGPoint(x: 4.7, y: y))
+                lines.addLine(to: CGPoint(x: y == 12.0 ? 9.2 : 11.3, y: y))
+            }
+            context.stroke(lines, with: primary, style: StrokeStyle(lineWidth: 1.35, lineCap: .round))
+
+        case .presetTwoColumn:
+            // Two-column IEEE journal sheet
+            context.fill(roundedRect(1.5, 1.8, 13.0, 12.4, r: 2.5), with: secondary)
+            var cols = Path()
+            for y in [4.9, 7.9, 10.9] {
+                cols.move(to: CGPoint(x: 3.6, y: y))
+                cols.addLine(to: CGPoint(x: 6.9, y: y))
+                cols.move(to: CGPoint(x: 9.1, y: y))
+                cols.addLine(to: CGPoint(x: 12.4, y: y))
+            }
+            context.stroke(cols, with: primary, style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
+
+        case .presetSlide:
+            // Widescreen presentation slide with stand & bold formula emphasis
+            context.fill(roundedRect(1.4, 2.2, 13.2, 9.0, r: 2.3), with: secondary)
+            var slide = Path()
+            slide.move(to: CGPoint(x: 4.4, y: 6.7))
+            slide.addLine(to: CGPoint(x: 11.6, y: 6.7))
+            slide.move(to: CGPoint(x: 8.0, y: 11.3))
+            slide.addLine(to: CGPoint(x: 8.0, y: 13.8))
+            slide.move(to: CGPoint(x: 5.5, y: 13.8))
+            slide.addLine(to: CGPoint(x: 10.5, y: 13.8))
+            context.stroke(slide, with: primary, style: StrokeStyle(lineWidth: 1.55, lineCap: .round))
         }
     }
 

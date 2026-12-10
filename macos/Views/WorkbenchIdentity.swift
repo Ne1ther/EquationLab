@@ -27,6 +27,97 @@ enum OfficeHostConnectionStatus: Equatable {
     case connected, partial, idle
 }
 
+struct IBMStripedWordmarkSpec: Equatable {
+    static let defaultStripeCount = 6
+    static let defaultSolidRatio: CGFloat = 0.64
+    static let defaultFontSize: CGFloat = 17
+    static let defaultTracking: CGFloat = -0.2
+    static let defaultVerticalBand: ClosedRange<CGFloat> = 0.0...1.0
+
+    static let standard = IBMStripedWordmarkSpec(
+        stripeCount: defaultStripeCount,
+        solidRatio: defaultSolidRatio,
+        fontSize: defaultFontSize,
+        tracking: defaultTracking,
+        verticalBand: defaultVerticalBand
+    )
+
+    let stripeCount: Int
+    let solidRatio: CGFloat
+    let fontSize: CGFloat
+    let tracking: CGFloat
+    let verticalBand: ClosedRange<CGFloat>
+
+    func stripeRects(in size: CGSize) -> [CGRect] {
+        guard size.width > 0, size.height > 0, stripeCount > 0 else { return [] }
+        let ratio = min(max(solidRatio, 0.1), 0.95)
+        let bandTop = size.height * verticalBand.lowerBound
+        let bandHeight = size.height * (verticalBand.upperBound - verticalBand.lowerBound)
+        guard bandHeight > 0 else { return [] }
+        let totalUnits = CGFloat(stripeCount - 1) + ratio
+        let pitch = bandHeight / totalUnits
+        let barHeight = pitch * ratio
+        return (0..<stripeCount).map { index in
+            CGRect(
+                x: 0,
+                y: bandTop + CGFloat(index) * pitch,
+                width: size.width,
+                height: barHeight
+            )
+        }
+    }
+
+    static func resolvedFont(size: CGFloat = defaultFontSize) -> Font {
+        if let rockwell = NSFont(name: "Rockwell-Bold", size: size) {
+            return Font(rockwell)
+        }
+        return .system(size: size, weight: .heavy, design: .serif)
+    }
+
+    static func inkColors(for colorScheme: ColorScheme) -> (top: Color, bottom: Color) {
+        if colorScheme == .dark {
+            return (
+                top: Color(red: 0.94, green: 0.95, blue: 0.97),
+                bottom: Color(red: 0.80, green: 0.82, blue: 0.86)
+            )
+        }
+        return (
+            top: Color(red: 0.20, green: 0.212, blue: 0.231),
+            bottom: Color(red: 0.125, green: 0.137, blue: 0.153)
+        )
+    }
+}
+
+struct IBMStripedWordmark: View {
+    var title: String = "Equation Lab"
+    var spec: IBMStripedWordmarkSpec = .standard
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let ink = IBMStripedWordmarkSpec.inkColors(for: colorScheme)
+        Text(title)
+            .font(IBMStripedWordmarkSpec.resolvedFont(size: spec.fontSize))
+            .tracking(spec.tracking)
+            .lineLimit(1)
+            .foregroundStyle(
+                LinearGradient(
+                    colors: [ink.top, ink.bottom],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .mask {
+                Canvas { context, size in
+                    for rect in spec.stripeRects(in: size) {
+                        context.fill(Path(rect), with: .color(.white))
+                    }
+                }
+            }
+            .fixedSize()
+            .accessibilityLabel(title)
+    }
+}
+
 struct WorkbenchIdentity: View {
     @Environment(\.colorScheme) private var colorScheme
     var body: some View {
@@ -34,8 +125,44 @@ struct WorkbenchIdentity: View {
             if let image = colorScheme == .dark ? WorkbenchArtwork.darkHeader : WorkbenchArtwork.header {
                 Image(nsImage: image).resizable().scaledToFit().frame(width: 47, height: 32).accessibilityHidden(true)
             }
-            Text("Equation Lab").font(.system(size: 16, weight: .semibold))
+            IBMStripedWordmark()
+                .offset(y: 3)
         }.fixedSize().accessibilityElement(children: .combine)
+    }
+}
+
+struct OfficeProductIcon: View, Equatable {
+    let product: OfficeHostProduct
+    var iconSize: CGFloat = 21
+
+    private var iconImage: NSImage? {
+        switch product {
+        case .word: WorkbenchArtwork.word
+        case .powerpoint: WorkbenchArtwork.powerpoint
+        case .office: WorkbenchArtwork.office
+        }
+    }
+
+    var body: some View {
+        if let image = iconImage {
+            Image(nsImage: image)
+                .resizable()
+                .renderingMode(.original)
+                .scaledToFit()
+                .frame(width: iconSize, height: iconSize)
+                .accessibilityHidden(true)
+        } else if product == .powerpoint {
+            Image(systemName: "play.rectangle.fill")
+                .foregroundStyle(.orange)
+                .font(.system(size: max(14, iconSize - 4), weight: .semibold))
+                .frame(width: iconSize, height: iconSize)
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: "doc.text")
+                .foregroundStyle(.tint)
+                .frame(width: iconSize, height: iconSize)
+                .accessibilityHidden(true)
+        }
     }
 }
 
@@ -58,14 +185,6 @@ struct OfficeProductLabel: View {
         return .office
     }
 
-    private var iconImage: NSImage? {
-        switch resolvedProduct {
-        case .word: WorkbenchArtwork.word
-        case .powerpoint: WorkbenchArtwork.powerpoint
-        case .office: WorkbenchArtwork.office
-        }
-    }
-
     private var titleKey: String {
         switch resolvedProduct {
         case .word: "Word 插件"
@@ -76,25 +195,7 @@ struct OfficeProductLabel: View {
 
     var body: some View {
         HStack(spacing: 7) {
-            if let image = iconImage {
-                Image(nsImage: image)
-                    .resizable()
-                    .renderingMode(.original)
-                    .scaledToFit()
-                    .frame(width: iconSize, height: iconSize)
-                    .accessibilityHidden(true)
-            } else if resolvedProduct == .powerpoint {
-                Image(systemName: "play.rectangle.fill")
-                    .foregroundStyle(.orange)
-                    .font(.system(size: max(14, iconSize - 4), weight: .semibold))
-                    .frame(width: iconSize, height: iconSize)
-                    .accessibilityHidden(true)
-            } else {
-                Image(systemName: "doc.text")
-                    .foregroundStyle(.tint)
-                    .frame(width: iconSize, height: iconSize)
-                    .accessibilityHidden(true)
-            }
+            OfficeProductIcon(product: resolvedProduct, iconSize: iconSize)
             if showsTitle { Text(bridge.t(titleKey)) }
         }
     }

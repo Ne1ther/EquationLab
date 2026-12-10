@@ -7,12 +7,80 @@ enum EditorLifecycleLog {
     static let logger = Logger(subsystem: "app.equationlab.mac", category: "EditorLifecycle")
 }
 
+enum RevealRefreshReason: Equatable {
+    case occlusionChanged
+    case becameKey
+    case becameActive
+    case explicitReveal
+}
+
+enum RevealRefreshDecision: Equatable {
+    case skip
+    case refreshSurface(dispatchResize: Bool)
+}
+
+struct RevealRefreshGate {
+    let throttleInterval: TimeInterval
+    private(set) var wasHiddenOrOccluded: Bool = true
+    private(set) var lastRefreshTimestamp: TimeInterval? = nil
+    private(set) var lastRefreshedBounds: CGSize? = nil
+
+    init(throttleInterval: TimeInterval = 0.12) {
+        self.throttleInterval = throttleInterval
+    }
+
+    mutating func markHidden() {
+        wasHiddenOrOccluded = true
+    }
+
+    mutating func evaluate(
+        windowVisible: Bool,
+        appActive: Bool,
+        windowOccluded: Bool,
+        boundsSize: CGSize,
+        now: TimeInterval
+    ) -> RevealRefreshDecision {
+        if !windowVisible || windowOccluded {
+            wasHiddenOrOccluded = true
+            return .skip
+        }
+        guard appActive else { return .skip }
+
+        let boundsChanged: Bool
+        if let previous = lastRefreshedBounds {
+            boundsChanged = abs(previous.width - boundsSize.width) > 0.5 || abs(previous.height - boundsSize.height) > 0.5
+        } else {
+            boundsChanged = false
+        }
+
+        let revealedFromHidden = wasHiddenOrOccluded
+        if let last = lastRefreshTimestamp, now - last < throttleInterval, !boundsChanged {
+            if revealedFromHidden { wasHiddenOrOccluded = false }
+            return .skip
+        }
+
+        guard revealedFromHidden || boundsChanged else {
+            return .skip
+        }
+
+        wasHiddenOrOccluded = false
+        lastRefreshTimestamp = now
+        lastRefreshedBounds = boundsSize
+        return .refreshSurface(dispatchResize: boundsChanged)
+    }
+}
+
 final class EquationWKWebView: WKWebView {
     let lifecycleID = UUID().uuidString
     private var revealRefreshScheduled = false
+    private var revealGate = RevealRefreshGate()
 
     func recordLifecycle(_ event: String) {
         EditorLifecycleLog.logger.info("\(event, privacy: .public) editor=\(self.lifecycleID, privacy: .public)")
+    }
+
+    func markHidden() {
+        revealGate.markHidden()
     }
 
     override func selectAll(_ sender: Any?) {
@@ -35,7 +103,13 @@ final class EquationWKWebView: WKWebView {
         NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSApplication.didBecomeActiveNotification, object: nil)
 
-        guard let window else { return }
+        guard let window else {
+            revealGate.markHidden()
+            return
+        }
+        if !window.isVisible || !window.occlusionState.contains(.visible) {
+            revealGate.markHidden()
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(windowWasRevealed(_:)), name: NSWindow.didChangeOcclusionStateNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(windowBecameKey(_:)), name: NSWindow.didBecomeKeyNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(applicationBecameActive(_:)), name: NSApplication.didBecomeActiveNotification, object: nil)
@@ -43,24 +117,41 @@ final class EquationWKWebView: WKWebView {
 
     deinit { NotificationCenter.default.removeObserver(self) }
 
-    /// Refresh the retained editor surface after its window is shown or the app
-    /// returns to the foreground. This preserves MathLive's document, focus,
-    /// selection and undo history.
+    /// Refresh the retained editor surface after its window transitions back from
+    /// hidden or occluded state, deduplicating back-to-back activation events so
+    /// already-visible windows do not flash or reflow needlessly.
     func refreshAfterReveal() {
+        if let window, !window.isVisible || !window.occlusionState.contains(.visible) {
+            revealGate.markHidden()
+            return
+        }
         guard window?.isVisible == true, NSApp.isActive, !revealRefreshScheduled else { return }
         revealRefreshScheduled = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.revealRefreshScheduled = false
-            guard self.window?.isVisible == true, NSApp.isActive else { return }
+            guard let window = self.window else {
+                self.revealGate.markHidden()
+                return
+            }
+            let occluded = !window.occlusionState.contains(.visible)
+            let decision = self.revealGate.evaluate(
+                windowVisible: window.isVisible,
+                appActive: NSApp.isActive,
+                windowOccluded: occluded,
+                boundsSize: self.bounds.size,
+                now: CFAbsoluteTimeGetCurrent()
+            )
+            guard case .refreshSurface(let dispatchResize) = decision else { return }
 
             self.needsLayout = true
             self.layoutSubtreeIfNeeded()
             self.setNeedsDisplay(self.bounds)
             self.layer?.setNeedsDisplay()
-            self.displayIfNeeded()
-            self.window?.displayIfNeeded()
-            self.evaluateJavaScript("window.dispatchEvent(new Event('resize')); window.nativeRefreshEditorSurface?.()", completionHandler: nil)
+            let script = dispatchResize
+                ? "window.dispatchEvent(new Event('resize')); window.nativeRefreshEditorSurface?.()"
+                : "window.nativeRefreshEditorSurface?.()"
+            self.evaluateJavaScript(script, completionHandler: nil)
             self.recordLifecycle("reveal_refresh")
         }
     }
@@ -94,6 +185,7 @@ final class EquationWKWebView: WKWebView {
         evaluateJavaScript("""
             document.documentElement.dataset.appearance = '\(appearance)';
             for (const [key, value] of Object.entries(\(json))) document.documentElement.style.setProperty(key, value);
+            window.syncPreviewBackdropControl?.();
             """, completionHandler: nil)
     }
 }
