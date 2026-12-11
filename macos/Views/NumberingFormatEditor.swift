@@ -342,6 +342,8 @@ struct NumberingFormatEditor: View {
                 placementRow(modeField)
             }
 
+            compactInlineRow
+
             if chapterField != nil || sectionField != nil {
                 HStack(spacing: 10) {
                     if let chapterField {
@@ -438,6 +440,29 @@ struct NumberingFormatEditor: View {
         }
     }
 
+    private var compactInlineRow: some View {
+        HStack(alignment: .center, spacing: 5) {
+            Text(t("行内紧凑防撑行"))
+                .font(.caption)
+                .foregroundStyle(.primary)
+            Image(systemName: "questionmark.circle")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .help(t("新建行内公式上下留白缩至 0.5 pt，减少 1.5 倍行距撑开"))
+                .accessibilityLabel(t("新建行内公式上下留白缩至 0.5 pt，减少 1.5 倍行距撑开"))
+            Spacer(minLength: 4)
+            Toggle(t("行内紧凑防撑行"), isOn: Binding(
+                get: { snapshot.compactInlineBox },
+                set: { bridge.action("setCompactInlineBox", ["value": $0]) }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .disabled(snapshot.busy)
+            .help(t("新建行内公式上下留白缩至 0.5 pt，减少 1.5 倍行距撑开"))
+        }
+    }
+
     private func counterField(_ counter: EditorField) -> some View {
         HStack(spacing: 6) {
             Text(bridge.t(counter.label))
@@ -515,6 +540,10 @@ struct NumberingFormatEditor: View {
         if !field.disabled {
             result.append((label("生效范围", "Scope"), scopeConsequenceText))
         }
+        result.append((
+            t("行内紧凑防撑行"),
+            t("新建行内公式上下留白缩至 0.5 pt，减少 1.5 倍行距撑开")
+        ))
         result.append((
             label("章与节计数", "Chapter & section"),
             bridge.t("章、节来自当前位置的编号字段；修改后从当前公式重新起号，无需先给 Word 标题分章。")

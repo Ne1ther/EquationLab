@@ -543,6 +543,7 @@ struct FormatInspector: View {
                     Button(label("当前公式", "Current equation")) { bridge.invoke("nativeDocumentTypographyPlan", argument: "current") }
                         .disabled(snapshot.selected == nil)
                     Button(label("全文公式（另存副本）", "All equations in a copy")) { bridge.invoke("nativeDocumentTypographyPlan", argument: "all") }
+                    Button(label("瘦身全文行内公式（防撑行 · 另存副本）", "Compact all inline equations (copy)")) { bridge.invoke("nativeDocumentTypographyPlan", argument: "compact-inline") }
                     Button(label("保存文档预设（另存副本）", "Store document preset in a copy")) { bridge.invoke("nativeDocumentTypographyPlan", argument: "future") }
                     Divider()
                     Button(label("将文档预设载入当前草稿", "Load document preset into draft")) { bridge.invoke("nativeUseDocumentTypography") }

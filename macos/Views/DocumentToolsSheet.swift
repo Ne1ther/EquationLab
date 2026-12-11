@@ -145,6 +145,9 @@ struct DocumentToolsSheet: View {
         if audit, row["code"] as? String == "unreadable-equation" {
             return label("无法读取这条公式的原生 MathType 数据。", "The native MathType data for this equation could not be read.")
         }
+        if isCompactInlineOnly {
+            return label("无法安全压缩此行内公式，已保留原始公式数据。", "Could not safely compact this inline equation. The original equation data was preserved.")
+        }
         if isTypographyPlan || result["schema"] as? String == "equationlab.document-typography-result.v1" {
             return label("无法安全应用所选样式，已保留原始公式数据。", "The selected typography could not be applied safely. The original equation data was preserved.")
         }
@@ -165,6 +168,8 @@ struct DocumentToolsSheet: View {
     private var documentDefaultChanged: Bool { result["documentDefaultChanged"] as? Bool ?? false }
     private var requiresWordFieldUpdate: Bool { result["requiresWordFieldUpdate"] as? Bool ?? false }
     private var presetChanged: Bool { result["presetChanged"] as? Bool ?? false }
+    private var isCompactInlineEnabled: Bool { options["compactInline"] as? Bool == true }
+    private var isCompactInlineOnly: Bool { isTypographyPlan && isCompactInlineEnabled && options["typography"] == nil && options["preset"] == nil }
     private var isTypographyPresetOnly: Bool { isTypographyPlan && options["preset"] != nil && allTargets.isEmpty }
     private var isNumberingFutureOnly: Bool { isNumberingPlan && numberingScope == "future" }
     private var isFutureOnlyPreflight: Bool { isNumberingFutureOnly || isTypographyPresetOnly }
@@ -173,6 +178,7 @@ struct DocumentToolsSheet: View {
         if saved { return label("副本已保存", "Copy saved") }
         if audit { return label("编号与引用检查", "Numbering and references") }
         if isNumberingPlan { return label("编号修改预检", "Numbering change preview") }
+        if isCompactInlineOnly { return label("行内公式紧凑瘦身预检", "Compact inline equations preview") }
         if isTypographyPlan { return label("样式批量修改预检", "Typography change preview") }
         return label("文档修改预检", "Document change preview")
     }
@@ -181,6 +187,7 @@ struct DocumentToolsSheet: View {
         if saved { return "checkmark.circle.fill" }
         if audit { return "checklist" }
         if isNumberingPlan { return "list.number" }
+        if isCompactInlineOnly { return "rectangle.compress.vertical" }
         return "textformat"
     }
 
@@ -401,6 +408,9 @@ struct DocumentToolsSheet: View {
         if isTypographyPresetOnly {
             return label("作用范围：仅保存文档样式预设（后续新公式）", "Scope: Document preset for new equations only")
         }
+        if isCompactInlineOnly {
+            return label("作用范围：全文行内公式（仅压缩留白，不改字体字号）", "Scope: All inline equations (compact padding only)")
+        }
         if allTargets.count == 1 {
             return label("作用范围：当前公式", "Scope: Current equation")
         }
@@ -443,6 +453,12 @@ struct DocumentToolsSheet: View {
             return presetChanged
                 ? label("不会改动任何已有公式；仅在副本中写入文档样式预设，供后续新建公式载入。", "Existing equations are untouched. Only the document style preset for future equations is saved in the copy.")
                 : label("不会改动任何已有公式；文档中已存有相同的样式预设。", "Existing equations are untouched. The saved document preset already matches.")
+        }
+        if isCompactInlineOnly {
+            return label("仅将正文行内公式的上下留白缩至 0.5 pt 并同步基线位置，保留原始 MTEF 公式字节、字体字号与全部独立/编号公式。", "Compacts inline equations to 0.5 pt vertical padding with matching baseline position while preserving original MTEF bytes, fonts, sizes, and all display/numbered equations.")
+        }
+        if isCompactInlineEnabled {
+            return label("按当前字体与字号更新预检通过的公式，并将正文行内公式同步压缩为紧凑盒；保留原公式中的局部样式与字号，跳过项保持原样。", "Updates ready equations with the current typography and compacts inline equation boxes while preserving explicit local styles and sizes; skipped equations remain unchanged.")
         }
         return label("按当前字体与字号更新预检通过的公式，并尽量保留原公式中的局部样式与字号；跳过项保持原样。", "Updates ready equations with the current typography while preserving explicit local styles and sizes; skipped equations remain unchanged.")
     }

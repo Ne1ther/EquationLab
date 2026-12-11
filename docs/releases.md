@@ -1,5 +1,17 @@
 # 版本记录
 
+## 0.8.5 · build123
+
+- **行内紧凑盒（防撑行）默认开启**。新建**行内公式**默认启用紧凑包围盒：上下透明留白收紧至 `0.5 pt`、左右保留 `1.0 pt` 防斜体切边，按真实矢量墨水收敛高度并写入精准基线下移 `<w:position>`，在 Word 1.5 倍等行距正文中不再额外撑开行高；**独立居中**与**编号公式**保持原版 MathType 7.8 `+2 pt` 留白不变，双击原地编辑已有公式继续保留原基线不飘移。
+- **右侧「文档」面板持久化开关**。在右侧 `文档 → Word 编排 → 公式位置` 下方新增原生开关 **「行内紧凑防撑行」**（默认开启并持久化记忆，接入细粒度状态隔离不影响大文档打字性能），需要时可随时切回原版 MathType `+2 pt` 留白。
+- **存量文档一键「瘦身全文行内公式（另存副本）」**。在 `文档 → 应用当前公式样式…` 中新增 **「瘦身全文行内公式（防撑行 · 另存副本）」**，自动识别正文里的行内公式并批量压缩预览框尺寸与 `<w:position>` 基线，自动跳过独立居中与编号公式，原 MTEF 二进制字节不变，二次运行幂等；使用「全文公式（另存副本）」批量修改字体字号时，只要开关处于开启状态也会一并收紧行内公式。
+
+- **Compact Inline Box enabled by default.** Newly inserted **inline equations** now use tight vertical padding (`0.5 pt` top/bottom, `1.0 pt` left/right to protect italic overhangs) fitted to actual vector ink with precise `<w:position>` baseline lowering so Word body paragraphs (such as 1.5x line spacing) are no longer pushed apart; **centered display** and **numbered equations** keep classic MathType 7.8 `+2 pt` padding, and double-click in-place edits retain their existing baselines.
+- **Persisted toggle in the Document inspector.** Adds a native **Compact inline box** switch under `Document → Word layout → Placement` (on by default, persisted across sessions, and isolated from keystroke redraws) so you can return to classic MathType padding whenever needed.
+- **One-click batch tightening for existing manuscripts.** Adds **Tighten inline equations (Save copy)** under `Document → Apply current equation style…` to automatically detect inline equations in saved `.docx` files and compact their preview boxes and `<w:position>` baselines while skipping display/numbered equations and leaving MTEF bytes untouched (idempotent on repeat runs). Running full-document batch typography with the toggle enabled also tightens inline equations in the same pass.
+
+[下载 0.8.5 · Download 0.8.5](https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.5)
+
 ## 0.8.4 · build122
 
 - **原生 macOS 界面精修与编辑体验打磨**。顶部工具栏、侧栏与模板栏换装 16×16 双色矢量图标、渐进连续圆角与柔和悬浮微动效；顶栏启用与 `e²Lab` 图标呼应的 6 条横纹 `Equation Lab` 字标；预览画布支持自动跟随深浅色外观，新增底部 4 模式视图切换（分栏 / 预览 / LaTeX / 专注）与粘贴自动去 LaTeX 定界符；右侧「文档」面板合并重复编号卡片、精简帮助文案，并统一 5 家 AI 客户端官方图标为圆角徽章；保存写回 Word 后保留当前选中公式定位，并减少切公式与回写时的窗口闪烁。

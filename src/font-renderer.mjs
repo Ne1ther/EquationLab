@@ -199,7 +199,7 @@ export async function renderNative(ole,options={}){
  return result;
 }
 
-async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnknownExtensions=false}={}){
+async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnknownExtensions=false,compactInline=false}={}){
  const inspected=inspectOle(ole),{parsed}=inspected;
  function validatePreferenceDigits(nodes){for(const n of nodes){
   // MTEF defines numeric digits0..9, decimal A and minus B. C/D/E in
@@ -365,18 +365,37 @@ async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnk
  // top-line M0 ascent floor, round ascent/descent/width UP to whole points,
  // then inflate all four sides by 2pt so Word line spacing and baseline depth
  // match Windows MathType WMF boxes.
- const ink=vectorInkBounds(vectorPdfRequest(svg,1,1)),picturePadding=2,unitsPerPt=1000/full;
- const minX=Math.min(x,ink?.[0]??x),minY=Math.min(y,ink?.[1]??y),maxX=Math.max(x+w,ink?.[2]??x+w),maxY=Math.max(y+h,ink?.[3]??y+h);
- const ceilPt=v=>Math.ceil(Math.max(0,v)-1e-6);
- const lineMinAscentPt=(layout.lineMinAscent??0)*full;
- const rawWidthPt=Math.max(0,(maxX-minX)*full/1000);
- const rawAscentPt=Math.max(lineMinAscentPt,-minY*full/1000);
- const rawDescentPt=Math.max(0,maxY*full/1000);
- const totalBodyHeight=ceilPt(rawAscentPt+rawDescentPt);
- const bodyDescent=Math.min(totalBodyHeight,ceilPt(rawDescentPt));
- const ascent=totalBodyHeight-bodyDescent+picturePadding,descent=bodyDescent+picturePadding;
- const width=Math.max(2,ceilPt(rawWidthPt))+2*picturePadding,height=ascent+descent,depth=descent;
- const boxMinX=minX-picturePadding*unitsPerPt,boxMinY=-ascent*unitsPerPt;
+ const ink=vectorInkBounds(vectorPdfRequest(svg,1,1)),unitsPerPt=1000/full;
+ let ascent,descent,width,height,depth,boxMinX,boxMinY;
+ if(compactInline){
+  const padV=0.5,padH=1.0;
+  const [minX,minY,maxX,maxY]=ink??[x,y,x+w,y+h];
+  const q=v=>Math.ceil(Math.max(0,v)*4-1e-6)/4;
+  ascent=Math.max(0.5,q(-minY*full/1000)+padV);
+  descent=q(maxY*full/1000)+padV;
+  width=Math.max(2,q((maxX-minX)*full/1000)+2*padH);
+  height=Math.max(2,ascent+descent);
+  depth=descent;
+  boxMinX=minX-padH*unitsPerPt;
+  boxMinY=-ascent*unitsPerPt;
+ }else{
+  const picturePadding=2;
+  const minX=Math.min(x,ink?.[0]??x),minY=Math.min(y,ink?.[1]??y),maxX=Math.max(x+w,ink?.[2]??x+w),maxY=Math.max(y+h,ink?.[3]??y+h);
+  const ceilPt=v=>Math.ceil(Math.max(0,v)-1e-6);
+  const lineMinAscentPt=(layout.lineMinAscent??0)*full;
+  const rawWidthPt=Math.max(0,(maxX-minX)*full/1000);
+  const rawAscentPt=Math.max(lineMinAscentPt,-minY*full/1000);
+  const rawDescentPt=Math.max(0,maxY*full/1000);
+  const totalBodyHeight=ceilPt(rawAscentPt+rawDescentPt);
+  const bodyDescent=Math.min(totalBodyHeight,ceilPt(rawDescentPt));
+  ascent=totalBodyHeight-bodyDescent+picturePadding;
+  descent=bodyDescent+picturePadding;
+  width=Math.max(2,ceilPt(rawWidthPt))+2*picturePadding;
+  height=ascent+descent;
+  depth=descent;
+  boxMinX=minX-picturePadding*unitsPerPt;
+  boxMinY=-ascent*unitsPerPt;
+ }
  svg=svg.replace(/viewBox="[^"]+"/,`viewBox="${boxMinX} ${boxMinY} ${width*unitsPerPt} ${height*unitsPerPt}"`);
  svg=svg.replace(/width="[^"]+"/,`width="${width}pt"`).replace(/height="[^"]+"/,`height="${height}pt"`);
  if(width*height*16>32_000_000)throw Error('公式预览超过像素限制，请减小字号或拆分公式');
@@ -462,8 +481,8 @@ export function alignWordPreviewBaseline(rendered,wordLayout){
  return {...rendered,svg,height:nextHeight,depth:rendered.depth+desiredPad};
 }
 
-export async function nativePdf(ole,{forWord=false,wordLayout,thumbnail}={}){
- const rawRendered=await renderNativeInternal(ole,{raster:false});
+export async function nativePdf(ole,{forWord=false,wordLayout,thumbnail,compactInline=false}={}){
+ const rawRendered=await renderNativeInternal(ole,{raster:false,compactInline});
  const rendered=forWord?alignWordPreviewBaseline(rawRendered,wordLayout):rawRendered;
  const {width,height}=forWord?wordPreviewBox(rendered,wordLayout):rendered;
  const request=vectorPdfRequest(rendered.svg,width,height,{textGlyphs:rawRendered.textGlyphs});

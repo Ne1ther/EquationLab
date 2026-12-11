@@ -865,7 +865,7 @@ test('Insertion submits the formula and layout, waits for Word acknowledgement, 
  releaseInsert.resolve();await statusStarted.promise;
  assert.equal(c.wordTicket,ticket);assert.equal(c.mf.value,draft);assert.equal(c.wordSaveQueued,true,'an acknowledgement means the native Word operation is still pending');
  releaseStatus.resolve();assert.equal(await commit,true);
- assert.deepEqual(JSON.parse(JSON.stringify(insertedPayload)),{ticket,input:activePath,latex:draft,layout:insertionLayout,typography:null});
+ assert.deepEqual(JSON.parse(JSON.stringify(insertedPayload)),{ticket,input:activePath,latex:draft,layout:insertionLayout,compactInline:true,typography:null});
  assert.equal(statusCalls,1);assert.equal(c.wordTicket,null);assert.equal(c.source,null);assert.equal(c.selected,null);assert.equal(c.mf.value,'');
  assert.equal(editor.calls.filter(call=>call.action==='wordSessionSave').length,0);
  assert.equal(editor.calls.filter(call=>call.action==='wordSessionInsert').length,1);

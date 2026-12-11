@@ -131,6 +131,7 @@ struct InspectorRenderSnapshot: Equatable {
     var wordInsertionEquation: Int? = nil
     var canArrange = false
     var arrangeAll = false
+    var compactInlineBox = true
     var wordDocumentLoading = false
     var wordDocumentLoadFailed = false
     var documentToolAvailability: DocumentToolAvailability = .noDocument
@@ -153,6 +154,7 @@ struct InspectorRenderSnapshot: Equatable {
         lhs.wordInsertionEquation == rhs.wordInsertionEquation &&
         lhs.canArrange == rhs.canArrange &&
         lhs.arrangeAll == rhs.arrangeAll &&
+        lhs.compactInlineBox == rhs.compactInlineBox &&
         lhs.wordDocumentLoading == rhs.wordDocumentLoading &&
         lhs.wordDocumentLoadFailed == rhs.wordDocumentLoadFailed &&
         lhs.documentToolAvailability == rhs.documentToolAvailability &&
@@ -370,6 +372,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             wordInsertionEquation: state.wordInsertionEquation,
             canArrange: state.canArrange,
             arrangeAll: state.arrangeAll,
+            compactInlineBox: state.compactInlineBox,
             wordDocumentLoading: state.wordDocumentLoading,
             wordDocumentLoadFailed: state.wordDocumentLoadFailed,
             documentToolAvailability: DocumentToolAvailability(state: state),
@@ -1379,6 +1382,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     func action(_ action: String, _ payload: [String: Any] = [:]) {
         guard !updateInstallInputSuspended else { return }
         if action == "category", let name = payload["name"] as? String, state.categories.contains(name) { state.activeCategory = name }
+        if (action == "setCompactInlineBox" || action == "compactInlineBox"), let enabled = payload["value"] as? Bool { state.compactInlineBox = enabled }
         let start = DispatchTime.now().uptimeNanoseconds
         webView?.callAsyncJavaScript("return await window.workbenchAction(action, payload)", arguments: ["action": action, "payload": payload], in: nil, in: .page) { [weak self] result in
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000

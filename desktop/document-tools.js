@@ -34,11 +34,18 @@
  window.nativeDocumentAudit=()=>perform(async()=>{const binding=input(),document=source,ticket=wordTicket;const result=await native('documentAudit',binding);if(!same({source:document,ticket,binding}))throw Error('文档已变化，请重新检查');await show('audit',result,binding);});
  window.nativeUseDocumentTypography=()=>perform(async()=>{const preset=source?.documentTypographyPreset;if(!preset)throw Error('当前文档没有可用的样式预设');window.desktopTypographyRestorePatch?.(preset.typography);changed();message('文档预设已载入当前草稿，提交后生效。');});
  window.nativeDocumentTypographyPlan=scope=>perform(async()=>{
-  const snapshot=window.desktopTypographySnapshot?.();if(!snapshot)throw Error('当前公式设置尚未就绪');const typography=JSON.parse(JSON.stringify(snapshot));
-  if(!['current','all','future'].includes(scope))throw Error('无效的样式应用范围');
-  const indices=scope==='all'&&source?copyObjects(source).map(item=>item.index):scope==='current'&&selected?[selected.index]:[];
+  if(!['current','all','future','compact-inline'].includes(scope))throw Error('无效的样式应用范围');
   if(scope==='current'&&!selected)throw Error('请先选择公式');
-  const options={indices,...scope==='future'?{preset:{name:'Document formula style',scope:'new-equations',typography}}:{typography}};
+  let indices,options;
+  if(scope==='compact-inline'){
+   indices=source?copyObjects(source).map(item=>item.index):[];
+   options={indices,compactInline:true};
+  }else{
+   const snapshot=window.desktopTypographySnapshot?.();if(!snapshot)throw Error('当前公式设置尚未就绪');const typography=JSON.parse(JSON.stringify(snapshot));
+   indices=scope==='all'&&source?copyObjects(source).map(item=>item.index):scope==='current'&&selected?[selected.index]:[];
+   const compactInlineEnabled=typeof window.getCompactInlineBox==='function'?window.getCompactInlineBox()===true:(typeof compactInlineBox==='boolean'?compactInlineBox:false);
+   options={indices,...scope==='future'?{preset:{name:'Document formula style',scope:'new-equations',typography}}:{typography,...compactInlineEnabled?{compactInline:true}:{}}};
+  }
   const context=await copyBinding();if(!context)return;
   const result=await native('documentTypographyPreflight',{...context.binding,options});if(!same(context))throw Error('文档已变化，请重新预检');
   checkCopyTargets(context,result,indices,'beforeNativeSha256');

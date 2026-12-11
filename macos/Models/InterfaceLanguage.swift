@@ -389,6 +389,12 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "中文五号":"Compact 10.5",
         "IEEE 双栏":"IEEE Two-Col",
         "PPT 演示":"Slide 20 pt",
-        "已自动去除首尾 LaTeX 定界符":"Trimmed outer LaTeX delimiters on paste"
+        "已自动去除首尾 LaTeX 定界符":"Trimmed outer LaTeX delimiters on paste",
+        "行内紧凑防撑行":"Compact inline box",
+        "新建行内公式上下留白缩至 0.5 pt，减少 1.5 倍行距撑开":"Reduces vertical padding of new inline equations to 0.5 pt to minimize 1.5× line spacing expansion.",
+        "瘦身全文行内公式（防撑行 · 另存副本）":"Compact all inline equations (copy)",
+        "行内公式紧凑瘦身预检":"Compact inline equations preview",
+        "非行内公式，保留原有留白。":"Equation is not inline",
+        "此行内公式已是紧凑盒尺寸。":"Inline spacing is already compact"
     ]
 }

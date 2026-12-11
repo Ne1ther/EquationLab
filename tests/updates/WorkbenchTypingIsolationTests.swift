@@ -199,4 +199,50 @@ final class WorkbenchTypingIsolationTests: XCTestCase {
         XCTAssertEqual(bridge.templateShelfStore.snapshot.favoriteSuccessCount, 1)
         XCTAssertEqual(bridge.sidebarStore.snapshot.favorites.count, 1)
     }
+
+    func testCompactInlineBoxParsingAndIsolatedInspectorPublishing() throws {
+        let bridge = try populatedBridge(rowCount: 40)
+
+        // Default is true when unset in payload
+        XCTAssertTrue(bridge.state.compactInlineBox)
+        XCTAssertTrue(bridge.inspectorStore.snapshot.compactInlineBox)
+
+        var sidebarPublishes = 0
+        var inspectorPublishes = 0
+        var templateShelfPublishes = 0
+        var actionPublishes = 0
+
+        let subs = [
+            bridge.sidebarStore.objectWillChange.sink { _ in sidebarPublishes += 1 },
+            bridge.inspectorStore.objectWillChange.sink { _ in inspectorPublishes += 1 },
+            bridge.templateShelfStore.objectWillChange.sink { _ in templateShelfPublishes += 1 },
+            bridge.editorActionStore.objectWillChange.sink { _ in actionPublishes += 1 }
+        ]
+        defer { subs.forEach { $0.cancel() } }
+
+        // Toggling compactInlineBox via payload updates only InspectorRenderStore
+        try bridge.applyWorkbenchStatePayload(["compactInlineBox": false])
+        XCTAssertFalse(bridge.state.compactInlineBox)
+        XCTAssertFalse(bridge.inspectorStore.snapshot.compactInlineBox)
+        XCTAssertEqual(inspectorPublishes, 1)
+        XCTAssertEqual(sidebarPublishes, 0)
+        XCTAssertEqual(templateShelfPublishes, 0)
+        XCTAssertEqual(actionPublishes, 0)
+
+        // Pure typing keystrokes do not republish InspectorRenderStore
+        try bridge.applyWorkbenchStatePayload(["latex": "x_i^2 + y_j"])
+        XCTAssertEqual(inspectorPublishes, 1)
+        XCTAssertEqual(sidebarPublishes, 0)
+
+        // Optimistic action updates state & inspectorStore immediately
+        bridge.action("setCompactInlineBox", ["value": true])
+        XCTAssertTrue(bridge.state.compactInlineBox)
+        XCTAssertTrue(bridge.inspectorStore.snapshot.compactInlineBox)
+        XCTAssertEqual(inspectorPublishes, 2)
+        XCTAssertEqual(sidebarPublishes, 0)
+
+        // Localization strings exist for English
+        XCTAssertEqual(InterfaceLanguage.english.text("行内紧凑防撑行"), "Compact inline box")
+        XCTAssertEqual(InterfaceLanguage.english.text("瘦身全文行内公式（防撑行 · 另存副本）"), "Compact all inline equations (copy)")
+    }
 }

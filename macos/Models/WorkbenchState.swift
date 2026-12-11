@@ -511,6 +511,7 @@ struct WorkbenchState: Decodable {
     var canArrange = false
     var canFactoryReset = false
     var arrangeAll = false
+    var compactInlineBox = true
     var zoom = 0
     var effectiveZoom = 100
     var keyboardVisible = false
@@ -615,6 +616,7 @@ struct WorkbenchState: Decodable {
         if let v = try value("canArrange", Bool.self) { canArrange = v }
         if let v = try value("canFactoryReset", Bool.self) { canFactoryReset = v }
         if let v = try value("arrangeAll", Bool.self) { arrangeAll = v }
+        if let v = try value("compactInlineBox", Bool.self) { compactInlineBox = v }
         if let v = try value("zoom", Int.self) { zoom = v }
         if let v = try value("effectiveZoom", Int.self) { effectiveZoom = v }
         if let v = try value("keyboardVisible", Bool.self) { keyboardVisible = v }

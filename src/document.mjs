@@ -52,18 +52,20 @@ function objectRun(n,p) {
   return `<w:r><w:rPr><w:position w:val="${-Math.round(p.depth*2)}"/></w:rPr><w:object w:dxaOrig="${Math.round(p.width*20)}" w:dyaOrig="${Math.round(p.height*20)}">${equationPictureShapeType(typeId)}<v:shape id="_x0000_i${1024+n}" type="#${typeId}" style="width:${p.width.toFixed(3)}pt;height:${p.height.toFixed(3)}pt" o:ole=""><v:imagedata r:id="rImg${n}" o:title=""/></v:shape><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" ShapeID="_x0000_i${1024+n}" DrawAspect="Content" ObjectID="_${1700000000+n}" r:id="rOle${n}"/></w:object></w:r>`;
 }
 
-export async function createDocx(equations,{fragment=false,references=[],initializeContext=true,numberingFamily='equationlab',insertionBody=false}={}) {
+export async function createDocx(equations,{fragment=false,references=[],initializeContext=true,numberingFamily='equationlab',insertionBody=false,compactInline=false}={}) {
   if(!['equationlab','mathtype'].includes(numberingFamily))throw Error('Invalid numbering family');
   if(!Array.isArray(equations)||equations.length>500)throw Error('需要最多 500 条公式');
   const zip = new JSZip(), paragraphs = [], relationships = [], anchors=[];
   let count=0,context=null;
   for(let i=0;i<equations.length;i++) {
-    const n=i+1,e=equations[i],originalOle=e.ole?(e.typography?patchTypography(e.ole,e.typography):e.ole):makeNewOle(e.latex,e.typography),ole=e.ruler===undefined?originalOle:patchRuler(originalOle,e.ruler),latex=oleLatex(ole),p=await renderNative(ole);
+    const n=i+1,e=equations[i],originalOle=e.ole?(e.typography?patchTypography(e.ole,e.typography):e.ole):makeNewOle(e.latex,e.typography),ole=e.ruler===undefined?originalOle:patchRuler(originalOle,e.ruler),latex=oleLatex(ole);
+    const layout={mode:'inline',numberingFamily,...e.layout};
+    if(layout.numberingFamily!==numberingFamily)throw Error('A Word document must use one numbering family');
+    const useCompactInline=layout.mode==='inline'&&(e.compactInline??compactInline)===true;
+    const p=await renderNative(ole,{compactInline:useCompactInline});
     zip.file(`word/embeddings/oleObject${n}.bin`,ole); zip.file(`word/media/image${n}.png`,p.png);
     relationships.push(`<Relationship Id="rOle${n}" Type="${NS.r}/oleObject" Target="embeddings/oleObject${n}.bin"/>`,`<Relationship Id="rImg${n}" Type="${NS.r}/image" Target="media/image${n}.png"/>`);
     if(!fragment || e.label) paragraphs.push(`<w:p><w:r><w:t>${esc(e.label || `Formula ${n}`)}</w:t></w:r></w:p>`);
-    const layout={mode:'inline',numberingFamily,...e.layout};
-    if(layout.numberingFamily!==numberingFamily)throw Error('A Word document must use one numbering family');
     if(layout.mode.startsWith('numbered-')) {
       const nextContext=`${layout.chapter??1}:${layout.section??1}`;
       if(context!==nextContext) {

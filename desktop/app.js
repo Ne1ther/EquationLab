@@ -553,7 +553,7 @@ function switchEditMode(next){
  return switchMode();
 }
 $('mode-characters').onclick=()=>switchEditMode('characters');$('mode-rebuild').onclick=()=>switchEditMode('rebuild');
-window.nativeExport=()=>perform(async()=>{if(wordTicket)throw Error(window.workbenchEnglish?`Save and return to ${source?.host==='powerpoint'?'PowerPoint':'Word'}`:`请使用保存并返回 ${source?.host==='powerpoint'?'PowerPoint':'Word'}`);await ensureValid();const exportSource=source&&selected&&!window.wordDocumentWorkspace?.wordDocumentUnavailable?{path:source.path,sourceSha256:source.fileCopyGeneration?source.sourceSha256:undefined,index:selected.index,mode:sourceEditMode(),replacements:Object.fromEntries([...$('character-editor').querySelectorAll('input')].map(e=>[e.dataset.offset,e.value]))}:undefined;const r=await native('export',{equations:[{latex:mf.value,layout:wordLayout(),typography:window.desktopTypographyPatch?.(),...rulerPatch()}],fragment:true,source:exportSource});if(r)message('已导出原生 MathType Word：'+r.path);else message('');});
+window.nativeExport=()=>perform(async()=>{if(wordTicket)throw Error(window.workbenchEnglish?`Save and return to ${source?.host==='powerpoint'?'PowerPoint':'Word'}`:`请使用保存并返回 ${source?.host==='powerpoint'?'PowerPoint':'Word'}`);await ensureValid();const exportSource=source&&selected&&!window.wordDocumentWorkspace?.wordDocumentUnavailable?{path:source.path,sourceSha256:source.fileCopyGeneration?source.sourceSha256:undefined,index:selected.index,mode:sourceEditMode(),replacements:Object.fromEntries([...$('character-editor').querySelectorAll('input')].map(e=>[e.dataset.offset,e.value]))}:undefined;const layout=wordLayout(),compactInline=layout.mode==='inline'&&(window.getCompactInlineBox?.()??true)===true;const r=await native('export',{equations:[{latex:mf.value,layout,typography:window.desktopTypographyPatch?.(),...rulerPatch(),compactInline}],fragment:true,compactInline,source:exportSource});if(r)message('已导出原生 MathType Word：'+r.path);else message('');});
 $('export').onclick=window.nativeExport;
 $('save-edit').onclick=()=>perform(async()=>{if(wordSourceUnavailable())throw Error('文档连接已结束，无法再访问原公式；草稿已保留。');if(!source||!selected)throw Error('请先选择可编辑的原生公式');await ensureValid();const replacements=Object.fromEntries([...$('character-editor').querySelectorAll('input')].map(e=>[e.dataset.offset,e.value]));const r=await native('edit',{input:source.path,sourceSha256:source.fileCopyGeneration?source.sourceSha256:undefined,index:selected.index,mode:sourceEditMode(),latex:mf.value,replacements,typography:window.desktopTypographyPatch?.(),...rulerPatch()});if(r)message('已另存副本，原始文档保留：'+r.path);else message('');});
 window.nativeCopyEquationLatex=latex=>perform(async()=>{await native('copyLatex',{latex:window.publicEquationLatex(latex)});message('已复制 LaTeX');});
@@ -1224,8 +1224,10 @@ function commitWordSession(quitPreparation){
  }
  if(scoped&&(guardedNumberingRevision()!==existingRevision||$('layout-format').value!==numbering.format))throw Error('Word 编号或当前草稿已变化。请核对后重新点击“更新公式”。');
  const insertion=source.insertion,binding={ticket,input:source.activePath??source.path,...quitPayload};
+ const insertionLayoutPayload=insertion&&source.host!=='powerpoint'?{...source.insertionLayout,...wordLayout()}:null;
+ const insertionCompactInline=insertionLayoutPayload?.mode==='inline'?(window.getCompactInlineBox?.()??true)===true:undefined;
  const payload=insertion
-  ?{...binding,latex:mf.value,...source.host==='powerpoint'?{}:{layout:{...source.insertionLayout,...wordLayout()}},typography:window.desktopTypographyPatch?.(),...rulerPatch()}
+  ?{...binding,latex:mf.value,...source.host==='powerpoint'?{}:{layout:insertionLayoutPayload,...insertionCompactInline!==undefined?{compactInline:insertionCompactInline}:{}},typography:window.desktopTypographyPatch?.(),...rulerPatch()}
   :{...binding,target:destination,numbering,...scoped?{mode:'characters',replacements:{}}:{mode:sourceEditMode(),latex:mf.value,replacements,typography:window.desktopTypographyPatch?.(),...rulerPatch()}};
  if(!canSubmit())return false;
  let result,confirmation;
@@ -1446,6 +1448,26 @@ function workbenchFields(container,kind){
  }).filter(Boolean);
 }
 function documentSidebarState(){const pptDeck=window.pptWorkspace?.visibleDeck?.(source);const documentSource=pptDeck||(window.wordDocumentWorkspace?window.wordDocumentWorkspace.visibleSource(source):source);if(window.sidebarPublisher)return {documentSource,...window.sidebarPublisher.snapshot(documentSource)};return {documentSource,objects:(documentSource?.objects||[]).map(o=>({id:o.index,position:documentSource.documentPosition===undefined?o.index+1:documentSource.documentPosition+1,label:'公式 '+(o.index+1),detail:o.formulaMessages?.zh??(o.error?'这条公式已设为只读，保留原始 MathType 数据。':'原生 MathType · '+(o.application||'MathType')),...o.formulaMessages?{detailEnglish:o.formulaMessages.en}:{},latex:o.latex||'',image:o.image||null,readOnly:!!o.error||o.readOnly===true,numberText:(o.layout?.numberText??o.numberText)?.trim()||null,...Number.isInteger(o.slideIndex)?{slideIndex:o.slideIndex}:{},...Number.isInteger(o.slideOrdinal)?{slideOrdinal:o.slideOrdinal}:{},...Number.isInteger(o.slideEquationCount)?{slideEquationCount:o.slideEquationCount}:{},numberStatus:documentSource.numberingRefreshNeeded?"stale":!o.layout?.numberText&&documentSource.documentLoading?"pending":"snapshot"} ))};}
+const COMPACT_INLINE_STORAGE_KEY='equationlab.compactInlineBox';
+function readCompactInlineBoxPreference(){
+ try{
+  const stored=typeof localStorage!=='undefined'?localStorage.getItem(COMPACT_INLINE_STORAGE_KEY):null;
+  if(stored==='false'||stored==='0')return false;
+  if(stored==='true'||stored==='1')return true;
+ }catch{}
+ return true;
+}
+let compactInlineBox=readCompactInlineBoxPreference();
+window.getCompactInlineBox=()=>compactInlineBox;
+window.setCompactInlineBox=value=>{
+ const next=value!==false&&value!=='false'&&value!==0;
+ if(compactInlineBox===next)return compactInlineBox;
+ compactInlineBox=next;
+ try{if(typeof localStorage!=='undefined')localStorage.setItem(COMPACT_INLINE_STORAGE_KEY,next?'true':'false');}catch{}
+ window.markWorkbenchDirty?.('layout');
+ requestWorkbenchSync();
+ return compactInlineBox;
+};
 const workbenchDirty={typography:true,layout:true,sidebar:true,favorites:true};
 let workbenchCachedSidebar=null,workbenchCachedRawBusy=null,workbenchCachedRulerRef,workbenchCachedRulerSelected=null,workbenchCachedRulerChanged=false;
 window.markWorkbenchDirty=(scope='all')=>{
@@ -1511,6 +1533,7 @@ function publishWorkbenchState(){
   state.layout=['layout-mode','layout-format','layout-chapter','layout-section'].map(id=>{
    const el=$(id);return {id,label:{'layout-mode':'公式位置','layout-format':'编号格式','layout-chapter':'章','layout-section':'节'}[id],value:el.value,options:[...el.options||[]].map(o=>({value:o.value,label:o.textContent})),disabled:el.disabled||busy,unit:'',units:[],style:'0'};
   });
+  state.compactInlineBox=compactInlineBox;
   workbenchDirty.layout=false;
  }
  const delta={};for(const [key,value]of Object.entries(state)){const encoded=JSON.stringify(value);if(encoded!==workbenchLastFields.get(key)){workbenchLastFields.set(key,encoded);delta[key]=value;}}
@@ -1632,6 +1655,8 @@ window.workbenchAction=async(action,payload={})=>{
   if(payload.id.startsWith('font-')&&action==='field')el.dispatchEvent(new Event('change',{bubbles:true}));
  }else if(action==='arrangeAll'){
   $('arrange-all').checked=!!payload.value;
+ }else if(action==='compactInlineBox'||action==='setCompactInlineBox'){
+  window.setCompactInlineBox(!!payload.value);
  }else if(action==='language'){
   window.setWorkbenchLanguage?.(payload.value);window.editorStructure?.refresh();
  }else if(action==='zoom'){

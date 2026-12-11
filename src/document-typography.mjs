@@ -100,9 +100,82 @@ const safeTargetReasons=new Map([
  ['The equation shares a text run with other content; its baseline requires a Word host operation','公式与其他内容共用一个文本片段，请在 Word 中调整基线。'],
  ['Tracked or content-controlled equations require a Word host operation','公式受修订或内容控件影响，请在 Word 中处理。'],
  ['Requested preferences already match','此公式已使用所选样式。'],
+ ['Equation is not inline','非行内公式，保留原有留白。'],
+ ['Inline spacing is already compact','此行内公式已是紧凑盒尺寸。'],
  ['Unknown EQN_PREFS options; source unchanged','公式含暂不支持的 MathType 偏好选项（EQN_PREFS），原始数据已保留。'],
  ['Preview has unresolved glyphs','公式预览缺少字形，已保留原始公式数据。'],
 ]);
+const NUMBERING_FIELD_RE=/\bSEQ\s+(?:EquationLab|MTEqn)\b|\bMACROBUTTON\s+MTPlaceRef\b/i;
+function isVanishRun(run){
+ const rPr=Array.from(run.childNodes??[]).find(n=>n.nodeType===1&&n.namespaceURI===NS.w&&n.localName==='rPr');
+ if(!rPr)return false;
+ const vanish=Array.from(rPr.childNodes??[]).find(n=>n.nodeType===1&&n.namespaceURI===NS.w&&n.localName==='vanish');
+ if(!vanish)return false;
+ const val=vanish.getAttributeNS(NS.w,'val');
+ return !val||!/^(?:0|false|off)$/i.test(val);
+}
+export function isInlineEquationObject(object){
+ const mode=object?.layout?.mode;
+ if(mode==='display'||mode==='numbered-left'||mode==='numbered-right')return false;
+ if(mode==='inline')return true;
+ if(mode!=='unknown'||!object?.element)return false;
+ if(object.layout?.bookmarkName||object.layout?.numberText)return false;
+ let paragraph=object.element;
+ while(paragraph&&!(paragraph.namespaceURI===NS.w&&paragraph.localName==='p'))paragraph=paragraph.parentNode;
+ if(!paragraph)return false;
+ let isCentered=false,hasNumberingField=false,hasVisibleText=false,equationCount=0;
+ const fieldStack=[];
+ function visit(node,hiddenRun,inObject){
+  if(!node||node.nodeType!==1)return;
+  if(node.namespaceURI===NS.w){
+   if(node.localName==='del'||node.localName==='moveFrom'||node.localName==='rPr'||node.localName==='fldData')return;
+   if(node.localName==='pPr'){
+    for(let c=node.firstChild;c;c=c.nextSibling){
+     if(c.nodeType===1&&c.namespaceURI===NS.w&&c.localName==='jc'&&c.getAttributeNS(NS.w,'val')==='center')isCentered=true;
+    }
+    return;
+   }
+   if(node.localName==='fldSimple'){
+    if(NUMBERING_FIELD_RE.test(node.getAttributeNS(NS.w,'instr')??''))hasNumberingField=true;
+   }else if(node.localName==='fldChar'){
+    const kind=node.getAttributeNS(NS.w,'fldCharType');
+    if(kind==='begin')fieldStack.push({code:'',result:false});
+    else if(kind==='separate'&&fieldStack.length){const f=fieldStack.at(-1);if(NUMBERING_FIELD_RE.test(f.code))hasNumberingField=true;f.result=true;}
+    else if(kind==='end'&&fieldStack.length){const f=fieldStack.pop();if(!f.result&&NUMBERING_FIELD_RE.test(f.code))hasNumberingField=true;}
+    return;
+   }else if(node.localName==='instrText'){
+    const text=node.textContent??'';
+    if(fieldStack.length&&!fieldStack.at(-1).result)fieldStack.at(-1).code+=text;
+    else if(NUMBERING_FIELD_RE.test(text))hasNumberingField=true;
+    return;
+   }else if(node.localName==='r'){
+    hiddenRun=hiddenRun||isVanishRun(node);
+   }else if(node.localName==='object'||node.localName==='pict'||node.localName==='drawing'){
+    inObject=true;
+   }else if(node.localName==='t'){
+    const inFieldCode=fieldStack.length>0&&!fieldStack.at(-1).result;
+    if(!hiddenRun&&!inObject&&!inFieldCode&&(node.textContent??'').trim().length>0)hasVisibleText=true;
+    return;
+   }
+  }else if(node.namespaceURI===NS.o&&node.localName==='OLEObject'){
+   if(['Equation.DSMT4','Equation.3'].includes(node.getAttribute('ProgID')))equationCount++;
+   return;
+  }
+  for(let c=node.firstChild;c;c=c.nextSibling)visit(c,hiddenRun,inObject);
+ }
+ visit(paragraph,false,false);
+ if(isCentered||hasNumberingField)return false;
+ return hasVisibleText||equationCount>1;
+}
+function previewBoxMatchesStored(object,preview){
+ const frame=object.wordPreview?.oldFrame;
+ if(!frame||!Number.isFinite(frame.width)||!Number.isFinite(frame.height))return false;
+ const storedPos=object.wordPreview?.retainedPosition;
+ if(typeof storedPos!=='number'||!Number.isFinite(storedPos))return false;
+ return Math.abs(frame.width-preview.width)<=0.2
+  &&Math.abs(frame.height-preview.height)<=0.2
+  &&Math.abs(storedPos-(-preview.depth))<=0.5;
+}
 function targetReason(error,object,rendering){
  const issue=object.parseError?(object.previewIssue??{code:'native-parse'}):formulaIssue(error);
  if(issue)return formulaMessages(issue,{readOnly:!!object.parseError||error.readOnly===true||issue.code==='native-extension',copyable:!!object.previewLatex});
@@ -111,16 +184,18 @@ function targetReason(error,object,rendering){
 }
 function projection(plan){const {planSha256,...body}=plan;return body;}
 async function makePlan(bytes,options,{checkpoint}={},previousPreviews){
- keys(options,['indices','typography','preset'],'batch typography options');
+ keys(options,['indices','typography','preset','compactInline'],'batch typography options');
+ if(options.compactInline!==undefined&&typeof options.compactInline!=='boolean')throw Error('Invalid compactInline option');
+ const compactInline=options.compactInline===true;
  const patch=options.typography===undefined?(options.preset?normalizeTypographyPreset(options.preset).typography:null):normalizeTypographyPatch(options.typography);
  const preset=options.preset===undefined?undefined:options.preset===null?null:normalizeTypographyPreset(options.preset);
  if(preset)patchTypography(makeNewOle('x'),preset.typography);
- if(!patch&&preset===undefined)throw Error('A typography patch or document preset is required');
- const document=await inspectDocx(bytes,{checkpoint,wordPreviewLimits:true}),indices=options.indices??(patch?document.objects.map(o=>o.index):[]);
+ if(!patch&&preset===undefined&&!compactInline)throw Error('A typography patch or document preset is required');
+ const document=await inspectDocx(bytes,{checkpoint,wordPreviewLimits:true}),indices=options.indices??(patch||compactInline?document.objects.map(o=>o.index):[]);
  await assertDocxCopyWritable(document.zip,document.mainPart);
  const settings=await settingsInfo(document.zip,document.mainPart);
  if(!Array.isArray(indices)||indices.length>500||new Set(indices).size!==indices.length||indices.some(i=>!Number.isSafeInteger(i)||i<0||i>=document.objects.length))throw Error('Invalid or duplicate equation indices');
- if(indices.length&&!patch)throw Error('Selected equations require a typography patch');
+ if(indices.length&&!patch&&!compactInline)throw Error('Selected equations require a typography patch');
  let presetChanged=false;
  if(preset!==undefined){const existing=decodePreset(settings.node);presetChanged=stable(existing)!==stable(preset);}
  const targets=[],prepared=new Map();
@@ -130,27 +205,63 @@ async function makePlan(bytes,options,{checkpoint}={},previousPreviews){
   let rendering=false;
   try{
    const reason=safetyReason(object);if(reason)throw Error(reason);
-   const before=object.typography??readTypography(object.ole),ole=patchTypography(object.ole,patch),afterNativeSha256=hash(inspectOle(ole).native);
-   target.afterNativeSha256=afterNativeSha256;target.preservedLocalFormatting={explicitStyles:before.explicitStyleCount,localSizes:before.localSizeCount};
-   target.warnings=before.warnings??[];
-   if(ole.equals(object.ole)){
-    target.status='unchanged';target.reason='Requested preferences already match';
-    target.reasonMessages={en:target.reason,zh:safeTargetReasons.get(target.reason)};
-   }
-   else {
-    assertEditableFormula(object);
-    rendering=true;
-    const cached=previousPreviews?.get(index);
-    let preview;
-    if(cached&&ole.equals(cached.ole))preview=cached.preview;
-    else{
-     const rendered=await renderNative(ole);
-     if(rendered.warnings?.length)throw Error('Preview has unresolved glyphs');
-     const {widthTwips,heightTwips}=object.wordPreview??{};
-     preview={png:rendered.png,...wordPreviewBox(rendered,{widthTwips,heightTwips})};
+   const inline=compactInline&&isInlineEquationObject(object);
+   if(!patch){
+    if(!inline){
+     target.afterNativeSha256=object.nativeSha256??null;
+     target.status='unchanged';target.reason='Equation is not inline';
+     target.reasonMessages={en:target.reason,zh:safeTargetReasons.get(target.reason)};
+    }else{
+     const ole=object.ole;
+     target.afterNativeSha256=object.nativeSha256??hash(inspectOle(ole).native);
+     rendering=true;
+     const cached=previousPreviews?.get(index);
+     let preview;
+     if(cached&&cached.compactInline===true&&ole.equals(cached.ole))preview=cached.preview;
+     else{
+      const rendered=await renderNative(ole,{compactInline:true});
+      if(rendered.warnings?.length)throw Error('Preview has unresolved glyphs');
+      const {widthTwips,heightTwips}=object.wordPreview??{};
+      preview={png:rendered.png,...wordPreviewBox(rendered,{widthTwips,heightTwips})};
+     }
+     if(!preview.png?.length||![preview.width,preview.height,preview.depth].every(Number.isFinite)||preview.width<=0||preview.height<=0)throw Error('Invalid regenerated equation preview');
+     if(previewBoxMatchesStored(object,preview)){
+      target.status='unchanged';target.reason='Inline spacing is already compact';
+      target.reasonMessages={en:target.reason,zh:safeTargetReasons.get(target.reason)};
+     }else{
+      target.status='ready';target.preview={pngSha256:hash(preview.png),width:preview.width,height:preview.height,depth:preview.depth};
+      prepared.set(index,{ole,preview,compactInline:true,oleUnchanged:true});
+     }
     }
-    if(!preview.png?.length||![preview.width,preview.height,preview.depth].every(Number.isFinite)||preview.width<=0||preview.height<=0)throw Error('Invalid regenerated equation preview');
-    target.status='ready';target.preview={pngSha256:hash(preview.png),width:preview.width,height:preview.height,depth:preview.depth};prepared.set(index,{ole,preview});
+   }else{
+    const before=object.typography??readTypography(object.ole),ole=patchTypography(object.ole,patch),afterNativeSha256=hash(inspectOle(ole).native);
+    target.afterNativeSha256=afterNativeSha256;target.preservedLocalFormatting={explicitStyles:before.explicitStyleCount,localSizes:before.localSizeCount};
+    target.warnings=before.warnings??[];
+    const oleSame=ole.equals(object.ole);
+    if(oleSame&&!inline){
+     target.status='unchanged';target.reason='Requested preferences already match';
+     target.reasonMessages={en:target.reason,zh:safeTargetReasons.get(target.reason)};
+    }else{
+     if(!oleSame)assertEditableFormula(object);
+     rendering=true;
+     const cached=previousPreviews?.get(index);
+     let preview;
+     if(cached&&Boolean(cached.compactInline)===inline&&ole.equals(cached.ole))preview=cached.preview;
+     else{
+      const rendered=await renderNative(ole,{compactInline:inline});
+      if(rendered.warnings?.length)throw Error('Preview has unresolved glyphs');
+      const {widthTwips,heightTwips}=object.wordPreview??{};
+      preview={png:rendered.png,...wordPreviewBox(rendered,{widthTwips,heightTwips})};
+     }
+     if(!preview.png?.length||![preview.width,preview.height,preview.depth].every(Number.isFinite)||preview.width<=0||preview.height<=0)throw Error('Invalid regenerated equation preview');
+     if(oleSame&&inline&&previewBoxMatchesStored(object,preview)){
+      target.status='unchanged';target.reason='Requested preferences already match';
+      target.reasonMessages={en:target.reason,zh:safeTargetReasons.get(target.reason)};
+     }else{
+      target.status='ready';target.preview={pngSha256:hash(preview.png),width:preview.width,height:preview.height,depth:preview.depth};
+      prepared.set(index,{ole,preview,compactInline:inline,oleUnchanged:oleSame});
+     }
+    }
    }
   }catch(error){
    target.status='skipped';target.afterNativeSha256=null;
@@ -159,7 +270,7 @@ async function makePlan(bytes,options,{checkpoint}={},previousPreviews){
   targets.push(target);
   if(checkpoint)await checkpoint();
  }
- const normalizedOptions={indices:[...indices].sort((a,b)=>a-b),...(patch?{typography:patch}:{}),...(preset!==undefined?{preset}:{})};
+ const normalizedOptions={indices:[...indices].sort((a,b)=>a-b),...(patch?{typography:patch}:{}),...(preset!==undefined?{preset}:{}),...(compactInline?{compactInline:true}:{})};
  const plan={schema:PLAN_SCHEMA,sourceSha256:hash(bytes),options:normalizedOptions,targets,presetChanged,
   summary:{selected:targets.length,ready:targets.filter(t=>t.status==='ready').length,unchanged:targets.filter(t=>t.status==='unchanged').length,skipped:targets.filter(t=>t.status==='skipped').length},
   scope:{existingEquations:'explicit-indices',preset:'future-equations-only',preserveLocalStyles:true,writeMode:'new-copy-only',hostVerified:false}};
@@ -222,17 +333,21 @@ export async function applyTypography(input,plan,{output}={}){
   const typeEntry=document.zip.file('[Content_Types].xml');if(!typeEntry)throw Error('DOCX content types are missing');
   const types=parseDocxXml(await typeEntry.async('string'));
   for(const target of plan.targets.filter(t=>t.status==='ready')){
-   const object=document.objects[target.index],{ole,preview}=prepared.get(target.index);let k=1;
+   const object=document.objects[target.index],{ole,preview,oleUnchanged}=prepared.get(target.index);let k=1;
    while(document.zip.file(`word/media/elTypography${k}.png`)||document.zip.file(`word/embeddings/elTypography${k}.bin`))k++;
    const imagePart=`word/media/elTypography${k}.png`,olePart=`word/embeddings/elTypography${k}.bin`;
-   document.zip.file(imagePart,preview.png);document.zip.file(olePart,ole);
+   document.zip.file(imagePart,preview.png);
    // inspectDocx shares DOMs per part, but not relationship DOMs per object.
    // Reuse the first mutated relationship DOM so later targets cannot replace it.
    const rels=changedRels.get(object.relPart)??object.rels;changedRels.set(object.relPart,rels);
    object.image.setAttributeNS(NS.r,'r:id',relation(rels,'image',posix.relative(posix.dirname(object.part),imagePart)));
-   object.element.setAttributeNS(NS.r,'r:id',relation(rels,'oleObject',posix.relative(posix.dirname(object.part),olePart)));
+   if(!oleUnchanged){
+    document.zip.file(olePart,ole);
+    object.element.setAttributeNS(NS.r,'r:id',relation(rels,'oleObject',posix.relative(posix.dirname(object.part),olePart)));
+    contentType(types,olePart,'application/vnd.openxmlformats-officedocument.oleObject');
+   }
    updateWordObjectPreview(object.shape,object.element.parentNode,preview);
-   contentType(types,imagePart,'image/png');contentType(types,olePart,'application/vnd.openxmlformats-officedocument.oleObject');changedParts.set(object.part,object.partDoc);
+   contentType(types,imagePart,'image/png');changedParts.set(object.part,object.partDoc);
   }
   for(const [part,doc]of changedParts)document.zip.file(part,serializer.serializeToString(doc));
   for(const [part,rels]of changedRels)document.zip.file(part,serializer.serializeToString(rels));

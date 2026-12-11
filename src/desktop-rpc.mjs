@@ -268,8 +268,9 @@ function insertionLayout(value,retained){
  return layout;
 }
 async function insertWordEquation(payload){
- const allowed=new Set(['ticket','session','input','intent','insertion','latex','typography','ruler','layout']);
+ const allowed=new Set(['ticket','session','input','intent','insertion','latex','typography','ruler','layout','compactInline']);
  if(Object.keys(payload).some(key=>!allowed.has(key))||payload.intent!==undefined&&payload.intent!=='insert'||payload.insertion!==undefined&&payload.insertion!==true)throw Error('Word insertion intent is invalid');
+ if(payload.compactInline!==undefined&&typeof payload.compactInline!=='boolean')throw Error('Word insertion compactInline is invalid');
  if(payload.session!==undefined&&typeof payload.session!=='string'||typeof payload.input!=='string')throw Error('Word insertion source is invalid');
  if(typeof payload.latex!=='string'||!payload.latex.trim()||payload.latex.length>20000)throw Error('新公式 LaTeX 不能为空且不能超过 20000 个字符');
  const session=await wordSession('native-read',{ticket:payload.ticket});checkedWordSource(session,payload.ticket);
@@ -295,13 +296,14 @@ async function insertWordEquation(payload){
  try{
   ole=applyRuler(base,{ruler:payload.ruler});if(ole!==base)base.fill(0);
   native=inspectOle(ole).native;
-  const pdf=await nativePdf(ole,{forWord:true});
+  const useCompactInline=!powerpoint&&layout?.mode==='inline'&&payload.compactInline===true;
+  const pdf=await nativePdf(ole,{forWord:true,compactInline:useCompactInline});
   if(powerpoint){
    const result=await wordSession('native-complete',{ticket:payload.ticket,session:session.session,native:native.toString('base64'),...pdf});
    markWordTicketEnded(payload.ticket);
    return {...result,insertion:true,host:'powerpoint',acknowledgement:session.acknowledgement===true};
   }
-  docx=await createDocx([{ole,layout}],{fragment:true,initializeContext:changedContext,numberingFamily:'mathtype',insertionBody:true});
+  docx=await createDocx([{ole,layout}],{fragment:true,initializeContext:changedContext,numberingFamily:'mathtype',insertionBody:true,compactInline:useCompactInline});
   const result=await wordSession('native-complete',{ticket:payload.ticket,session:session.session,native:native.toString('base64'),...pdf,docx:docx.toString('base64')});
   markWordTicketEnded(payload.ticket);
   return {...result,insertion:true,acknowledgement:session.acknowledgement===true};
@@ -641,7 +643,7 @@ export async function desktopRequest(request,execution={}) {
  if(action==='export') {
   if(!Array.isArray(payload.equations)||payload.equations.length<1||payload.equations.length>500)throw Error('需要 1–500 条公式');
   const output=payload.source?await documentCopyPath(payload.source.path,payload.output):payload.output;
-  const equations=payload.equations.map(e=>({latex:e.latex,label:e.label||'',typography:e.typography,layout:e.layout,ruler:e.ruler}));
+  const equations=payload.equations.map(e=>({latex:e.latex,label:e.label||'',typography:e.typography,layout:e.layout,ruler:e.ruler,...e.compactInline!==undefined?{compactInline:e.compactInline===true}:{}}));
   if(payload.source){
    const {objects}=await readDocument(payload.source.path,payload.source.sourceSha256),o=objects[payload.source.index];
    if(!o)throw Error('原公式不存在');
@@ -649,7 +651,7 @@ export async function desktopRequest(request,execution={}) {
    const {typography,...first}=equations[0];
    equations[0]={...first,ole:editExistingFormula(o.ole,{...payload.source,latex:first.latex,typography})};
   }
-  const bytes=await createDocx(equations,{fragment:payload.fragment??true,numberingFamily:'mathtype'});
+  const bytes=await createDocx(equations,{fragment:payload.fragment??true,numberingFamily:'mathtype',compactInline:payload.compactInline===true});
   if(payload.source)await writeDocumentCopy(payload.source.path,output,bytes);
   else await writeFile(output,bytes);
   return {path:payload.output,bytes:bytes.length};
