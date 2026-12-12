@@ -7,6 +7,12 @@ import CoreFoundation
 @MainActor
 final class InspectorNavigationState: ObservableObject {
     @Published var selectedTab: InspectorTab = .style
+    @Published private(set) var documentToolsRequest = 0
+
+    func showDocumentTools() {
+        if selectedTab != .document { selectedTab = .document }
+        documentToolsRequest += 1
+    }
 }
 
 private func arraysEqualFast<T: Equatable>(_ lhs: [T], _ rhs: [T]) -> Bool {
@@ -32,6 +38,8 @@ struct SidebarRenderSnapshot: Equatable {
     var openPowerPointPresentations: [OpenPowerPointPresentation] = []
     var powerPointWorkspaceConnected = false
     var powerPointSnapshotRevision: Int? = nil
+    var powerPointSnapshotSource: String? = nil
+    var powerPointRefreshFailed = false
     var powerPointDocumentIdentity: String? = nil
     var selected: Int? = nil
     var objects: [SidebarFormula] = []
@@ -57,6 +65,11 @@ struct SidebarRenderSnapshot: Equatable {
     var wordPresentationRevision = 0
     var wordDocumentRequestPending = false
 
+    func isCurrentWordDocument(_ identity: String) -> Bool {
+        fileCopyGeneration == nil && !wordDocumentContextMissing && activeHost != "powerpoint" &&
+        !wordDocumentUnavailable && wordDocumentReadState != .failed && wordDocumentIdentity == identity
+    }
+
     var canRevealWordFormula: Bool {
         wordDocumentIdentity != nil && fileCopyGeneration == nil && !busy &&
         !wordOutcomeUnknown && !wordSessionIsInsertion && !wordDocumentRequestPending
@@ -72,6 +85,8 @@ struct SidebarRenderSnapshot: Equatable {
         lhs.wordDocumentIdentity == rhs.wordDocumentIdentity &&
         lhs.powerPointWorkspaceConnected == rhs.powerPointWorkspaceConnected &&
         lhs.powerPointSnapshotRevision == rhs.powerPointSnapshotRevision &&
+        lhs.powerPointSnapshotSource == rhs.powerPointSnapshotSource &&
+        lhs.powerPointRefreshFailed == rhs.powerPointRefreshFailed &&
         lhs.powerPointDocumentIdentity == rhs.powerPointDocumentIdentity &&
         lhs.selected == rhs.selected &&
         lhs.hasStaleNumbers == rhs.hasStaleNumbers &&
@@ -202,11 +217,43 @@ final class EditorActionStore: ObservableObject {
     }
 }
 
+struct FavoriteToggleRenderSnapshot: Equatable {
+    var currentEquationFavorited = false
+    var canToggleFavorite = false
+    var favoriteSuccessCount = 0
+
+    var favoriteActionTitle: String {
+        currentEquationFavorited ? "取消收藏当前公式" : "收藏当前公式"
+    }
+
+    func payload(for latex: String) -> [String: Any] {
+        ["expectedLatex": latex.trimmingCharacters(in: .equationEditorWhitespace),
+         "expectedFavorited": currentEquationFavorited]
+    }
+}
+
+@MainActor
+final class FavoriteToggleRenderStore: ObservableObject {
+    @Published private(set) var snapshot = FavoriteToggleRenderSnapshot()
+
+    func updateIfNeeded(_ next: FavoriteToggleRenderSnapshot) {
+        if snapshot != next { snapshot = next }
+    }
+}
+
+@MainActor
+final class FavoriteListRenderStore: ObservableObject {
+    @Published private(set) var favorites: [SidebarFormula] = []
+
+    func updateIfNeeded(_ next: [SidebarFormula]) {
+        if !arraysEqualFast(favorites, next) { favorites = next }
+    }
+}
+
 struct TemplateShelfRenderSnapshot: Equatable {
     var categories: [String] = []
     var templates: [FormulaTemplate] = []
     var activeCategory = "常用结构"
-    var favorites: [SidebarFormula] = []
     var canUndo = false
     var canRedo = false
     var busy = false
@@ -215,12 +262,10 @@ struct TemplateShelfRenderSnapshot: Equatable {
     var showRuler = false
     var showLetterLibrary = false
     var showFeatureLibrary = false
-    var hasLatex = false
     var isWordInlineInsertion = false
     var favoritesDisabled = false
     var lowercaseGreekFont = "Symbol"
     var language: InterfaceLanguage = .system
-    var favoriteSuccessCount = 0
 
     static func == (lhs: TemplateShelfRenderSnapshot, rhs: TemplateShelfRenderSnapshot) -> Bool {
         lhs.activeCategory == rhs.activeCategory &&
@@ -232,15 +277,12 @@ struct TemplateShelfRenderSnapshot: Equatable {
         lhs.showRuler == rhs.showRuler &&
         lhs.showLetterLibrary == rhs.showLetterLibrary &&
         lhs.showFeatureLibrary == rhs.showFeatureLibrary &&
-        lhs.hasLatex == rhs.hasLatex &&
         lhs.isWordInlineInsertion == rhs.isWordInlineInsertion &&
         lhs.favoritesDisabled == rhs.favoritesDisabled &&
         lhs.lowercaseGreekFont == rhs.lowercaseGreekFont &&
         lhs.language == rhs.language &&
-        lhs.favoriteSuccessCount == rhs.favoriteSuccessCount &&
         arraysEqualFast(lhs.categories, rhs.categories) &&
-        arraysEqualFast(lhs.templates, rhs.templates) &&
-        arraysEqualFast(lhs.favorites, rhs.favorites)
+        arraysEqualFast(lhs.templates, rhs.templates)
     }
 }
 
@@ -282,40 +324,37 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     let inspectorStore = InspectorRenderStore()
     let editorActionStore = EditorActionStore()
     let templateShelfStore = TemplateShelfRenderStore()
-    private var pendingFavoriteLatex: String?
+    let favoriteToggleStore = FavoriteToggleRenderStore()
+    let favoriteListStore = FavoriteListRenderStore()
+    private var awaitingFavoriteAdd = false
     private var favoriteSuccessCount = 0
-    private static let favoriteAddedMessage = "已收藏当前公式"
 
-    func noteFavoriteAddRequested() {
-        let currentLatex = state.latex.trimmingCharacters(in: .whitespacesAndNewlines)
-        let alreadyTopFavorite = state.favorites.first?.latex.trimmingCharacters(in: .whitespacesAndNewlines) == currentLatex
-        let hasHistoricalSuccessMessage = !state.messageError && state.message == Self.favoriteAddedMessage
-        if !currentLatex.isEmpty && !state.busy && !(alreadyTopFavorite && hasHistoricalSuccessMessage) {
-            pendingFavoriteLatex = currentLatex
-        } else {
-            pendingFavoriteLatex = nil
-        }
+    func toggleCurrentFavorite(_ expected: FavoriteToggleRenderSnapshot) {
+        guard expected.canToggleFavorite, expected == favoriteToggleStore.snapshot, !updateInstallInputSuspended else { return }
+        awaitingFavoriteAdd = !expected.currentEquationFavorited
+        // Read the latest bound LaTeX on tap without publishing every keystroke to the button.
+        action("toggleFavorite", expected.payload(for: state.latex))
     }
 
     private func updateFavoriteConfirmation(oldValue: WorkbenchState, newValue: WorkbenchState) {
-        guard let expected = pendingFavoriteLatex else { return }
+        guard awaitingFavoriteAdd else { return }
         if oldValue.latex != newValue.latex ||
             oldValue.selected != newValue.selected ||
             oldValue.documentPath != newValue.documentPath ||
             oldValue.wordDocumentIdentity != newValue.wordDocumentIdentity ||
-            newValue.messageError {
-            pendingFavoriteLatex = nil
+            oldValue.powerPointDocumentIdentity != newValue.powerPointDocumentIdentity ||
+            newValue.statusError || newValue.messageError {
+            awaitingFavoriteAdd = false
             return
         }
-        if newValue.message == Self.favoriteAddedMessage,
-           newValue.favorites.first?.latex.trimmingCharacters(in: .whitespacesAndNewlines) == expected {
-            pendingFavoriteLatex = nil
+        if newValue.currentEquationFavorited {
+            awaitingFavoriteAdd = false
             favoriteSuccessCount += 1
         }
     }
 
     func syncIsolatedStores() {
-        let hasLatex = !state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasLatex = state.latex.unicodeScalars.contains { !CharacterSet.equationEditorWhitespace.contains($0) }
         sidebarStore.updateIfNeeded(SidebarRenderSnapshot(
             activeHost: state.activeHost,
             documentName: state.documentName,
@@ -328,6 +367,8 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             openPowerPointPresentations: state.openPowerPointPresentations,
             powerPointWorkspaceConnected: state.powerPointWorkspaceConnected,
             powerPointSnapshotRevision: state.powerPointSnapshotRevision,
+            powerPointSnapshotSource: state.powerPointSnapshotSource,
+            powerPointRefreshFailed: state.powerPointRefreshFailed,
             powerPointDocumentIdentity: state.powerPointDocumentIdentity,
             selected: state.selected,
             objects: state.objects,
@@ -390,11 +431,16 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             wordSessionActive: wordSessionActive,
             language: language
         ))
+        favoriteToggleStore.updateIfNeeded(FavoriteToggleRenderSnapshot(
+            currentEquationFavorited: state.currentEquationFavorited,
+            canToggleFavorite: state.canToggleFavorite && hasLatex && !state.busy && !state.statusError && !state.wordOutcomeUnknown,
+            favoriteSuccessCount: favoriteSuccessCount
+        ))
+        favoriteListStore.updateIfNeeded(state.favorites)
         templateShelfStore.updateIfNeeded(TemplateShelfRenderSnapshot(
             categories: state.categories,
             templates: state.templates,
             activeCategory: state.activeCategory,
-            favorites: state.favorites,
             canUndo: state.canUndo,
             canRedo: state.canRedo,
             busy: state.busy,
@@ -403,7 +449,6 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             showRuler: showRuler,
             showLetterLibrary: showLetterLibrary,
             showFeatureLibrary: showFeatureLibrary,
-            hasLatex: hasLatex,
             isWordInlineInsertion: TemplateShelfOrder.isWordInlineInsertion(
                 wordSessionActive: wordSessionActive,
                 wordSessionIsInsertion: wordSessionIsInsertion,
@@ -411,8 +456,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             ),
             favoritesDisabled: state.busy || (wordSessionActive && (state.readOnly || state.wordOutcomeUnknown || state.wordDocumentUnavailable)),
             lowercaseGreekFont: state.fonts.first { $0.id == "font-4" }?.value ?? "Symbol",
-            language: language,
-            favoriteSuccessCount: favoriteSuccessCount
+            language: language
         ))
     }
 
@@ -1387,6 +1431,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         webView?.callAsyncJavaScript("return await window.workbenchAction(action, payload)", arguments: ["action": action, "payload": payload], in: nil, in: .page) { [weak self] result in
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
             EditorLifecycleLog.logger.info("interaction action=\(action, privacy: .public) editor_ms=\(elapsed, format: .fixed(precision: 2))")
+            if action == "toggleFavorite", (try? result.get()) as? Bool != true { self?.awaitingFavoriteAdd = false }
             if case .failure(let error) = result { self?.state.message = error.localizedDescription; self?.state.messageError = true }
         }
     }
@@ -1618,7 +1663,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             runAfterFileSelection(panel, id: id, action: action, payload: payload, pathKey: "output")
             return
         }
-        if action == "export" || action == "edit" || action == "arrange" || action == "documentTypographyApply" || action == "documentNumberingApply" {
+        if ["export", "edit", "save", "saveBatch", "arrange", "documentTypographyApply", "documentNumberingApply"].contains(action) {
             let panel = NSSavePanel(); panel.allowedContentTypes = [UTType(filenameExtension: "docx")!]
             panel.nameFieldStringValue = language.usesEnglish ? (action == "export" ? "MathType equation.docx" : action == "arrange" ? "Equations arranged-copy.docx" : "Equations edited-copy.docx") : (action == "export" ? "MathType原生公式.docx" : action == "arrange" ? "公式已编排-副本.docx" : "公式已编辑-副本.docx")
             panel.message = t("保存含原生 MathType 对象的 Word 文档")

@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import JSZip from 'jszip';
 import {DOMParser,XMLSerializer} from '@xmldom/xmldom';
-import {createDocx,inspectDocx,arrangeDocx,replaceDocxEquation,NS} from '../src/document.mjs';
+import {createDocx,inspectDocx,arrangeDocx,replaceDocxEquation,editDocxBatch,NS} from '../src/document.mjs';
+import {auditDocx} from '../src/document-audit.mjs';
 import {documentGeometry} from '../src/document-geometry.mjs';
-import {renderNative,alignWordPreviewBaseline} from '../src/font-renderer.mjs';
+import {renderNative,alignWordPreviewBaseline,nativeRendererStats} from '../src/font-renderer.mjs';
 import {wordPreviewBox} from '../src/word-preview.mjs';
+import {applyTypography,preflightTypography} from '../src/document-typography.mjs';
 
 const parse=xml=>new DOMParser().parseFromString(xml,'application/xml');
 const serialize=node=>new XMLSerializer().serializeToString(node);
@@ -75,6 +77,201 @@ test('Word previews fit both page axes, and copy arrangement resizes the picture
   assert.deepEqual(object.ole,before.objects[index].ole);
   assert.deepEqual(await after.zip.file(object.imagePath).async('nodebuffer'),await before.zip.file(before.objects[index].imagePath).async('nodebuffer'));
  }
+});
+
+// Each story reuses the body OLE/PNG via its own relationships. Section breaks
+// may explicitly select a story or inherit the previous section's selection.
+async function storyFixture(sections,stories){
+ const input=await createDocx([{latex:'a+b+c+d+e+f+g'}],{fragment:true});
+ const zip=await JSZip.loadAsync(input),main='word/document.xml',rels='word/_rels/document.xml.rels';
+ const xml=await zip.file(main).async('string'),paragraphXml=serialize(first(parse(xml),'p'));
+ const links=await zip.file(rels).async('string');
+ let relationships='',overrides='';
+ for(const name of stories){
+  const kind=name.startsWith('header')?'header':'footer',tag=kind==='header'?'hdr':'ftr';
+  zip.file('word/'+name+'.xml','<w:'+tag+' xmlns:w="'+NS.w+'">'+paragraphXml+'</w:'+tag+'>');
+  zip.file('word/_rels/'+name+'.xml.rels',links.replace(/<Relationship Id="r(?:Styles|Settings)"[^>]+\/>/g,''));
+  relationships+='<Relationship Id="r'+name+'" Type="'+NS.r+'/'+kind+'" Target="'+(kind==='footer'?'/word/':'')+name+'.xml"/>';
+  overrides+='<Override PartName="/word/'+name+'.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.'+kind+'+xml"/>';
+ }
+ zip.file(rels,links.replace('</Relationships>',relationships+'</Relationships>'));
+ zip.file('[Content_Types].xml',(await zip.file('[Content_Types].xml').async('string')).replace('</Types>',overrides+'</Types>'));
+ const breaks=sections.map((s,i)=>i===sections.length-1?s:'<w:p><w:pPr>'+s+'</w:pPr></w:p>').join('');
+ zip.file(main,xml.replace(/<w:sectPr>[\s\S]*?<\/w:sectPr>/,breaks));
+ return zip.generateAsync({type:'nodebuffer'});
+}
+const headerRef='<w:headerReference w:type="default" r:id="rheader1"/>';
+const footerRef='<w:footerReference w:type="even" r:id="rfooter1"/>';
+const storySection=(width,refs='')=>section(width,1200,1400,200).replace('<w:sectPr>','<w:sectPr>'+refs);
+const enlarge={typography:{fullSize:36}};
+
+const indentCases=[
+ ['EquationLab','',160],
+ ['EquationLab','w:left="600"',130],
+ ['EquationLab','w:firstLine="600"',130],
+ ['EquationLab','w:left="200" w:firstLine="400"',130],
+ ['Derived','',130],
+ ['Derived','w:firstLine="0"',160],
+ ['Derived','w:left="200"',120],
+ ['EquationLab','w:firstLineChars="200"',117],
+ ['Chars','',117],
+ ['Chars','w:firstLineChars="0" w:firstLine="600"',130],
+ ['EquationLab','w:firstLine="-200"',160],
+ ['EquationLab','w:hanging="600"',160],
+ ['Derived','w:hanging="200"',160],
+ ['Hanging','w:firstLine="600"',130],
+ ['EquationLab','w:firstLine="2000"',60]
+];
+async function indentFixture(){
+ const zip=await JSZip.loadAsync(await storyFixture([storySection(6000)],[]));
+ const main='word/document.xml',styles='word/styles.xml',xml=await zip.file(main).async('string');
+ const rels='word/_rels/document.xml.rels';
+ zip.file(rels,(await zip.file(rels).async('string')).replace('Target="styles.xml"','Target="STYLES.xml"'));
+ zip.file(main,xml.replace(/<w:p>.*?<\/w:p>/s,p=>indentCases.map(([style,attrs])=>
+  p.replace('w:val="EquationLab"',`w:val="${style}"`).replace(/<w:ind [^>]+\/>/,`<w:ind ${attrs}/>`)).join('')));
+ zip.file(styles,(await zip.file(styles).async('string')).replace('</w:styles>',
+  '<w:style w:type="paragraph" w:styleId="Base"><w:pPr><w:ind w:firstLine="600"/></w:pPr></w:style>'+
+  '<w:style w:type="paragraph" w:styleId="Derived"><w:basedOn w:val="Base"/></w:style>'+
+  '<w:style w:type="paragraph" w:styleId="Hanging"><w:pPr><w:ind w:hanging="200"/></w:pPr></w:style>'+
+  '<w:style w:type="paragraph" w:styleId="Chars"><w:pPr><w:ind w:firstLineChars="200"/></w:pPr></w:style></w:styles>'));
+ return zip.generateAsync({type:'nodebuffer'});
+}
+function assertStoredWidth(object,width){
+ assert.equal(object.wordPreview.oldFrame.width,width);
+ assert.equal(Number(object.element.parentNode.getAttributeNS(NS.w,'dxaOrig')),width*20);
+}
+test('retained first-line indents fit each typography preview without extra renders',async()=>{
+ const input=await indentFixture(),before=await inspectDocx(input,{wordPreviewLimits:true});
+ assert.deepEqual(before.objects.map(o=>o.wordPreview.oldFrame.width),indentCases.map(()=>117));
+ const start=nativeRendererStats().helperRequests,plan=await preflightTypography(input,enlarge);
+ assert.deepEqual(plan.targets.map(t=>Number(t.preview.width.toFixed(3))),indentCases.map(c=>c[2]));
+ const {buffer}=await applyTypography(input,plan);
+ assert.equal(nativeRendererStats().helperRequests-start,1);
+ const after=await inspectDocx(buffer,{wordPreviewLimits:true});
+ for(const [i,o] of after.objects.entries()){
+  assertStoredWidth(o,indentCases[i][2]);
+  assert.equal(serialize(first(paragraph(o.element),'pPr')),serialize(first(paragraph(before.objects[i].element),'pPr')));
+ }
+});
+
+test('retained first-line indents fit single and batch replacements, while arrangement resets them',async()=>{
+ const input=await indentFixture(),before=await inspectDocx(input),latex='a+b+c+d+e+f+x';
+ const edits=before.objects.map(o=>({index:o.index,expectedNativeSha256:o.nativeSha256,latex,...enlarge}));
+ const replaced=await inspectDocx((await editDocxBatch(input,edits)).bytes,{wordPreviewLimits:true});
+ for(const [i,[,,width]] of indentCases.entries()){
+  const single=await inspectDocx(await replaceDocxEquation(input,i,latex,enlarge),{wordPreviewLimits:true});
+  assertStoredWidth(single.objects[i],width);
+  assertStoredWidth(replaced.objects[i],width);
+ }
+ const arranged=await inspectDocx(await arrangeDocx(input,{indices:[2,4,7],layout:{mode:'numbered-right'}}));
+ for(const index of [2,4,7])assert.deepEqual(tabs(arranged.objects[index]),[['center',1600],['right',3200]]);
+});
+
+test('retained character indents keep a frame bound even without usable section geometry',async()=>{
+ const zip=await JSZip.loadAsync(await storyFixture([storySection(6000,footerRef)],['footer1']));
+ const main='word/document.xml',part='word/footer1.xml';
+ zip.file(main,(await zip.file(main).async('string')).replace('w:firstLineChars="0"','w:firstLineChars="150"').replace('w:w="6000"','w:w="bad"'));
+ zip.file(part,(await zip.file(part).async('string')).replace('w:firstLineChars="0"','w:firstLineChars="150"').replace(/style="width:[^"]+"/,''));
+ const input=await zip.generateAsync({type:'nodebuffer'}),plan=await preflightTypography(input,enlarge);
+ assert.deepEqual(plan.targets.map(t=>t.status),['ready','skipped']);
+ assertStoredWidth((await inspectDocx((await applyTypography(input,plan)).buffer,{wordPreviewLimits:true})).objects[0],117);
+ await assert.rejects(replaceDocxEquation(input,1,'x+y'),/preview layout/);
+});
+
+test('retained first-line indents reduce the innermost table cell width exactly once',async()=>{
+ const input=await fixture(({paragraphs,body,insert})=>{
+  const table=insert(body,'<w:tbl><w:tr><w:tc><w:tcPr><w:tcW w:type="dxa" w:w="3430"/></w:tcPr></w:tc></w:tr></w:tbl>',paragraphs[0]);
+  first(table,'tc').appendChild(paragraphs[0]);
+  first(paragraphs[0],'ind').setAttributeNS(NS.w,'w:firstLine','600');
+ });
+ const output=await replaceDocxEquation(input,0,'a+b+c+d+e+f+g',enlarge);
+ assertStoredWidth((await inspectDocx(output,{wordPreviewLimits:true})).objects[0],130);
+});
+
+test('related nested header keeps its own first-line indent, ZIP spelling and narrowest owner',async()=>{
+ const zip=await JSZip.loadAsync(await storyFixture([storySection(9400,headerRef),storySection(6000)],['header1']));
+ const part='word/stories/front.xml',rels='word/stories/_rels/FRONT.xml.rels',mainRels='word/_rels/document.xml.rels';
+ zip.file(part,(await zip.file('word/header1.xml').async('string')).replace('w:firstLine="0"','w:firstLine="600"'));
+ zip.file(rels,(await zip.file('word/_rels/header1.xml.rels').async('string')).replaceAll('Target="','Target="../'));
+ zip.remove('word/header1.xml');zip.remove('word/_rels/header1.xml.rels');
+ zip.file('word/_rels/Document.xml.rels',(await zip.file(mainRels).async('string')).replace('Target="header1.xml"','Target="Stories/Front.xml"').replace('Target="settings.xml"','Target="Settings.xml"'));
+ zip.remove(mainRels);
+ zip.file('[Content_Types].xml',(await zip.file('[Content_Types].xml').async('string')).replace('word/header1.xml',part));
+ const input=await zip.generateAsync({type:'nodebuffer'}),plan=await preflightTypography(input,enlarge);
+ assert.deepEqual(plan.targets.map(t=>t.preview.width),[330,130]);
+ const {buffer}=await applyTypography(input,plan),after=await inspectDocx(buffer,{wordPreviewLimits:true});
+ assertStoredWidth(after.objects[1],130);
+ assert.equal(after.objects[1].relPart,rels);
+ assert.equal(after.zip.file(mainRels),null);
+ assert.equal(after.zip.file('word/stories/_rels/front.xml.rels'),null);
+ assert.equal(after.zip.file('word/Stories/Front.xml'),null);
+ assert.deepEqual((await auditDocx(buffer)).equations.map(o=>o.nativeSha256),after.objects.map(o=>o.nativeSha256));
+ const single=await inspectDocx(await replaceDocxEquation(input,1,'x+b+c+d+e+f+g',enlarge),{wordPreviewLimits:true});
+ assertStoredWidth(single.objects[1],130);
+});
+
+test('header and footer fit the 160 pt body width at 36 pt in preflight and stored frames',async()=>{
+ const input=await storyFixture([storySection(6000,headerRef+footerRef)],['header1','footer1']);
+ const before=await inspectDocx(input,{wordPreviewLimits:true});
+ assert.deepEqual(before.objects.map(o=>o.wordPreview.oldFrame.width),[117,117,117]);
+ const start=nativeRendererStats().helperRequests;
+ const plan=await preflightTypography(input,enlarge);
+ assert.equal(plan.summary.ready,3);
+ assert.deepEqual(plan.targets.map(t=>t.preview.width),[160,160,160]);
+ const {buffer}=await applyTypography(input,plan);
+ assert.equal(nativeRendererStats().helperRequests-start,1);
+ const {objects}=await inspectDocx(buffer,{wordPreviewLimits:true});
+ assert.equal(new Set(plan.targets.map(t=>t.preview.pngSha256)).size,1);
+ for(const o of objects){
+  assert.equal(o.wordPreview.widthTwips,3200);
+  assert.equal(o.wordPreview.oldFrame.width,160);
+  assert.equal(o.element.parentNode.getAttributeNS(NS.w,'dxaOrig'),'3200');
+ }
+});
+
+test('shared headers and footers take the narrowest explicit or inherited section until replaced',async()=>{
+ const input=await storyFixture([
+  storySection(9400,headerRef+footerRef),storySection(6000,headerRef),
+  storySection(4800,headerRef.replace('rheader1','rheader2')+footerRef.replace('rfooter1','rfooter2'))
+ ],['header1','footer1','header2','footer2']);
+ const plan=await preflightTypography(input,enlarge);
+ assert.deepEqual(plan.targets.map(t=>t.preview.width),[330,160,160,100,100]);
+});
+
+test('shared headers retain per-paragraph indents when a footer link cannot be resolved',async()=>{
+ const source=await storyFixture([storySection(9400,headerRef),storySection(6000,footerRef)],['header1']);
+ const zip=await JSZip.loadAsync(source),part='word/header1.xml',header=parse(await zip.file(part).async('string'));
+ const second=first(header,'p').cloneNode(true);
+ first(second,'ind').setAttributeNS(NS.w,'w:right','400');
+ first(second,'ind').setAttributeNS(NS.w,'w:end','400');
+ header.documentElement.appendChild(second);
+ zip.file(part,serialize(header));
+ const input=await zip.generateAsync({type:'nodebuffer'});
+ const plan=await preflightTypography(input,enlarge);
+ assert.deepEqual(plan.targets.map(t=>t.preview.width),[330,160,140]);
+});
+
+test('unresolved headers and footers cannot grow past their own frame even with another wide owner',async()=>{
+ const invalid=storySection(6000,headerRef).replace('w:w="6000"','w:w="bad"');
+ const input=await storyFixture([storySection(9400,headerRef),invalid],['header1','footer1']);
+ const plan=await preflightTypography(input,enlarge);
+ assert.equal(plan.targets[0].preview.width,330);
+ for(const {preview} of plan.targets.slice(1))assert.ok(preview.width<=117&&preview.width>116.999);
+ const after=await inspectDocx((await applyTypography(input,plan)).buffer,{wordPreviewLimits:true});
+ assert.deepEqual(after.objects.map(o=>o.wordPreview.oldFrame.width),[330,117,117]);
+});
+
+test('unresolved headers without a measurable frame are skipped without blocking another target',async()=>{
+ const zip=await JSZip.loadAsync(await storyFixture([storySection(6000)],['header1']));
+ const part='word/header1.xml',header=parse(await zip.file(part).async('string'));
+ header.getElementsByTagNameNS(NS.v,'shape')[0].removeAttribute('style');
+ first(header,'object').removeAttributeNS(NS.w,'dxaOrig');
+ zip.file(part,serialize(header));
+ const input=await zip.generateAsync({type:'nodebuffer'}),plan=await preflightTypography(input,enlarge);
+ assert.deepEqual(plan.targets.map(t=>t.status),['ready','skipped']);
+ const after=await JSZip.loadAsync((await applyTypography(input,plan)).buffer);
+ assert.equal(await after.file(part).async('string'),serialize(header));
+ await assert.rejects(replaceDocxEquation(input,1,'x+y'),/preview layout/);
 });
 
 test('A 200 pt formula fits the net width of its 72 pt Word table cell in both preview and replacement',async()=>{

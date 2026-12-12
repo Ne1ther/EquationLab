@@ -53,6 +53,8 @@ sh "$eq" cli audit "$new_docx"
 
 `layout.mode` accepts `inline`, `display`, `numbered-left`, and `numbered-right`. Each new equation can also carry `typography` and `ruler`. A numbered standalone document initializes its own counter context. For insertion in existing Word prose, find and verify the exact range in the destination, then use the Ribbon flow with the destination's counters. [Live Word & PowerPoint operations](live-word.md)
 
+`create` defaults to compact inline boxes. Set `"compactInline": false` at the document level for classic 2 pt padding. An equation's own boolean overrides the document setting. Display and numbered equations always use classic padding.
+
 Each `references[].target` is a zero-based index into `equations`. In the example, `1` targets the second equation. The `references` query command also accepts the one-based display ordinal when searching a saved document.
 
 ## Modify existing equations in one pass
@@ -78,6 +80,8 @@ Each `references[].target` is a zero-based index into `equations`. In the exampl
 }
 ```
 
+Each changed inline equation keeps its compact box when detected. Set `compactInline` on an individual `edits[]` entry to request compact (`true`) or classic (`false`) padding.
+
 Use the actual character offset returned by `inspect INPUT 30` for the second entry. The displayed character position in LaTeX is independent of the offset in the Native stream. To adjust the native ruler alone, supply `"ruler":[{"position":64,"type":0}]` or `"ruler":[]` to clear it. The position is in 1/32 pt units. Verify the desired ruler by reading the result back.
 
 ```sh
@@ -96,7 +100,15 @@ sh "$eq" numbering "$input" "$number_spec" "$new_numbered"
 sh "$eq" typography "$new_numbered" "$style_spec" "$new_styled"
 ```
 
-Example transaction specs:
+To tighten all eligible inline previews in one pass, run `sh "$eq" typography "$input" "$style_spec" "$new_styled"` with this spec. Native bytes and standalone equation boxes stay unchanged.
+
+```json
+{"sourceSha256":"<hash from inspect>","compactInline":true}
+```
+
+Add `indices` to restrict the selection. Add `"typography":{"fullSize":14}` or a font patch to change typography in the same pass. The typography patch applies to all selected equations, while only inline boxes tighten. When repeating the operation, use the new copy's hash and a fresh output path. Matching boxes report `unchanged`.
+
+### Other transaction examples
 
 ```json
 {"sourceSha256":"<hash from inspect>","scope":"selected","indices":[0,12],"numberFormat":"(#C1-#E1)","updateFuture":false}

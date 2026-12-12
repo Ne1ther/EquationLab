@@ -50,6 +50,17 @@
    schedule(){if(!ready||suspended||!canCapture())return;cancelTimer();timer=setTimer(()=>{timer=null;void flush().catch(onError);},500);},
    flush,
    flushDetailed,
+   async stageCharacterDraft(){
+    if(!ready||suspended||!canCapture())return null;
+    cancelTimer();suspended++;
+    try{
+     const snapshot=capture({includeClean:true});
+     if(!snapshot?.source||snapshot.draft.mode!=='characters')return null;
+     await persist(snapshot,true);
+     const restored=await native('draftRestore',{id,clientId:id});
+     return restored?.source;
+    }finally{suspended--;api.schedule();}
+   },
    async clear(){cancelTimer();await clearRecord(id);},
    async discardRecovery(){const candidate=available;if(!candidate.available)return;await clearRecord(candidate.id);await refresh();},
    async restore(apply){

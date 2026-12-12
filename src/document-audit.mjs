@@ -1,5 +1,6 @@
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
+import {posix} from 'node:path';
 import JSZip from 'jszip';
 import {DOMParser} from '@xmldom/xmldom';
 import {inspectOle} from './native.mjs';
@@ -12,6 +13,8 @@ const REL='http://schemas.openxmlformats.org/package/2006/relationships';
 const sequenceKinds={EQUATIONLAB:['equationlab','equation'],ELCHAPTER:['equationlab','chapter'],ELSECTION:['equationlab','section'],MTEQN:['mathtype','equation'],MTCHAP:['mathtype','chapter'],MTSEC:['mathtype','section']};
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
 const enabled=value=>value!==null&&!['false','0','off'].includes(value.toLowerCase());
+// Keys only. Unicode lowercasing would also map e.g. the Kelvin sign to k.
+export const asciiLower=value=>value.replace(/[A-Z]+/g,letters=>letters.toLowerCase());
 
 /** Shared byte reader: no mutation, host activation or network access. */
 export async function readDocxInput(input){
@@ -28,19 +31,78 @@ export function parseDocxXml(text){
  return doc;
 }
 export function resolveDocxPart(target,part){
- if(!target||/^[a-z][a-z\d+.-]*:/i.test(target)||target.startsWith('//')||target.includes('\\'))throw Error('DOCX relationship target must be an internal package part');
- const result=new URL(target,'https://local/'+part).pathname.slice(1);
- if(!result||result.includes('%')||result.split('/').includes('..'))throw Error('Invalid DOCX relationship target');
+ if(!target||/^[a-z][a-z\d+.-]*:/i.test(target)||target.startsWith('//')||/[\\%?#\x00-\x20]/.test(target))throw Error('DOCX relationship target must be an internal package part');
+ // Normalize relative to the package, without URL's silent clamp at its root.
+ const result=target.startsWith('/')?posix.normalize(target.slice(1)):posix.join(posix.dirname(part),target);
+ if(result==='.'||result==='..'||result.startsWith('../')||result.endsWith('/'))throw Error('Invalid DOCX relationship target');
  return result;
+}
+// Preserve the spelling of the actual ZIP entry for every subsequent write.
+// Only an ambiguous lookup is an error here; the writer checks the whole ZIP.
+export function docxPartLookup(zip){
+ const names=new Map();
+ for(const [name,entry] of Object.entries(zip.files)){
+  if(entry.dir)continue;
+  const key=asciiLower(name);
+  names.set(key,names.has(key)?null:name);
+ }
+ return name=>{
+  const actual=names.get(asciiLower(name));
+  if(actual===null)throw Error('Duplicate package part name');
+  return actual??name;
+ };
+}
+// Standalone metadata readers usually have an exact match. Story scans pass
+// their package index to avoid walking the ZIP for every missing .rels file.
+export function docxPartName(zip,path,lookup){
+ if(lookup)return lookup(path);
+ return zip.file(path)?path:docxPartLookup(zip)(path);
+}
+export function docxRelationshipsPart(zip,part,lookup){
+ return docxPartName(zip,part.replace(/([^/]+)$/,'_rels/$1.rels'),lookup);
+}
+
+const storyTypes=new Map(['header','footer','footnotes','endnotes','comments'].map(kind=>[R+'/'+kind,kind]));
+export async function docxStories(zip,mainPart,lookup,mainStoryOnly){
+ const file=zip.file(docxRelationshipsPart(zip,mainPart,lookup));
+ const mainRelationships=file?parseDocxXml(await file.async('string')):null;
+ const parts=[mainPart],kinds=new Map(),links=new Map();
+ if(!mainStoryOnly){
+  for(const rel of Array.from(mainRelationships?.getElementsByTagNameNS(REL,'Relationship')??[])){
+   const id=rel.getAttribute('Id'),kind=storyTypes.get(rel.getAttribute('Type'));
+   // A repeated Id is unusable for section ownership. Still scan both
+   // internal targets for document-wide bookmark collisions.
+   const duplicate=links.has(id);
+   if(id)links.set(id,null);
+   if(!kind||rel.hasAttribute('TargetMode')&&rel.getAttribute('TargetMode')!=='Internal')continue;
+   let path;
+   try{path=resolveDocxPart(rel.getAttribute('Target'),mainPart);}
+   catch{continue;}
+   const part=lookup(path);
+   if(part===mainPart||!zip.file(part))continue;
+   kinds.set(part,kind);
+   if(id&&!duplicate)links.set(id,{kind,part});
+  }
+  // Keep existing snapshot indices in ZIP order. Include orphan conventional
+  // stories from older exports, scanning each part exactly once.
+  for(const part of Object.keys(zip.files)){
+   if(part===mainPart||zip.files[part].dir)continue;
+   const fallback=/^word\/(?:(header|footer)\d+|(footnotes|endnotes))\.xml$/.exec(asciiLower(part));
+   if(fallback&&!kinds.has(part))kinds.set(lookup(part),fallback[1]??fallback[2]);
+   if(kinds.has(part))parts.push(part);
+  }
+ }
+ return {mainRelationships,parts,kinds,links};
 }
 export async function openDocxPackage(input){
  const bytes=await readDocxInput(input),zip=await JSZip.loadAsync(bytes);
- const root=zip.file('_rels/.rels');if(!root)throw Error('DOCX package relationships are missing');
+ const lookup=docxPartLookup(zip);
+ const root=zip.file(lookup('_rels/.rels'));if(!root)throw Error('DOCX package relationships are missing');
  const matches=Array.from(parseDocxXml(await root.async('string')).getElementsByTagNameNS(REL,'Relationship')).filter(n=>n.getAttribute('Type')===R+'/officeDocument');
  if(matches.length!==1||matches[0].getAttribute('TargetMode')==='External')throw Error('DOCX main document relationship is invalid');
- const mainPart=resolveDocxPart(matches[0].getAttribute('Target'),'_root.xml');
+ const mainPart=lookup(resolveDocxPart(matches[0].getAttribute('Target'),'_root.xml'));
  if(!zip.file(mainPart))throw Error('DOCX main document part is missing');
- return {bytes,zip,mainPart,sourceSha256:digest(bytes)};
+ return {bytes,zip,mainPart,lookup,sourceSha256:digest(bytes)};
 }
 
 function instruction(code){
@@ -81,9 +143,28 @@ function firstAfter(records,key,position){
  return first;
 }
 
+function appendToGroup(groups,key,item){
+ if(!groups.has(key))groups.set(key,[]);
+ groups.get(key).push(item);
+}
+
+// All bounds are strict XML ordinals. A field that merely starts inside a
+// bookmark (or never closes) is not part of the bookmark's saved number.
+function startingInside(records,range){
+ const result=[];
+ for(let i=firstAfter(records,'start',range.start);i<records.length&&records[i].start<range.end;i++)result.push(records[i]);
+ return result;
+}
+function hasInterior(records,key,range){
+ const next=records[firstAfter(records,key,range.start)];
+ return !!next&&next[key]<range.end;
+}
+const placeRef=/^\s*MACROBUTTON\s+MTPlaceRef\b/i;
+
 export function scanWordNumberingPart(doc,part){
  let ordinal=0,paragraph=-1,fieldOrdinal=0,bookmarkOrdinal=0;
  const fields=[],bookmarks=[],openBookmarks=new Map(),texts=[],objects=[],structural=[],stack=[];
+ const bookmarkEnds=[],parentAtStart=new Map();
  const location=()=>({part,paragraph});
  const reviewState=node=>{for(let n=node;n;n=n.parentNode)if(n.namespaceURI===W&&['ins','del','moveFrom','moveTo'].includes(n.localName))return n.localName;return 'unchanged';};
  function fieldStart(node,simple){
@@ -106,9 +187,10 @@ export function scanWordNumberingPart(doc,part){
     if(openBookmarks.has(key))structural.push({code:'duplicate-bookmark-id',location:location(),bookmark:record.name});
     else openBookmarks.set(key,record);
     bookmarks.push(record);
+    if(stack.length)parentAtStart.set(record,stack.at(-1));
    }else if(node.localName==='bookmarkEnd'){
     const key=node.getAttributeNS(W,'id'),record=openBookmarks.get(key);
-    if(record){record.end=ordinal;record.endParagraph=paragraph;openBookmarks.delete(key);}else structural.push({code:'unmatched-bookmark-end',location:location()});
+    if(record){record.end=ordinal;record.endParagraph=paragraph;bookmarkEnds.push(record);openBookmarks.delete(key);}else structural.push({code:'unmatched-bookmark-end',location:location()});
    }else if(node.localName==='fldSimple')simple=fieldStart(node,true);
    else if(node.localName==='fldChar'){
     const kind=node.getAttributeNS(W,'fldCharType');
@@ -138,7 +220,12 @@ export function scanWordNumberingPart(doc,part){
  visit(doc.documentElement);
  for(const field of fields){field.instruction=instruction(field.code);if(field.end===null)structural.push({code:'unclosed-field',location:field.location});}
  const byId=new Map(fields.map(field=>[field.id,field]));
- const byParent=new Map();for(const field of fields){if(!byParent.has(field.parent))byParent.set(field.parent,[]);byParent.get(field.parent).push(field);}
+ const byParent=new Map(),incrementsByParent=new Map();
+ for(const field of fields){
+  appendToGroup(byParent,field.parent,field);
+  const parsed=field.instruction;
+  if(parsed.role==='equation'&&parsed.hidden&&!parsed.repeat)appendToGroup(incrementsByParent,field.parent,field);
+ }
  const displayParts=(field,bounds=null,format=false)=>{
   let complete=true;
   const included=part=>{
@@ -160,12 +247,17 @@ export function scanWordNumberingPart(doc,part){
  const outerDisplay=text=>text.replace(/^\s*MACROBUTTON\s+MTPlaceRef\s*/i,'').trim()
   .replace(/^(?:\\\*\s+(?:MERGEFORMAT|CHARFORMAT)\s+)+/i,'')
   .replace(/(?:\s+\\\*\s+(?:MERGEFORMAT|CHARFORMAT))+\s*$/i,'').trim();
- const macrosByParagraph=new Map();
+ const macrosByParagraph=new Map(),macros=[];
+ const objectByNode=new Map(),objectCounts=new Map();
+ for(const object of objects){
+  const paragraph=object.location.paragraph;
+  objectByNode.set(object.node,object);
+  objectCounts.set(paragraph,(objectCounts.get(paragraph)??0)+1);
+ }
  for(const field of fields){
-  if(!/^\s*MACROBUTTON\s+MTPlaceRef\b/i.test(field.code))continue;
-  const paragraph=field.location.paragraph;
-  if(!macrosByParagraph.has(paragraph))macrosByParagraph.set(paragraph,[]);
-  macrosByParagraph.get(paragraph).push(field);
+  if(!placeRef.test(field.code))continue;
+  macros.push(field);
+  appendToGroup(macrosByParagraph,field.location.paragraph,field);
   const projection=displayParts(field),complete=projection.complete;
   const text=outerDisplay(projection.text);
   // Only known outer formatting switches around the display are syntax.
@@ -185,14 +277,24 @@ export function scanWordNumberingPart(doc,part){
    &&(!nextObject||nextObject.order>=field.end);
   if(canonical){const format=displayParts(field,null,true),pattern=outerDisplay(format.text);if(format.complete&&pattern.length<=128&&!pattern.includes('\\'))field.numberFormat=pattern;}
  }
+ const bookmarkByName=new Map(),outerMacro=new Map(),numberBookmarks=new Map();
  for(const bookmark of bookmarks){
+  const name=asciiLower(bookmark.name);
+  if(!bookmarkByName.has(name))bookmarkByName.set(name,bookmark);
   bookmark.cachedText='';
   if(bookmark.end===null){
    structural.push({code:'unclosed-bookmark',location:bookmark.location,bookmark:bookmark.name});
    continue;
   }
   for(let i=firstAfter(texts,'position',bookmark.start);i<texts.length&&texts[i].position<bookmark.end;i++)bookmark.cachedText+=texts[i].text;
-  const enclosing=(macrosByParagraph.get(bookmark.location.paragraph)??[]).filter(f=>f.start<bookmark.start&&f.end>bookmark.end&&f.endParagraph===bookmark.endParagraph);
+  // Walk only fields open at the start. The writer needs the first
+  // enclosing macro in document order, the display needs a unique local one.
+  const enclosing=[];
+  for(let f=parentAtStart.get(bookmark);f;f=byId.get(f.parent)){
+   if(f.end===null||f.end<=bookmark.end||!placeRef.test(f.code))continue;
+   outerMacro.set(bookmark,f);
+   if(f.location.paragraph===bookmark.location.paragraph&&f.endParagraph===bookmark.endParagraph)enclosing.push(f);
+  }
   if(enclosing.length===1){
    const display=displayParts(enclosing[0],bookmark),format=displayParts(enclosing[0],bookmark,true);
    // A bookmark inside the macro's code is MathType's actual REF target.
@@ -200,8 +302,18 @@ export function scanWordNumberingPart(doc,part){
    if(display.complete&&display.text.length<=128&&!display.text.includes('\\'))bookmark.cachedText=display.text;
    if(format.complete&&format.text.length<=128&&!format.text.includes('\\'))bookmark.numberFormat=format.text;
   }
+  if(bookmark.location.paragraph===bookmark.endParagraph&&bookmark.numberFormat?.includes('#E')&&!hasInterior(objects,'order',bookmark)){
+   appendToGroup(numberBookmarks,bookmark.location.paragraph,bookmark);
+  }
  }
- return {part,doc,fields,bookmarks,objects,structural};
+ const index={
+  objectByNode,objectCounts,macros,macrosByParagraph,byParent,incrementsByParent,bookmarkByName,outerMacro,numberBookmarks,
+  fieldsInside:range=>startingInside(fields,range).filter(f=>f.end!==null&&f.end<range.end),
+  bookmarkStartsInside:range=>startingInside(bookmarks,range),
+  hasBookmarkBoundary:range=>hasInterior(bookmarks,'start',range)||hasInterior(bookmarkEnds,'end',range),
+  hasObject:range=>hasInterior(objects,'order',range)
+ };
+ return {part,doc,fields,bookmarks,objects,structural,index};
 }
 
 function singleNumberChain(sequences){
@@ -218,60 +330,72 @@ function singleNumberChain(sequences){
  * host-owned. No macros, OLE verbs, fields or external relationships are executed.
  */
 export async function auditDocx(input,{mainStoryOnly=false}={}){
- const {zip,mainPart,sourceSha256}=await openDocxPackage(input);
- // Match inspectDocx's object enumeration for exact same-snapshot index use.
- const parts=[mainPart,...mainStoryOnly?[]:Object.keys(zip.files).filter(p=>p!==mainPart&&/^word\/(?:header\d+|footer\d+|footnotes|endnotes)\.xml$/.test(p))];
+ const {zip,mainPart,lookup,sourceSha256}=await openDocxPackage(input);
+ const {parts,mainRelationships}=await docxStories(zip,mainPart,lookup,mainStoryOnly);
  const scans=[];
  for(const part of parts)scans.push(scanWordNumberingPart(parseDocxXml(await zip.file(part).async('string')),part));
  const fields=scans.flatMap(s=>s.fields),bookmarks=scans.flatMap(s=>s.bookmarks),issues=[],targets=[],equations=[],references=[];
  const issue=(code,severity,location,detail={})=>issues.push({id:`issue-${issues.length}`,code,severity,location,...detail});
- const names=new Map();for(const b of bookmarks){const name=b.name.toLowerCase();if(!names.has(name))names.set(name,[]);names.get(name).push(b);}
- for(const [name,all]of names){const items=all.filter(b=>b.reviewState==='unchanged');if(name&&items.length>1)issue('duplicate-bookmark-name','warning',items[0].location,{bookmark:items[0].name,locations:items.map(b=>b.location)});}
+ const names=new Map(),unchangedNames=new Map(),targetFields=new Set();
+ for(const b of bookmarks)appendToGroup(names,asciiLower(b.name),b);
+ for(const [name,all]of names){
+  const items=all.filter(b=>b.reviewState==='unchanged');unchangedNames.set(name,items);
+  if(name&&items.length>1)issue('duplicate-bookmark-name','warning',items[0].location,{bookmark:items[0].name,locations:items.map(b=>b.location)});
+ }
+ function addTarget(target,related){
+  targets.push(target);
+  for(const id of target.fieldIds)targetFields.add(id);
+  for(const equation of related)equation.numberTargetIds.push(target.id);
+ }
  let index=0;
  for(const scan of scans){
+  const equationsByParagraph=new Map();
   for(const problem of scan.structural)issue(problem.code,'warning',problem.location,problem.bookmark?{bookmark:problem.bookmark}:{});
-  const relPart=scan.part.replace(/([^/]+)$/,'_rels/$1.rels'),relFile=zip.file(relPart);
-  const rels=relFile?new Map(Array.from(parseDocxXml(await relFile.async('string')).getElementsByTagNameNS(REL,'Relationship')).map(n=>[n.getAttribute('Id'),n])):new Map();
+  const relFile=zip.file(docxRelationshipsPart(zip,scan.part,lookup));
+  const relationships=scan.part===mainPart?mainRelationships:relFile?parseDocxXml(await relFile.async('string')):null;
+  const rels=new Map(Array.from(relationships?.getElementsByTagNameNS(REL,'Relationship')??[],n=>[n.getAttribute('Id'),n]));
   for(const object of scan.objects){
    if(!['Equation.DSMT4','Equation.3'].includes(object.progId))continue;
    const equation={index:index++,id:`${scan.part}#equation-${equations.length}`,location:object.location,progId:object.progId,nativeSha256:null,reviewState:object.reviewState,numberTargetIds:[]};
    try{
     const rel=rels.get(object.node.getAttributeNS(R,'id'));if(!rel||rel.getAttribute('TargetMode')==='External')throw Error('Missing internal OLE relationship');
-    const path=resolveDocxPart(rel.getAttribute('Target'),scan.part),entry=zip.file(path);if(!entry)throw Error('Missing embedded OLE part');
+    const path=lookup(resolveDocxPart(rel.getAttribute('Target'),scan.part)),entry=zip.file(path);if(!entry)throw Error('Missing embedded OLE part');
     equation.nativeSha256=digest(inspectOle(await entry.async('nodebuffer')).native);
    }catch(error){
     const reasonMessages=formulaMessages(formulaIssue(error,'native-parse'));
     issue('unreadable-equation','warning',equation.location,{equationIndex:equation.index,reason:reasonMessages.en,reasonMessages});
    }
-   equations.push(equation);
+   equations.push(equation);appendToGroup(equationsByParagraph,object.location.paragraph,equation);
   }
   for(const bookmark of scan.bookmarks){
    if(bookmark.end===null)continue;
-   const inside=scan.fields.filter(f=>f.start>bookmark.start&&f.end!==null&&f.end<bookmark.end),sequences=inside.filter(f=>f.instruction.type==='SEQ'&&sequenceKinds[f.instruction.name.toUpperCase()]);
+   const bounded=bookmark.location.paragraph===bookmark.endParagraph&&!scan.index.hasObject(bookmark);
+   const inside=bounded?scan.index.fieldsInside(bookmark):[];
+   const sequences=inside.filter(f=>f.instruction.type==='SEQ'&&sequenceKinds[f.instruction.name.toUpperCase()]);
    if(!sequences.some(f=>f.instruction.role==='equation')&&!/^EL_/i.test(bookmark.name))continue;
-   const bounded=bookmark.location.paragraph===bookmark.endParagraph&&!scan.objects.some(o=>o.order>bookmark.start&&o.order<bookmark.end);
    if(!bounded||sequences.length&&!singleNumberChain(sequences)){
     // A chapter/body bookmark can contain many valid number fields. It stays
     // a general REF target and must not become a selectable equation number.
     if(/^EL_/i.test(bookmark.name))issue('ambiguous-numbering-bookmark','info',bookmark.location,{bookmark:bookmark.name,reason:'The bookmark is not a bounded single equation number.'});
     continue;
    }
-   const macros=inside.filter(f=>/^\s*MACROBUTTON\s+MTPlaceRef\b/i.test(f.code));
+   const macros=inside.filter(f=>placeRef.test(f.code));
    const cachedText=bookmark.cachedText.trim()||(macros.length===1?macros[0].numberCache??'':'');
    if(cachedText.length>128){if(/^EL_/i.test(bookmark.name))issue('ambiguous-numbering-bookmark','info',bookmark.location,{bookmark:bookmark.name,reason:'The bookmark contains more than a bounded number display.'});continue;}
    const families=[...new Set(sequences.map(f=>f.instruction.family))],family=families.length===1?families[0]:families.length?'mixed':'unknown';
-   const related=equations.filter(e=>e.location.part===scan.part&&e.location.paragraph===bookmark.location.paragraph);
-   const target={id:bookmark.id,bookmark:bookmark.name,family,location:bookmark.location,cachedText,equationIndices:related.map(e=>e.index),equationAssociation:related.length===1?'same-paragraph-single':related.length?'ambiguous-multiple':'number-only',fieldIds:sequences.map(f=>f.id),formatSignature:sequences.filter(f=>!f.instruction.hidden).map(f=>`${f.instruction.role}:${f.instruction.format}`).join('|')||null,referenceIds:[],locked:sequences.some(f=>f.locked),reviewState:bookmark.reviewState,referenceable:bookmark.reviewState==='unchanged'&&names.get(bookmark.name.toLowerCase()).filter(b=>b.reviewState==='unchanged').length===1&&family!=='unknown'&&cachedText.length>0};
-   targets.push(target);for(const equation of related)equation.numberTargetIds.push(target.id);
+   const related=equationsByParagraph.get(bookmark.location.paragraph)??[];
+   const target={id:bookmark.id,bookmark:bookmark.name,family,location:bookmark.location,cachedText,equationIndices:related.map(e=>e.index),equationAssociation:related.length===1?'same-paragraph-single':related.length?'ambiguous-multiple':'number-only',fieldIds:sequences.map(f=>f.id),formatSignature:sequences.filter(f=>!f.instruction.hidden).map(f=>`${f.instruction.role}:${f.instruction.format}`).join('|')||null,referenceIds:[],locked:sequences.some(f=>f.locked),reviewState:bookmark.reviewState,referenceable:bookmark.reviewState==='unchanged'&&unchangedNames.get(asciiLower(bookmark.name)).length===1&&family!=='unknown'&&cachedText.length>0};
+   addTarget(target,related);
    if(family==='unknown')issue('unknown-numbering-target','info',target.location,{targetId:target.id,reason:'Equation Lab bookmark has no recognized equation sequence.'});
    if(family==='mixed')issue('mixed-numbering-families','info',target.location,{targetId:target.id,families});
   }
-  for(const macro of scan.fields.filter(f=>/^\s*MACROBUTTON\s+MTPlaceRef\b/i.test(f.code)&&f.end!==null&&f.location.paragraph===f.endParagraph)){
-   const sequences=scan.fields.filter(f=>f.start>macro.start&&f.end!==null&&f.end<macro.end&&f.instruction.type==='SEQ'&&f.instruction.family==='mathtype');
-   if(!singleNumberChain(sequences)||targets.some(t=>t.fieldIds.some(id=>sequences.some(f=>f.id===id))))continue;
-   const related=equations.filter(e=>e.location.part===scan.part&&e.location.paragraph===macro.location.paragraph);
+  for(const macro of scan.index.macros){
+   if(macro.end===null||macro.location.paragraph!==macro.endParagraph)continue;
+   const sequences=scan.index.fieldsInside(macro).filter(f=>f.instruction.type==='SEQ'&&f.instruction.family==='mathtype');
+   if(!singleNumberChain(sequences)||sequences.some(f=>targetFields.has(f.id)))continue;
+   const related=equationsByParagraph.get(macro.location.paragraph)??[];
    const target={id:macro.id+':number',bookmark:null,family:'mathtype',location:macro.location,cachedText:macro.numberCache??'',equationIndices:related.map(e=>e.index),equationAssociation:related.length===1?'same-paragraph-single':related.length?'ambiguous-multiple':'number-only',fieldIds:sequences.map(f=>f.id),formatSignature:sequences.filter(f=>!f.instruction.hidden).map(f=>`${f.instruction.role}:${f.instruction.format}`).join('|')||null,referenceIds:[],locked:macro.locked||sequences.some(f=>f.locked),reviewState:macro.reviewState,referenceable:false};
-   targets.push(target);for(const equation of related)equation.numberTargetIds.push(target.id);
+   addTarget(target,related);
    issue('number-without-reference-target','info',macro.location,{targetId:target.id,family:'mathtype',reason:'The saved MathType number has no exact number bookmark; no new reference can be inserted from this snapshot.'});
    if(!macro.numberCache)issue('number-cache-unavailable','info',macro.location,{targetId:target.id,reason:'No bounded saved number display is available; Word must evaluate the field.'});
   }
@@ -282,13 +406,14 @@ export async function auditDocx(input,{mainStoryOnly=false}={}){
    if(field.locked)issue('locked-numbering-field','info',field.location,{fieldId:field.id,family:parsed.family,reason:'Word deliberately skips locked fields during update.'});
    if(parsed.reset!==null)issue('explicit-sequence-reset','info',field.location,{fieldId:field.id,family:parsed.family,role:parsed.role,value:parsed.reset,reason:'Explicit reset is allowed and is not a numbering error.'});
    if(parsed.unknownSwitches.length)issue('unknown-numbering-semantics','info',field.location,{fieldId:field.id,switches:parsed.unknownSwitches,reason:'Requires Word evaluation; no sequence value was inferred.'});
-   if(parsed.role==='equation'&&!parsed.hidden&&!targets.some(t=>t.fieldIds.includes(field.id)))issue('number-without-reference-target','info',field.location,{fieldId:field.id,family:parsed.family,reason:'No containing number bookmark; the field itself may still be valid.'});
+   if(parsed.role==='equation'&&!parsed.hidden&&!targetFields.has(field.id))issue('number-without-reference-target','info',field.location,{fieldId:field.id,family:parsed.family,reason:'No containing number bookmark; the field itself may still be valid.'});
   }
  }
  const targetByBookmark=new Map(targets.map(t=>[t.id,t]));
  for(const field of fields){
   if(!['REF','PAGEREF'].includes(field.instruction.type))continue;
-  const name=field.instruction.target??'',allMatches=names.get(name.toLowerCase())??[],matches=allMatches.filter(b=>b.reviewState==='unchanged'),target=matches.length===1?targetByBookmark.get(matches[0].id):null;
+  const name=field.instruction.target??'',key=asciiLower(name);
+  const allMatches=names.get(key)??[],matches=unchangedNames.get(key)??[],target=matches.length===1?targetByBookmark.get(matches[0].id):null;
   const dependent=field.reviewState!=='unchanged'||!matches.length&&allMatches.length>0;
   const reference={id:field.id,type:field.instruction.type,bookmark:name,location:field.location,cachedText:field.cachedText,locked:field.locked,reviewState:field.reviewState,targetId:dependent?null:target?.id??null,family:target?.family??(matches.length===1?'other':'unknown'),state:dependent?'review-dependent':matches.length===1?'resolved':matches.length?'ambiguous':'missing'};
   references.push(reference);if(target&&!dependent)target.referenceIds.push(reference.id);

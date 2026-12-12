@@ -64,6 +64,8 @@
  },false,{allowPreflightEditing:true});
  window.nativeApplyDocumentTool=()=>perform(async()=>{
   const report=currentReport;if(!same(report)||report.kind==='audit')throw Error('文档已变化，请重新预检');
+  const plan=report.result,ready=(plan.summary??plan).ready;
+  if(!(ready>0)&&(report.kind==='typography'?plan.presetChanged:plan.documentDefaultChanged)!==true)return false;
   const result=await native(report.kind==='typography'?'documentTypographyApply':'documentNumberingApply',{...report.binding,plan:report.result});
   if(!result)return;currentReport=null;message('已保存新的文档副本，原文档未改动：'+result.path);await native('documentToolsResult',{kind:'saved',result});
  });

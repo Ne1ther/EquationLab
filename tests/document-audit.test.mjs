@@ -159,6 +159,23 @@ test('a bookmark inside MathType macro code cannot borrow text or fields outside
  const bookmark=scanWordNumberingPart(doc,'word/document.xml').bookmarks[0];assert.equal(bookmark.cachedText,'9');assert.equal(bookmark.numberFormat,'#E1');
 });
 
+test('paragraph associations stay local to each story while REF resolves across stories',async()=>{
+ const input=await mutateDocument(await fixture('el-chapters-reset'),async(doc,zip)=>{
+  const header=doc.documentElement.cloneNode(true);
+  for(const node of Array.from(header.getElementsByTagNameNS(NS.w,'bookmarkStart'))){
+   node.setAttributeNS(NS.w,'w:name',node.getAttributeNS(NS.w,'name').replace('EL_CORPUS','EL_HEADER'));
+  }
+  zip.file('word/header1.xml',header.toString().replace(/w:document/g,'w:hdr').replace(/<\/?w:body>/g,''));
+  zip.file('word/_rels/header1.xml.rels',await zip.file('word/_rels/document.xml.rels').async('string'));
+  appendXml(doc,'<w:p><w:fldSimple w:instr="REF el_header_2"><w:r><w:t>(1.2)</w:t></w:r></w:fldSimple></w:p>');
+ });
+ const audit=await auditDocx(input);
+ assert.deepEqual(audit.targets.map(t=>t.equationIndices),[[0],[1],[2],[3],[4],[5]]);
+ assert.deepEqual(audit.targets.map(t=>t.referenceIds.length),[2,0,2,0,1,0]);
+ assert.deepEqual(audit.equations.map(e=>e.numberTargetIds),audit.targets.map(t=>[t.id]));
+ assert.equal(audit.references.find(r=>r.bookmark==='el_header_2').targetId,audit.targets[4].id);
+});
+
 test('a legacy display longer than the bounded number cache is not exposed as a formula title',async()=>{
  const audit=await auditDocx(await savedLegacyDisplay({prefix:'Long synthetic display '.repeat(10)})),target=audit.targets.find(t=>t.family==='mathtype');
  assert.equal(target.cachedText,'');assert.equal(target.referenceable,false);assert.ok(audit.issues.some(i=>i.code==='number-cache-unavailable'));

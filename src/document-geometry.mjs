@@ -20,6 +20,27 @@ function flag(value,fallback){
  fail('布尔版式属性无效');
 }
 
+function retainedIndent(layers){
+ let firstLine=0;
+ const chars=new Map();
+ for(const props of layers){
+  const ind=child(props,'ind');if(!ind)continue;
+  // A more specific first-line setting replaces inherited hanging and vice
+  // versa. A hanging indent never grants additional space to a preview.
+  const first=attr(ind,'firstLine'),hanging=attr(ind,'hanging');
+  if(first!==null)firstLine=/^[-+]?\d+$/.test(first)?Math.max(0,Number(first)):NaN;
+  if(hanging!==null&&Number(hanging)>0)firstLine=0;
+  for(const name of ['leftChars','rightChars','startChars','endChars','firstLineChars','hangingChars']){
+   const value=attr(ind,name);
+   if(value!==null)chars.set(name,value);
+  }
+ }
+ // Generated paragraphs explicitly reset character indents to zero.
+ const valid=Number.isSafeInteger(firstLine)&&firstLine<=31680;
+ const limitToFrame=!valid||[...chars.values()].some(value=>!/^[-+]?0+$/.test(value));
+ return {firstLine:valid?firstLine:0,limitToFrame};
+}
+
 /** Resolve only geometry that is independent of Word pagination. Units are
  * integer twips (20 per point). sectPr terminates its section, rather than
  * starting the following one. Continuous sections may omit page properties
@@ -27,7 +48,7 @@ function flag(value,fallback){
  * page dimensions are not guessed from a printer or an earlier section.
  * https://learn.microsoft.com/dotnet/api/documentformat.openxml.wordprocessing.sectiontype
  */
-export function documentGeometry(doc,{styles=null,settings=null}={}){
+export function documentGeometry(doc,{styles=null,settings=null,preserveParagraph=false}={}){
  const body=child(doc.documentElement,'body');
  if(!body)return ()=>fail('不是正文容器');
  const blocks=elements(body),sections=[];let first=0;
@@ -58,7 +79,7 @@ export function documentGeometry(doc,{styles=null,settings=null}={}){
   if(attr(child(section,'type'),'val')==='continuous')return pageProperty(index+1,name);
   fail(`节缺少 ${name}`);
  }
- return (paragraph,{style='EquationLab',previewBodyBlock=paragraph}={})=>{
+ function measure(paragraph,{style='EquationLab',previewBodyBlock=paragraph}={},layers=properties(paragraph)){
   if(paragraph?.namespaceURI!==W||paragraph.localName!=='p'||previewBodyBlock?.parentNode!==body)fail('表格、文本框或其他嵌套容器');
   const blockIndex=blockPositions.get(previewBodyBlock),index=sections.findIndex(s=>blockIndex>=s.first&&blockIndex<=s.last);
   if(index<0)fail('缺少所属节');
@@ -85,20 +106,19 @@ export function documentGeometry(doc,{styles=null,settings=null}={}){
   const gap=count===1?0:integer(attr(cols,'space'),'栏间距');
   const columnWidth=Math.floor((textWidth-gap*(count-1))/count);
   let leftIndent=0,rightIndent=0;
-  for(const props of properties(paragraph)){
+  for(const props of layers){
    if(['framePr','numPr','pPrChange'].some(name=>child(props,name)))fail('浮动、列表或修订段落');
    if(on(child(props,'bidi'))||on(child(props,'mirrorIndents')))fail('双向或镜像段落缩进');
    const textDirection=attr(child(props,'textDirection'),'val');if(textDirection!==null&&textDirection!=='lrTb')fail('竖排段落');
    const ind=child(props,'ind');if(!ind)continue;
-   if(['leftChars','rightChars','startChars','endChars'].some(name=>attr(ind,name)!==null))fail('按字符计量的左右缩进');
+   if(!preserveParagraph&&['leftChars','rightChars','startChars','endChars'].some(name=>attr(ind,name)!==null))fail('按字符计量的左右缩进');
    const start=attr(ind,'start')??attr(ind,'left'),end=attr(ind,'end')??attr(ind,'right');
    if(start!==null)leftIndent=integer(start,'左缩进',{min:-31680});
    if(end!==null)rightIndent=integer(end,'右缩进',{min:-31680});
   }
-  // Arrangement has already verified this is an isolated equation paragraph.
-  // Its replacement explicitly clears inherited first-line/hanging indents,
-  // as the existing standalone-equation layout has always done.
   const widthTwips=columnWidth-leftIndent-rightIndent;
+  if(preserveParagraph)return {widthTwips,heightTwips,leftIndentTwips:leftIndent,rightIndentTwips:rightIndent};
+  // Arrangement clears first-line/hanging indents and needs space for tabs.
   const minimumWidth=previewBodyBlock===paragraph?1440:1;
   if(!Number.isSafeInteger(widthTwips)||widthTwips<minimumWidth||widthTwips>31680)fail('可用区域过窄或超出支持范围');
   // Clear custom tabs inherited by the replacement style; otherwise an
@@ -106,5 +126,21 @@ export function documentGeometry(doc,{styles=null,settings=null}={}){
   const replacementProps=[child(defaults,'pPr'),...styleProperties(styleMap.has(style)?style:attr(defaultStyle,'styleId'))].filter(Boolean);
   const clearTabPositions=[...new Set(replacementProps.flatMap(props=>children(child(props,'tabs'),'tab').map(tab=>integer(attr(tab,'pos'),'制表位',{min:-31680}))))];
   return {widthTwips,heightTwips,leftIndentTwips:leftIndent,rightIndentTwips:rightIndent,clearTabPositions};
+ }
+ if(!preserveParagraph)return measure;
+ return (paragraph,options)=>{
+  const layers=properties(paragraph),{firstLine,limitToFrame}=retainedIndent(layers);
+  let size;
+  try{size=measure(paragraph,options,layers);}
+  catch(error){
+   // A page-only fallback would lose the paragraph's indent altogether.
+   if(firstLine||limitToFrame)return {limitToFrame:true};
+   throw error;
+  }
+  // The cell calculation also needs the effective leading offset. The page
+  // and cell are independent bounds, so each deducts this indent once.
+  size.leftIndentTwips+=firstLine;
+  size.widthTwips=Math.max(1,size.widthTwips-firstLine);
+  return {...size,limitToFrame};
  };
 }

@@ -103,6 +103,7 @@ struct DraftRecoveryState: Decodable, Equatable {
 
 struct SidebarFormula: Identifiable, Decodable, Equatable {
     let id: Int
+    var title: String? = nil
     var label: String = ""
     var detail: String = ""
     var detailEnglish: String? = nil
@@ -122,12 +123,13 @@ struct SidebarFormula: Identifiable, Decodable, Equatable {
     private var imageCacheKey: NSString? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case id, label, detail, detailEnglish, latex, image, imageDeferred, readOnly, position, numberText, numberStatus, slideIndex, slideOrdinal, slideEquationCount, revealToken
+        case id, title, label, detail, detailEnglish, latex, image, imageDeferred, readOnly, position, numberText, numberStatus, slideIndex, slideOrdinal, slideEquationCount, revealToken
     }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         id = try values.decode(Int.self, forKey: .id)
+        title = try values.decodeIfPresent(String.self, forKey: .title)
         label = try values.decodeIfPresent(String.self, forKey: .label) ?? ""
         detail = try values.decodeIfPresent(String.self, forKey: .detail) ?? ""
         detailEnglish = try values.decodeIfPresent(String.self, forKey: .detailEnglish)
@@ -156,7 +158,7 @@ struct SidebarFormula: Identifiable, Decodable, Equatable {
 
     func matchesSearch(terms: [String]) -> Bool {
         let slideTerm = slideIndex.map { "幻灯片 \($0) Slide \($0)" } ?? ""
-        let content = "\(position ?? id + 1) \(numberText ?? "") \(slideTerm) \(latex) \(label) \(detail)"
+        let content = "\(position ?? id + 1) \(numberText ?? "") \(slideTerm) \(latex) \(title ?? "") \(label) \(detail)"
         return terms.allSatisfy { content.localizedCaseInsensitiveContains($0) }
     }
     var thumbnail: NSImage? {
@@ -181,6 +183,7 @@ struct SidebarFormula: Identifiable, Decodable, Equatable {
 
     static func == (lhs: SidebarFormula, rhs: SidebarFormula) -> Bool {
         lhs.id == rhs.id &&
+        lhs.title == rhs.title &&
         lhs.label == rhs.label &&
         lhs.detail == rhs.detail &&
         lhs.detailEnglish == rhs.detailEnglish &&
@@ -449,6 +452,13 @@ struct DocumentNumbering: Decodable, Equatable {
     var mode: String
 }
 
+extension CharacterSet {
+    // Match String.trim() in the editor for blank LaTeX and favorite titles.
+    static let equationEditorWhitespace = CharacterSet.whitespacesAndNewlines
+        .union(CharacterSet(charactersIn: "\u{feff}"))
+        .subtracting(CharacterSet(charactersIn: "\u{0085}"))
+}
+
 struct WorkbenchState: Decodable {
     var activeHost = "standalone"
     var documentName = "新建公式"
@@ -460,6 +470,8 @@ struct WorkbenchState: Decodable {
     var openPowerPointPresentations: [OpenPowerPointPresentation] = []
     var powerPointWorkspaceConnected = false
     var powerPointSnapshotRevision: Int? = nil
+    var powerPointSnapshotSource: String? = nil
+    var powerPointRefreshFailed = false
     var powerPointDocumentIdentity: String? = nil
     var documentPath = ""
     var fileCopyGeneration: Int? = nil
@@ -473,6 +485,8 @@ struct WorkbenchState: Decodable {
     private var sidebarGeneration = ""
     private var sidebarRevision = 0
     var favorites: [SidebarFormula] = []
+    var currentEquationFavorited = false
+    var canToggleFavorite = false
     var categories: [String] = []
     var templates: [FormulaTemplate] = []
     var activeCategory = "常用结构"
@@ -536,6 +550,8 @@ struct WorkbenchState: Decodable {
         if payload["openPowerPointPresentations"] is NSNull { openPowerPointPresentations = [] } else if let v = try value("openPowerPointPresentations", [OpenPowerPointPresentation].self) { openPowerPointPresentations = v }
         if payload["powerPointWorkspaceConnected"] is NSNull { powerPointWorkspaceConnected = false } else if let v = try value("powerPointWorkspaceConnected", Bool.self) { powerPointWorkspaceConnected = v }
         if payload["powerPointSnapshotRevision"] is NSNull { powerPointSnapshotRevision = nil } else if let v = try value("powerPointSnapshotRevision", Int.self) { powerPointSnapshotRevision = v }
+        if payload["powerPointSnapshotSource"] is NSNull { powerPointSnapshotSource = nil } else if let v = try value("powerPointSnapshotSource", String.self) { powerPointSnapshotSource = v }
+        if let v = try value("powerPointRefreshFailed", Bool.self) { powerPointRefreshFailed = v }
         if payload["powerPointDocumentIdentity"] is NSNull { powerPointDocumentIdentity = nil } else if let v = try value("powerPointDocumentIdentity", String.self) { powerPointDocumentIdentity = v }
         if let v = try value("documentPath", String.self) { documentPath = v }
         if payload["fileCopyGeneration"] is NSNull { fileCopyGeneration = nil } else if let v = try value("fileCopyGeneration", Int.self) { fileCopyGeneration = v }
@@ -586,6 +602,8 @@ struct WorkbenchState: Decodable {
             favorites = v
             FormulaImageCache.shared.prewarm(v.compactMap(\.prewarmEntry))
         }
+        if let v = try value("currentEquationFavorited", Bool.self) { currentEquationFavorited = v }
+        if let v = try value("canToggleFavorite", Bool.self) { canToggleFavorite = v }
         if let v = try value("categories", [String].self) { categories = v }
         if let v = try value("templates", [FormulaTemplate].self) { templates = v }
         if let v = try value("activeCategory", String.self) { activeCategory = v }

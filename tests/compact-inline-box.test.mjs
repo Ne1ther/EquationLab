@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 import JSZip from 'jszip';
+import sharp from 'sharp';
 import {DOMParser,XMLSerializer} from '@xmldom/xmldom';
 import {makeNewOle} from '../src/new-formula.mjs';
-import {renderNative,nativePdf} from '../src/font-renderer.mjs';
-import {createDocx,inspectDocx,NS} from '../src/document.mjs';
+import {renderNative,nativePdf,nativeRendererStats} from '../src/font-renderer.mjs';
+import {createDocx,editDocx,editDocxBatch,replaceDocxEquation,inspectDocx,NS} from '../src/document.mjs';
 import {isInlineEquationObject,preflightTypography,applyTypography} from '../src/document-typography.mjs';
 import {readTypography} from '../src/typography-native.mjs';
 
@@ -151,6 +152,34 @@ test('isInlineEquationObject accurately distinguishes inline prose, EquationLab 
  assert.equal(isInlineEquationObject(inspected.objects[5]),false,'Numbered equation should NOT be inline');
  assert.equal(isInlineEquationObject(inspected.objects[6]),true,'Multiple equations in uncentered unnumbered paragraph should be inline');
  assert.equal(isInlineEquationObject(inspected.objects[7]),true,'Second equation in uncentered unnumbered paragraph should be inline');
+ const edits=inspected.objects.map(o=>({index:o.index,expectedNativeSha256:o.nativeSha256,latex:'x_j'}));
+ const changed=await editDocxBatch(mutated,edits,{compactInline:true});
+ assert.deepEqual((await inspectDocx(changed.bytes)).objects.map(o=>shapeDims(o.shape).height),[11,11,18,18,18,18,11,11]);
+});
+
+test('inline paragraphs respect style precedence and require a reliable classification',async()=>{
+ const zip=await JSZip.loadAsync(await createDocx([{latex:'x_i'}],{fragment:true}));
+ const xml=await zip.file('word/document.xml').async('string');
+ const styles=await zip.file('word/styles.xml').async('string');
+ const center='<w:jc w:val="center"/>',left='<w:jc w:val="left"/>';
+ const style=(name,props,base='',flags='')=>'<w:style w:type="paragraph" w:styleId="'+name+'" '+flags+'>'+
+  (base?'<w:basedOn w:val="'+base+'"/>':'')+'<w:pPr>'+props+'</w:pPr></w:style>';
+ const use=name=>'<w:pStyle w:val="'+name+'"/>';
+ zip.file('word/styles.xml',styles.replace('</w:docDefaults>','<w:pPrDefault><w:pPr>'+center+'</w:pPr></w:pPrDefault></w:docDefaults>')
+  .replace('</w:styles>',style('Base',center)+style('Default','', 'Base','w:default="1"')+style('Derived',left,'Base')+
+   style('Cycle',left,'Cycle')+style('List','<w:numPr/>','Derived')+style('ByDefaults','')+'</w:styles>'));
+ for(const [properties,expected] of [
+  ['',false],[left,true],[use('ByDefaults'),false],[use('Derived'),true],[use('Derived')+center,false],
+  [use('Cycle'),false],[use('List'),false],[use('Missing'),false]
+ ]){
+  zip.file('word/document.xml',xml.replace(/<w:pPr>.*?<\/w:pPr>/,'<w:pPr>'+properties+'</w:pPr><w:r><w:t>Let </w:t></w:r>'));
+  const bytes=await zip.generateAsync({type:'nodebuffer'});
+  const {objects:[row]}=await inspectDocx(bytes);
+  assert.equal(isInlineEquationObject(row),expected,properties);
+  const changed=await replaceDocxEquation(bytes,0,'x_j',{compactInline:true});
+  assert.equal(shapeDims((await inspectDocx(changed)).objects[0].shape).height,expected?11:18,properties);
+ }
+ assert.equal(isInlineEquationObject({layout:{mode:'inline'}}),false,'missing classification in a projected snapshot');
 });
 
 test('standalone compactInline batch preflight & apply compacts inline equations, preserves OLE bytes, skips non-inline, and is idempotent',async()=>{
@@ -257,6 +286,45 @@ test('combined typography + compactInline changes size and compacts only inline 
  assert.equal(again.summary.unchanged,2);
 });
 
+test('shared raw previews fit each column, paragraph indent and baseline independently',async()=>{
+ const latex='f(x)=\\sum_{k=1}^{n}\\frac{x_k^2+1}{\\sqrt{1+k^2}}+\\int_0^1\\frac{a^2+b^2}{1+x^2}dx+\\sqrt{a+b}';
+ const base=await createDocx(['inline','inline','display','display'].map((mode,i)=>({
+  latex,layout:{mode,rightIndentTwips:i===1?7000:i===3?1000:0}
+ })),{fragment:true});
+ const bytes=await mutateDocxXml(base,doc=>{
+  const section=doc.getElementsByTagNameNS(NS.w,'sectPr')[0];
+  doc.getElementsByTagNameNS(NS.w,'pPr')[2].appendChild(section.cloneNode(true));
+  const cols=doc.createElementNS(NS.w,'w:cols');
+  cols.setAttributeNS(NS.w,'w:num','2');cols.setAttributeNS(NS.w,'w:space','720');section.appendChild(cols);
+ });
+ const options={typography:{fullSize:14},compactInline:true};
+ const calls=()=>nativeRendererStats().helperRequests,start=calls();
+ const plan=await preflightTypography(bytes,options);
+ assert.equal(plan.summary.ready,4);
+ assert.equal(calls()-start,2);
+ const {buffer}=await applyTypography(bytes,JSON.parse(JSON.stringify(plan)));
+ assert.equal(calls()-start,2);
+ const {objects,zip}=await inspectDocx(buffer,{wordPreviewLimits:true});
+ assert.deepEqual(objects.map(o=>o.wordPreview.widthTwips),[9026,2026,9026,3153]);
+ assert.equal(new Set(objects.map(o=>o.nativeSha256)).size,1);
+ for(const [i,object]of objects.entries()){
+  const raw=await renderNative(object.ole,{compactInline:i<2});
+  const scale=Math.min(1,object.wordPreview.widthTwips/20/raw.width);
+  const {width,height,depth}=plan.targets[i].preview;
+  assert.deepEqual([width,height,depth],[raw.width*scale,raw.height*scale,raw.depth*scale]);
+  assert.deepEqual(shapeDims(object.shape),{width:Number(width.toFixed(3)),height:Number(height.toFixed(3))});
+  assert.equal(runPositionVal(object),-Math.round(depth*2));
+  assert.deepEqual(await zip.file(object.imagePath).async('nodebuffer'),raw.png);
+ }
+ const again=await preflightTypography(buffer,options);
+ assert.equal(again.summary.unchanged,4);
+ assert.deepEqual((await applyTypography(buffer,again)).buffer,buffer);
+ // The last preflight displaced the first one. Cold apply must also deduplicate.
+ const cold=calls();
+ await applyTypography(bytes,plan);
+ assert.equal(calls()-cold,2);
+});
+
 test('createDocx applies compactInline only to inline mode and never to display or numbered equations',async()=>{
  const equations=[
   {latex:'x_i',layout:{mode:'inline'}},
@@ -318,4 +386,84 @@ test('desktop/document-tools.js supports compact-inline scope and attaches compa
  const allOff=off.calls.find(x=>x.action==='documentTypographyPreflight');
  assert.equal(allOff.payload.options.compactInline,undefined);
  assert.equal(allOff.payload.options.typography.fullSize,12);
+});
+
+test('single edits keep a compact frame, respect explicit overrides and preserve unrelated Native',async()=>{
+ const input=await createDocx([{latex:'x_i'},{latex:'x_i',compactInline:false},{latex:'y'}],{fragment:true,compactInline:true});
+ const {objects}=await inspectDocx(input);
+ const offset=objects[0].characters.find(c=>c.char==='i').offset;
+ const expected=await renderNative(makeNewOle('x_j'),{compactInline:true});
+ assert.ok(Math.abs(expected.height-11)<0.6);
+ for(const [index,compactInline,compact] of [[0,undefined,true],[0,false,false],[1,true,true],[1,undefined,false]]){
+  const bytes=await editDocx(input,index,{[offset]:'j'},{compactInline});
+  const rows=(await inspectDocx(bytes)).objects;
+  assert.equal(rows[index].latex,'x_{j}');
+  assert.equal(shapeDims(rows[index].shape).height,compact?expected.height:18);
+  for(const other of objects)if(other.index!==index)assert.equal(rows[other.index].nativeSha256,other.nativeSha256);
+ }
+ assert.deepEqual(await replaceDocxEquation(input,0,objects[0].latex),input);
+ await assert.rejects(editDocx(input,0,{[offset]:'j'},{compactInline:'true'}),/compactInline/);
+});
+
+test('compact copies leave transparent pixels on all four edges of the stored formula image',async()=>{
+ const samples=['x_i^2','\\sqrt{x_i+1}','\\frac{a+b}{x_j}','\\int_0^1 x^2\\,dx',
+  '\\begin{bmatrix}a&b\\\\c&d\\end{bmatrix}','\\begin{aligned}x&=a\\\\[6pt]y&=b\\end{aligned}'];
+ const input=await createDocx(samples.map(()=>({latex:'x_i'})),{fragment:true,compactInline:true});
+ const {objects}=await inspectDocx(input);
+ const edits=objects.map(o=>({index:o.index,expectedNativeSha256:o.nativeSha256,latex:samples[o.index]}));
+ const after=await inspectDocx((await editDocxBatch(input,edits)).bytes);
+ for(const row of after.objects){
+  const compact=await renderNative(row.ole,{compactInline:true,raster:false});
+  assert.equal(shapeDims(row.shape).height,compact.height);
+  const png=await after.zip.file(row.imagePath).async('nodebuffer');
+  const {data,info:{width,height}}=await sharp(png).extractChannel('alpha').raw().toBuffer({resolveWithObject:true});
+  assert.ok(data.some(pixel=>pixel>0));
+  for(let i=0;i<data.length;i++){
+   if(i<width||i>=width*(height-1)||i%width===0||i%width===width-1)assert.equal(data[i],0,samples[row.index]+' at pixel '+i);
+  }
+ }
+});
+
+test('unlinked mixed-format static numbers and style-inherited equation tab stops stay at classic height',async()=>{
+ const cases=[
+  {label:'(1,1)',format:'(#C1,#E1)'},
+  {label:'(1;1)',format:'(#C1;#E1)'},
+  {label:'式（1）',format:'式（#E1）'},
+  {label:'Eq. (2.1)',format:'Eq. (#C1.#E1)'},
+  {label:'Equation Number 1',format:'Equation Number #E1'},
+  {label:'(A)',format:'(#EA)',inheritTabs:true},
+  {label:'Equation Number 1',format:'Equation Number #E1',inheritTabs:true},
+ ];
+ for(const side of ['numbered-left','numbered-right']){
+  for(const {label,format,inheritTabs} of cases){
+   const raw=await createDocx([{latex:'x_i',layout:{mode:side,numberFormat:format}}],{fragment:true});
+   const zip=await JSZip.loadAsync(raw);
+   let xml=await zip.file('word/document.xml').async('string');
+   // Fully unlink SEQ complex fields, w:fldSimple wrappers, and bookmarks,
+   // leaving only the static visible label run and numbered tab stops.
+   xml=xml
+    .replace(/<w:bookmarkStart[^/]*\/>|<w:bookmarkEnd[^/]*\/>/g,'')
+    .replace(/<w:fldSimple[^>]*>([\s\S]*?)<\/w:fldSimple>/g,'$1')
+    .replace(/<w:r[^>]*>(?:<w:rPr>[\s\S]*?<\/w:rPr>)?<w:fldChar[^>]*\/><\/w:r>/g,'')
+    .replace(/<w:r[^>]*>(?:<w:rPr>[\s\S]*?<\/w:rPr>)?<w:instrText[^>]*>[\s\S]*?<\/w:instrText><\/w:r>/g,'');
+   assert.ok(!/SEQ|fldSimple|fldChar|instrText|bookmarkStart/i.test(xml),`${side} ${label} must have all fields/bookmarks stripped`);
+   if(inheritTabs){
+    // Move the center+right tab stops out of direct pPr into a custom paragraph style to test style inheritance.
+    const tabsMatch=xml.match(/<w:tabs>[\s\S]*?<\/w:tabs>/);
+    assert.ok(tabsMatch,`${side} should contain w:tabs`);
+    xml=xml.replace(tabsMatch[0],'').replace(/<w:pStyle w:val="[^"]*"\/>/,'<w:pStyle w:val="EqNumberedInherited"/>');
+    let styles=await zip.file('word/styles.xml').async('string');
+    styles=styles.replace('</w:styles>',`<w:style w:type="paragraph" w:styleId="EqNumberedInherited"><w:name w:val="EqNumberedInherited"/><w:basedOn w:val="Normal"/><w:pPr>${tabsMatch[0]}</w:pPr></w:style></w:styles>`);
+    zip.file('word/styles.xml',styles);
+   }
+   zip.file('word/document.xml',xml);
+   const doc=await zip.generateAsync({type:'nodebuffer'});
+   const {objects}=await inspectDocx(doc);
+   assert.equal(isInlineEquationObject(objects[0]),false,`${side} ${label} must not be classified as inline`);
+   const offset=objects[0].characters.find(c=>c.char==='i').offset;
+   const edited=await editDocx(doc,0,{[offset]:'j'},{compactInline:true});
+   const after=(await inspectDocx(edited)).objects[0];
+   assert.equal(shapeDims(after.shape).height,18,`${side} ${label} must stay classic 18pt`);
+  }
+ }
 });

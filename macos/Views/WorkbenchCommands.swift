@@ -215,7 +215,9 @@ struct WorkbenchCommands: Commands {
             }
             Button(bridge.t("全部字母…")) { bridge.showLetterLibrary = true }
             Divider()
-            Button(bridge.t("收藏当前公式")) { bridge.action("click", ["id": "add-favorite"]) }.disabled(bridge.state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || bridge.state.busy)
+            let favorite = bridge.favoriteToggleStore.snapshot
+            Button(bridge.t(favorite.favoriteActionTitle)) { bridge.toggleCurrentFavorite(favorite) }
+                .disabled(!favorite.canToggleFavorite)
         }
     }
 
@@ -337,13 +339,15 @@ struct CommandSearch: View {
         return bridge.wordSessionIsInsertion ? "完成并插入" : "更新公式"
     }
     private var commands: [CommandSearchResults.Command] {
-        [
+        let favorite = bridge.favoriteToggleStore.snapshot
+        return [
             ("new", "新建公式", "plus.circle"), ("open", "打开 Word 文档", "folder"),
             ("save", saveCommandLabel, "square.and.arrow.down"),
             ("fonts", "字体、样式与字号", "textformat"), ("spacing", "定义 30 项原生间距", "arrow.left.and.right"),
             ("document", "Word 位置与编号", "doc.text"), ("keyboard", "数学键盘", "keyboard"),
             ("letters", "全部字母", "character.book.closed.fill"),
-            ("favorite", "收藏当前公式", "star"), ("copyLatex", "复制 LaTeX", "doc.on.doc"),
+            ("favorite", favorite.favoriteActionTitle, favorite.currentEquationFavorited ? "star.fill" : "star"),
+            ("copyLatex", "复制 LaTeX", "doc.on.doc"),
             ("copyPNG", "复制公式图片", "photo"), ("office-plugins", "安装 / 管理 Office 插件", "puzzlepiece.extension"), ("install", "安装 / 更新 Word 插件", "puzzlepiece.extension"),
             ("compatibility", "兼容性说明", "info.circle")
         ]
@@ -356,7 +360,7 @@ struct CommandSearch: View {
         return switch id {
         case "new", "open": !bridge.wordSessionActive
         case "save", "copyPNG": bridge.state.canExport && !bridge.state.busy
-        case "favorite": !(bridge.state.readOnly && bridge.state.statusError) && !bridge.state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case "favorite": bridge.favoriteToggleStore.snapshot.canToggleFavorite
         case "copyLatex": !bridge.state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case "install": !bridge.installationRunning
         default: true
@@ -456,7 +460,7 @@ struct CommandSearch: View {
         case "document": bridge.inspectorTab = .document; bridge.showInspector = true
         case "keyboard": bridge.action("click", ["id": "keyboard"])
         case "letters": DispatchQueue.main.async { bridge.showLetterLibrary = true }
-        case "favorite": bridge.action("click", ["id": "add-favorite"])
+        case "favorite": bridge.toggleCurrentFavorite(bridge.favoriteToggleStore.snapshot)
         case "copyLatex": bridge.action("click", ["id": "copy-latex"])
         case "copyPNG": bridge.action("click", ["id": "copy-png"])
         case "install": bridge.installWordPlugin()

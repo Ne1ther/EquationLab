@@ -45,6 +45,7 @@ final class WorkbenchTypingIsolationTests: XCTestCase {
             "wordDocumentTotal": rowCount,
             "selected": 12,
             "latex": "x_{12} + 12",
+            "canToggleFavorite": true,
             "valid": true,
             "canExport": true,
             "canUndo": true,
@@ -76,16 +77,18 @@ final class WorkbenchTypingIsolationTests: XCTestCase {
 
     func testTypingKeystrokesDoNotPublishSidebarInspectorOrTemplateShelfUpdates() throws {
         let bridge = try populatedBridge(rowCount: 150)
+        try bridge.applyWorkbenchStatePayload(["favorites": sampleRows(count: 50), "latex": "x", "currentEquationFavorited": false])
 
         var sidebarPublishes = 0
         var inspectorPublishes = 0
         var templateShelfPublishes = 0
-        var actionPublishes = 0
+        var actionPublishes = 0, starPublishes = 0
 
         let subs = [
             bridge.sidebarStore.objectWillChange.sink { _ in sidebarPublishes += 1 },
             bridge.inspectorStore.objectWillChange.sink { _ in inspectorPublishes += 1 },
             bridge.templateShelfStore.objectWillChange.sink { _ in templateShelfPublishes += 1 },
+            bridge.favoriteToggleStore.objectWillChange.sink { _ in starPublishes += 1 },
             bridge.editorActionStore.objectWillChange.sink { _ in actionPublishes += 1 }
         ]
         defer { subs.forEach { $0.cancel() } }
@@ -114,10 +117,44 @@ final class WorkbenchTypingIsolationTests: XCTestCase {
         XCTAssertEqual(sidebarPublishes, 0, "Pure typing must not redraw 150-row FormulaSidebar")
         XCTAssertEqual(inspectorPublishes, 0, "Pure typing must not redraw 12-font/30-space FormatInspector")
         XCTAssertEqual(templateShelfPublishes, 0, "Continuous non-empty typing must not redraw TemplateShelf")
+        XCTAssertEqual(starPublishes, 0, "Editing without a membership change does not redraw the star either")
         XCTAssertEqual(bridge.sidebarStore.snapshot, baselineSidebar)
         XCTAssertEqual(bridge.inspectorStore.snapshot, baselineInspector)
         XCTAssertEqual(bridge.templateShelfStore.snapshot, baselineShelf)
         XCTAssertEqual(actionPublishes, 50, "Only lightweight action button store tracks valid/canExport flips")
+    }
+
+    func testFavoriteMembershipTransitionsOnlyPublishToStarDuringTyping() throws {
+        let bridge = try populatedBridge()
+        try bridge.applyWorkbenchStatePayload(["favorites": sampleRows(count: 50), "latex": "a"])
+        var sidebar = 0, inspector = 0, actions = 0, shelf = 0, list = 0
+        var changes: [FavoriteToggleRenderSnapshot] = []
+        let observers = [
+            bridge.sidebarStore.objectWillChange.sink { _ in sidebar += 1 },
+            bridge.inspectorStore.objectWillChange.sink { _ in inspector += 1 },
+            bridge.editorActionStore.objectWillChange.sink { _ in actions += 1 },
+            bridge.templateShelfStore.objectWillChange.sink { _ in shelf += 1 },
+            bridge.favoriteListStore.objectWillChange.sink { _ in list += 1 },
+            bridge.favoriteToggleStore.$snapshot.dropFirst().sink { changes.append($0) }
+        ]
+        defer { observers.forEach { $0.cancel() } }
+
+        try bridge.applyWorkbenchStatePayload(["latex": " x_{49} + 49\n", "currentEquationFavorited": true])
+        try bridge.applyWorkbenchStatePayload(["latex": "x_{0} + 0"])
+        try bridge.applyWorkbenchStatePayload(["currentEquationFavorited": true])
+        try bridge.applyWorkbenchStatePayload(["latex": "x_{0} + 01", "currentEquationFavorited": false])
+        try bridge.applyWorkbenchStatePayload(["latex": "x_{0} + 012"])
+        XCTAssertEqual(changes.map(\.currentEquationFavorited), [true, false])
+        try bridge.applyWorkbenchStatePayload(["canToggleFavorite": false])
+        try bridge.applyWorkbenchStatePayload(["canToggleFavorite": false])
+        try bridge.applyWorkbenchStatePayload(["canToggleFavorite": true])
+        XCTAssertEqual(changes.map(\.canToggleFavorite), [true, true, false, true])
+        XCTAssertEqual(bridge.favoriteToggleStore.snapshot.favoriteSuccessCount, 0)
+        XCTAssertEqual(shelf, 0)
+        XCTAssertEqual(list, 0)
+        XCTAssertEqual(sidebar, 0)
+        XCTAssertEqual(inspector, 0)
+        XCTAssertEqual(actions, 0)
     }
 
     func testRealSidebarInspectorAndShelfChangesStillPublishToMatchingStoresOnly() throws {
@@ -167,25 +204,26 @@ final class WorkbenchTypingIsolationTests: XCTestCase {
         XCTAssertEqual(templateShelfPublishes, 0)
         XCTAssertEqual(bridge.inspectorStore.snapshot.sizes[0].value, "20")
 
-        // 3. Clearing latex to empty updates TemplateShelfRenderStore (hasLatex: true -> false) without touching sidebar/inspector.
+        // 3. Clearing the formula disables the star without redrawing the shelf.
         try bridge.applyWorkbenchStatePayload(["latex": ""])
         XCTAssertEqual(sidebarPublishes, 1)
         XCTAssertEqual(inspectorPublishes, 1)
-        XCTAssertEqual(templateShelfPublishes, 1)
-        XCTAssertFalse(bridge.templateShelfStore.snapshot.hasLatex)
+        XCTAssertEqual(templateShelfPublishes, 0)
+        XCTAssertFalse(bridge.favoriteToggleStore.snapshot.canToggleFavorite)
 
         // 4. Changing activeCategory and showRuler updates only TemplateShelfRenderStore.
         try bridge.applyWorkbenchStatePayload(["activeCategory": "矩阵"])
         bridge.showRuler.toggle()
         XCTAssertEqual(sidebarPublishes, 1)
         XCTAssertEqual(inspectorPublishes, 1)
-        XCTAssertEqual(templateShelfPublishes, 3)
+        XCTAssertEqual(templateShelfPublishes, 2)
         XCTAssertEqual(bridge.templateShelfStore.snapshot.activeCategory, "矩阵")
 
         // 5. Requesting favorite add and receiving confirmation increments favoriteSuccessCount cleanly.
         try bridge.applyWorkbenchStatePayload(["latex": "a^2 + b^2 = c^2"])
-        bridge.noteFavoriteAddRequested()
+        bridge.toggleCurrentFavorite(bridge.favoriteToggleStore.snapshot)
         try bridge.applyWorkbenchStatePayload([
+            "currentEquationFavorited": true,
             "message": "已收藏当前公式",
             "messageError": false,
             "favorites": [[
@@ -196,7 +234,9 @@ final class WorkbenchTypingIsolationTests: XCTestCase {
                 "readOnly": false
             ]]
         ])
-        XCTAssertEqual(bridge.templateShelfStore.snapshot.favoriteSuccessCount, 1)
+        XCTAssertEqual(bridge.favoriteToggleStore.snapshot.favoriteSuccessCount, 1)
+        XCTAssertEqual(bridge.favoriteListStore.favorites.count, 1)
+        XCTAssertEqual(templateShelfPublishes, 2, "A confirmed add also leaves the template shelf unchanged")
         XCTAssertEqual(bridge.sidebarStore.snapshot.favorites.count, 1)
     }
 

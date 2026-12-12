@@ -4,8 +4,9 @@ import {readFile,mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {inspectOle,latexAst,oleLatex,oleRenderLatex,replaceOleLatex} from '../src/native.mjs';
+import {inspectOle,latexAst,nativePreviewLatex,oleLatex,oleRenderLatex,replaceOleLatex,wrapNative} from '../src/native.mjs';
 import {makeNewOle} from '../src/new-formula.mjs';
+import {editFormulaOle,patchTypography,readTypography} from '../src/typography-native.mjs';
 import {createDocx,inspectDocx} from '../src/document.mjs';
 import {nativePdf,renderNative} from '../src/font-renderer.mjs';
 
@@ -51,8 +52,106 @@ test('gathered gaps use standard LaTeX and survive MathLive and native reopen',(
  const bp=makeNewOle(String.raw`\begin{gathered}x\\[6bp]y\end{gathered}`),bpPile=records(bp).find(n=>n.type===4&&n.children?.some(c=>c.type===1&&c.lineSpacing===192));assert.ok(bpPile,'one PostScript bp maps to exactly 32 native units');
 });
 
-test('custom row spacing on matrix records is rejected instead of silently discarded',()=>{
- assert.throws(()=>makeNewOle(String.raw`\begin{pmatrix}a&b\\[6pt]c&d\end{pmatrix}`),/supported only for cases and gathered piles/);
+test('aligned, align*, split and bare lines preserve native spacing and ordinary MathLive LaTeX',async()=>{
+ for(const env of ['aligned','align*','split',null]){
+  const latex=env?'\\begin{'+env+'}x&=a\\\\[6pt]y&=b\\end{'+env+'}':'x=a\\\\[6pt]y=b';
+  const source=makeNewOle(latex),decoded=oleLatex(source);
+  const checkPile=ole=>{
+   const pile=records(ole).find(n=>n.type===4);
+   assert.equal(pile.halign,env?4:2);
+   assert.equal(pile.valign,1);
+   const lines=pile.children.filter(n=>n.type===1);
+   assert.deepEqual(lines.map(n=>n.lineSpacing),[undefined,191]);
+   assert.equal(lines[1].options&4,4);
+   assert.ok(!records(ole).some(n=>n.type===2&&[91,93].includes(n.code)));
+  };
+  checkPile(source);
+  assert.equal(decoded,env?'\\begin{aligned}x&=a\\\\[5.96875bp]y&=b\\end{aligned}':'\\begin{gathered}x=a\\\\[5.96875bp]y=b\\end{gathered}');
+  assert.equal(nativePreviewLatex(inspectOle(source).parsed),decoded);
+  const live=mathlive.equationTestParse(decoded).bodyToLatex({expandMacro:false});
+  assert.doesNotMatch(live,/\\(?:el|mt)[A-Za-z]+/);
+  assert.equal(oleLatex(makeNewOle(live)),decoded);
+  assert.deepEqual(replaceOleLatex(source,decoded),source);
+  assert.deepEqual(replaceOleLatex(source,live),source);
+  const changed=replaceOleLatex(source,live.replace('x','x^{2}+z'));
+  checkPile(changed);
+  assert.equal(oleLatex(changed),decoded.replace('x','x^{2}+z'));
+  const doc=await inspectDocx(await createDocx([{ole:changed}],{fragment:true}));
+  assert.deepEqual(doc.objects[0].ole,changed);
+  assert.equal(doc.objects[0].latex,oleLatex(changed));
+  const spaced=await renderNative(source,{raster:false}),plain=await renderNative(makeNewOle(latex.replace('[6pt]','')),{raster:false});
+  assert.equal(spaced.width,plain.width);
+  assert.ok(Math.abs(spaced.height-plain.height-191/32)<1);
+  assertPdf(await nativePdf(changed));
+ }
+});
+
+test('MathLive whitespace and typography preserve imported LINE annotations',async t=>{
+ const source=makeNewOle('\\begin{aligned}x&=1\\\\[6pt]y&=2\\end{aligned}');
+ const {header,data}=inspectOle(source),at=records(source).find(n=>n.code===121).start;
+ const comment=Buffer.from('text/plain\0Imported row\0');
+ const body=Buffer.concat([data.subarray(0,at),Buffer.from([102,comment.length]),comment,data.subarray(at)]);
+ header.writeUInt32LE(body.length,8);
+ const annotated=wrapNative(Buffer.concat([header,body]),source);
+ const decoded=oleLatex(annotated),live=mathlive.equationTestParse(decoded).bodyToLatex({expandMacro:false});
+ assert.notEqual(live,decoded,'exercise the normalized LaTeX path');
+ assert.ok(replaceOleLatex(annotated,live).equals(annotated),'reserializing the same rows must keep the imported bytes');
+ for(const typography of [{fullSize:12},{fullSize:14},{}]){
+  await t.test('normalized submission with '+JSON.stringify(typography),()=>{
+   const saved=editFormulaOle(annotated,{latex:live,typography});
+   const second=records(saved).find(n=>n.type===4).children.filter(n=>n.type===1)[1];
+   assert.equal(second.lineSpacing,191);
+   const note=second.children.find(n=>n.type===102);
+   assert.ok(note,'the comment must remain in the second LINE');
+   assert.deepEqual(inspectOle(saved).data.subarray(note.start+2,note.end),comment);
+   assert.equal(Number(readTypography(saved).sizes[0].value),typography.fullSize??12);
+   assert.ok(saved.equals(typography.fullSize===14?patchTypography(annotated,typography):annotated));
+  });
+ }
+});
+
+test('mixed gaps bind to the following LINE and stay editable through MathLive',()=>{
+ const original=makeNewOle('\\begin{aligned}a&=1\\\\b&=2\\\\ [6pt]cc&=3\\\\[-1bp]d&=4\\end{aligned}');
+ const live=mathlive.equationTestParse(oleLatex(original)).bodyToLatex({expandMacro:false});
+ const edited=replaceOleLatex(original,live.replace('cc','cc+1'));
+ const lines=records(edited).find(n=>n.type===4).children.filter(n=>n.type===1);
+ assert.deepEqual(lines.map(n=>n.lineSpacing),[undefined,undefined,191,-32]);
+ assert.match(oleLatex(edited),/cc\+1&=3/);
+});
+
+for(const gap of ['[6pt]','']){
+ test('aligned rejects earlier relations emitted directly in a LINE '+(gap||'without spacing'),()=>{
+  for(const lhs of ['P(X{=}0)','P(X{{=}}0)','P(X\\mathrm{=}0)','P(X\\text{=}0)']){
+   const latex='\\begin{aligned}'+lhs+'&=p\\\\'+gap+'y&=b\\end{aligned}';
+   assert.throws(()=>makeNewOle(latex),/earlier relation|alignment point/,latex);
+  }
+  // A template slot has its own LINE, so its relation does not compete.
+  const valid='\\begin{aligned}\\frac{x=0}{2}&=p\\\\'+gap+'y&=b\\end{aligned}';
+  assert.equal(oleLatex(makeNewOle(valid)),valid.replace('[6pt]','[5.96875bp]'));
+ });
+}
+
+test('PILE rejects horizontal rules and conflicting relation alignment',()=>{
+ for(const latex of [
+  '\\begin{aligned}x&=1\\\\[2pt]\\hline y&=2\\end{aligned}',
+  '\\begin{aligned}x&=1\\\\\\hline y&=2\\end{aligned}',
+  '\\begin{gathered}\\hline x\\\\y\\end{gathered}',
+  '\\begin{cases}a&b\\\\[2pt]\\hline c&d\\end{cases}'
+ ]){
+  assert.throws(()=>makeNewOle(latex),/hline|horizontal rule/i);
+ }
+ assert.throws(()=>makeNewOle('\\mtpile{2}{1}{\\begin{aligned}x&=1\\\\y&=2\\end{aligned}}'),/alignment point/);
+});
+
+test('MATRIX and invalid row dimensions are rejected instead of silently discarded',()=>{
+ for(const env of ['matrix','pmatrix','bmatrix','array']){
+  assert.throws(()=>makeNewOle('\\begin{'+env+'}'+(env==='array'?'{cc}':'')+'a&b\\\\[6pt]c&d\\end{'+env+'}'),/MATRIX cannot store line spacing/);
+ }
+ for(const gap of ['[6em]','[bad]','[1024bp]','[12pt']){
+  assert.throws(()=>makeNewOle('x=a\\\\'+gap+'y=b'),/row spacing/);
+ }
+ assert.throws(()=>makeNewOle('\\begin{aligned}x&=1\\\\[6pt]\\end{aligned}'),/following row/);
+ assert.throws(()=>makeNewOle('\\begin{aligned}x=&1\\\\[6pt]y&=2\\end{aligned}'),/alignment point/);
 });
 
 test('displaystyle in a fraction denominator preserves display size and stacked operator limits',async()=>{

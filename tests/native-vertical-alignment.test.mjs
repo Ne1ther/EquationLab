@@ -32,3 +32,25 @@ test('Legacy writer values 3 and 4 retain their raw bytes and reproduce the Wind
   assert.ok(p.depth>top.depth+5);assert.equal(collect(inspectOle(ole).parsed.records,5)[0].valign,alignment);assert.deepEqual(ole,before);
  }
 });
+
+test('spaced relation piles keep the relation column and vertical anchor during structural edits',async()=>{
+ const previews=[];
+ for(const valign of [0,1,2]){
+  const formula='\\begin{aligned}x&=1\\\\[6pt]yy&=2\\end{aligned}';
+  const ole=makeNewOle('\\mtpile{4}{'+valign+'}{'+formula+'}');
+  const decoded=oleLatex(ole);
+  assert.deepEqual(replaceOleLatex(ole,decoded),ole);
+  const edited=replaceOleLatex(ole,decoded.replace('yy','yy+1'));
+  const [pile]=collect(inspectOle(edited).parsed.records,4);
+  assert.equal(pile.halign,4);
+  assert.equal(pile.valign,valign);
+  assert.equal(pile.children.filter(n=>n.type===1)[1].lineSpacing,191);
+  const preview=await renderNative(edited,{raster:false});
+  const cells=[...preview.svg.matchAll(/<g data-mml-node="mtd"(?: transform="translate\(([-.\d]+),[^)]+\)")?>/g)];
+  assert.equal(cells.length,4);
+  assert.ok(Number(cells[1][1])>0);
+  assert.equal(cells[1][1],cells[3][1],'both relation cells start at the same x coordinate');
+  previews.push(preview);
+ }
+ assert.ok(previews[0].depth>previews[1].depth&&previews[1].depth>previews[2].depth);
+});

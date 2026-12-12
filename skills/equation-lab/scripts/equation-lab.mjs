@@ -17,6 +17,10 @@ function keys(record, allowed, label) {
   }
 }
 
+function checkCompactInline(value) {
+  if (value !== undefined && typeof value !== 'boolean') throw Error('Invalid compactInline flag');
+}
+
 async function loadEngine(explicitRoot) {
   const script = await realpath(fileURLToPath(import.meta.url));
   const candidates = explicitRoot ? [resolve(explicitRoot)]
@@ -369,7 +373,7 @@ async function runTransactionCommand(load, command, input, specPath, output) {
   const sourceSha256 = hash(bytes);
   const spec = await readSpec(specPath);
   const allowedKeys = command === 'typography'
-    ? ['sourceSha256', 'allowSkipped', 'indices', 'typography', 'preset']
+    ? ['sourceSha256', 'allowSkipped', 'indices', 'typography', 'preset', 'compactInline']
     : ['sourceSha256', 'allowSkipped', 'scope', 'index', 'indices', 'numberFormat', 'updateFuture'];
   keys(spec, allowedKeys, `${command} spec`);
   if (typeof spec.sourceSha256 !== 'string' || spec.sourceSha256 !== sourceSha256) {
@@ -422,12 +426,14 @@ async function runDocumentCommand(load, command, input, specOrIndex, output) {
   const engine = { ...await load('document.mjs'), ...await load('document-audit.mjs') };
   if (command === 'create') {
     const spec = await readSpec(input);
-    keys(spec, ['equations', 'references', 'numberingFamily'], 'document spec');
+    keys(spec, ['equations', 'references', 'numberingFamily', 'compactInline'], 'document spec');
+    checkCompactInline(spec.compactInline);
     if (!Array.isArray(spec.equations) || spec.equations.length < 1 || spec.equations.length > 500) {
       throw Error('Supply 1–500 equations');
     }
     for (const item of spec.equations) {
-      keys(item, ['latex', 'label', 'layout', 'typography', 'ruler'], 'new equation');
+      keys(item, ['latex', 'label', 'layout', 'typography', 'ruler', 'compactInline'], 'new equation');
+      checkCompactInline(item.compactInline);
       if (typeof item.latex !== 'string' || !item.latex.trim()) throw Error('Supply equation LaTeX');
       if (item.label !== undefined && typeof item.label !== 'string') throw Error('Invalid equation label');
       if (item.layout !== undefined) {
@@ -445,6 +451,7 @@ async function runDocumentCommand(load, command, input, specOrIndex, output) {
     }
     const bytes = await engine.createDocx(spec.equations, {
       fragment: true, numberingFamily: spec.numberingFamily ?? 'mathtype', references: spec.references ?? [],
+      compactInline: spec.compactInline ?? true,
     });
     const { objects } = await engine.inspectDocx(bytes);
     if (objects.length !== spec.equations.length || objects.some(object => !object.nativeSha256 || object.previewError)) {

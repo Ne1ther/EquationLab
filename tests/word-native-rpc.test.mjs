@@ -4,9 +4,10 @@ import {readFile,writeFile,access} from 'node:fs/promises';
 import JSZip from 'jszip';
 import {desktopRequest} from '../src/desktop-rpc.mjs';
 import {nativeSessionOperation as sessionOperation} from '../src/word-native-session.mjs';
-import {createDocx,flatOpc,inspectDocx,hash} from '../src/document.mjs';
+import {createDocx,flatOpc,inspectDocx,hash,editDocx,editDocxBatch} from '../src/document.mjs';
+import {isInlineEquationObject,preflightTypography} from '../src/document-typography.mjs';
 import {makeOle,inspectOle,characters,editCharacters,replaceOleLatex,wrapNative} from '../src/native.mjs';
-import {renderNative} from '../src/font-renderer.mjs';
+import {renderNative,alignWordPreviewBaseline} from '../src/font-renderer.mjs';
 import {localLegacyOptions} from './helpers/local-legacy-evidence.mjs';
 
 // This process routes RPC HTTP calls directly to an isolated in-memory service.
@@ -114,6 +115,203 @@ async function openDocument(document,index,{identity='word-process-a:document-1'
 }
 const targetOf=(session,index)=>({index,expectedNativeSha256:session.objects[index].nativeSha256,documentIdentity:session.document.identity});
 
+test('classic boxes agree across inspection, preflight, file edits and Word saves',async t=>{
+ const labels=['inherited center','static EL bookmark','custom SEQ','split custom SEQ'];
+ const zip=await JSZip.loadAsync(await createDocx(labels.map(()=>({latex:'x_i'})),{fragment:true}));
+ const styles=await zip.file('word/styles.xml').async('string');
+ zip.file('word/styles.xml',styles.replace('</w:styles>',
+  '<w:style w:type="paragraph" w:styleId="Normal"><w:pPr><w:jc w:val="center"/></w:pPr></w:style></w:styles>'));
+ const xml=await zip.file('word/document.xml').async('string');
+ const suffixes=[
+  '',
+  '<w:bookmarkStart w:id="99" w:name="EL_99"/><w:r><w:t>(42)</w:t></w:r><w:bookmarkEnd w:id="99"/>',
+  '<w:fldSimple w:instr=" SEQ Equation "><w:r><w:t>42</w:t></w:r></w:fldSimple>',
+  '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> SE</w:instrText></w:r>'+
+  '<w:r><w:instrText>Q Equation </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>'+
+  '<w:r><w:t>42</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>'
+ ];
+ let index=0;
+ zip.file('word/document.xml',xml.replace(/<w:p>[\s\S]*?<\/w:p>/g,paragraph=>{
+  const i=index++;
+  if(i===0)return paragraph.replace('<w:jc w:val="left"/>','');
+  if(i>=2)paragraph=paragraph.replace('<w:pStyle w:val="EquationLab"/>','')
+   .replace('</w:object></w:r>','</w:object></w:r><w:r><w:t> Eq. </w:t></w:r>');
+  return paragraph.replace('</w:p>',suffixes[i]+'</w:p>');
+ }));
+ const bytes=await zip.generateAsync({type:'nodebuffer'});
+ const {objects}=await inspectDocx(bytes);
+ assert.equal(objects[0].layout.mode,'display');
+ assert.equal(objects[1].layout.bookmarkName,'EL_99');
+ assert.equal(objects[1].layout.numberText,'(42)');
+ const heights=async input=>(await inspectDocx(input,{wordPreviewLimits:true})).objects.map(o=>o.wordPreview.oldFrame.height);
+ const classic=labels.map(()=>18);
+ assert.deepEqual(await heights(bytes),classic);
+ await t.test('inspection and preflight',async()=>{
+  const plan=await preflightTypography(bytes,{compactInline:true});
+  assert.equal(plan.summary.ready,0);
+  assert.deepEqual(plan.targets.map(row=>row.reason),labels.map(()=>'Equation is not inline'));
+  assert.deepEqual(objects.map(isInlineEquationObject),labels.map(()=>false));
+ });
+ await t.test('single character edits',async()=>{
+  const result=[];
+  for(const row of objects){
+   const offset=row.characters.find(c=>c.char==='i').offset;
+   const edited=await editDocx(bytes,row.index,{[offset]:'j'},{compactInline:true});
+   result.push((await heights(edited))[row.index]);
+  }
+  assert.deepEqual(result,classic);
+ });
+ await t.test('batch rebuild',async()=>{
+  const edits=objects.map(o=>({index:o.index,expectedNativeSha256:o.nativeSha256,latex:'x_j'}));
+  assert.deepEqual(await heights((await editDocxBatch(bytes,edits,{compactInline:true})).bytes),classic);
+ });
+ for(const [i,label] of labels.entries())await t.test('wordSessionSave '+label,async()=>{
+  for(const sidebar of [false,true]){
+   const session=await openDocument(bytes,sidebar?(i+1)%labels.length:i);
+   await save(session,{mode:'rebuild',latex:'x_j',compactInline:true,target:sidebar?targetOf(session,i):undefined});
+   const result=await sessionOperation('native-poll',{ticket:session.ticket});
+   live.delete(session.ticket);
+   assert.equal(result.height,Math.round(18*2540/72),sidebar?'sidebar':'owner');
+   const pdf=Buffer.from(result.pdf,'base64').toString('latin1');
+   assert.match(pdf,/\/MediaBox\s*\[\s*0\s+0\s+[\d.]+\s+18(?:\.0+)?\s*\]/);
+  }
+ });
+});
+
+test('unlinked left and right equation labels keep classic boxes while parenthetical prose stays compact',async t=>{
+ const rows=['(1)','(A)','(I)','(A.1)','(2a)','(１)','[Ⅳ]','B.2、'].flatMap(label=>
+  ['numbered-left','numbered-right'].map(mode=>({mode,label})));
+ rows.push({mode:'inline',prefix:'式 (1) 给出 ',suffix:' 的值'},
+  {mode:'inline',prefix:'We use ',suffix:' (see Appendix A).',tabs:true});
+ const zip=await JSZip.loadAsync(await createDocx(rows.map(({mode})=>({latex:'x_i',layout:{mode}})),
+  {fragment:true,initializeContext:false,compactInline:true}));
+ const xml=await zip.file('word/document.xml').async('string');
+ const tabs=xml.match(/<w:tabs>.*?<\/w:tabs>/)[0],text=value=>'<w:r><w:t>'+value+'</w:t></w:r>';
+ let index=0;
+ const unlinked=xml.replace(/<w:p>[\s\S]*?<\/w:p>/g,paragraph=>{
+  const row=rows[index++];
+  if(row.label)return paragraph.replace(/<w:bookmarkStart\b.*?<w:bookmarkEnd\b[^>]*\/>/,text(row.label));
+  return paragraph.replace('<w:pStyle w:val="EquationLab"/>',row.tabs?tabs:'')
+   .replace('</w:pPr>','</w:pPr>'+(row.tabs?'<w:r><w:tab/></w:r>':'')+text(row.prefix))
+   .replace('</w:p>',text(row.suffix)+'</w:p>');
+ });
+ assert.equal(index,rows.length);assert.doesNotMatch(unlinked,/<w:(bookmark|fld|instrText)/);
+ zip.file('word/document.xml',unlinked);
+ const bytes=await zip.generateAsync({type:'nodebuffer'});
+ const {objects}=await inspectDocx(bytes),expected=rows.map(row=>row.label?18:11);
+ const heights=async input=>(await inspectDocx(input,{wordPreviewLimits:true})).objects.map(o=>o.wordPreview.oldFrame.height);
+ assert.deepEqual(await heights(bytes),rows.map(row=>row.label?18:9.75)); // x_i, before changing i to j
+ await t.test('classification and typography preflight',async()=>{
+  const plan=await preflightTypography(bytes,{compactInline:true});
+  assert.deepEqual(objects.map(isInlineEquationObject),rows.map(row=>!row.label));
+  assert.deepEqual(plan.targets.map(row=>row.reason),rows.map(row=>row.label?'Equation is not inline':'Inline spacing is already compact'));
+ });
+ await t.test('single character edits',async()=>{
+  const actual=[];
+  for(const row of objects){
+   const offset=row.characters.find(c=>c.char==='i').offset;
+   const edited=await editDocx(bytes,row.index,{[offset]:'j'},{compactInline:true});
+   actual.push((await heights(edited))[row.index]);
+  }
+  assert.deepEqual(actual,expected);
+ });
+ await t.test('batch rebuild',async()=>{
+  const edits=objects.map(o=>({index:o.index,expectedNativeSha256:o.nativeSha256,latex:'x_j'}));
+  assert.deepEqual(await heights((await editDocxBatch(bytes,edits,{compactInline:true})).bytes),expected);
+ });
+ await t.test('live Word PDF and extent',async()=>{
+  for(const [i,row] of rows.entries()){
+   const session=await openDocument(bytes,i);
+   await save(session,{mode:'rebuild',latex:'x_j',compactInline:true});
+   const result=await sessionOperation('native-poll',{ticket:session.ticket});
+   live.delete(session.ticket);
+   const pdf=Buffer.from(result.pdf,'base64').toString('latin1');
+   const height=/\/MediaBox\s*\[\s*0\s+0\s+[\d.]+\s+([\d.]+)\s*\]/.exec(pdf)?.[1];
+   assert.equal(Number(height),expected[i],row.mode+' '+(row.label??row.prefix));
+   assert.equal(result.height,Math.round(expected[i]*2540/72));
+  }
+ });
+});
+
+test('wordSessionSave cannot infer a live inline paragraph from the staged owner alone',async()=>{
+ const session=await open('x_i');
+ await writeFile(session.path,await createDocx([{ole:session.ole}],{fragment:true,compactInline:true}));
+ await save(session,{mode:'rebuild',latex:'x_j',compactInline:true});
+ const result=await sessionOperation('native-poll',{ticket:session.ticket});
+ live.delete(session.ticket);
+ assert.equal(result.height,Math.round(18*2540/72));
+});
+
+test('Word owner and sidebar saves use the bound paragraph and compact frame, preserving retained baselines',async()=>{
+ const bytes=await createDocx(['inline','inline','display','numbered-right','inline'].map((mode,i)=>({
+  latex:'x_i',layout:{mode},compactInline:i!==1
+ })),{fragment:true,numberingFamily:'mathtype'});
+ // A Normal paragraph needs its visible prose classified before the cache drops the DOM.
+ const zip=await JSZip.loadAsync(bytes);
+ const xml=await zip.file('word/document.xml').async('string');
+ const last=xml.lastIndexOf('<w:pStyle w:val="EquationLab"');
+ assert.ok(last>=0);
+ zip.file('word/document.xml',xml.slice(0,last)+xml.slice(last).replace(/<w:pStyle[^>]*\/>/,'').replace('</w:pPr>','</w:pPr><w:r><w:t>Let </w:t></w:r>'));
+ const document=await zip.generateAsync({type:'nodebuffer'});
+ const {objects}=await inspectDocx(document,{wordPreviewLimits:true});
+ assert.equal(objects[4].layout.mode,'unknown');
+ for(const [index,compactInline,compact,sidebar] of [[0,undefined,true,false],[0,false,false,false],[1,true,true,true],[1,undefined,false,true],[2,true,false,false],[3,true,false,true],[4,undefined,true,true]]){
+  const s=await openDocument(document,sidebar?0:index);
+  const target=sidebar?targetOf(s,index):undefined;
+  if(index===0&&compactInline===undefined)await assert.rejects(save(s,{compactInline:'true'}),/compactInline/);
+  await save(s,{mode:'rebuild',latex:'x_j',target,compactInline});
+  const result=await sessionOperation('native-poll',{ticket:s.ticket});
+  live.delete(s.ticket);
+  const changed=wrapNative(Buffer.from(result.native,'base64'));
+  const preview=await renderNative(changed,{raster:false,compactInline:compact});
+  const expected=alignWordPreviewBaseline(preview,objects[index].wordPreview);
+  assert.equal(result.height,Math.round(expected.height*2540/72),'target '+index);
+  const pdf=Buffer.from(result.pdf,'base64').toString('latin1');
+  const mediaBox=/\/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)\s*\]/.exec(pdf);
+  assert.ok(Math.abs(Number(mediaBox?.[2])-expected.height)<.01);
+  if(compact&&index!==1)assert.equal(expected.height,11);
+  if(!compact)assert.equal(expected.height,18);
+ }
+});
+
+test('a later Word edit recognizes a compact live PDF with retained baseline padding',async()=>{
+ const original=await createDocx([{latex:'x_i'}],{fragment:true});
+ const first=await openDocument(original,0);
+ await save(first,{mode:'rebuild',latex:'x_j',compactInline:true});
+ const delivered=await sessionOperation('native-poll',{ticket:first.ticket});
+ live.delete(first.ticket);
+ const {zip,objects:[owner]}=await inspectDocx(original,{wordPreviewLimits:true});
+ assert.equal(delivered.height,Math.round(13*2540/72));
+ // Emulate the next Word snapshot. The host replaced the OLE and VML
+ // extents in hundredths of a millimetre and retained the old run position.
+ zip.file(owner.path,wrapNative(Buffer.from(delivered.native,'base64')));
+ const xml=await zip.file('word/document.xml').async('string');
+ zip.file('word/document.xml',xml.replace(/width:[\d.]+pt;height:[\d.]+pt/,'width:'+delivered.width*72/2540+'pt;height:'+delivered.height*72/2540+'pt'));
+ const nextSnapshot=await openDocument(await zip.generateAsync({type:'nodebuffer'}),0);
+ const offset=nextSnapshot.objects[0].characters.find(c=>c.char==='j').offset;
+ await save(nextSnapshot,{replacements:{[offset]:'i'}});
+ const result=await sessionOperation('native-poll',{ticket:nextSnapshot.ticket});
+ live.delete(nextSnapshot.ticket);
+ const compact=await renderNative(owner.ole,{compactInline:true,raster:false});
+ const retainedHeight=compact.height-compact.depth-owner.wordPreview.retainedPosition;
+ assert.equal(retainedHeight,13);
+ assert.equal(result.height,Math.round(retainedHeight*2540/72));
+});
+
+test('PowerPoint ignores compactInline even with an inline staged owner',async()=>{
+ const doc=await createDocx([{latex:'x_i'}],{fragment:true,compactInline:true});
+ const {objects:[o]}=await inspectDocx(doc);
+ const native=inspectOle(o.ole).native.toString('base64');
+ const {ticket}=await sessionOperation('native-open',{session:String(next++),host:'powerpoint',native,document:{name:'inline.pptx'}});
+ live.add(ticket);
+ const s=await sessionOperation('native-read',{ticket});
+ await writeFile(s.path,doc);
+ await save(s,{mode:'rebuild',latex:'x_j',compactInline:true});
+ const result=await sessionOperation('native-poll',{ticket});
+ live.delete(ticket);
+ assert.equal(result.height,Math.round(18*2540/72));
+});
+
 test('live owner and sidebar saves fit the selected page and the existing Word run position',async()=>{
  const bytes=await createDocx([{latex:'x'},{latex:'x'}],{fragment:true}),zip=await JSZip.loadAsync(bytes);
  const xml=await zip.file('word/document.xml').async('string');
@@ -162,7 +360,7 @@ test('a scoped number-only save preserves the Word preview even when its old bas
  await assert.rejects(save(source),/原有基线位置超出页面/,'a replacement preview still has to satisfy its fit budget');
  const target={index:0,expectedNativeSha256:owner.nativeSha256,documentIdentity:identity};
  const numbering={format:'[#E1]',side:'right',existingRevision:numberingRevision};
- assert.equal((await save(source,{target,numbering})).acknowledgement,true);
+ assert.equal((await save(source,{target,numbering,compactInline:true})).acknowledgement,true);
  const delivery=await sessionOperation('native-poll',{ticket});
  assert.deepEqual(delivery.target,target);
  assert.deepEqual(delivery.numbering,numbering);
@@ -215,7 +413,7 @@ test('selection fragment saves within its old frame and waits for actual section
  const pending=await openSelection();
  const latex=Array.from({length:34},(_,i)=>`x_{${i+1}}`).join('+');
  await assert.rejects(save(pending,{mode:'rebuild',latex:'x+1+2'}),/此公式需要完整的 Word 页面信息/,'a small growth cannot assume wider space than the retained frame');
- await assert.rejects(save(pending,{mode:'rebuild',latex}),/此公式需要完整的 Word 页面信息/);
+ await assert.rejects(save(pending,{mode:'rebuild',latex,compactInline:true}),/此公式需要完整的 Word 页面信息/);
  assert.equal(calls.some(call=>call.operation==='native-complete'&&call.body.ticket===pending.ticket),false);
  await assertEditing(pending);
  const {identity,name}=pending.document;

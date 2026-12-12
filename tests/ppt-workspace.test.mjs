@@ -6,6 +6,7 @@ import path from 'node:path';
 import {mkdtemp,readFile,rm,symlink,writeFile} from 'node:fs/promises';
 import JSZip from 'jszip';
 import {createPptWorkspace} from '../src/ppt-workspace.mjs';
+import {desktopRequest} from '../src/desktop-rpc.mjs';
 import {makeNewOle} from '../src/new-formula.mjs';
 
 const hostA='a'.repeat(64);
@@ -80,7 +81,7 @@ test('createPptWorkspace tracks presentations, TTL expiration, capture, thumbnai
 
  // Activate equation round-trip.
  const actPoll=ws.poll({hostId:hostA,waitMs:5000});
- const actPromise=ws.activateEquation({identity:'ppt:/decks/a.pptx',slideIndex:1,shapeId:9,shapeName:'Eq 9',nativeSha256:opened.objects[0].nativeSha256});
+ const actPromise=ws.activateEquation({identity:'ppt:/decks/a.pptx',openGeneration:opened.openGeneration,slideIndex:1,shapeId:9,shapeName:'Eq 9',nativeSha256:opened.objects[0].nativeSha256});
  const actCmd=await actPoll;
  assert.equal(actCmd.kind,'activate-equation');
  assert.equal(actCmd.slideIndex,1);
@@ -231,6 +232,8 @@ test('createPptWorkspace falls back to readLocalFile when SaveCopyAs fails on a 
  assert.equal(opened.ok,true);
  assert.equal(opened.identity,'ppt:/decks/saved.pptx');
  assert.equal(opened.name,'saved.pptx');
+ assert.equal(opened.snapshotSource,'disk-fallback');
+ assert.equal(opened.captureFallback,true);
  assert.equal(opened.slideCount,1);
  assert.equal(opened.objects.length,1);
  assert.equal(opened.objects[0].latex,'E=mc^{2}');
@@ -629,6 +632,7 @@ test('P0-4 (host side): workspace command carries slideId + expectedNativeSha256
  const pollPromise=ws.poll({hostId,waitMs:5000});
  const activatePromise=ws.activateEquation({
   identity:'ppt:/tmp/slides.pptx',
+  openGeneration:ws.status().presentations[0].openGeneration,
   slideId:256,
   slideIndex:1,
   shapeId:42,
@@ -842,4 +846,364 @@ test('Fix #12: single thumbnail render failure returns retryable:true and fronte
  assert.equal(attempts.get(0),2);
  assert.equal(attempts.get(1),3,'permanent retryable failure bounded to initial + 2 retries');
  assert.equal(attempts.get(2),1);
+});
+
+async function delayedDeck(){
+ const context=vm.createContext({window:{}});
+ vm.runInContext(await readFile(new URL('../desktop/word-document-workspace.js',import.meta.url),'utf8'),context);
+ const identity='ppt:/tmp/report.pptx',metadata={identity,name:'Report.pptx',slideCount:2};
+ const status={hostGeneration:1,connected:true,presentations:[metadata]};
+ const state={source:null,wordTicket:null,selectedIndex:null,draftChanged:false,draftRevision:1,busy:false};
+ const requests=[],shown=[],messages=[];
+ let now=0,typing=false;
+ const api={
+  state:()=>state,now:()=>now,changed(){},isTypingActive:()=>typing,message:text=>messages.push(text),
+  showDeck(deck){shown.push(deck);state.source=deck;state.selectedIndex=null;},
+  native:async action=>{
+   if(action==='pptWorkspaceStatus')return status;
+   if(action==='confirmWordSessionSwitch')return {discard:true};
+   if(action==='pptDocumentOpen')return new Promise((resolve,reject)=>requests.push(fields=>fields instanceof Error?reject(fields):resolve({
+    identity,snapshotRevision:requests.length,objects:[],slideCount:metadata.slideCount,...fields,
+   })));
+   throw Error(action);
+  }
+ };
+ const ppt=context.window.pptWorkspace=context.window.createPowerPointWorkspace(api);
+ const word=context.window.createWordDocumentWorkspace(api);
+ await ppt.refreshList();
+ return {ppt,word,context,state,identity,metadata,status,requests,shown,messages,
+  setTyping(flag){typing=flag;},advance(ms=11000){now+=ms;}};
+}
+
+test('Late deck captures cannot replace a ticket, a new source, an edited draft or a cleared workspace',async()=>{
+ for(const reason of ['word','powerpoint','ticket-only','source-only','selection','draft','confirmed-then-edited','clear','standalone']){
+  const {ppt,word,state,identity,requests,shown,context}=await delayedDeck();
+  if(reason==='confirmed-then-edited')state.draftChanged=true;
+  const opening=ppt.openPresentation(identity);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(requests.length,1);
+  if(reason==='word'){
+   state.source={hasDocumentContext:true,documentIdentity:'word:A',objects:[]};state.wordTicket=hostA;state.selectedIndex=4;
+   word.accepted(state.source);
+  }
+  if(reason==='powerpoint'){
+   state.source={host:'powerpoint',documentIdentity:identity};state.wordTicket=hostB;state.selectedIndex=0;
+   ppt.attachLiveSession(state.source);
+  }
+  if(reason==='ticket-only')state.wordTicket=hostB;
+  if(reason==='source-only')state.source={fileCopyGeneration:1};
+  if(reason==='selection')state.selectedIndex=5;
+  if(reason==='draft')state.draftChanged=true;
+  if(reason==='confirmed-then-edited')state.draftRevision++;
+  if(reason==='clear')ppt.clearActiveDeck();
+  if(reason==='standalone'){
+   const app=await readFile(new URL('../desktop/app.js',import.meta.url),'utf8');
+   Object.assign(context,{wordTicket:null,retireStandaloneDraft(){},loadObjectLayout(){},renderModes(){},renderObjects(){},changed(){},mf:{value:'x'},$:()=>({})});
+   vm.runInContext(app.split('\n').find(l=>l.startsWith('function resetNewFormula('))+'\nresetNewFormula();',context);
+  }
+  const before={...state};
+  requests[0]();
+  assert.equal(await opening,false,reason);
+  assert.deepEqual(state,before);assert.equal(shown.length,0);assert.equal(ppt.pending,false);
+ }
+});
+
+test('An invalidated request cannot release a newer capture, including a delayed disk fallback',async()=>{
+ const {ppt,identity,requests,shown,messages}=await delayedDeck();
+ const old=ppt.openPresentation(identity);
+ ppt.clearActiveDeck();
+ const fresh=ppt.openPresentation(identity);
+ requests[0]();assert.equal(await old,false);
+ assert.equal(ppt.pending,true);assert.equal(shown.length,0);
+ requests[1]({snapshotSource:'disk-fallback'});
+ assert.equal(await fresh,true);
+ assert.equal(shown[0].captureFallback,true);assert.match(messages.at(-1),/当前显示上次保存版本/);
+});
+
+test('Slide count and host changes refresh at idle once per change even if the saved version has fewer slides',async()=>{
+ const {ppt,state,identity,requests,metadata,status,shown,setTyping,advance,context,messages}=await delayedDeck();
+ context.window.workbenchEnglish=true;
+ const open=ppt.openPresentation(identity);requests[0]({slideCount:1,snapshotSource:'disk-fallback'});
+ assert.equal(await open,true);assert.match(messages.at(-1),/last saved version/);
+ for(let i=0;i<3;i++)await ppt.refreshList();
+ assert.equal(requests.length,1);
+ setTyping(true);metadata.slideCount++;await ppt.refreshList();
+ assert.equal(shown[0].stale,true);
+ setTyping(false);state.draftChanged=true;await ppt.refreshList();
+ state.draftChanged=false;state.wordTicket=hostA;await ppt.refreshList();
+ assert.equal(requests.length,1);
+ state.wordTicket=null;await ppt.refreshList();await ppt.refreshList();
+ assert.equal(requests.length,2);
+ requests[1]();await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(shown.length,2);assert.equal(shown[1].stale,false);
+ status.connected=false;await ppt.refreshList();status.connected=true;await ppt.refreshList();
+ assert.equal(requests.length,2,'cooldown coalesces repeated host changes');
+ advance();await ppt.refreshList();assert.equal(requests.length,3);
+ requests[2]();await new Promise(resolve=>setImmediate(resolve));
+ advance();await ppt.refreshList();assert.equal(requests.length,3);
+ status.hostGeneration++;await ppt.refreshList();assert.equal(requests.length,4);
+ requests[3]();await new Promise(resolve=>setImmediate(resolve));assert.equal(shown.length,4);
+});
+
+test('A superseded native capture or disk inspection cannot write over a newer cached deck',async()=>{
+ for(const fallback of [false,true]){
+  const identity='ppt:/tmp/same.pptx';let release;
+  const oldOle=Buffer.from('old');
+  const ws=createPptWorkspace({
+   readLocalFile:async()=>Buffer.from('old'),
+   inspect:async bytes=>bytes.toString()==='old'?new Promise(resolve=>{release=()=>resolve({slideCount:1,objects:[{oleBytes:oldOle}]});}):{slideCount:2,objects:[]}
+  });
+  ws.update({hostId:hostA,active:null,presentations:[{identity,name:'same.pptx',slideCount:2}]});
+  const open=ws.openDocument({identity}),first=await ws.poll({hostId:hostA,waitMs:0});
+  const inspection=ws.result({hostId:hostA,requestId:first.requestId,ok:!fallback,pptxBase64:Buffer.from('old').toString('base64')});
+  const rejected=assert.rejects(open);
+  await new Promise(resolve=>setImmediate(resolve));
+  const fresh=ws.openDocument({identity}),second=await ws.poll({hostId:hostA,waitMs:0});
+  await ws.result({hostId:hostA,requestId:second.requestId,ok:true,pptxBase64:Buffer.from('new').toString('base64')});
+  const result=await fresh;
+  release();await inspection;await rejected;
+  assert.ok(oldOle.every(byte=>byte===0));
+  const proof=await ws.thumbnails({identity,snapshotRevision:result.snapshotRevision,indices:[0]});
+  assert.equal(proof.stale,undefined);assert.equal(proof.unavailable,undefined);
+ }
+});
+
+for(const fallback of [false,true]){
+ test(`Closing and reopening the same path retires a delayed ${fallback?'disk':'live'} snapshot without a newer command`,async()=>{
+  const identity='ppt:/tmp/report.pptx',other={identity:'ppt:/tmp/other.pptx',name:'other.pptx'};
+  const metadata={identity,name:'report.pptx',slideCount:2};
+  const inspection=Promise.withResolvers(),started=Promise.withResolvers(),oleBytes=Buffer.from('OLD');
+  let diskReads=0;
+  const ws=createPptWorkspace({
+   readLocalFile:async()=>{diskReads++;return Buffer.from('old');},
+   inspect:async()=>{started.resolve();return inspection.promise;}
+  });
+  const publish=presentations=>ws.update({hostId:hostA,active:null,presentations});
+  const initial=publish([metadata,other]);
+  const open=ws.openDocument({identity});
+  const rejected=assert.rejects(open);
+  const command=await ws.poll({hostId:hostA,waitMs:0});
+  const receiving=ws.result({hostId:hostA,requestId:command.requestId,ok:!fallback,pptxBase64:'b2xk'});
+  await started.promise;
+  publish([other]);
+  const reopened=publish([metadata,other]);
+  inspection.resolve({slideCount:2,objects:[{index:0,latex:'OLD',oleBytes}]});
+  await receiving;await rejected;
+  assert.equal(ws.cacheSize(),0);
+  assert.ok(oleBytes.every(byte=>byte===0));
+  assert.equal(diskReads,Number(fallback));
+  assert.equal(reopened.hostGeneration,initial.hostGeneration);
+  assert.ok(reopened.presentations[0].openGeneration>initial.presentations[0].openGeneration);
+  assert.equal(reopened.presentations[1].openGeneration,initial.presentations[1].openGeneration);
+  await assert.rejects(ws.openDocument({identity,openGeneration:initial.presentations[0].openGeneration}),{statusCode:409});
+ });
+
+ test(`A delayed ${fallback?'disk':'live'} reply cannot display OLD after a same-path reopen`,async()=>{
+  const {ppt,identity,metadata,status,requests,shown}=await delayedDeck();
+  metadata.openGeneration=1;
+  await ppt.refreshList();
+  const opening=ppt.openPresentation(identity);
+  status.presentations=[];await ppt.refreshList();
+  metadata.openGeneration=2;status.presentations=[metadata];await ppt.refreshList();
+  requests[0]({hostGeneration:1,openGeneration:1,captureFallback:fallback,objects:[{latex:'OLD'}]});
+  assert.equal(await opening,false);
+  assert.equal(shown.length,0);assert.equal(ppt.cachedDeck,null);
+  const newOpen=ppt.openPresentation(identity);
+  requests[1]({hostGeneration:1,openGeneration:2,objects:[{latex:'NEW'}]});
+  assert.equal(await newOpen,true);assert.equal(ppt.cachedDeck.objects[0].latex,'NEW');
+ });
+}
+
+test('A generation change between desktop polls is detected before presenting an already parsed snapshot',async()=>{
+ const {ppt,identity,metadata,requests,shown}=await delayedDeck();
+ metadata.openGeneration=7;await ppt.refreshList();
+ const opening=ppt.openPresentation(identity);
+ metadata.openGeneration=8; // The UI did not poll while the presentation was closed.
+ requests[0]({openGeneration:7,objects:[{latex:'OLD'}]});
+ assert.equal(await opening,false);assert.equal(shown.length,0);
+ const current=ppt.openPresentation(identity);
+ requests[1]({openGeneration:8,objects:[]});assert.equal(await current,true);
+ assert.equal(ppt.cachedDeck.openGeneration,8);
+});
+
+test('a stale PowerPoint row cannot activate a reopened presentation between desktop polls',async t=>{
+ const context=vm.createContext({window:{}});
+ vm.runInContext(await readFile(new URL('../desktop/word-document-workspace.js',import.meta.url),'utf8'),context);
+ const ws=createPptWorkspace(),identity='ppt:/tmp/report.pptx',metadata={identity,name:'report.pptx',slideCount:1};
+ const publish=presentations=>ws.update({hostId:hostA,active:null,presentations});
+ const pptxBase64=(await makePptx('x')).toString('base64');
+ const requests=[],commands=[],rejected=[],messages=[];
+ // Use the desktop RPC JSON boundary, with an isolated service and a host
+ // which returns identical shape IDs and native bytes on both openings.
+ t.mock.method(globalThis,'fetch',async(url,options)=>{
+  const action=new URL(url).pathname.slice('/api/'.length),body=JSON.parse(options.body);
+  if(action==='ppt-equation-activate')requests.push(body);
+  try{
+   const answer=ws.handle(action,body);
+   if(action==='ppt-document-open'||action==='ppt-equation-activate'){
+    const cmd=await ws.poll({hostId:hostA,waitMs:0});
+    if(cmd.state==='command'){
+     commands.push(cmd);
+     await ws.result({hostId:hostA,requestId:cmd.requestId,ok:true,pptxBase64});
+    }
+   }
+   const data=await answer;
+   return {ok:true,json:async()=>data};
+  }catch(error){
+   rejected.push(error.statusCode);
+   return {ok:false,status:error.statusCode,json:async()=>({error:error.message})};
+  }
+ });
+ const state={source:null,wordTicket:null,draftChanged:false,busy:false};
+ const ppt=context.window.createPowerPointWorkspace({
+  state:()=>state,changed(){},now:Date.now,message:text=>messages.push(text),
+  showDeck(deck){state.source=deck;},retireDeck(deck){if(state.source===deck)state.source=null;},
+  native:(action,payload)=>desktopRequest({action,payload}),
+ });
+ const initial=publish([metadata]);
+ assert.equal(await ppt.openPresentation(identity),true);
+ const old=ppt.cachedDeck;
+ assert.equal(old.openGeneration,1);
+ publish([]);
+ const latest=publish([metadata]);
+ assert.equal(latest.hostGeneration,initial.hostGeneration);
+ assert.equal(latest.presentations[0].openGeneration,2);
+ assert.equal(ppt.presentations[0].openGeneration,1);
+ const accepted=await ppt.activateRow(0);
+ assert.equal(requests[0].openGeneration,1);
+ assert.equal(accepted,false);
+ assert.deepEqual(rejected,[409]);
+ assert.equal(commands.some(cmd=>cmd.kind==='activate-equation'),false);
+ assert.equal(old.stale,true);assert.match(messages.at(-1),/刷新/);
+ assert.equal(ppt.cachedDeck.openGeneration,2);
+ assert.notEqual(state.source,old);
+ assert.equal(ppt.switching,false);
+ for(const openGeneration of [undefined,null,'2',1]){
+  await assert.rejects(ws.activateEquation({...requests[0],openGeneration}),{statusCode:409});
+ }
+ assert.deepEqual(await ws.poll({hostId:hostA,waitMs:0}),{state:'empty'});
+ for(const openGeneration of [1,2]){
+  assert.equal(await ppt.activateRow(0),true);
+  assert.equal(requests.at(-1).openGeneration,2);
+  const cmd=commands.at(-1);
+  assert.equal(cmd.kind,'activate-equation');
+  const session={host:'powerpoint',documentIdentity:identity,openGeneration,requestId:cmd.requestId,
+   slideId:cmd.slideId,shapeId:cmd.shapeId,activationMatch:'verified',objects:[{nativeSha256:cmd.nativeSha256}]};
+  ppt.attachLiveSession(session);
+  assert.equal(session.pptDeckIndex,openGeneration===2?0:undefined);
+  assert.equal(session.pptDeckSource,openGeneration===2?ppt.cachedDeck:undefined);
+ }
+});
+
+test('Closing a queued presentation cancels its command immediately and cannot trigger a disk read',async()=>{
+ const identity='ppt:/tmp/report.pptx',metadata={identity,name:'report.pptx'};
+ let reads=0;
+ const ws=createPptWorkspace({readLocalFile:async()=>{reads++;return Buffer.from('old');}});
+ const publish=presentations=>ws.update({hostId:hostA,active:null,presentations});
+ const initial=publish([metadata]);
+ const rejected=assert.rejects(ws.openDocument({identity}),{statusCode:409});
+ publish([]);publish([metadata]);
+ assert.deepEqual(await ws.poll({hostId:hostA,waitMs:0}),{state:'empty'});
+ await rejected;
+ assert.equal(reads,0);
+ assert.equal(ws.status().hostGeneration,initial.hostGeneration);
+});
+
+test('PowerPoint keeps stale rows, retries after 10/20/40s, stops, and resets on manual refresh, count change or reconnect',async()=>{
+ for(const reset of ['manual','slides','reconnect']){
+  const {ppt,identity,metadata,status,requests,shown,messages,advance}=await delayedDeck();
+  const first=ppt.openPresentation(identity);requests[0]({objects:[{index:0,latex:'keep'}]});await first;
+  const original=ppt.cachedDeck;
+  const fail=async()=>{
+   requests.at(-1)(new Error('no capture'));
+   await new Promise(resolve=>setImmediate(resolve));
+  };
+  metadata.slideCount++;await ppt.refreshList();
+  assert.equal(requests.length,2);await fail();
+  for(const delay of [10000,20000,40000]){
+   const count=requests.length;
+   advance(delay-1);await ppt.refreshList();assert.equal(requests.length,count);
+   advance(1);await ppt.refreshList();assert.equal(requests.length,count+1);
+   await fail();
+  }
+  for(let n=0;n<8;n++){advance(120000);await ppt.refreshList();}
+  assert.equal(requests.length,5);assert.equal(shown.length,1);
+  assert.equal(ppt.cachedDeck,original);assert.equal(original.objects[0].latex,'keep');
+  assert.equal(original.stale,true);assert.equal(original.refreshFailed,true);
+  assert.match(messages.at(-1),/手动刷新/);
+  if(reset==='manual')void ppt.refreshCurrentPresentation();
+  if(reset==='slides'){metadata.slideCount++;await ppt.refreshList();}
+  if(reset==='reconnect'){status.connected=false;await ppt.refreshList();status.connected=true;await ppt.refreshList();}
+  assert.equal(requests.length,6,reset);
+  assert.equal(original.refreshFailed,false);
+  await fail();advance(10000);await ppt.refreshList();
+  assert.equal(requests.length,7,reset);
+  requests.at(-1)();await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(shown.length,2);assert.equal(ppt.cachedDeck.stale,false);
+  assert.equal(ppt.cachedDeck.refreshFailed,false);
+ }
+});
+
+test('PowerPoint never recovers a directory from a name alone, including insertions and degraded activations',async()=>{
+ for(const duplicate of [false,true]){
+  const {ppt,identity,metadata,status,requests,shown}=await delayedDeck();
+  const other='ppt:/other/report.pptx';
+  if(duplicate){status.presentations.push({...metadata,identity:other});await ppt.refreshList();}
+  const opening=ppt.openPresentation(identity);requests[0]();await opening;
+  for(const fields of [{},{insertion:true},{activationMatch:'fuzzy'},{documentIdentity:other},{documentIdentity:''}]){
+   const session={host:'powerpoint',documentName:metadata.name,...fields};
+   ppt.attachLiveSession(session);
+   assert.ok(!session.pptRefreshAfterSave);
+   assert.equal(ppt.activeDeckIdentity,null);
+   assert.equal(ppt.visibleDeck(session),null);
+   assert.equal(ppt.rememberAfterSave(session,'B'),null);
+   assert.equal(await ppt.refreshAfterSave(session),false);
+   assert.equal(shown.length,1);assert.equal(requests.length,1);
+  }
+  const exact={host:'powerpoint',documentName:metadata.name,documentIdentity:identity};
+  ppt.attachLiveSession(exact);
+  assert.equal(exact.pptRefreshAfterSave,true);
+  const refresh=ppt.refreshAfterSave(exact);requests[1]();assert.equal(await refresh,true);
+  assert.equal(await ppt.refreshAfterSave(exact),false,'a different snapshot no longer belongs to the saved session');
+ }
+});
+
+test('Reopening a PowerPoint deck between activation reply and ticket delivery retires the stale generation-1 catalog',async()=>{
+ const context=vm.createContext({window:{}});
+ vm.runInContext(await readFile(new URL('../desktop/word-document-workspace.js',import.meta.url),'utf8'),context);
+ const identity='ppt:/tmp/reopen-race.pptx';
+ const reqId='a'.repeat(64),sha='b'.repeat(64);
+ let currentGen=1;
+ let deck=null;
+ const state={source:null,wordTicket:null,selectedIndex:null,draftChanged:false,draftRevision:1,busy:false};
+ const ppt=context.window.createPowerPointWorkspace({
+  state:()=>state,now:()=>1000,changed(){},message(){},
+  showDeck(d){deck=d;state.source=d;},
+  retireDeck(d){if(state.source===d)state.source=null;},
+  async native(action){
+   if(action==='pptWorkspaceStatus')return {connected:true,hostGeneration:1,presentations:[{identity,name:'reopen-race.pptx',slideCount:2,openGeneration:currentGen}]};
+   if(action==='pptDocumentOpen')return {
+    ok:true,identity,name:'reopen-race.pptx',snapshotRevision:currentGen,openGeneration:currentGen,slideCount:2,
+    objects:[{index:0,slideId:256,slideIndex:1,shapeId:1,shapeName:'Eq 0',nativeSha256:sha,latex:'x',readOnly:false}],
+   };
+   if(action==='pptEquationActivate')return {ok:true,requestId:reqId,openGeneration:currentGen};
+   throw Error(action);
+  },
+ });
+ await ppt.refreshList();
+ assert.equal(await ppt.openPresentation(identity),true);
+ assert.equal(ppt.cachedDeck.openGeneration,1);
+ assert.equal(await ppt.activateRow(0),true);
+ // Host closes and reopens the same path before the delayed edit ticket arrives.
+ currentGen=2;
+ const delayedSession={
+  host:'powerpoint',documentIdentity:identity,documentName:'reopen-race.pptx',
+  activationMatch:'verified',requestId:reqId,slideId:256,shapeId:1,activeIndex:0,
+  objects:[{index:0,nativeSha256:sha,latex:'x'}],
+ };
+ await ppt.prepareLiveSession(delayedSession);
+ ppt.attachLiveSession(delayedSession);
+ assert.equal(ppt.cachedDeck,null,'stale generation-1 catalog must be retired');
+ assert.equal(delayedSession.pptDeckIdentity,undefined,'must not bind delayed ticket to generation-1 catalog');
+ assert.equal(ppt.visibleDeck(delayedSession),null,'must not display generation-1 catalog rows');
 });

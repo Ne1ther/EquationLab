@@ -143,6 +143,7 @@ struct WorkbenchIcon: View {
     var inverted = false
     var muted = false
     var hovering = false
+    var filled = false
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -284,11 +285,9 @@ struct WorkbenchIcon: View {
             context.stroke(baseX, with: primary, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
 
         case .favorite:
-            // Layered bookmark-ribbon + 5-pointed star emblem
-            let ribbon = bookmarkRibbonPath()
-            context.fill(ribbon, with: secondary)
-            let star = starPath(center: CGPoint(x: 8.0, y: 6.75), outerRadius: 3.45, innerRadius: 1.6)
-            context.fill(star, with: primary)
+            let star = starPath(center: CGPoint(x: 8, y: 8.5), outerRadius: 7.5, innerRadius: 3.9)
+            if filled { context.fill(star, with: primary) }
+            context.stroke(star, with: primary, style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
 
         case .featureCatalog:
             // 2×2 bento catalog grid with hero primary tile & insert-plus detail
@@ -440,23 +439,6 @@ struct WorkbenchIcon: View {
         path.addLine(to: CGPoint(x: rightX, y: topY))
         path.addLine(to: CGPoint(x: rightX, y: bottomY))
         path.addLine(to: CGPoint(x: rightX - serif, y: bottomY))
-        return path
-    }
-
-    private func bookmarkRibbonPath() -> Path {
-        var path = Path()
-        path.move(to: CGPoint(x: 5.2, y: 1.5))
-        path.addLine(to: CGPoint(x: 10.8, y: 1.5))
-        path.addQuadCurve(to: CGPoint(x: 13.2, y: 3.9), control: CGPoint(x: 13.2, y: 1.5))
-        path.addLine(to: CGPoint(x: 13.2, y: 13.45))
-        path.addQuadCurve(to: CGPoint(x: 11.95, y: 14.2), control: CGPoint(x: 13.2, y: 14.65))
-        path.addLine(to: CGPoint(x: 8.65, y: 12.1))
-        path.addQuadCurve(to: CGPoint(x: 7.35, y: 12.1), control: CGPoint(x: 8.0, y: 11.7))
-        path.addLine(to: CGPoint(x: 4.05, y: 14.2))
-        path.addQuadCurve(to: CGPoint(x: 2.8, y: 13.45), control: CGPoint(x: 2.8, y: 14.65))
-        path.addLine(to: CGPoint(x: 2.8, y: 3.9))
-        path.addQuadCurve(to: CGPoint(x: 5.2, y: 1.5), control: CGPoint(x: 2.8, y: 1.5))
-        path.closeSubpath()
         return path
     }
 

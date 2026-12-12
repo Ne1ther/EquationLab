@@ -768,6 +768,8 @@ int main(int argc, char** argv) {
                     [openResult[@"objects"][0][@"latex"] isEqualToString:@"a^{2}+b^{2}=c^{2}"],
                     "ppt-document-open returns parsed slide equation with stable slideId from live bridge snapshot");
             NSString* sampleNativeSha = openResult[@"objects"][0][@"nativeSha256"];
+            NSNumber* openGeneration = openResult[@"openGeneration"];
+            require(openGeneration.integerValue > 0, "ppt-document-open returned an opening generation");
             require(sampleNativeSha.length == 64, "ppt-document-open returned 64-hex nativeSha256");
 
             // 6a2. P1-6: >64 MiB snapshot rejected in O(1) before reading, temp file deleted immediately, zero bg reads.
@@ -850,6 +852,7 @@ int main(int argc, char** argv) {
                     [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
                     req.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
                         @"identity": @"ppt:/tmp/测试.pptx",
+                        @"openGeneration": openGeneration,
                         @"slideId": @256,
                         @"slideIndex": @1,
                         @"shapeId": @42,

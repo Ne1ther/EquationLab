@@ -360,6 +360,94 @@ test('Rapid typing suppresses background thumbnail restarts during 16ms syncs an
  h.win.nativeStopWordThumbnails();
 });
 
+async function delayedFavoriteThumbnail() {
+ const h = createTypingWorkbenchHarness();
+ const c = h.context;
+ h.win.updateWordThumbnails = () => {};
+ c.favorites = Array.from({ length: 50 }, (_, index) => ({ latex: 'f_' + index }));
+ for (const { latex } of c.favorites.slice(1)) c.workbenchFavoriteImages.set(latex, 'img-' + latex);
+ const native = c.native;
+ let finish, requests = 0;
+ c.native = (action, payload) => {
+  if (action !== 'preview') return native(action, payload);
+  assert.equal(payload.favoriteThumbnail, true);
+  assert.equal(payload.latex, 'f_0');
+  requests++;
+  return new Promise(resolve => { finish = resolve; });
+ };
+ c.publishWorkbenchState();
+ assert.equal(h.messages[0].payload.favorites.length, 50);
+ h.messages.length = 0;
+ await h.advance(24);
+ assert.equal(requests, 1);
+ const cards = () => h.messages.filter(m => Object.hasOwn(m.payload, 'favorites'));
+ return {
+  ...h, cards,
+  async resolvePreview() {
+   finish({ png: 'cached' });
+   await h.flushMicrotasks();
+   assert.equal(c.workbenchFavoriteImages.get('f_0'), 'data:image/png;base64,cached');
+  },
+  assertFlushedOnce() {
+   assert.equal(requests, 1);
+   assert.equal(cards().length, 1);
+   assert.equal(cards()[0].payload.favorites.length, 50);
+   assert.equal(cards()[0].payload.favorites[0].image, 'data:image/png;base64,cached');
+  }
+ };
+}
+
+test('An in-flight favorite thumbnail stays cached through typing frames and publishes once after the last 600 ms cooldown', async () => {
+ const h = await delayedFavoriteThumbnail();
+ h.mf.value = 'a';
+ h.context.changed();
+ await h.advance(16);
+ await h.resolvePreview();
+ assert.equal(h.context.workbenchScheduled, false, 'thumbnail completion must not schedule a frame');
+ for (const value of ['ab', 'abc', 'abcd']) {
+  h.mf.value = value;
+  h.context.changed();
+  await h.advance(70);
+ }
+ await h.advance(529);
+ assert.equal(h.win.isEditorTypingActive(), true);
+ assert.equal(h.cards().length, 0, 'typing and validation frames must not pick up the new image count');
+ await h.advance(1 + 16);
+ h.assertFlushedOnce();
+ await h.advance(600);
+ h.assertFlushedOnce();
+});
+
+test('Validation alone holds a completed favorite thumbnail until the preview finishes', async () => {
+ const h = await delayedFavoriteThumbnail();
+ let finishValidation;
+ h.context.native = () => new Promise(resolve => { finishValidation = resolve; });
+ const pending = h.context.validate();
+ await h.advance(16);
+ assert.equal(h.win.isEditorTypingActive(), false);
+ await h.resolvePreview();
+ assert.equal(h.context.workbenchScheduled, false);
+ h.context.publishWorkbenchState();
+ await h.advance(700);
+ assert.equal(h.cards().length, 0);
+ finishValidation({ svg: '<svg/>', nativeBytes: 42 });
+ await pending;
+ await h.advance(32);
+ h.assertFlushedOnce();
+});
+
+test('Typing that starts after the image reply but before the scheduled frame also defers favorite cards', async () => {
+ const h = await delayedFavoriteThumbnail();
+ await h.resolvePreview();
+ assert.equal(h.context.workbenchScheduled, true);
+ h.mf.value = 'a';
+ h.context.changed();
+ await h.advance(599);
+ assert.equal(h.cards().length, 0);
+ await h.advance(17);
+ h.assertFlushedOnce();
+});
+
 test('Pure typing publishWorkbenchState skips 50+ typography DOM scans and 150-row sidebar scans, while edits mark dirty immediately', async () => {
  const h = createTypingWorkbenchHarness({ equationCount: 150 });
 
@@ -385,7 +473,7 @@ test('Pure typing publishWorkbenchState skips 50+ typography DOM scans and 150-r
  const typingPayloads = h.messages.slice(1).map(m => m.payload);
  assert.equal(typingPayloads.length, 20);
  for (const payload of typingPayloads) {
-  for (const heavyKey of ['fonts', 'sizes', 'extraSizes', 'spaces', 'layout', 'objects', 'objectsDelta']) {
+  for (const heavyKey of ['fonts', 'sizes', 'extraSizes', 'spaces', 'layout', 'objects', 'objectsDelta', 'favorites']) {
    assert.equal(Object.hasOwn(payload, heavyKey), false, `typing delta must not resend ${heavyKey}`);
   }
  }

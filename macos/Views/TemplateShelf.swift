@@ -53,7 +53,142 @@ enum TemplateShelfOrder {
     }
 }
 
-struct TemplateShelf: View {
+// Both the sidebar and template shelf use this field. Count Unicode scalars
+// like the JavaScript storage layer and leave marked IME text untouched.
+final class FavoriteTitleField: NSTextField {
+    static let limit = 128
+    private static let whitespace = CharacterSet.equationEditorWhitespace
+
+    static func normalized(_ value: String) -> String {
+        let trimmed = value.trimmingCharacters(in: whitespace)
+        return String(trimmed.unicodeScalars.prefix(limit)).trimmingCharacters(in: whitespace)
+    }
+
+    override func textDidChange(_ notification: Notification) {
+        if let editor = currentEditor() as? NSTextView, !editor.hasMarkedText(),
+           editor.string.trimmingCharacters(in: Self.whitespace).unicodeScalars.count > Self.limit {
+            editor.string = Self.normalized(editor.string)
+            editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+        }
+        super.textDidChange(notification)
+    }
+}
+
+struct FavoriteManagementMenu: View {
+    let bridge: DesktopBridge
+    let item: SidebarFormula
+    let english: Bool
+
+    var body: some View {
+        Button(english ? "Rename…" : "重命名…") {
+            guard let window = NSApp.keyWindow else { return }
+            let alert = NSAlert()
+            alert.messageText = english ? "Rename favorite" : "重命名收藏"
+            let limit = FavoriteTitleField.limit
+            alert.informativeText = english ? "Up to \(limit) characters." : "最多 \(limit) 个字符。"
+            let field = FavoriteTitleField(string: FavoriteTitleField.normalized(item.title ?? ""))
+            field.placeholderString = english ? "Leave blank for the default name" : "留空恢复默认名称"
+            field.frame.size = NSSize(width: 280, height: 24)
+            alert.accessoryView = field
+            alert.window.initialFirstResponder = field
+            alert.addButton(withTitle: english ? "Save" : "保存")
+            alert.addButton(withTitle: english ? "Cancel" : "取消")
+            alert.beginSheetModal(for: window) { response in
+                guard response == .alertFirstButtonReturn else { return }
+                // The list can reorder while the sheet is open.
+                bridge.action("renameFavorite", ["latex": item.latex, "title": FavoriteTitleField.normalized(field.stringValue)])
+            }
+        }
+        Button(english ? "Remove from favorites" : "取消收藏", role: .destructive) {
+            bridge.action("removeFavorite", ["latex": item.latex])
+        }
+    }
+}
+
+private struct FavoriteToggleButton: View {
+    let bridge: DesktopBridge
+    @ObservedObject var store: FavoriteToggleRenderStore
+    let language: InterfaceLanguage
+    let showActionLabels: Bool
+    let iconWidth: CGFloat
+    let actionPadding: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let snapshot = store.snapshot
+        let favorited = snapshot.currentEquationFavorited
+        let favoriteTint = WorkbenchIconPalette.color(for: .favorite, colorScheme: colorScheme)
+        let favoriteAction = language.text(snapshot.favoriteActionTitle)
+        Button { bridge.toggleCurrentFavorite(snapshot) } label: {
+            HStack(spacing: 5) {
+                WorkbenchIcon(kind: .favorite, tint: favoriteTint, size: 14, filled: favorited)
+                    .frame(width: showActionLabels ? nil : iconWidth)
+                    .workbenchIconBounce(trigger: snapshot.favoriteSuccessCount)
+                if showActionLabels {
+                    // Keep the star under the pointer when the shorter saved label appears.
+                    Text(language.text("收藏公式")).hidden().overlay {
+                        Text(language.text(favorited ? "已收藏" : "收藏公式")).lineLimit(1)
+                    }
+                }
+            }
+        }
+        .font(.system(size: 11, weight: .medium))
+        .buttonStyle(WorkbenchButtonStyle(tint: favoriteTint, selected: favorited, surface: true, horizontalPadding: actionPadding))
+        .workbenchConfirmationFlash(trigger: snapshot.favoriteSuccessCount, tint: favoriteTint)
+        .fixedSize()
+        .disabled(!snapshot.canToggleFavorite)
+        .help(favoriteAction)
+        .accessibilityLabel(favoriteAction)
+        .accessibilityAddTraits(favorited ? .isSelected : [])
+    }
+}
+
+private struct FavoriteShelf: View {
+    let bridge: DesktopBridge
+    @ObservedObject var store: FavoriteListRenderStore
+    let language: InterfaceLanguage
+    let disabled: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(SidebarThumbnailSurface.defaultsKey) private var thumbnailSurfaceRaw = SidebarThumbnailSurface.soft.rawValue
+
+    private func t(_ source: String) -> String { language.text(source) }
+
+    var body: some View {
+        if store.favorites.isEmpty {
+            Text(t("收藏常用公式后，可在这里快速插入。")).font(.caption).foregroundStyle(.secondary).frame(height: 100)
+        } else {
+            HorizontalToolStrip(title: t("收藏"), items: store.favorites, height: 100, itemWidth: 117,
+                                previousLabel: t("向左翻页"), nextLabel: t("向右翻页")) { item in
+                    Button { bridge.invoke("nativeFavorite", argument: item.id) } label: {
+                        VStack(spacing: 6) {
+                            if let uri = item.image, let key = item.resolvedImageCacheKey {
+                                FormulaThumbnailAsyncView(
+                                    dataURI: uri, cacheKey: key, latex: item.latex, placeholderText: t("正在生成预览"),
+                                    colorScheme: colorScheme,
+                                    surfacePreference: SidebarThumbnailSurface(rawValue: thumbnailSurfaceRaw) ?? .soft,
+                                    selected: false, reduceMotion: reduceMotion
+                                ).frame(width: 85, height: 46)
+                            } else { Image(systemName: "function").font(.title2).frame(width: 85, height: 46) }
+                            Text(item.title ?? t("收藏 \(item.id + 1)"))
+                                .font(.caption2).foregroundStyle(.secondary).lineLimit(1).frame(width: 85)
+                        }.padding(10)
+                    }.buttonStyle(WorkbenchButtonStyle(surface: true))
+                        .disabled(disabled)
+                        .help(item.title ?? item.latex)
+                        .contextMenu {
+                            FavoriteManagementMenu(bridge: bridge, item: item, english: language.usesEnglish)
+                        }
+            }
+        }
+    }
+}
+
+struct TemplateShelf: View, Equatable {
+    static func == (lhs: TemplateShelf, rhs: TemplateShelf) -> Bool {
+        lhs.bridge === rhs.bridge
+    }
+
     let bridge: DesktopBridge
     @ObservedObject private var store: TemplateShelfRenderStore
     @Environment(\.colorScheme) private var colorScheme
@@ -115,7 +250,6 @@ struct TemplateShelf: View {
         let iconPadding: CGFloat = density == .tight ? 3 : 4
         let iconWidth: CGFloat = density == .tight ? 16 : 18
 
-        let favoriteTint = WorkbenchIconPalette.color(for: .favorite, colorScheme: colorScheme)
         let catalogTint = WorkbenchIconPalette.color(for: catalogIconKind, colorScheme: colorScheme)
         let rulerTint = WorkbenchIconPalette.color(for: .ruler, colorScheme: colorScheme)
         let formulaMenuTint = WorkbenchIconPalette.color(for: .formulaMenu, colorScheme: colorScheme)
@@ -133,29 +267,8 @@ struct TemplateShelf: View {
 
             Spacer(minLength: density == .tight ? 2 : 4)
 
-            Button {
-                bridge.noteFavoriteAddRequested()
-                bridge.action("click", ["id": "add-favorite"])
-            } label: {
-                if showActionLabels {
-                    HStack(spacing: 5) {
-                        WorkbenchIcon(kind: .favorite, tint: favoriteTint, size: 14)
-                            .workbenchIconBounce(trigger: snapshot.favoriteSuccessCount)
-                        Text(t("收藏公式")).lineLimit(1)
-                    }
-                } else {
-                    WorkbenchIcon(kind: .favorite, tint: favoriteTint, size: 14)
-                        .frame(width: iconWidth)
-                        .workbenchIconBounce(trigger: snapshot.favoriteSuccessCount)
-                }
-            }
-            .font(.system(size: 11, weight: .medium))
-            .buttonStyle(WorkbenchButtonStyle(tint: favoriteTint, surface: true, horizontalPadding: actionPadding))
-            .workbenchConfirmationFlash(trigger: snapshot.favoriteSuccessCount, tint: favoriteTint)
-            .fixedSize()
-            .disabled(!snapshot.hasLatex || snapshot.busy)
-            .help(t("收藏公式"))
-            .accessibilityLabel(t("收藏公式"))
+            FavoriteToggleButton(bridge: bridge, store: bridge.favoriteToggleStore, language: snapshot.language,
+                                 showActionLabels: showActionLabels, iconWidth: iconWidth, actionPadding: actionPadding)
 
             Button {
                 if snapshot.activeCategory == "希腊字母" { bridge.showLetterLibrary.toggle() }
@@ -247,22 +360,8 @@ struct TemplateShelf: View {
             .popover(isPresented: Binding(get: { snapshot.showLetterLibrary }, set: { bridge.showLetterLibrary = $0 }), arrowEdge: .bottom) { LetterLibrary(bridge: bridge) }
             .popover(isPresented: Binding(get: { snapshot.showFeatureLibrary }, set: { bridge.showFeatureLibrary = $0 }), arrowEdge: .bottom) { FeatureLibrary(bridge: bridge) }
             if shelf == "收藏" {
-                if snapshot.favorites.isEmpty {
-                    Text(t("收藏常用公式后，可在这里快速插入。")).font(.caption).foregroundStyle(.secondary).frame(height: 100)
-                } else {
-                    HorizontalToolStrip(title: t("收藏"), items: snapshot.favorites, height: 100, itemWidth: 117,
-                                        previousLabel: t("向左翻页"), nextLabel: t("向右翻页")) { item in
-                            Button { bridge.invoke("nativeFavorite", argument: item.id) } label: {
-                                VStack(spacing: 6) {
-                                    if let thumbnail = item.thumbnail {
-                                        Image(nsImage: thumbnail).resizable().scaledToFit().frame(width: 85, height: 46)
-                                    } else { Image(systemName: "function").font(.title2).frame(width: 85, height: 46) }
-                                    Text(t("收藏 \(item.id + 1)")).font(.caption2).foregroundStyle(.secondary)
-                                }.padding(10)
-                            }.buttonStyle(WorkbenchButtonStyle(surface: true))
-                                .disabled(snapshot.favoritesDisabled)
-                    }
-                }
+                FavoriteShelf(bridge: bridge, store: bridge.favoriteListStore, language: snapshot.language,
+                              disabled: snapshot.favoritesDisabled)
             } else {
                 HorizontalToolStrip(title: t("工具分类"), items: visibleCategories.map { ShelfCategory(id: $0) }, height: 30, itemWidth: 90, spacing: 4, revealID: snapshot.activeCategory,
                                     previousLabel: t("向左翻页"), nextLabel: t("向右翻页")) { item in

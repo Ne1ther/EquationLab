@@ -201,6 +201,10 @@ struct DocumentToolsSheet: View {
         return intValue("ready") > 0
     }
 
+    var canApplyChanges: Bool {
+        hasAnyPlannedChange && !bridge.state.busy && !bridge.state.wordOutcomeUnknown
+    }
+
     private var rows: [[String: Any]] {
         let sourceRows = result[audit ? section : "targets"] as? [[String: Any]] ?? []
         let filteredByStatus: [[String: Any]]
@@ -313,7 +317,7 @@ struct DocumentToolsSheet: View {
                         bridge.invoke("nativeApplyDocumentTool")
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(bridge.state.busy || bridge.state.wordOutcomeUnknown)
+                    .disabled(!canApplyChanges)
                 }
             }
         }

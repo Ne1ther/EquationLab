@@ -2,7 +2,7 @@
  if(!window.createDraftRecovery)return;
  const id=crypto.randomUUID();
  let recoveryError='',restoring=false;
- function draftChanges(){
+ function draftChanges({includeClean=false}={}){
   if(window.editorIsComposing?.())return null;
   const outcomeUnknown=wordOutcomeUnknown||wordSaveQueued||!!window.wordSaveInFlight||!!window.draftOutcomeUnknown;
   const boundEditor=!!(wordTicket||selected);
@@ -11,19 +11,20 @@
   const layout=wordLayout(),knownLayout=['inline','display','numbered-left','numbered-right'].includes(layout.mode)&&[layout.chapter,layout.section].every(n=>Number.isSafeInteger(n)&&n>0&&n<=32767);
   const baseline=standaloneLayoutBaseline();
   const layoutChanged=knownLayout&&Object.keys(baseline).some(key=>layout[key]!==baseline[key]);
-  if(boundEditor&&!wordSessionChanged()&&!(standaloneSelection&&layoutChanged)&&!outcomeUnknown)return null;
+  if(boundEditor&&!includeClean&&!wordSessionChanged()&&!(standaloneSelection&&layoutChanged)&&!outcomeUnknown)return null;
   const patch=window.desktopTypographyPatch?.();
   if(detached&&!outcomeUnknown&&(!detached.layout||!layoutChanged)&&mf.value===detached.latex&&
    JSON.stringify(patch??null)===detached.typography&&JSON.stringify(editingRuler??[])===detached.ruler)return null;
   if(!boundEditor&&!mf.value.trim()&&!window.desktopTypographyChanged?.()&&!editingRuler?.length&&!layoutChanged&&!outcomeUnknown)return null;
   return {layout,knownLayout,outcomeUnknown,patch};
  }
- function capture(){
-  const current=draftChanges();if(!current)return null;
+ function capture(options){
+  const current=draftChanges(options);if(!current)return null;
   const {layout,knownLayout,outcomeUnknown,patch}=current;
   const typography=window.desktopTypographySnapshot?.()??patch;
   if(selected?.editorNumberingRequested&&knownLayout&&!layout.mode.startsWith('numbered-'))layout.mode='numbered-right';
-  const sourceBinding=source&&selected&&!selected.error?{path:source.path,index:selected.index,nativeSha256:selected.nativeSha256}:null;
+  const base=source?.characterDraft;
+  const sourceBinding=source&&selected&&!selected.error?{path:base?.path??source.path,index:base?0:selected.index,nativeSha256:selected.nativeSha256}:null;
   return {draft:{latex:mf.value,mode:sourceBinding?mode:'rebuild',...typography?{typography}:{},...editingRuler!==undefined?{ruler:editingRuler}:{},...knownLayout?{layout}:{},replacements:Object.fromEntries([...$('character-editor').querySelectorAll('input')].map(el=>[el.dataset.offset,el.value])),outcomeUnknown},...sourceBinding?{source:sourceBinding}:{}};
  }
  window.hasRecoverableDraft=()=>draftChanges()!==null;
@@ -34,7 +35,7 @@
  }
  window.draftRecovery=window.createDraftRecovery({id,native,capture,canCapture:()=>!window.editorIsComposing?.()&&!restoring,
   // Clearing this launch’s record also removes its staged recovery document.
-  canClearCleanDraft:()=>!source?.recoveredDraft,
+  canClearCleanDraft:()=>!source?.recoveredDraft&&!source?.characterDraft,
   changed:publish,onSaved:()=>{if(recoveryError){recoveryError='';publish();}},onError:()=>{recoveryError='本地草稿备份未完成，请先保存或导出当前公式。';publish();}});
  function validatedDegradedRuler(){
   if(editingRuler===undefined)return {present:false,value:undefined};

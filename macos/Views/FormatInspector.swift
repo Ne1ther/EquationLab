@@ -226,11 +226,7 @@ struct FormatInspector: View {
 
                     HStack(spacing: 8) {
                         Button {
-                            if navigation.selectedTab == .document {
-                                scroll.scrollTo(documentToolsAnchor, anchor: .top)
-                            } else {
-                                navigation.selectedTab = .document
-                            }
+                            navigation.showDocumentTools()
                         } label: {
                             Label(label("文档工具", "Document tools"), systemImage: "doc.text.magnifyingglass")
                         }
@@ -243,6 +239,13 @@ struct FormatInspector: View {
                     .font(.caption)
                     .padding(.horizontal, 16)
                     .modifier(WorkbenchFooter())
+                }
+                .onChange(of: navigation.documentToolsRequest) { _, request in
+                    // Give the newly mounted document tab a layout pass.
+                    DispatchQueue.main.async {
+                        guard navigation.selectedTab == .document, navigation.documentToolsRequest == request else { return }
+                        scroll.scrollTo(documentToolsAnchor, anchor: .top)
+                    }
                 }
             }
         }

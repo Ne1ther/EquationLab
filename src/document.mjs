@@ -13,8 +13,8 @@ import {assertEditableFormula,formulaIssue} from './formula-diagnostics.mjs';
 import {makeNewOle} from './new-formula.mjs';
 import {equationLayout, equationReference, chapterBreak, standaloneNumber,previewNumberFormat} from './layout.mjs';
 import {readTypography,patchTypography,editFormulaOle} from './typography-native.mjs';
-import {renderNative,rasterizeNativeSvg} from './font-renderer.mjs';
-import {resolveDocxPart,scanWordNumberingPart} from './document-audit.mjs';
+import {alignWordPreviewBaseline,renderNative,rasterizeNativeSvg} from './font-renderer.mjs';
+import {asciiLower,docxPartLookup,docxPartName,docxRelationshipsPart,docxStories,resolveDocxPart,scanWordNumberingPart} from './document-audit.mjs';
 import {documentGeometry} from './document-geometry.mjs';
 import {documentPageTwips,fitStoredWordObjectPreview,updateWordObjectPreview,wordObjectPreviewLimits,wordPreviewBox} from './word-preview.mjs';
 import {isStoredPreviewCandidate,storedPreviewType} from './preview-images.mjs';
@@ -146,18 +146,19 @@ function parseXml(text) {
   const doc = new DOMParser({locator:false,onError:(level,msg)=>{if(level==='error'||level==='fatalError') errors.push(msg);}}).parseFromString(text,'application/xml');
   if(errors.length) throw Error(errors.join('; ')); return doc;
 }
-function partPath(target, source='word/document.xml') { const p = new URL(target,'https://local/'+source).pathname.slice(1); if(p.includes('..')) throw Error('Invalid relationship'); return p; }
-function storedImagePath(relationship,part){
+function storedImagePath(relationship,part,lookup){
  if(relationship?.getAttribute('Type')!==NS.r+'/image'||relationship.getAttribute('TargetMode')==='External')return null;
- try{return resolveDocxPart(relationship.getAttribute('Target'),part);}
+ try{return lookup(resolveDocxPart(relationship.getAttribute('Target'),part));}
  catch{return null;}
 }
-function relatedMetadataPart(zip,rels,owner,type,fallback){
+function relatedMetadataPart(zip,rels,owner,type,fallback,lookup){
  const links=Array.from(rels?.getElementsByTagNameNS(NS.rels,'Relationship')??[]).filter(node=>node.getAttribute('Type')===NS.r+'/'+type);
  if(!links.length)return zip.file(fallback);
  if(links.length!==1||links[0].getAttribute('TargetMode')==='External')return null;
- try{return zip.file(resolveDocxPart(links[0].getAttribute('Target'),owner));}
+ let path;
+ try{path=resolveDocxPart(links[0].getAttribute('Target'),owner);}
  catch{return null;}
+ return zip.file(docxPartName(zip,path,lookup));
 }
 function fieldCodes(paragraph){
   const result=Array.from(paragraph.getElementsByTagNameNS(NS.w,'fldSimple')).map(f=>f.getAttributeNS(NS.w,'instr'));
@@ -173,9 +174,9 @@ function fieldCodes(paragraph){
 function currentNodes(root){
  const nodes=[];function visit(node){if(node.nodeType!==1)return;if(node.namespaceURI===NS.w&&['del','moveFrom','rPrChange','pPrChange','sectPrChange'].includes(node.localName))return;nodes.push(node);for(let c=node.firstChild;c;c=c.nextSibling)visit(c);}visit(root);return nodes;
 }
-function currentFieldCodes(root){
+function currentFieldCodes(root,nodes=currentNodes(root)){
  const result=[],stack=[];
- for(const n of currentNodes(root)){
+ for(const n of nodes){
   if(n.namespaceURI!==NS.w)continue;
   if(n.localName==='fldSimple')result.push(n.getAttributeNS(NS.w,'instr'));
   else if(n.localName==='fldChar'){
@@ -187,31 +188,35 @@ function currentFieldCodes(root){
  }
  return result;
 }
-function numberBookmarkNodes(bookmark){
+function numberBookmarkNodes(bookmark,paragraph,visible){
  let p=bookmark;while(p&&!(p.namespaceURI===NS.w&&p.localName==='p'))p=p.parentNode;
  if(!p)return [];
- const nodes=currentNodes(p),start=nodes.indexOf(bookmark),id=bookmark.getAttributeNS(NS.w,'id');
+ const nodes=p===paragraph?visible:currentNodes(p),start=nodes.indexOf(bookmark),id=bookmark.getAttributeNS(NS.w,'id');
  const end=nodes.findIndex((n,i)=>i>start&&n.namespaceURI===NS.w&&n.localName==='bookmarkEnd'&&n.getAttributeNS(NS.w,'id')===id);
  return start>=0&&end>start?nodes.slice(start+1,end):[];
 }
-const counterIndexes=new WeakMap();
-function priorCounters(doc,paragraph){
- if(!counterIndexes.has(doc)){
-  const index=new WeakMap(),values={EquationLab:0,ELChapter:null,ELSection:null};
-  for(const p of currentNodes(doc.documentElement).filter(n=>n.namespaceURI===NS.w&&n.localName==='p')){index.set(p,{...values});for(const code of currentFieldCodes(p)){
+const initialCounters=()=>({EquationLab:0,ELChapter:null,ELSection:null});
+function advanceCounters(values,paragraph){
+ for(const code of currentFieldCodes(paragraph)){
     const m=/^\s*SEQ (EquationLab|ELChapter|ELSection|MTEqn|MTChap|MTSec)\b([\s\S]*)/i.exec(code);if(!m||/\\c\b/i.test(m[2]))continue;
     const name={EQUATIONLAB:'EquationLab',ELCHAPTER:'ELChapter',ELSECTION:'ELSection',MTEQN:'EquationLab',MTCHAP:'ELChapter',MTSEC:'ELSection'}[m[1].toUpperCase()];
     const reset=/\\r\s+(\d+)/i.exec(m[2]);values[name]=reset?Number(reset[1]):(values[name]??0)+1;
-  }}counterIndexes.set(doc,index);
  }
- return counterIndexes.get(doc).get(paragraph)??{EquationLab:0,ELChapter:null,ELSection:null};
+}
+function paragraphCounters(nodes){
+ const index=new WeakMap(),values=initialCounters();
+ for(const p of nodes)if(p.namespaceURI===NS.w&&p.localName==='p'){
+  index.set(p,{...values});
+  advanceCounters(values,p);
+ }
+ return index;
 }
 
 // Reconstruct the format from live fields, not their cached numeric text.
-function bookmarkNumberFormat(bookmark){
+function bookmarkNumberFormat(nodes){
  const counters={EquationLab:'E',ELChapter:'C',ELSection:'S'},formats={ARABIC:'1',ALPHABETIC:'A',alphabetic:'a',ROMAN:'I',roman:'i'};
  const token=code=>{const m=/^\s*SEQ\s+(EquationLab|ELChapter|ELSection)\b[\s\S]*?\\\*\s+(ARABIC|ALPHABETIC|alphabetic|ROMAN|roman)\b/.exec(code);return m?'#'+counters[m[1]]+formats[m[2]]:null;};
- const nodes=numberBookmarkNodes(bookmark);let result='',depth=0,code='',failed=false;
+ let result='',depth=0,code='',failed=false;
  for(let i=0;i<nodes.length;i++){
   const n=nodes[i];if(n.namespaceURI!==NS.w)continue;
   if(n.localName==='fldSimple'){
@@ -225,79 +230,336 @@ function bookmarkNumberFormat(bookmark){
  return !failed&&!depth&&result.includes('#E')?result:null;
 }
 
-function mathTypeNumberLayout(scan,element,displayOnly=false){
- const object=scan.objects.find(item=>item.node===element);if(!object)return null;
- const candidates=scan.bookmarks.filter(bookmark=>bookmark.end!==null&&bookmark.location.paragraph===object.location.paragraph&&bookmark.endParagraph===object.location.paragraph&&bookmark.numberFormat?.includes('#E')&&!scan.objects.some(o=>o.order>bookmark.start&&o.order<bookmark.end));
+// Both lists are in XML order. A left-hand number can have fields in the
+// same paragraph before the object, so the comparison must be by ordinal.
+function mathTypeContexts(scan){
+ const contexts=new Map(),values={chapter:null,section:null};
+ let cursor=0;
+ for(const object of scan.objects){
+  while(cursor<scan.fields.length&&scan.fields[cursor].start<object.order){
+   const {instruction:parsed,reviewState}=scan.fields[cursor++];
+   if(reviewState!=='unchanged'||parsed.type!=='SEQ'||parsed.family!=='mathtype'||!(parsed.role in values)||parsed.repeat)continue;
+   values[parsed.role]=parsed.unknownSwitches.length?null:parsed.reset??(values[parsed.role]??0)+1;
+  }
+  contexts.set(object,{...values});
+ }
+ return contexts;
+}
+
+function mathTypeNumberLayout(scan,element,contexts){
+ const {index}=scan,object=index.objectByNode.get(element);if(!object)return null;
+ const paragraph=object.location.paragraph,candidates=index.numberBookmarks.get(paragraph)??[];
  if(candidates.length>1)return null;
  let bookmark=candidates[0];
  if(!bookmark){
-  const envelopes=scan.fields.filter(f=>/^\s*MACROBUTTON\s+MTPlaceRef\b/i.test(f.code)&&f.location.paragraph===object.location.paragraph);
-  if(envelopes.length!==1||!envelopes[0].numberFormat?.includes('#E')||scan.objects.filter(o=>o.location.paragraph===object.location.paragraph).length!==1)return null;
+  const envelopes=index.macrosByParagraph.get(paragraph)??[];
+  if(envelopes.length!==1||!envelopes[0].numberFormat?.includes('#E')||index.objectCounts.get(paragraph)!==1)return null;
   const envelope=envelopes[0];
   bookmark={start:envelope.start,end:envelope.end,name:null,numberFormat:envelope.numberFormat,cachedText:envelope.numberCache};
  }
- const fields=scan.fields.filter(f=>f.start>bookmark.start&&f.end!==null&&f.end<bookmark.end&&f.instruction.type==='SEQ'&&f.instruction.family==='mathtype');
+ const fields=index.fieldsInside(bookmark).filter(f=>f.instruction.type==='SEQ'&&f.instruction.family==='mathtype');
  try{previewNumberFormat(bookmark.numberFormat);}catch{return null;}
  const equation=fields.filter(f=>f.instruction.role==='equation'&&!f.instruction.hidden);
  if(equation.length!==1||fields.some(f=>f.instruction.unknownSwitches.length||f.reviewState!=='unchanged'))return null;
- if(displayOnly)return {numberText:bookmark.cachedText};
- const context={chapter:null,section:null};
- for(const field of scan.fields){
-  if(field.start>=object.order||field.reviewState!=='unchanged')continue;
-  const parsed=field.instruction;if(parsed.type!=='SEQ'||parsed.family!=='mathtype'||!(parsed.role in context)||parsed.repeat)continue;
-  context[parsed.role]=parsed.unknownSwitches.length?null:parsed.reset??(context[parsed.role]??0)+1;
- }
- const cached=equation[0].cachedText.trim();
- const increments=scan.fields.filter(f=>f.parent===equation[0].parent&&f.instruction.role==='equation'&&f.instruction.hidden&&!f.instruction.repeat);
+ if(!contexts)return {numberText:bookmark.cachedText};
+ const context=contexts.get(object),cached=equation[0].cachedText.trim();
+ const increments=index.incrementsByParent.get(equation[0].parent)??[];
  return {bookmarkName:bookmark.name,numberText:bookmark.cachedText,numberFormat:bookmark.numberFormat,numberingFamily:'mathtype',mode:bookmark.start<object.order?'numbered-left':'numbered-right',...context,equation:/^\d+$/.test(cached)&&Number.isSafeInteger(Number(cached))?Number(cached):null,...increments.length===1&&increments[0].instruction.reset!==null?{equationReset:increments[0].instruction.reset}:{}};
+}
+
+const NUMBERING_FIELD_RE=/\bSEQ\b|\bMACROBUTTON\s+MTPlaceRef\b/i;
+const wordChild=(node,name)=>Array.from(node?.childNodes??[]).find(n=>n.namespaceURI===NS.w&&n.localName===name);
+const wordValue=node=>node?.getAttributeNS(NS.w,'val');
+
+// Follow documentGeometry's paragraph cascade, from the highest priority
+// override down to docDefaults. Its geometry result does not expose w:jc or w:tabs.
+function paragraphLayout(styles){
+ const root=styles?.documentElement;
+ const defaults=wordChild(wordChild(wordChild(root,'docDefaults'),'pPrDefault'),'pPr');
+ const paragraphs=Array.from(root?.childNodes??[]).filter(n=>n.namespaceURI===NS.w&&n.localName==='style'&&n.getAttributeNS(NS.w,'type')==='paragraph');
+ const byId=new Map(paragraphs.map(s=>[s.getAttributeNS(NS.w,'styleId'),s]));
+ const defaultStyle=paragraphs.find(s=>['1','true','on'].includes(s.getAttributeNS(NS.w,'default')));
+ return pPr=>{
+  if(!root)return {alignment:null,tabStops:[]};
+  const layers=[pPr],seen=new Set();
+  let id=wordValue(wordChild(pPr,'pStyle'))??defaultStyle?.getAttributeNS(NS.w,'styleId');
+  while(id){
+   if(seen.has(id))return {alignment:null,tabStops:[]};
+   seen.add(id);
+   const style=byId.get(id);
+   // Generated packages can reference the built-in Normal without storing it.
+   if(!style){if(id==='Normal')break;return {alignment:null,tabStops:[]};}
+   layers.push(wordChild(style,'pPr'));
+   id=wordValue(wordChild(style,'basedOn'));
+  }
+  layers.push(defaults);
+  if(layers.some(layer=>wordChild(layer,'numPr')||wordChild(layer,'pPrChange')||wordChild(layer,'framePr')))return {alignment:null,tabStops:[]};
+  const jc=layers.map(layer=>wordChild(layer,'jc')).find(Boolean);
+  const stops=new Map();
+  for(let i=layers.length-1;i>=0;i--){
+   const tabs=wordChild(layers[i],'tabs');
+   if(!tabs)continue;
+   for(const tab of Array.from(tabs.childNodes)){
+    if(tab.namespaceURI!==NS.w||tab.localName!=='tab')continue;
+    const val=wordValue(tab),pos=tab.getAttributeNS(NS.w,'pos')??`_${stops.size}`;
+    if(val==='clear')stops.delete(pos);
+    else if(val)stops.set(pos,val);
+   }
+  }
+  return {alignment:jc?wordValue(jc):'left',tabStops:[...stops.values()]};
+ };
+}
+function isVanishRun(run){
+ const vanish=wordChild(wordChild(run,'rPr'),'vanish');
+ if(!vanish)return false;
+ const val=vanish.getAttributeNS(NS.w,'val');
+ return !val||!/^(?:0|false|off)$/i.test(val);
+}
+export function isInlineEquationObject(object){
+ const mode=object?.layout?.mode;
+ if(mode!=='inline'&&mode!=='unknown')return false;
+ if(object.layout?.bookmarkName||object.layout?.numberText)return false;
+ // A cached mode alone cannot establish that a paragraph contains prose.
+ return object.wordPreview?.inline===true;
+}
+function inlineParagraph(paragraph,pPr,explicitInline,alignment,fields,tabStops=[]){
+ if(!['left','start','both','distribute'].includes(alignment)||fields.some(code=>NUMBERING_FIELD_RE.test(code)))return false;
+ let ambiguous=false,visibleText='',equationCount=0,fieldDepth=0,hasTab=false;
+ let eqSegmentIndex=-1,segmentText=[''];
+ function visit(node,hiddenRun,inObject){
+  if(ambiguous||node.nodeType!==1)return;
+  if(node.namespaceURI===NS.w){
+   if(['del','moveFrom','rPr','pPr','fldData','fldSimple'].includes(node.localName))return;
+   if(node.localName==='bookmarkStart'||node.localName==='bookmarkEnd'){ambiguous=true;return;}
+   if(node.localName==='fldChar'){
+    const kind=node.getAttributeNS(NS.w,'fldCharType');
+    if(kind==='begin')fieldDepth++;
+    else if(kind==='end'&&fieldDepth)fieldDepth--;
+    else if(kind!=='separate'||!fieldDepth)ambiguous=true;
+    return;
+   }else if(node.localName==='instrText'){
+    if(!fieldDepth)ambiguous=true;
+    return;
+   }else if(node.localName==='r'){
+    hiddenRun=hiddenRun||isVanishRun(node);
+   }else if(node.localName==='object'||node.localName==='pict'||node.localName==='drawing'){
+    inObject=true;
+   }else if(node.localName==='tab'){
+    if(!hiddenRun&&!inObject&&!fieldDepth){hasTab=true;segmentText.push('');}
+    return;
+   }else if(node.localName==='t'){
+    if(!hiddenRun&&!inObject&&!fieldDepth){visibleText+=node.textContent;segmentText[segmentText.length-1]+=node.textContent;}
+    return;
+   }
+  }else if(node.namespaceURI===NS.o&&node.localName==='OLEObject'){
+   if(['Equation.DSMT4','Equation.3'].includes(node.getAttribute('ProgID'))){
+    equationCount++;
+    if(eqSegmentIndex<0)eqSegmentIndex=segmentText.length-1;
+   }
+   return;
+  }
+  for(let c=node.firstChild;c;c=c.nextSibling)visit(c,hiddenRun,inObject);
+ }
+ visit(paragraph,false,false);
+ if(ambiguous||fieldDepth||!equationCount)return false;
+ // Unlinking a numbered equation removes SEQ and bookmarks, leaving center+right
+ // tab stops (direct or inherited) and an equation isolated in its own tab slot
+ // (e.g. "<tab>[eq]<tab>label" or "label<tab>[eq]"). Rely on this structural
+ // layout instead of label-text regexes so any static numbering format stays classic.
+ if(hasTab&&equationCount===1&&tabStops.includes('center')&&tabStops.includes('right')&&
+    eqSegmentIndex>=0&&!segmentText[eqSegmentIndex].trim()){
+  return false;
+ }
+ // A cached number or a static label on its own is not surrounding prose.
+ const text=visibleText.trim().normalize('NFKC');
+ if(text)return !/^[\s\d.()\[\]–-]+$/u.test(text);
+ return explicitInline||equationCount>1;
+}
+// Inline classification depends on the entire current paragraph. Compute
+// its visible runs, fields and bookmark bounds once, even for many objects.
+function inspectParagraph(paragraph,layoutFor){
+ const pPr=wordChild(paragraph,'pPr'),owned=wordValue(wordChild(pPr,'pStyle'))==='EquationLab';
+ const visible=currentNodes(paragraph);
+ const bookmark=owned?visible.find(b=>b.namespaceURI===NS.w&&b.localName==='bookmarkStart'&&/^EL_/i.test(b.getAttributeNS(NS.w,'name'))):null;
+ const nodes=bookmark?numberBookmarkNodes(bookmark,paragraph,visible):[];
+ const numberText=bookmark?nodes.filter(n=>n.namespaceURI===NS.w&&n.localName==='t').map(n=>n.textContent).join(''):null;
+ const numberFormat=bookmark?bookmarkNumberFormat(nodes):null;
+ if(!layoutFor)return {bookmark,numberText,numberFormat};
+ const {alignment,tabStops}=layoutFor(pPr),fields=currentFieldCodes(paragraph,visible);
+ const explicitInline=owned&&wordValue(wordChild(pPr,'jc'))==='left';
+ const inline=inlineParagraph(paragraph,pPr,explicitInline,alignment,fields,tabStops);
+ const sequence=bookmark?fields.find(code=>/^\s*SEQ\s+EquationLab\b/i.test(code)&&!/\\c\b/.test(code)):null;
+ let afterBookmark;
+ if(owned&&fields.some(code=>/SEQ EquationLab/.test(code))){
+  afterBookmark=new Set();
+  for(let i=visible.indexOf(bookmark)+1;i<visible.length;i++){
+   const node=visible[i];
+   if(node.namespaceURI===NS.o&&node.localName==='OLEObject')afterBookmark.add(node);
+  }
+ }
+ return {owned,bookmark,numberText,numberFormat,alignment,inline,sequence,afterBookmark};
+}
+
+function frameMatchesStored(object,preview){
+ const frame=object.wordPreview?.oldFrame;
+ if(!frame||!Number.isFinite(frame.width)||!Number.isFinite(frame.height))return false;
+ return Math.abs(frame.width-preview.width)<=0.2&&Math.abs(frame.height-preview.height)<=0.2;
+}
+export function previewBoxMatchesStored(object,preview){
+ const storedPos=object.wordPreview?.retainedPosition;
+ return frameMatchesStored(object,preview)&&Number.isFinite(storedPos)&&Math.abs(storedPos+preview.depth)<=0.5;
+}
+
+function checkCompactInline(value){
+ if(value!==undefined&&typeof value!=='boolean')throw Error('Invalid compactInline option');
+}
+
+// Old documents carry no mode flag. Compare the original ink box at the
+// document's scale, before changing any characters, fonts or sizing.
+export async function compactInlineForEdit(object,compactInline){
+ if(compactInline===false||!isInlineEquationObject(object))return false;
+ if(compactInline===true)return true;
+ if(!object.wordPreview?.oldFrame)return false;
+ const {widthTwips,heightTwips,retainedPosition}=object.wordPreview;
+ const original=await renderNative(object.ole,{compactInline:true,raster:false});
+ // Word can retain an older run position even after replacing the frame.
+ if(frameMatchesStored(object,wordPreviewBox(original,{widthTwips,heightTwips})))return true;
+ // A previous in-place PDF can also have extra space below the ink. This
+ // comparison must never impose a stale live baseline on a file copy.
+ if(!(retainedPosition<0))return false;
+ try{
+  const aligned=alignWordPreviewBaseline(original,object.wordPreview);
+  return frameMatchesStored(object,wordPreviewBox(aligned,object.wordPreview));
+ }catch{return false;}
 }
 
 export async function inspectDocx(buffer,options) {
   return inspectWordPackage(await JSZip.loadAsync(buffer),options);
 }
 
+// Each default/first/even header and footer can independently link to the
+// previous section. A section's terminating body block locates its geometry.
+function headerFooterOwners(doc,{links,kinds}){
+ const active=new Map(),owners=new Map(),uncertain=new Set();
+ const body=wordChild(doc.documentElement,'body');
+ let lastBlock;
+ for(const block of Array.from(body?.childNodes??[])){
+  if(block.namespaceURI!==NS.w)continue;
+  lastBlock=block;
+  const section=block.localName==='sectPr'?block:wordChild(wordChild(block,'pPr'),'sectPr');
+  if(!section)continue;
+  const seen=new Set();
+  for(const ref of Array.from(section.childNodes)){
+   if(ref.namespaceURI!==NS.w||!['headerReference','footerReference'].includes(ref.localName))continue;
+   const kind=ref.localName==='headerReference'?'header':'footer',type=ref.getAttributeNS(NS.w,'type')??'default';
+   const slot=kind+':'+type,rel=links.get(ref.getAttributeNS(NS.r,'id'));
+   if(!['default','first','even'].includes(type)||seen.has(slot)||rel?.kind!==kind){
+    uncertain.add(kind);continue;
+   }
+   seen.add(slot);
+   active.set(slot,rel.part);
+  }
+  for(const part of new Set(active.values())){
+   if(!owners.has(part))owners.set(part,{blocks:[]});
+   owners.get(part).blocks.push(block);
+  }
+ }
+ // A missing final sectPr leaves the inherited page size unknown.
+ if(lastBlock?.localName!=='sectPr')for(const part of active.values())owners.get(part).uncertain=true;
+ for(const [part,owner] of owners)if(uncertain.has(kinds.get(part)))owner.uncertain=true;
+ return owners;
+}
+
+function retainedPreviewLimits(object,geometry,styles,owner){
+ let uncertain=owner?.uncertain;
+ const resolve=(paragraph,options)=>{
+  if(!owner){
+   const size=geometry(paragraph,options);
+   uncertain=size.limitToFrame;
+   return size;
+  }
+  let narrowest,narrowestBlock;
+  for(const previewBodyBlock of owner.blocks){
+   try{
+    // Keep the story paragraph's own style and indents. Only the section
+    // comes from the main story. Negative indents cannot enlarge its bounds.
+    const size=geometry(paragraph,{previewBodyBlock});
+    if(size.limitToFrame)uncertain=true;
+    if(!size.widthTwips)continue;
+    size.widthTwips+=Math.min(0,size.leftIndentTwips+size.rightIndentTwips);
+    if(size.widthTwips<=0){uncertain=true;continue;}
+    if(!narrowest||size.widthTwips<narrowest.widthTwips){narrowest=size;narrowestBlock=previewBodyBlock;}
+   }catch{uncertain=true;}
+  }
+  // Indents subtract the same amount in every section. Reuse only the
+  // narrowest block, never another paragraph's computed width or frame.
+  if(!uncertain&&owner.blocks.length>1&&narrowest.widthTwips>1)owner.blocks=[narrowestBlock];
+  return narrowest;
+ };
+ const limits=wordObjectPreviewLimits(object.element.parentNode,resolve,styles);
+ if(uncertain){
+  // Still respect a narrower valid owner or table cell. Without a measurable
+  // frame, neither copy writer can safely fall back to a blank page.
+  const width=limits.oldFrame?.width;
+  if(Number.isFinite(width)&&width>0)limits.widthTwips=Math.min(limits.widthTwips??Infinity,width*20);
+  else limits.unresolvedWidth=true;
+ }
+ return limits;
+}
+
 async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCatalogueOnly=false,wordDirectoryActiveIndex,wordPreviewLimits=false,editIndices,numberingScans}={}) {
   const wordDirectory=wordDirectoryActiveIndex!==undefined;
   // A pending editor preview can run before parsing the main document XML.
   if(checkpoint)await checkpoint();
-  const rootRelationships=zip.file('_rels/.rels');
+  const lookup=docxPartLookup(zip);
+  const rootRelationships=zip.file(lookup('_rels/.rels'));
   if(!rootRelationships)throw Error('Word document is missing its package relationships');
   const root=parseXml(await rootRelationships.async('string'));
   const documentRelationships=Array.from(root.getElementsByTagNameNS(NS.rels,'Relationship')).filter(r=>r.getAttribute('Type')===`${NS.r}/officeDocument`);
   if(documentRelationships.length!==1||documentRelationships[0].getAttribute('TargetMode')==='External')throw Error('Word document has an invalid main document relationship');
   const mainTarget=documentRelationships[0].getAttribute('Target');
   if(!mainTarget||/^[a-z][a-z\d+.-]*:/i.test(mainTarget)||mainTarget.startsWith('//'))throw Error('Word document main part must be an internal package path');
-  const mainPart=partPath(mainTarget,'_root.xml');
+  const mainPart=lookup(resolveDocxPart(mainTarget,'_root.xml'));
   if(!zip.file(mainPart))throw Error('Word document main part is missing');
   const doc=parseXml(await zip.file(mainPart).async('string'));
   if(checkpoint)await checkpoint();
   const objects = [];
-  let mainRelationships=null;
+  let styles=null,layoutFor=()=>({alignment:null,tabStops:[]});
+  const paragraphPreviews=new WeakMap(),references=new Map();
   let hasLegacyNumbering=false;
-  const parts=wordCatalogueOnly||wordDirectory?[mainPart]:[mainPart,...Object.keys(zip.files).filter(p=>p!==mainPart&&/^word\/(header\d+|footer\d+|footnotes|endnotes)\.xml$/.test(p))];
-  for (const part of parts) {
+  const stories=await docxStories(zip,mainPart,lookup,wordCatalogueOnly||wordDirectory);
+  const {mainRelationships}=stories;
+  for (const part of stories.parts) {
   const partDoc=part===mainPart?doc:parseXml(await zip.file(part).async('string'));
-  const relPart=part.replace(/([^/]+)$/, '_rels/$1.rels');
-  if(!zip.file(relPart)) continue;
-  const rels = parseXml(await zip.file(relPart).async('string'));
-  if(part===mainPart)mainRelationships=rels;
+  // Bookmarks and REF fields do not need a relationships part. Scan each
+  // story once, even when there is no OLE object to enumerate there.
   const numberingScan=nativeIndexOnly||editIndices?null:scanWordNumberingPart(partDoc,part);
-  if(numberingScan&&numberingScans)numberingScans.set(partDoc,numberingScan);
-  const catalogueLocations=new Map(),catalogueCounts=new Map();
-  if(wordCatalogueOnly||wordDirectory)for(const object of numberingScan.objects){
-    const paragraph=object.location.paragraph;
-    catalogueLocations.set(object.node,paragraph);
-    catalogueCounts.set(paragraph,(catalogueCounts.get(paragraph)??0)+1);
+  if(numberingScan){
+    numberingScans?.set(partDoc,numberingScan);
+    if(!wordCatalogueOnly)for(const {instruction,reviewState} of numberingScan.fields){
+      if(instruction.type!=='REF'||!instruction.target||reviewState==='del'||reviewState==='moveFrom')continue;
+      const key=asciiLower(instruction.target);
+      references.set(key,(references.get(key)??0)+1);
+    }
   }
+  const relPart=docxRelationshipsPart(zip,part,lookup);
+  if(!zip.file(relPart)){if(checkpoint)await checkpoint();continue;}
+  const rels=part===mainPart?mainRelationships:parseXml(await zip.file(relPart).async('string'));
+  if(part===mainPart&&!nativeIndexOnly&&!wordCatalogueOnly){
+    const entry=relatedMetadataPart(zip,rels,mainPart,'styles','word/styles.xml',lookup);
+    try{if(entry)styles=parseXml(await entry.async('string'));}catch{/* Unreadable styles cannot establish an inline paragraph. */}
+    layoutFor=paragraphLayout(styles);
+  }
+  const contexts=numberingScan&&!wordCatalogueOnly&&numberingScan.index.macros.length?mathTypeContexts(numberingScan):null;
   if(part===mainPart&&numberingScan)hasLegacyNumbering=numberingScan.fields.some(({instruction})=>instruction.type==='SEQ'&&instruction.family==='equationlab');
   if(checkpoint)await checkpoint();
-  const references=new Map();if(numberingScan&&!wordCatalogueOnly)for(const code of currentFieldCodes(partDoc.documentElement)){const match=/^\s*REF\s+(\S+)/i.exec(code);if(match)references.set(match[1],(references.get(match[1])??0)+1);}
+  const counters=numberingScan&&!wordCatalogueOnly?paragraphCounters(currentNodes(partDoc.documentElement)):null;
   const byId = new Map(Array.from(rels.documentElement.childNodes).filter(n=>n.nodeType===1).map(n=>[n.getAttribute('Id'),n]));
   const embedded=numberingScan?numberingScan.objects.map(object=>object.node):Array.from(partDoc.getElementsByTagNameNS(NS.o,'OLEObject'));
   for(const e of embedded) {
     const progId = e.getAttribute('ProgID'); if(!['Equation.DSMT4','Equation.3'].includes(progId)) continue;
     const id=e.getAttributeNS(NS.r,'id'), rel=byId.get(id); if(!rel || rel.getAttribute('TargetMode')==='External') throw Error('Missing embedded relationship');
-    const path=partPath(rel.getAttribute('Target'),part); if(!zip.file(path)) throw Error('Missing embedded object part');
+    const path=lookup(resolveDocxPart(rel.getAttribute('Target'),part)); if(!zip.file(path)) throw Error('Missing embedded object part');
     // Inflate every embedded equation so a damaged ZIP entry still fails a copy.
     // Only addressed objects need native records, layout bounds and a preview.
     const index=objects.length,ole=await zip.file(path).async('nodebuffer');
@@ -320,49 +582,54 @@ async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCata
     }else{previewError=parseError;previewIssue=parseIssue;}
     const shape=wordCatalogueOnly?null:e.parentNode.getElementsByTagNameNS(NS.v,'shape')[0];
     const image=shape?.getElementsByTagNameNS(NS.v,'imagedata')[0];
-    const imagePath=storedImagePath(image&&byId.get(image.getAttributeNS(NS.r,'id')),part);
-    if(editIndices){
-      objects.push({index,ole,parseError,previewError,previewLatex,previewIssue,nativeSha256,element:e,shape,image,partDoc,part,rels,relPart});
-      continue;
-    }
+    const imagePath=storedImagePath(image&&byId.get(image.getAttributeNS(NS.r,'id')),part,lookup);
     let paragraph=e;while(paragraph&&!(paragraph.namespaceURI===NS.w&&paragraph.localName==='p'))paragraph=paragraph.parentNode;
-    const owned=paragraph?.getElementsByTagNameNS(NS.w,'pStyle')[0]?.getAttributeNS(NS.w,'val')==='EquationLab';
-    const visible=paragraph?currentNodes(paragraph):[];
-    const bookmark=owned?visible.find(b=>b.namespaceURI===NS.w&&b.localName==='bookmarkStart'&&/^EL_/.test(b.getAttributeNS(NS.w,'name'))):null;
-    const numberText=bookmark?numberBookmarkNodes(bookmark).filter(n=>n.namespaceURI===NS.w&&n.localName==='t').map(n=>n.textContent).join(''):null;
-
-    if(wordCatalogueOnly||wordDirectory&&objects.length!==wordDirectoryActiveIndex){
+    const catalogue=wordCatalogueOnly||wordDirectory&&objects.length!==wordDirectoryActiveIndex;
+    let details=paragraphPreviews.get(paragraph);
+    if(paragraph&&(!details||!catalogue&&details.inline===undefined)){
+      details=inspectParagraph(paragraph,catalogue?null:layoutFor);
+      paragraphPreviews.set(paragraph,details);
+    }
+    const {owned=false,bookmark,numberText=null,numberFormat:format,alignment,inline=false,sequence,afterBookmark}=details??{};
+    if(catalogue){
       // Read the visible field result only. The live chunk may start after
       // chapter/section counters, and may contain incomplete or ambiguous fields.
-      const unambiguous=catalogueCounts.get(catalogueLocations.get(e))===1;
-      const display=unambiguous?(mathTypeNumberLayout(numberingScan,e,true)?.numberText??(bookmark&&bookmarkNumberFormat(bookmark)?numberText:null)):null;
+      const {objectCounts,objectByNode}=numberingScan.index;
+      const unambiguous=objectCounts.get(objectByNode.get(e).location.paragraph)===1;
+      const display=unambiguous?(mathTypeNumberLayout(numberingScan,e)?.numberText??(format?numberText:null)):null;
       objects.push({index:objects.length,part,mainDocument:true,path,progId,nativeSha256,latex,previewLatex,numberText:display,parseError,previewError,previewIssue,imagePath,
         layout:{numberText:display,bookmarkName:bookmark?.getAttributeNS(NS.w,'name')??null}});
       if(checkpoint)await checkpoint();
       continue;
     }
-    const fields=owned?currentFieldCodes(paragraph):[];
-    const context=priorCounters(partDoc,paragraph);
-    const layout={owned,bookmarkName:bookmark?.getAttributeNS(NS.w,'name')??null,numberText,chapter:context.ELChapter,section:context.ELSection};
-    layout.mode=fields.some(code=>/SEQ EquationLab/.test(code))?(visible.indexOf(bookmark)<visible.indexOf(e)?'numbered-left':'numbered-right'):owned&&paragraph.getElementsByTagNameNS(NS.w,'jc')[0]?.getAttributeNS(NS.w,'val')==='center'?'display':'inline';
-    if(!owned)layout.mode='unknown';
-    if(bookmark){
-      layout.numberFormat=bookmarkNumberFormat(bookmark);
-      const code=fields.find(code=>/^\s*SEQ\s+EquationLab\b/i.test(code)&&!/\\c\b/.test(code));
-      const reset=code&&/\\r\s+(\d+)/.exec(code);layout.equation=code?(reset?Number(reset[1]):context.EquationLab+1):null;
-      if(reset)layout.equationReset=Number(reset[1]);
-      layout.referenceCount=references.get(layout.bookmarkName)??0;
+    const wordPreview={inline};
+    const layout={owned,bookmarkName:bookmark?.getAttributeNS(NS.w,'name')??null,numberText,
+      mode:!owned?'unknown':alignment==='center'?'display':'inline'};
+    if(afterBookmark)layout.mode=afterBookmark.has(e)?'numbered-left':'numbered-right';
+    if(editIndices){
+      objects.push({index,ole,parseError,previewError,previewLatex,previewIssue,nativeSha256,element:e,shape,image,partDoc,part,rels,relPart,layout,wordPreview});
+      continue;
     }
-    const mathTypeLayout=mathTypeNumberLayout(numberingScan,e);
-    if(mathTypeLayout){Object.assign(layout,mathTypeLayout);layout.referenceCount=references.get(layout.bookmarkName)??0;}
+    const context=counters.get(paragraph)??initialCounters();
+    layout.chapter=context.ELChapter;layout.section=context.ELSection;
+    if(bookmark){
+      layout.numberFormat=format;
+      const reset=sequence&&/\\r\s+(\d+)/.exec(sequence);layout.equation=sequence?(reset?Number(reset[1]):context.EquationLab+1):null;
+      if(reset)layout.equationReset=Number(reset[1]);
+    }
+    const mathTypeLayout=contexts&&mathTypeNumberLayout(numberingScan,e,contexts);
+    if(mathTypeLayout)Object.assign(layout,mathTypeLayout);
     let typography,typographyError;try{typography=readTypography(ole,inspected);}catch(error){typographyError=error.message;}
-    objects.push({index:objects.length,path,part,mainDocument:part===mainPart,progId,ole,latex,previewLatex,previewError,previewIssue,parseError,layout,typography,typographyError,ruler:inspected?nativeRuler(inspected.parsed):[],nativeSha256,characters:inspected?characters(inspected.parsed):[],application:inspected?.parsed.application,element:e,shape,image,imagePath,partDoc,rels,relPart});
+    objects.push({index:objects.length,path,part,mainDocument:part===mainPart,progId,ole,latex,previewLatex,previewError,previewIssue,parseError,layout,wordPreview,typography,typographyError,ruler:inspected?nativeRuler(inspected.parsed):[],nativeSha256,characters:inspected?characters(inspected.parsed):[],application:inspected?.parsed.application,element:e,shape,image,imagePath,partDoc,rels,relPart});
     if(checkpoint)await checkpoint();
   }
   }
   if(wordCatalogueOnly)return {objects};
+  if(!nativeIndexOnly&&!editIndices)for(const {layout} of objects){
+    if(layout.bookmarkName||layout.numberingFamily==='mathtype')layout.referenceCount=references.get(asciiLower(layout.bookmarkName??''))??0;
+  }
   let numberFormat=null,numberingRevision=0;
-  const settingsEntry=relatedMetadataPart(zip,mainRelationships,mainPart,'settings','word/settings.xml');
+  const settingsEntry=relatedMetadataPart(zip,mainRelationships,mainPart,'settings','word/settings.xml',lookup);
   const settings=settingsEntry?parseXml(await settingsEntry.async('string')):null;
   if(settings){
     const variables=Array.from(settings.getElementsByTagNameNS(NS.w,'docVar'));
@@ -372,14 +639,19 @@ async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCata
     if(variable){const value=variable.getAttributeNS(NS.w,'val');try{previewNumberFormat(value);numberFormat=value;}catch{/* Unknown document settings never become a write instruction. */}}
   }
   if(wordPreviewLimits){
-    const stylesEntry=relatedMetadataPart(zip,mainRelationships,mainPart,'styles','word/styles.xml');
-    let styles=null;
-    try{if(stylesEntry)styles=parseXml(await stylesEntry.async('string'));}catch{/* An unreadable styles part cannot define preview geometry. */}
-    const geometry=documentGeometry(doc,{styles,settings});
-    for(const object of objects)if(object.element)object.wordPreview=wordObjectPreviewLimits(object.element.parentNode,geometry,styles);
+    const geometry=documentGeometry(doc,{styles,settings,preserveParagraph:true});
+    let owners;
+    for(const object of objects){
+      if(!object.element)continue;
+      const kind=stories.kinds.get(object.part),story=kind==='header'||kind==='footer';
+      if(story&&owners===undefined)owners=headerFooterOwners(doc,stories);
+      const owner=story?owners.get(object.part)??{blocks:[],uncertain:true}:undefined;
+      const limits=retainedPreviewLimits(object,geometry,styles,owner);
+      Object.assign(object.wordPreview,limits);
+    }
   }
   const legacyNumbers=objects.some(object=>object.layout?.bookmarkName&&object.layout.numberingFamily!=='mathtype');
-  const customEntry=relatedMetadataPart(zip,root,'_root.xml','custom-properties','docProps/custom.xml');
+  const customEntry=relatedMetadataPart(zip,root,'_root.xml','custom-properties','docProps/custom.xml',lookup);
   if((numberFormat===null||!legacyNumbers)&&customEntry){
    let custom;
    try{custom=parseXml(await customEntry.async('string'));}
@@ -407,14 +679,14 @@ export async function assertDocxCopyWritable(zip,mainPart) {
       .some(node=>node.localName==='Relationship'&&/\/digital-signature\/origin$/i.test((node.getAttribute('Type')??'').trim()));
     if(signed)throw Error('Signed documents cannot be changed by the copy engine');
   }
-  const relationshipFile=zip.file(mainPart.replace(/([^/]+)$/,'_rels/$1.rels'));
+  const relationshipFile=zip.file(docxRelationshipsPart(zip,mainPart));
   const relationships=relationshipFile?parseXml(await relationshipFile.async('string')):null;
   const links=Array.from(relationships?.getElementsByTagNameNS(NS.rels,'Relationship')??[])
     .filter(link=>link.getAttribute('Type')===NS.r+'/settings');
   if(links.length>1||links[0]?.getAttribute('TargetMode')==='External') {
     throw Error('Ambiguous document settings relationship');
   }
-  const settingsPath=links.length?resolveDocxPart(links[0].getAttribute('Target'),mainPart):null;
+  const settingsPath=links.length?docxPartName(zip,resolveDocxPart(links[0].getAttribute('Target'),mainPart)):null;
   if(settingsPath&&!zip.file(settingsPath))throw Error('DOCX settings part is missing');
   for(const name of new Set([settingsPath,posix.join(posix.dirname(mainPart),'settings.xml')])) {
     if(!name||!zip.file(name))continue;
@@ -425,27 +697,29 @@ export async function assertDocxCopyWritable(zip,mainPart) {
   }
 }
 
-export async function editDocx(buffer,index,replacements,{typography,ruler}={}) {
+export async function editDocx(buffer,index,replacements,{typography,ruler,compactInline}={}) {
   if(replacements==null)throw Error('Invalid character replacement');
-  return updateDocx(buffer,index,ole=>editFormulaOle(ole,{replacements,typography}),ruler);
+  return updateDocx(buffer,index,ole=>editFormulaOle(ole,{replacements,typography}),ruler,compactInline);
 }
 
-export async function replaceDocxEquation(buffer,index,latex,{typography,ruler}={}) {
+export async function replaceDocxEquation(buffer,index,latex,{typography,ruler,compactInline}={}) {
   if(typeof latex!=='string')throw Error('Formula must be LaTeX text');
-  return updateDocx(buffer,index,ole=>editFormulaOle(ole,{latex,typography}),ruler);
+  return updateDocx(buffer,index,ole=>editFormulaOle(ole,{latex,typography}),ruler,compactInline);
 }
 
 /** Apply exact, independently bound equation edits in one package pass. */
-export async function editDocxBatch(buffer,edits) {
+export async function editDocxBatch(buffer,edits,{compactInline}={}) {
+  checkCompactInline(compactInline);
   if(!Array.isArray(edits)||edits.length===0)throw Error('Expected a nonempty equation edit list');
   const editIndices=new Set(edits.map(edit=>edit?.index));
   const document=await inspectWordPackage(await JSZip.loadAsync(buffer),{wordPreviewLimits:true,editIndices});
   await assertDocxCopyWritable(document.zip,document.mainPart);
   const seen=new Set();
-  const allowed=new Set(['index','expectedNativeSha256','latex','replacements','typography','ruler']);
+  const allowed=new Set(['index','expectedNativeSha256','latex','replacements','typography','ruler','compactInline']);
   const updates=edits.map(edit=>{
     if(!edit||typeof edit!=='object'||Array.isArray(edit)||Object.keys(edit).some(key=>!allowed.has(key)))throw Error('Invalid equation edit');
     const {index,expectedNativeSha256,latex,replacements,typography,ruler}=edit;
+    checkCompactInline(edit.compactInline);
     if(!Number.isSafeInteger(index)||index<0||seen.has(index))throw Error('Equation indices must be distinct nonnegative integers');
     seen.add(index);
     const object=document.objects[index];
@@ -455,22 +729,40 @@ export async function editDocxBatch(buffer,edits) {
     if(latex===undefined&&replacements===undefined&&typography===undefined&&ruler===undefined)throw Error('Equation edit has no operation');
     if(typography!==undefined&&(!typography||typeof typography!=='object'||Array.isArray(typography)))throw Error('Invalid typography patch');
     const transform=ole=>editFormulaOle(ole,{latex,replacements,typography});
-    return {object,transform,ruler};
+    return {object,transform,ruler,compactInline:edit.compactInline??compactInline};
   });
   return updateDocxObjects(buffer,document.zip,updates,{skipUnchanged:true});
 }
 
+// Both numbering writers must check all stories, including those without OLE
+// relationships. Names are document-wide, but start/end IDs belong to a story.
+export async function indexNumberingBookmarks(scans,checkpoint){
+ const bookmarkNames=new Map(),bookmarkIDs=new Map();
+ let scanned=0;
+ for(const [doc,scan] of scans){
+  const ids=new Map();bookmarkIDs.set(doc,ids);
+  for(const bookmark of scan.bookmarks){
+   const name=asciiLower(bookmark.name);
+   bookmarkNames.set(name,(bookmarkNames.get(name)??0)+1);
+   ids.set(bookmark.key,(ids.get(bookmark.key)??0)+1);
+   if(checkpoint&&++scanned%32===0)await checkpoint();
+  }
+ }
+ return {bookmarkNames,bookmarkIDs};
+}
+
 export function sharedNumberRangeNodes(object,paragraph,scan){
- const bookmark=scan.bookmarks.find(b=>b.name===object.layout.bookmarkName);
- const envelope=bookmark&&scan.fields.find(f=>f.start<bookmark.start&&f.end>bookmark.end&&/^\s*MACROBUTTON\s+MTPlaceRef\b/i.test(f.code));
+ const name=object.layout.bookmarkName;
+ const bookmark=name&&scan.index.bookmarkByName.get(asciiLower(name));
+ const envelope=scan.index.outerMacro.get(bookmark);
  if(!envelope||envelope.locked||envelope.reviewState!=='unchanged'||scan.structural.length)throw Error('编号域结构需要在 Word 中处理');
  const prefix=envelope.codeParts.filter(p=>p.text!==undefined&&p.position<bookmark.start).map(p=>p.text).join('');
  const suffix=envelope.codeParts.filter(p=>p.text!==undefined&&p.position>bookmark.end).map(p=>p.text).join('');
  if(!/^\s*MACROBUTTON\s+MTPlaceRef(?:\s+\\\*\s+(?:MERGEFORMAT|CHARFORMAT))*\s*$/i.test(prefix)||suffix.trim())throw Error('编号域包含自定义文字，请在 Word 中保留处理');
- const fields=scan.fields.filter(f=>f.start>envelope.start&&f.end<envelope.end),increments=fields.filter(f=>f.start<bookmark.start);
+ const fields=scan.index.fieldsInside(envelope),increments=fields.filter(f=>f.start<bookmark.start);
  if(increments.length!==1||increments[0].instruction.role!=='equation'||!increments[0].instruction.hidden||increments[0].instruction.repeat)throw Error('编号的隐藏计数器不完整');
  if(fields.some(f=>f.instruction.type!=='SEQ'||f.instruction.family!=='mathtype'||f.instruction.unknownSwitches.length||f.locked||f.reviewState!=='unchanged'||f.start>bookmark.start&&f.end>bookmark.end))throw Error('编号域包含不支持的字段');
- const bookmarks=scan.bookmarks.filter(b=>b.start>envelope.start&&b.start<envelope.end);
+ const bookmarks=scan.index.bookmarkStartsInside(envelope);
  if(bookmarks.length!==1||bookmarks[0]!==bookmark)throw Error('编号域包含其他引用书签，请在 Word 中保留处理');
  let first=envelope.node;while(first&&first.parentNode!==paragraph)first=first.parentNode;
  if(!first)throw Error('编号域跨越了段落边界');
@@ -491,14 +783,14 @@ export function sharedNumberRangeNodes(object,paragraph,scan){
  * range operation and are rejected here rather than discarded. */
 export async function arrangeDocx(buffer,{indices,layout={},defaultNumberingFamily='equationlab'}={}) {
   if(!['equationlab','mathtype'].includes(defaultNumberingFamily))throw Error('Invalid numbering family');
-  const {zip,doc,objects,mainPart}=await inspectDocx(buffer),targets=indices??objects.map(o=>o.index);
+  const numberingScans=new Map();
+  const {zip,doc,objects,mainPart}=await inspectDocx(buffer,{numberingScans}),targets=indices??objects.map(o=>o.index);
   await assertDocxCopyWritable(zip,mainPart);
   const documentFamily=objects.some(o=>o.layout.bookmarkName&&o.layout.numberingFamily!=='mathtype')?'equationlab':objects.some(o=>o.layout.numberingFamily==='mathtype')?'mathtype':defaultNumberingFamily;
   if(!Array.isArray(targets)||!targets.length||new Set(targets).size!==targets.length)throw Error('请选择互不重复的公式');
   const serializer=new XMLSerializer(),changedParts=new Map();
-  const existingBookmarks=new Set(),existingBookmarkIds=new Set();
-  for(const o of objects)for(const b of Array.from(o.partDoc.getElementsByTagNameNS(NS.w,'bookmarkStart'))){existingBookmarks.add(b.getAttributeNS(NS.w,'name'));existingBookmarkIds.add(b.getAttributeNS(NS.w,'id'));}
-  const numberingScans=new WeakMap();
+  const {bookmarkNames,bookmarkIDs}=await indexNumberingBookmarks(numberingScans);
+  const existingBookmarks=new Set(bookmarkNames.keys()),existingBookmarkIds=new Set(bookmarkIDs.get(doc)?.keys());
   const mainRelationships=objects.find(o=>o.mainDocument)?.rels;
   const stylesEntry=relatedMetadataPart(zip,mainRelationships,mainPart,'styles','word/styles.xml');
   const settingsEntry=relatedMetadataPart(zip,mainRelationships,mainPart,'settings','word/settings.xml');
@@ -508,46 +800,53 @@ export async function arrangeDocx(buffer,{indices,layout={},defaultNumberingFami
   const enableFirstFieldUpdate=layout.mode?.startsWith('numbered-')&&settingsXml===`<w:settings xmlns:w="${NS.w}">${generatedCompatibility}</w:settings>`&&
    isFieldlessEquationLabExport(zip,mainPart,doc,objects,mainRelationships);
   const geometries=new WeakMap();
-  let first=true;
+  // Numbered targets are standalone body paragraphs in document order.
+  // Consume intervening paragraphs once and count replacements, not originals.
+  const numbered=layout.mode?.startsWith('numbered-');
+  const paragraphs=numbered?currentNodes(doc.documentElement).filter(n=>n.namespaceURI===NS.w&&n.localName==='p'):[];
+  const context=initialCounters();
+  let cursor=0,first=true;
   for(const index of [...targets].sort((a,b)=>a-b)) {
     const o=objects[index];if(!o)throw Error('公式不存在');
-    if(layout.mode?.startsWith('numbered-')&&!o.mainDocument)throw Error('章节编号目前只支持正文，脚注、尾注和页眉页脚请单独设置');
+    if(numbered&&!o.mainDocument)throw Error('章节编号目前只支持正文，脚注、尾注和页眉页脚请单独设置');
+    if(o.layout.bookmarkName&&bookmarkNames.get(asciiLower(o.layout.bookmarkName))!==1)throw Error('编号书签重名，请在 Word 中处理');
     const run=o.element.parentNode.parentNode,p=run.parentNode;
     if(run.localName!=='r'||p.localName!=='p')throw Error('此公式包含特殊包装，暂不能更改段落编排');
     if(Array.from(run.childNodes).some(n=>n.nodeType===1&&!['rPr','object'].includes(n.localName)))throw Error('公式与正文处于同一段落，请先在 Word 中分段，以保留正文');
     if(['sectPr','pPrChange','framePr','numPr'].some(tag=>p.getElementsByTagNameNS(NS.w,tag).length))throw Error('段落包含节设置、修订或特殊版式，请在 Word 中单独编排');
     if(p.getElementsByTagNameNS(NS.o,'OLEObject').length!==1)throw Error('一个段落中有多个公式，请在 Word 中分段后编排');
     const owned=o.layout.owned,shared=o.layout.numberingFamily==='mathtype';
-    let sharedNodes=new Set();
-    if(shared){
-      if(!numberingScans.has(o.partDoc))numberingScans.set(o.partDoc,scanWordNumberingPart(o.partDoc,o.part));
-      sharedNodes=sharedNumberRangeNodes(o,p,numberingScans.get(o.partDoc));
-    }
+    const sharedNodes=shared?sharedNumberRangeNodes(o,p,numberingScans.get(o.partDoc)):new Set();
     if(owned&&!shared&&fieldCodes(p).some(code=>!/^\s*SEQ (EquationLab|ELChapter|ELSection)\b/.test(code)))throw Error('段落含其他编号域，暂不能替换');
     const allowed=owned?['pPr','r','bookmarkStart','bookmarkEnd','fldSimple']:['pPr','r'];
     let inNumber=false;const hiddenShapes=[];
     for(const node of Array.from(p.childNodes).filter(n=>n.nodeType===1)) {
       if(sharedNodes.has(node))continue;
       if(node!==run&&emptyHiddenShapeRun(node)){hiddenShapes.push(node);continue;}
-      if(node.localName==='bookmarkStart'&&/^EL_/.test(node.getAttributeNS(NS.w,'name')))inNumber=true;
+      if(node.localName==='bookmarkStart'&&/^EL_/i.test(node.getAttributeNS(NS.w,'name')))inNumber=true;
       if(node.namespaceURI!==NS.w||!allowed.includes(node.localName))throw Error('段落包含自定义内容，请在 Word 中选中独立公式');
       if(node.localName==='r'&&node!==run&&((!inNumber&&node.textContent.trim())||Array.from(node.childNodes).some(n=>n.nodeType===1&&!(inNumber?['rPr','tab','t','fldChar','instrText']:['rPr','tab','t']).includes(n.localName))))throw Error('公式与正文处于同一段落，请先在 Word 中分段，以保留正文');
       if(node.localName==='fldSimple'&&!/^SEQ (EquationLab|ELChapter|ELSection)\b/.test(node.getAttributeNS(NS.w,'instr')))throw Error('段落含其他编号域，暂不能替换');
-      if(node.localName==='bookmarkStart'&&!/^EL_/.test(node.getAttributeNS(NS.w,'name')))throw Error('段落含其他引用书签，暂不能替换');
+      if(node.localName==='bookmarkStart'&&!/^EL_/i.test(node.getAttributeNS(NS.w,'name')))throw Error('段落含其他引用书签，暂不能替换');
       if(node.localName==='bookmarkEnd')inNumber=false;
     }
     let name=o.layout.bookmarkName,id;
-    if(name){const b=Array.from(p.getElementsByTagNameNS(NS.w,'bookmarkStart')).find(b=>b.getAttributeNS(NS.w,'name')===name);id=Number(b.getAttributeNS(NS.w,'id'));existingBookmarks.delete(name);existingBookmarkIds.delete(String(id));}
+    if(name){
+      const b=numberingScans.get(o.partDoc).index.bookmarkByName.get(asciiLower(name));
+      if(bookmarkIDs.get(o.partDoc).get(b.key)!==1)throw Error('编号书签 ID 重复，请在 Word 中处理');
+      id=Number(b.key);existingBookmarks.delete(asciiLower(name));existingBookmarkIds.delete(b.key);
+    }
     if(!geometries.has(o.partDoc))geometries.set(o.partDoc,documentGeometry(o.partDoc,{styles,settings}));
     const {heightTwips,...geometry}=geometries.get(o.partDoc)(p,{style:layout.style??'EquationLab'});
     const opts={numberingFamily:o.layout.bookmarkName?(shared?'mathtype':'equationlab'):documentFamily,...layout,...geometry,existingBookmarks,existingBookmarkIds};
     if(o.layout.bookmarkName&&opts.numberingFamily!==(shared?'mathtype':'equationlab'))throw Error('编号计数链需要在 Word 中统一后再更改');
-    if(layout.mode?.startsWith('numbered-')){
-      counterIndexes.delete(o.partDoc);
-      let context=priorCounters(o.partDoc,p);
+    if(numbered){
+      while(cursor<paragraphs.length&&paragraphs[cursor]!==p)advanceCounters(context,paragraphs[cursor++]);
+      if(cursor===paragraphs.length)throw Error('无法确定编号段落的位置，请在 Word 中处理');
+      cursor++;
       if(/#[CS]/.test(layout.numberFormat??'')&&(context.ELChapter===null||context.ELSection===null)){
         const marker=parseXml(`<root xmlns:w="${NS.w}">${chapterBreak({chapter:layout.chapter??1,section:layout.section??1,resetEquation:false,numberingFamily:opts.numberingFamily})}</root>`).documentElement.firstChild;
-        p.parentNode.insertBefore(o.partDoc.importNode(marker,true),p);counterIndexes.delete(o.partDoc);context=priorCounters(o.partDoc,p);
+        p.parentNode.insertBefore(o.partDoc.importNode(marker,true),p);advanceCounters(context,marker);
       }
       const retainedReset=layout.resetEquation!==false&&Number.isSafeInteger(o.layout.equationReset)?o.layout.equationReset:null;
       opts.equation=first&&layout.resetEquation?(layout.equation??1):retainedReset??context.EquationLab+1;
@@ -558,6 +857,7 @@ export async function arrangeDocx(buffer,{indices,layout={},defaultNumberingFami
     fitStoredWordObjectPreview(o.element.parentNode,{widthTwips:geometry.widthTwips,heightTwips});
     const result=equationLayout(hiddenShapes.map(n=>serializer.serializeToString(n)).join('')+serializer.serializeToString(run),opts),replacement=parseXml(`<root xmlns:w="${NS.w}" xmlns:r="${NS.r}" xmlns:v="${NS.v}" xmlns:o="${NS.o}">${result.xml}</root>`).documentElement.firstChild;
     p.parentNode.replaceChild(o.partDoc.importNode(replacement,true),p);changedParts.set(o.part,o.partDoc);first=false;
+    if(numbered)advanceCounters(context,replacement);
   }
   for(const [name,doc]of changedParts)zip.file(name,serializer.serializeToString(doc));
   if(enableFirstFieldUpdate){
@@ -590,18 +890,57 @@ function isFieldlessEquationLabExport(zip,mainPart,doc,objects,relationships){
  });
 }
 
-async function updateDocx(buffer,index,transform,ruler) {
+async function updateDocx(buffer,index,transform,ruler,compactInline) {
+  checkCompactInline(compactInline);
   const {zip,mainPart,objects}=await inspectWordPackage(await JSZip.loadAsync(buffer),{wordPreviewLimits:true,editIndices:new Set([Number(index)])});
   await assertDocxCopyWritable(zip,mainPart);
   const obj=objects[index]; if(!obj) throw Error('Equation index not found');
-  return (await updateDocxObjects(buffer,zip,[{object:obj,transform,ruler}],{skipUnchanged:true})).bytes;
+  return (await updateDocxObjects(buffer,zip,[{object:obj,transform,ruler,compactInline}],{skipUnchanged:true})).bytes;
+}
+
+// OPC compares part names with ASCII case folding. Keep ZIP names and PartName
+// spelling intact and index them once, including overrides without a ZIP entry.
+export function docxPartWriter(zip,types){
+ const occupied=new Set(),overrides=new Map();
+ for(const [name,entry] of Object.entries(zip.files)){
+  if(entry.dir)continue;
+  const key=asciiLower(name);
+  if(occupied.has(key))throw Error('Duplicate package part name');
+  occupied.add(key);
+ }
+ for(const node of Array.from(types.documentElement.childNodes)){
+  if(node.nodeType!==1||node.localName!=='Override')continue;
+  const key=asciiLower(node.getAttribute('PartName')??'');
+  if(overrides.has(key))throw Error('Duplicate package content type override');
+  overrides.set(key,node.getAttribute('ContentType'));
+ }
+ let typesChanged=false;
+ function contentType(path,type){
+  const name='/'+path,key=asciiLower(name);
+  if(overrides.has(key)){
+   if(overrides.get(key)!==type)throw Error('Conflicting package content type');
+   return;
+  }
+  const node=types.createElementNS(types.documentElement.namespaceURI,'Override');
+  node.setAttribute('PartName',name);node.setAttribute('ContentType',type);
+  types.documentElement.appendChild(node);overrides.set(key,type);typesChanged=true;
+ }
+ const hasPart=path=>occupied.has(asciiLower(path));
+ let slot=1;
+ function nextEquationParts(prefix){
+  for(;;){
+   const stem=prefix+slot++,imagePart='word/media/'+stem+'.png',olePart='word/embeddings/'+stem+'.bin';
+   if(!hasPart(imagePart)&&!hasPart(olePart))return {imagePart,olePart};
+  }
+ }
+ return {nextEquationParts,contentType,hasPart,get typesChanged(){return typesChanged;}};
 }
 
 async function updateDocxObjects(original,zip,updates,{skipUnchanged=false}={}) {
   const contentTypes=parseXml(await zip.file('[Content_Types].xml').async('string'));
   const serializer=new XMLSerializer(),changedParts=new Map(),relStates=new Map(),results=[];
-  let slot=1;
-  for(const {object:obj,transform,ruler} of updates){
+  const writer=docxPartWriter(zip,contentTypes);
+  for(const {object:obj,transform,ruler,compactInline} of updates){
     if(obj.parseError)assertEditableFormula(obj);
     let ole;
     try{
@@ -617,13 +956,11 @@ async function updateDocxObjects(original,zip,updates,{skipUnchanged=false}={}) 
       continue;
     }
     assertEditableFormula(obj);
-    if(!obj.shape||!obj.image)throw Error('This object preview layout is not supported; source unchanged');
+    if(!obj.shape||!obj.image||obj.wordPreview?.unresolvedWidth)throw Error('This object preview layout is not supported; source unchanged');
     oleLatex(ole);
-    const preview=await renderNative(ole);
+    const preview=await renderNative(ole,{compactInline:await compactInlineForEdit(obj,compactInline)});
     // Existing OLE and preview parts can be shared by untouched rows.
-    while(zip.file(`word/media/nativeBridge${slot}.png`)||zip.file(`word/embeddings/nativeBridge${slot}.bin`))slot++;
-    const imagePath=`word/media/nativeBridge${slot}.png`,olePath=`word/embeddings/nativeBridge${slot}.bin`;
-    slot++;
+    const {imagePart:imagePath,olePart:olePath}=writer.nextEquationParts('nativeBridge');
     zip.file(olePath,ole);
     zip.file(imagePath,preview.png);
     let relState=relStates.get(obj.relPart);
@@ -643,10 +980,7 @@ async function updateDocxObjects(original,zip,updates,{skipUnchanged=false}={}) 
       relationship.setAttribute('Target',posix.relative(posix.dirname(obj.part),path));
       obj.rels.documentElement.appendChild(relationship);
       node.setAttributeNS(NS.r,'r:id',id);
-      const entry=contentTypes.createElementNS(contentTypes.documentElement.namespaceURI,'Override');
-      entry.setAttribute('PartName','/'+path);
-      entry.setAttribute('ContentType',contentType);
-      contentTypes.documentElement.appendChild(entry);
+      writer.contentType(path,contentType);
     }
     const container=obj.element.parentNode;
     const {widthTwips,heightTwips}=obj.wordPreview??{};
@@ -664,12 +998,12 @@ async function updateDocxObjects(original,zip,updates,{skipUnchanged=false}={}) 
 export async function flatOpc(buffer) {
   const zip=await JSZip.loadAsync(buffer), parts=[];
   const types=parseXml(await zip.file('[Content_Types].xml').async('string'));
-  const overrides=new Map(Array.from(types.getElementsByTagName('Override')).map(n=>[n.getAttribute('PartName'),n.getAttribute('ContentType')]));
+  const overrides=new Map(Array.from(types.getElementsByTagName('Override')).map(n=>[asciiLower(n.getAttribute('PartName')??''),n.getAttribute('ContentType')]));
   const defaults=new Map(Array.from(types.getElementsByTagName('Default')).map(n=>[n.getAttribute('Extension').toLowerCase(),n.getAttribute('ContentType')]));
   for(const [name,entry] of Object.entries(zip.files)) {
     if(entry.dir || name==='[Content_Types].xml') continue;
     const xml=name.endsWith('.xml')||name.endsWith('.rels');
-    const contentType=overrides.get('/'+name)||defaults.get(name.split('.').at(-1).toLowerCase());
+    const contentType=overrides.get('/'+asciiLower(name))||defaults.get(name.split('.').at(-1).toLowerCase());
     if(!contentType)throw Error('Missing package content type: '+name);
     const data=xml?`<pkg:xmlData>${(await entry.async('string')).replace(/^<\?xml[^>]*\?>/,'')}</pkg:xmlData>`:`<pkg:binaryData>${await entry.async('base64')}</pkg:binaryData>`;
     parts.push(`<pkg:part pkg:name="/${esc(name)}" pkg:contentType="${contentType}">${data}</pkg:part>`);

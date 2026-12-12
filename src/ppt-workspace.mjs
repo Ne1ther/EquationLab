@@ -46,6 +46,7 @@ function protocolError(message,status=400){
  error.statusCode=status;
  return error;
 }
+const staleActivation=()=>protocolError('PowerPoint presentation changed. Refresh the equation list.',409);
 
 function isRecord(value){
  return value!==null&&typeof value==='object'&&!Array.isArray(value);
@@ -170,6 +171,7 @@ export function createPptWorkspace({
  let activePresentation=null;
  let presentations=[];
  let revision=0;
+ let hostGeneration=0,commandGeneration=0,openCounter=0;
  let snapshotCounter=0;
  let waiter=null;
  let activeCommand=null;
@@ -219,6 +221,9 @@ export function createPptWorkspace({
 
  function pruneClosedDecks(openList){
   const openIds=new Set(openList.map(p=>p.identity));
+  if(activeCommand&&!openIds.has(activeCommand.identity)){
+   settleCommand(activeCommand,activeCommand.kind==='activate-equation'?staleActivation():protocolError('PowerPoint presentation closed',409));
+  }
   for(const [identity,entry] of deckCache){
    if(!openIds.has(identity)){
     wipeDeckEntry(entry);
@@ -238,13 +243,15 @@ export function createPptWorkspace({
 
  function switchHost(nextHostId){
   if(hostId===nextHostId)return;
+  hostGeneration++;
+  commandGeneration++;
   if(waiter){
    const prior=waiter;
    waiter=null;
    clearTimeout(prior.timer);
    prior.resolve({state:'empty',reason:'host-restarted'});
   }
-  if(activeCommand&&activeCommand.claimedBy&&activeCommand.claimedBy!==nextHostId){
+  if(activeCommand){
    settleCommand(activeCommand,protocolError('PowerPoint host restarted',409));
   }
   hostId=nextHostId;
@@ -256,6 +263,7 @@ export function createPptWorkspace({
 
  function expireIfStale(){
   if(hostId&&hostLastSeenAt!==null&&now()-hostLastSeenAt>=heartbeatMs){
+   commandGeneration++;
    hostId=null;
    hostLastSeenAt=null;
    if(activePresentation!==null||presentations.length>0){
@@ -279,6 +287,7 @@ export function createPptWorkspace({
   const connected=isConnected();
   return {
    connected,
+   hostGeneration,
    active:connected&&activePresentation?{...activePresentation}:null,
    presentations:connected?presentations.map(p=>({...p})):[],
    revision,
@@ -324,6 +333,10 @@ export function createPptWorkspace({
   expireIfStale();
   if(hostId!==parsed.hostId)switchHost(parsed.hostId);
   hostLastSeenAt=now();
+  // Keep a generation only while the presentation remains continuously open.
+  // The host can close and reopen a path between two desktop status polls.
+  const previous=new Map(presentations.map(p=>[p.identity,p.openGeneration]));
+  for(const p of parsed.presentations)p.openGeneration=previous.get(p.identity)??++openCounter;
   const changed=JSON.stringify(activePresentation)!==JSON.stringify(parsed.active)||
    JSON.stringify(presentations)!==JSON.stringify(parsed.presentations);
   if(changed){
@@ -367,6 +380,7 @@ export function createPptWorkspace({
 
  function enqueueCommand(spec,ttl=commandTtlMs){
   if(!isConnected())throw protocolError('PowerPoint workspace is not connected',409);
+  commandGeneration++;
   if(activeCommand&&!activeCommand.settled){
    settleCommand(activeCommand,protocolError('Superseded by a newer PowerPoint command',409));
   }
@@ -392,14 +406,23 @@ export function createPptWorkspace({
   });
  }
 
- function storeDeckSnapshot(identity,fallbackName,parsed,{source='live-capture'}={}){
+ function sameOpening(identity,openGeneration){
+  return isConnected()&&presentations.some(p=>p.identity===identity&&p.openGeneration===openGeneration);
+ }
+
+ function storeDeckSnapshot(identity,openGeneration,parsed,{source='live-capture'}={}){
   const meta=presentations.find(p=>p.identity===identity);
+  if(meta?.openGeneration!==openGeneration){
+   wipeDeckEntry(parsed);
+   throw protocolError('PowerPoint presentation is no longer current',409);
+  }
   const snapshotRevision=++snapshotCounter;
   const captureFallback=source!=='live-capture';
   const entry={
    identity,
-   name:meta?.name??fallbackName??'PowerPoint Presentation',
-   readOnly:meta?.readOnly===true,
+   openGeneration,
+   name:meta.name,
+   readOnly:meta.readOnly,
    slideCount:parsed.slideCount,
    snapshotRevision,
    snapshotSource:source,
@@ -416,7 +439,9 @@ export function createPptWorkspace({
    slideCount:entry.slideCount,
    snapshotRevision:entry.snapshotRevision,
    snapshotSource:entry.snapshotSource,
-   ...(entry.captureFallback?{captureFallback:true}:{}),
+   captureFallback:entry.captureFallback,
+   hostGeneration,
+   openGeneration,
    objects:serializeObjects(entry.objects,thumbnailCache),
   };
  }
@@ -458,7 +483,14 @@ export function createPptWorkspace({
      throw protocolError('PowerPoint snapshot exceeds size limit',413);
     }
     const parsed=await inspect(zipBytes);
-    settleCommand(command,null,storeDeckSnapshot(command.identity,command.name,parsed));
+    // Inspection yields. The command can expire, be superseded, or lose its
+    // host before it returns. Never replace the newer thumbnail snapshot.
+    if(!sameOpening(command.identity,command.openGeneration)||activeCommand!==command||command.settled||hostId!==nextHost){
+     wipeDeckEntry(parsed);
+     settleCommand(command,protocolError('PowerPoint capture is no longer current',409));
+     return {ok:true,ignored:true};
+    }
+    settleCommand(command,null,storeDeckSnapshot(command.identity,command.openGeneration,parsed));
    }catch(error){
     settleCommand(command,protocolError(error.message||'Failed to inspect PowerPoint snapshot',error.statusCode||500));
    }finally{
@@ -468,7 +500,9 @@ export function createPptWorkspace({
   }
 
   if(command.kind==='activate-equation'){
-   if(!ok){
+   if(!sameOpening(command.identity,command.openGeneration)){
+    settleCommand(command,staleActivation());
+   }else if(!ok){
     settleCommand(command,protocolError(errText||'PowerPoint could not activate equation',502));
    }else{
     settleCommand(command,null,{ok:true,requestId:command.requestId});
@@ -486,10 +520,19 @@ export function createPptWorkspace({
   if(!isConnected())throw protocolError('PowerPoint workspace is not connected',409);
   const meta=presentations.find(p=>p.identity===identity);
   if(!meta)throw protocolError('Requested PowerPoint presentation is not open',409);
+  const {openGeneration}=meta;
+  if(body.openGeneration!==undefined&&body.openGeneration!==openGeneration){
+   throw protocolError('PowerPoint presentation was reopened',409);
+  }
+  const request=enqueueCommand({kind:'capture-presentation',identity,openGeneration},commandTtlMs);
+  const generation=commandGeneration;
+  const current=()=>generation===commandGeneration&&sameOpening(identity,openGeneration);
   try{
-   return await enqueueCommand({kind:'capture-presentation',identity,name:meta.name},commandTtlMs);
+   const snapshot=await request;
+   if(!current())throw protocolError('PowerPoint capture is no longer current',409);
+   return snapshot;
   }catch(captureError){
-   if(captureError?.statusCode===409||!identity.startsWith('ppt:/')||identity.startsWith('ppt:unsaved:')){
+   if(!current()||captureError?.statusCode===409||!identity.startsWith('ppt:/')||identity.startsWith('ppt:unsaved:')){
     throw captureError;
    }
    const localPath=identity.slice(4);
@@ -499,14 +542,16 @@ export function createPptWorkspace({
    let zipBytes;
    try{
     zipBytes=await readLocalFile(localPath);
+    if(!current())throw captureError;
     if(!(zipBytes instanceof Uint8Array)||zipBytes.byteLength===0||zipBytes.byteLength>MAX_LOCAL_FILE_BYTES){
      throw protocolError('Invalid local PowerPoint file bytes',413);
     }
     const parsed=await inspect(zipBytes);
-    if(!isConnected()||!presentations.some(p=>p.identity===identity)){
+    if(!current()){
+     wipeDeckEntry(parsed);
      throw captureError;
     }
-    return storeDeckSnapshot(identity,meta.name,parsed,{source:'disk-fallback'});
+    return storeDeckSnapshot(identity,openGeneration,parsed,{source:'disk-fallback'});
    }catch{
     throw captureError;
    }finally{
@@ -577,12 +622,14 @@ export function createPptWorkspace({
    ?body.expectedNativeSha256
    :(typeof body.nativeSha256==='string'&&idPattern.test(body.nativeSha256)?body.nativeSha256:'');
   if(!isConnected())throw protocolError('PowerPoint workspace is not connected',409);
-  if(!presentations.some(p=>p.identity===identity)){
-   throw protocolError('Requested PowerPoint presentation is not open',409);
-  }
+  // Check before enqueueCommand can supersede another host command. A path
+  // and identical shape IDs do not identify a continuously open presentation.
+  const {openGeneration}=body;
+  if(!sameOpening(identity,openGeneration))throw staleActivation();
   return enqueueCommand({
    kind:'activate-equation',
    identity,
+   openGeneration,
    slideId,
    slideIndex,
    shapeId,

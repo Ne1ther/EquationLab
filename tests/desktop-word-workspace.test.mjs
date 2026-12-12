@@ -1582,3 +1582,34 @@ test('Fix #2: automatic Word document switch never pre-approves discard and canc
   assert.ok(e.calls.some(c=>c.action==='wordDocumentCancel'&&c.payload.requestId===reqId),interruption);
  }
 });
+
+test('Retiring the previously cached Word document cannot retire the file copy or single owner',async()=>{
+ for(const kind of ['fileCopy','singleFormula']){
+  const e=setup(),old={...document(),documentIdentity:'word:A',insertion:false};
+  e.workspace.accepted(old);
+  e.state.source={objects:[],...kind==='fileCopy'?{fileCopyGeneration:9}:{hasDocumentContext:false}};
+  e.state.wordTicket=kind==='fileCopy'?null:ticket;
+  e.behavior(action=>action==='wordWorkspaceStatus'?{...catalogStatus('word:B'),retiredIdentities:['word:A']}:undefined);
+  await e.workspace.refreshList();await e.workspace.syncCurrent();
+  assert.equal(e.workspace.sourceKind,kind);assert.equal(e.workspace.documentIdentity,null);
+  assert.equal(e.workspace.wordDocumentUnavailable,false);assert.equal(e.workspace.visibleSource(e.state.source),e.state.source);
+  assert.equal(e.calls.some(c=>['detach','wordDocumentOpen'].includes(c.action)),false);
+ }
+});
+
+test('A later edit invalidates an approved Word switch before cancellation even if both drafts are dirty',async()=>{
+ const e=setup(),confirmation=deferred(),started=deferred();
+ e.state.source={...document(),insertion:false};e.state.wordTicket=ticket;e.state.draftChanged=true;
+ let draft='y';
+ e.api.draftKey=()=>draft;
+ e.behavior(async action=>{
+  if(action==='wordWorkspaceStatus')return catalogStatus();
+  if(action==='confirmWordSessionSwitch'){started.resolve();return confirmation.promise;}
+ });
+ const switching=e.workspace.chooseDocument('word:B');
+ await started.promise;
+ draft='z';confirmation.resolve({discard:true});
+ assert.equal(await switching,false);
+ assert.equal(e.state.wordTicket,ticket);
+ assert.equal(e.calls.some(({action})=>action==='detach'||action==='wordDocumentOpen'),false);
+});

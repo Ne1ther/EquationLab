@@ -63,3 +63,43 @@ test('A failed or owner-only Word snapshot cannot start a copy preflight or audi
   assert.deepEqual(calls,[]);
  }
 });
+
+test('A zero-change preflight cannot reach Save Copy, while real default-only changes can',async()=>{
+ for(const kind of ['numbering','typography']){
+  for(const changed of [false,true]){
+   const {c}=fixture(),calls=[];
+   c.wordTicket=null;c.source.fileCopyGeneration=7;
+   c.native=async(action,payload)=>{
+    calls.push(action);
+    if(action.endsWith('Preflight'))return {summary:{ready:0,unchanged:1},[kind==='numbering'?'documentDefaultChanged':'presetChanged']:changed};
+    return null;
+   };
+   if(kind==='numbering')await c.window.nativeDocumentNumberingPlan('future');
+   else await c.window.nativeDocumentTypographyPlan('future');
+   await c.window.nativeApplyDocumentTool();
+   assert.equal(calls.some(action=>action.endsWith('Apply')),changed);
+  }
+ }
+});
+
+test('Desktop RPC sends the current compact setting on every Word and copy save, never on PowerPoint edits',async()=>{
+ const app=await readFile(new URL('../desktop/app.js',import.meta.url),'utf8');
+ const requests=[],context=vm.createContext({
+  sequence:0,pending:new Map(),source:{},window:{webkit:{messageHandlers:{native:{postMessage:r=>requests.push(r)}}}}
+ });
+ vm.runInContext(app.slice(app.indexOf('function native(action,'),app.indexOf('window.wordDocumentWorkspace=')),context);
+ for(const value of [undefined,true,false]){
+  context.window.getCompactInlineBox=value===undefined?undefined:()=>value;
+  for(const action of ['wordSessionSave','edit','save','saveBatch']){
+   context.source=action==='wordSessionSave'?{host:'word'}:{fileCopyGeneration:1};
+   const payload={input:'original.docx',edits:[{index:0,compactInline:false}]};
+   void context.native(action,payload);
+   const sent=requests.at(-1).payload;
+   assert.equal(sent.compactInline,value??true);
+   assert.equal(sent.edits[0].compactInline,false);assert.equal(Object.hasOwn(payload,'compactInline'),false);
+  }
+  context.source={host:'powerpoint'};
+  void context.native('wordSessionSave',{ticket:'ppt'});
+  assert.equal(Object.hasOwn(requests.at(-1).payload,'compactInline'),false);
+ }
+});

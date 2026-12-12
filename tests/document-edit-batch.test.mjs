@@ -9,6 +9,7 @@ import {fileURLToPath} from 'node:url';
 import JSZip from 'jszip';
 import {arrangeDocx,createDocx,editDocx,editDocxBatch,hash,inspectDocx,replaceDocxEquation} from '../src/document.mjs';
 import {auditDocx} from '../src/document-audit.mjs';
+import {desktopRequest} from '../src/desktop-rpc.mjs';
 import {applyTypography,preflightTypography} from '../src/document-typography.mjs';
 import {inspectOle,wrapNative} from '../src/native.mjs';
 
@@ -20,6 +21,36 @@ const source=await createDocx([
 const {objects}=await inspectDocx(source);
 const digit=objects[0].characters.find(item=>item.char==='3');
 const edit=(index,patch)=>({index,expectedNativeSha256:objects[index].nativeSha256,...patch});
+
+test('batch and file RPCs keep inline geometry and apply per-row overrides only to inline edits',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'el-inline-batch-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const original=await createDocx(['inline','inline','display','numbered-left','numbered-right','inline'].map((mode,i)=>({
+  latex:'x_i',layout:{mode},compactInline:i!==1
+ })),{fragment:true,numberingFamily:'mathtype'});
+ const input=join(root,'input.docx'),output=join(root,'out.docx');
+ await writeFile(input,original);
+ const before=(await inspectDocx(original)).objects;
+ const edits=before.slice(0,-1).map(o=>({index:o.index,expectedNativeSha256:o.nativeSha256,latex:'x_j'}));
+ async function heights(bytes){
+  const rows=(await inspectDocx(bytes,{wordPreviewLimits:true})).objects;
+  assert.deepEqual(rows.at(-1).ole,before.at(-1).ole);
+  assert.equal(rows.at(-1).nativeSha256,before.at(-1).nativeSha256);
+  return rows.slice(0,-1).map(o=>o.wordPreview.oldFrame.height);
+ }
+ assert.deepEqual(await heights((await editDocxBatch(original,edits)).bytes),[11,18,18,18,18]);
+ const payload={input,output,sourceSha256:hash(original),compactInline:true};
+ const {results}=await desktopRequest({action:'saveBatch',payload:{...payload,edits:edits.map(e=>e.index===0?{...e,compactInline:false}:e)}});
+ assert.equal(results.length,edits.length);
+ assert.deepEqual(await heights(await readFile(output)),[18,11,18,18,18]);
+ for(const action of ['save','edit']){
+  await desktopRequest({action,payload:{...payload,index:1,mode:'rebuild',latex:'x_j'}});
+  assert.equal((await heights(await readFile(output)))[1],11);
+ }
+ await assert.rejects(desktopRequest({action:'saveBatch',payload:{...payload,edits,compactInline:1}}),/compactInline/);
+ await assert.rejects(editDocxBatch(original,[{...edits[1],compactInline:null}]),/compactInline/);
+ assert.deepEqual(await readFile(input),original);
+});
 
 test('A document batch replaces separate formula regions and preserves the existing numbers, references and untouched Native',async()=>{
   const {bytes,results}=await editDocxBatch(source,[

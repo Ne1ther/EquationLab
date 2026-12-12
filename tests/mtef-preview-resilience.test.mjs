@@ -584,7 +584,7 @@ test('a size record before the second matrix cell cannot disappear when the firs
   }
 });
 
-test('a local pile ruler and explicit aligned row spacing stay in native layout',async()=>{
+test('a local pile ruler stays in native layout while explicit aligned row spacing round-trips cleanly',async()=>{
   const clean=makeOle(tex`\frac{\begin{gathered}ab\\cd\end{gathered}}{z}`),pile=all(clean).find(n=>n.type===4);
   const afterA=all(clean).find(n=>n.code===97).end,afterC=all(clean).find(n=>n.code===99).end;
   const tab=[2,4,151,9,0,9],ruler=[7,1,0,0,3];
@@ -598,7 +598,8 @@ test('a local pile ruler and explicit aligned row spacing stay in native layout'
 
   const aligned=makeOle(tex`\begin{aligned}a&=b\\c&=d\end{aligned}`),secondLine=all(aligned).find(n=>n.type===4).children.filter(n=>n.type===1)[1];
   const spaced=change(aligned,[{at:secondLine.start+1,end:secondLine.start+2,raw:[4,64,0]}]);
-  assert.throws(()=>oleLatex(spaced),diagnostic('native-layout',1));
+  assert.equal(oleLatex(spaced),tex`\begin{aligned}a&=b\\[2bp]c&=d\end{aligned}`);
+  assert.deepEqual(inspectOle(replaceOleLatex(spaced,oleLatex(spaced))).native,inspectOle(spaced).native);
   assert.ok((await renderNative(spaced,{raster:false})).height>1);
 });
 

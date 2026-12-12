@@ -132,7 +132,7 @@ struct FormulaSidebar: View {
         if isPowerPointDocument, let identity = snapshot.powerPointDocumentIdentity, !identity.isEmpty {
             return .powerpoint(identity)
         }
-        if let identity = snapshot.wordDocumentIdentity, !identity.isEmpty {
+        if snapshot.fileCopyGeneration == nil, let identity = snapshot.wordDocumentIdentity, !identity.isEmpty {
             return .word(identity)
         }
         if !snapshot.documentPath.isEmpty {
@@ -251,6 +251,25 @@ struct FormulaSidebar: View {
                         .help(sidebarDocumentTitle)
                         .accessibilityLabel(t(isPowerPointDocument ? "切换文档" : "切换 Word 文档"))
                         .accessibilityValue(sidebarDocumentTitle)
+                        if snapshot.fileCopyGeneration != nil {
+                            fileCopyConnection
+                        }
+                        if isPowerPointDocument && snapshot.powerPointRefreshFailed {
+                            Button {
+                                bridge.invoke("nativeRefreshPowerPointPresentation")
+                            } label: {
+                                Label(label("目录更新失败，仍显示上次的列表。点击重试", "Refresh failed. Showing the previous list. Retry"), systemImage: "arrow.clockwise")
+                                    .font(.caption)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .buttonStyle(.link)
+                            .disabled(!canRefreshWorkspace)
+                        } else if isPowerPointDocument && snapshot.powerPointSnapshotSource == "disk-fallback" {
+                            Label(label("当前显示上次保存版本", "Showing the last saved version"), systemImage: "clock.arrow.circlepath")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         if !isPowerPointDocument && snapshot.wordDocumentUnavailable {
                             Label(t("文档连接已结束，草稿已保留。"), systemImage: "exclamationmark.circle.fill")
                                 .font(.caption)
@@ -424,7 +443,9 @@ struct FormulaSidebar: View {
                             Button(t("复制 LaTeX")) {
                                 bridge.invoke("nativeCopyEquationLatex", argument: item.latex)
                             }.disabled(item.latex.isEmpty)
-                            if !showingFavorites {
+                            if showingFavorites {
+                                FavoriteManagementMenu(bridge: bridge, item: item, english: english)
+                            } else {
                                 if !isPowerPointDocument, snapshot.fileCopyGeneration == nil, let documentIdentity = snapshot.wordDocumentIdentity {
                                     Button(bridge.t("定位原文位置")) {
                                         bridge.revealWordFormula(item.id, documentIdentity: documentIdentity, revealToken: item.revealToken)
@@ -580,13 +601,36 @@ struct FormulaSidebar: View {
     }
 
     @ViewBuilder
+    private var fileCopyConnection: some View {
+        let writable = snapshot.openWordDocuments.filter { !$0.readOnly }
+        let connect = label("连接到 Word 中的文档", "Connect to a document in Word")
+        Label(label("文件副本 · 编辑后需另存", "File copy · Save edits as a copy"), systemImage: "doc.on.doc")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        if snapshot.wordWorkspaceConnected, let target = writable.first {
+            Group {
+                if writable.count == 1 {
+                    Button(connect) {
+                        bridge.invoke("nativeChooseWordDocument", argument: target.identity)
+                    }
+                    .help(target.name)
+                } else {
+                    Menu(connect) { wordDocumentMenuItems }
+                }
+            }
+            .controlSize(.small)
+            .disabled(documentSwitchUnavailable)
+        }
+    }
+
+    @ViewBuilder
     private var wordDocumentMenuItems: some View {
         if snapshot.openWordDocuments.isEmpty {
             Text(t(snapshot.wordWorkspaceConnected ? "没有打开的 Word 文档" : "尚未连接 Word"))
                 .foregroundStyle(.secondary)
         } else {
             ForEach(snapshot.openWordDocuments) { document in
-                let selected = !isPowerPointDocument && document.identity == snapshot.wordDocumentIdentity
+                let selected = !isPowerPointDocument && snapshot.isCurrentWordDocument(document.identity)
                 let duplicate = snapshot.openWordDocuments.filter { $0.name == document.name }.count > 1
                 let title = duplicate ? "\(document.name) (\(documentOrdinals[document.identity] ?? 1))" : document.name
                 Button {
@@ -651,7 +695,7 @@ struct FormulaSidebar: View {
 
     private func rowAccessibilityLabel(_ item: SidebarFormula, selected: Bool) -> String {
         let position = item.position ?? item.id + 1
-        if showingFavorites { return label("收藏公式 \(position)", "Favorite equation \(position)") }
+        if showingFavorites { return item.title ?? label("收藏公式 \(position)", "Favorite equation \(position)") }
 
         var parts = [label("文档位置 \(position)", "Equation at position \(position)")]
         if let number = item.numberText {
@@ -874,6 +918,9 @@ private struct SidebarFormulaRowView: View, Equatable {
                     .accessibilityHidden(true)
             } else {
                 VStack(alignment: .leading, spacing: 4) {
+                    if showingFavorites, let title = item.title {
+                        Text(title).font(.caption.weight(.medium)).lineLimit(1)
+                    }
                     if !showingFavorites {
                         HStack(spacing: 5) {
                             let isStale = !isPowerPointDocument && item.numberStatus == "stale"
@@ -1121,7 +1168,7 @@ private struct SidebarLoadProgressBanner: View {
 
 /// Renders a cached formula thumbnail immediately without main-thread lock contention.
 /// On cold cache miss, decodes off-thread via FormulaImageCache.prewarm so sidebar scrolling stays silky smooth.
-private struct FormulaThumbnailAsyncView: View {
+struct FormulaThumbnailAsyncView: View {
     let dataURI: String
     let cacheKey: NSString
     let latex: String
@@ -1175,15 +1222,19 @@ private struct FormulaThumbnailAsyncView: View {
         }
     }
 
+    func cardStyle(for thumbnail: FormulaThumbnail) -> FormulaThumbnailCardStyle {
+        FormulaThumbnailCardStyle.resolve(
+            backdrop: thumbnail.backdrop,
+            inkClassification: thumbnail.inkClassification,
+            darkMode: colorScheme == .dark,
+            surfacePreference: surfacePreference
+        )
+    }
+
     var body: some View {
         Group {
             if let thumbnail = activeThumbnail {
-                let style = FormulaThumbnailCardStyle.resolve(
-                    backdrop: thumbnail.backdrop,
-                    inkClassification: thumbnail.inkClassification,
-                    darkMode: colorScheme == .dark,
-                    surfacePreference: surfacePreference
-                )
+                let style = cardStyle(for: thumbnail)
                 let cardShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
                 Group {
                     if style.invertInk {

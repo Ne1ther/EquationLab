@@ -79,6 +79,24 @@ final class WorkbenchBatch1UITests: XCTestCase {
         XCTAssertEqual(WorkbenchMetrics.cornerRadius, 7)
     }
 
+    func testFavoriteIconChangesFromOutlineToSolidAtToolbarSize() throws {
+        for scheme in [ColorScheme.light, .dark] {
+            func render(filled: Bool) throws -> NSBitmapImageRep {
+                let icon = WorkbenchIcon(kind: .favorite, size: 14, filled: filled)
+                    .environment(\.colorScheme, scheme)
+                let renderer = ImageRenderer(content: icon)
+                renderer.scale = 2
+                return NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+            }
+            let outline = try render(filled: false)
+            let saved = try render(filled: true)
+            let x = outline.pixelsWide / 2, y = outline.pixelsHigh / 2
+            XCTAssertLessThan(try XCTUnwrap(outline.colorAt(x: x, y: y)).alphaComponent, 0.1)
+            XCTAssertGreaterThan(try XCTUnwrap(saved.colorAt(x: x, y: y)).alphaComponent, 0.9)
+            XCTAssertTrue((0..<y).contains { (outline.colorAt(x: x, y: $0)?.alphaComponent ?? 0) > 0.5 })
+        }
+    }
+
     func testSidebarThumbnailSurfacePreferenceAndSafeDarkInversion() throws {
         let suiteName = "app.equationlab.tests.sidebar-surface.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -100,6 +118,11 @@ final class WorkbenchBatch1UITests: XCTestCase {
         let monoThumb = FormulaThumbnail(image: monoBlack)
         XCTAssertEqual(monoThumb.backdrop, .light)
         XCTAssertEqual(monoThumb.inkClassification, .monochromeDark)
+        let favorite = FormulaThumbnailAsyncView(
+            dataURI: "", cacheKey: "favorite", latex: "x", placeholderText: "",
+            colorScheme: .dark, surfacePreference: .soft, selected: false, reduceMotion: true
+        )
+        XCTAssertEqual(favorite.cardStyle(for: monoThumb), .init(cardBackdrop: .softDark, invertInk: true))
         XCTAssertEqual(
             FormulaThumbnailCardStyle.resolve(backdrop: monoThumb.backdrop, inkClassification: monoThumb.inkClassification, darkMode: true, surfacePreference: .soft),
             FormulaThumbnailCardStyle(cardBackdrop: .softDark, invertInk: true)
@@ -122,6 +145,7 @@ final class WorkbenchBatch1UITests: XCTestCase {
         let coloredThumb = FormulaThumbnail(image: coloredDark)
         XCTAssertEqual(coloredThumb.backdrop, .light)
         XCTAssertEqual(coloredThumb.inkClassification, .chromaticDark)
+        XCTAssertEqual(favorite.cardStyle(for: coloredThumb), .init(cardBackdrop: .softChromaticGray, invertInk: false))
         XCTAssertEqual(
             FormulaThumbnailCardStyle.resolve(backdrop: coloredThumb.backdrop, inkClassification: coloredThumb.inkClassification, darkMode: true, surfacePreference: .soft),
             FormulaThumbnailCardStyle(cardBackdrop: .softChromaticGray, invertInk: false)

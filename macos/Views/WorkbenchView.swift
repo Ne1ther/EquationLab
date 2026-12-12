@@ -138,6 +138,7 @@ struct WorkbenchView: View {
         )
         return VStack(spacing: 0) {
             TemplateShelf(bridge: bridge)
+                .equatable()
             if bridge.showRuler {
                 EquationRuler(bridge: bridge)
                     .frame(height: 39)

@@ -6,7 +6,7 @@ import {createInterface} from 'node:readline';
 import {Readable} from 'node:stream';
 import {inspectOle,oleLatex,characters,patchRuler,readRuler} from './native.mjs';
 import {makeNewOle,factoryTypography,MATHTYPE_FACTORY_SOURCE} from './new-formula.mjs';
-import {createDocx,inspectDocx,editDocx,replaceDocxEquation,arrangeDocx,hash} from './document.mjs';
+import {createDocx,inspectDocx,editDocx,editDocxBatch,replaceDocxEquation,arrangeDocx,hash,compactInlineForEdit} from './document.mjs';
 import {editFormulaOle,readTypography,TYPOGRAPHY_SPACES,TYPOGRAPHY_EXTRA_SIZES} from './typography-native.mjs';
 import {renderNative,nativePdf,warmNativeRenderer,storedPreviewDataUrl} from './font-renderer.mjs';
 import {maxStoredPreviewBytes,previewDataUrl,storedPreviewType} from './preview-images.mjs';
@@ -128,7 +128,8 @@ async function storedImage(entry,type){
 // individual sidebar thumbnails are arriving, and reuse identical snapshots
 // across OLE activations. Recheck file identity before every reuse.
 const documentCache=createDocumentSnapshotCache({
- inspect:(buffer,options)=>inspectDocx(buffer,{...options,wordPreviewLimits:true}),readTypographyPreset:readTypographyPresetFromPackage,
+ inspect:(buffer,options)=>inspectDocx(buffer,{...options,wordPreviewLimits:true}),
+ readTypographyPreset:readTypographyPresetFromPackage,
  extractPreviews:async(bytes,paths)=>{
   const zip=await JSZip.loadAsync(bytes),images=Object.create(null);
   let remaining=maxResponseImageBytes;
@@ -487,6 +488,7 @@ export async function desktopRequest(request,execution={}) {
   return image?{...result,thumbnail:{nativeSha256,image}}:result;
  }
  if(action==='wordSessionSave'){
+  if(payload.compactInline!==undefined&&typeof payload.compactInline!=='boolean')throw Error('Invalid compactInline option');
   const session=await wordSession('native-read',{ticket:payload.ticket});
   checkedWordSource(session,payload.ticket);
   if(session.insertion===true)throw Error('Word insertion sessions cannot save over an existing equation');
@@ -500,7 +502,9 @@ export async function desktopRequest(request,execution={}) {
   const original=inspectOle(owner.ole).native,expected=Buffer.from(session.native,'base64');
   let same;try{same=expected.length>0&&expected.toString('base64')===session.native&&original.equals(expected);}finally{original.fill(0);expected.fill(0);}
   if(!same)throw Error('Word 会话源公式已变化，已阻止写回');
-  let o=owner,target,wordLayout;
+  // The staged owner is an artificial single-equation document. Only the
+  // bound Word paragraph can establish inline layout for an existing object.
+  let o=owner,layoutObject,target,wordLayout;
   if(payload.target!==undefined){
    const value=payload.target;
    if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!['index','expectedNativeSha256','documentIdentity'].includes(k))||!Number.isInteger(value.index)||value.index<0||typeof value.expectedNativeSha256!=='string'||!/^[a-f0-9]{64}$/.test(value.expectedNativeSha256)||typeof value.documentIdentity!=='string')throw Error('Word 保存目标无效');
@@ -519,13 +523,17 @@ export async function desktopRequest(request,execution={}) {
    else{
     if(session.document.scope!==undefined)throw Error('Word 文档快照尚未载入完整，已阻止写回');
     const document=await readDocument(session.document.path);o=document.objects[target.index];
+    layoutObject=o;
     wordLayout=o?.wordPreview;
    }
    if(!o||o.mainDocument!==true||o.parseError||o.nativeSha256!==target.expectedNativeSha256)throw Error('Word 保存目标已变化，已阻止写回');
   }
   if(!existingNumberOnly&&o===owner&&session.document?.path){
    const document=await readDocument(session.document.path),bound=document.objects[session.document.index];
-   if(bound?.mainDocument&&bound.nativeSha256===owner.nativeSha256)wordLayout=bound.wordPreview;
+   if(bound?.mainDocument&&bound.nativeSha256===owner.nativeSha256){
+    layoutObject=bound;
+    wordLayout=bound.wordPreview;
+   }
   }
   if(session.document?.scope==='selection'&&!existingNumberOnly)wordLayout={...wordLayout,pendingOwnerCapture:true};
   assertEditableFormula(o);
@@ -540,7 +548,8 @@ export async function desktopRequest(request,execution={}) {
    preview=numberOnlyPreview;
    if(needsThumbnail)png=(await renderNative(owner.ole,thumbnailSize).catch(()=>null))?.png;
   }else{
-   ({png,...preview}=await nativePdf(ole,{forWord:true,wordLayout,thumbnail:needsThumbnail?thumbnailSize:undefined}));
+   const compactInline=session.host!=='powerpoint'&&!numbering&&await compactInlineForEdit(layoutObject,payload.compactInline);
+   ({png,...preview}=await nativePdf(ole,{forWord:true,wordLayout,compactInline,thumbnail:needsThumbnail?thumbnailSize:undefined}));
   }
   if(png)cacheThumbnail(nativeSha256,previewDataUrl(png));
   const result=await wordSession('native-complete',{ticket:payload.ticket,session:session.session,native:submittedNative,...preview,...target?{target}:{},...numbering?{numbering}:{}});
@@ -663,10 +672,18 @@ export async function desktopRequest(request,execution={}) {
   const updated=applyRuler(editExistingFormula(o.ole,{...payload,mode:payload.mode==='rebuild'?'rebuild':'characters'}),payload),latex=oleLatex(updated),p=await renderFormulaPreview(()=>renderNative(updated,{raster:false}));
   return {latex,nativeSha256:hash(inspectOle(updated).native),svg:p.svg,warnings:p.warnings};
  }
- if(action==='edit') {
+ if(action==='edit'||action==='save'||action==='saveBatch') {
   const input=await realpath(payload.input),output=await documentCopyPath(input,payload.output);
   const buffer=await readDocumentBytes(input,payload.sourceSha256);
-  const bytes=payload.mode==='characters'?await editDocx(buffer,payload.index,payload.replacements,{typography:payload.typography,ruler:payload.ruler}):await replaceDocxEquation(buffer,payload.index,payload.latex,{typography:payload.typography,ruler:payload.ruler});
+  if(action==='saveBatch'){
+   const {bytes,results}=await editDocxBatch(buffer,payload.edits,{compactInline:payload.compactInline});
+   const {objects}=await inspectDocx(bytes,{nativeIndexOnly:true});
+   if(results.some(row=>objects[row.index]?.nativeSha256!==row.afterNativeSha256))throw Error('原生公式写回校验失败，未保存');
+   await writeDocumentCopy(input,output,bytes);
+   return {path:output,bytes:bytes.length,results};
+  }
+  const options={typography:payload.typography,ruler:payload.ruler,compactInline:payload.compactInline};
+  const bytes=payload.mode==='characters'?await editDocx(buffer,payload.index,payload.replacements,options):await replaceDocxEquation(buffer,payload.index,payload.latex,options);
   const checked=await inspectDocx(bytes),o=checked.objects[payload.index];
   if(!o?.nativeSha256||o.parseError)throw Error('原生公式写回校验失败，未保存');
   await writeDocumentCopy(input,output,bytes);return {path:output,bytes:bytes.length,latex:o.latex,nativeSha256:o.nativeSha256};

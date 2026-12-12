@@ -11,6 +11,7 @@ import JSZip from 'jszip';
 import { createDocx, hash, inspectDocx } from '../src/document.mjs';
 import { makeNewOle } from '../src/new-formula.mjs';
 import { inspectOle } from '../src/native.mjs';
+import { renderNative } from '../src/font-renderer.mjs';
 
 const execFileAsync = promisify(execFile);
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -133,6 +134,70 @@ test('inspect preserves default JSON output and supports --summary, --offset/--l
 
   // 6. Conflicting flag combinations are rejected.
   await assert.rejects(runSkill(['inspect', inputPath, '--summary', '--limit', '2']), /cannot be combined/);
+});
+
+test('Skill create defaults to compact inline, accepts document and equation overrides, and forwards cli edit-batch', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'el-skill-create-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const spec = join(dir, 'spec.json'), input = join(dir, 'in.docx'), output = join(dir, 'out.docx');
+  const create = async (body, path) => {
+    await writeFile(spec, JSON.stringify(body));
+    return runSkill(['create', spec, path]);
+  };
+  const inspect = async path => (await inspectDocx(await readFile(path), { wordPreviewLimits: true })).objects;
+  const heights = rows => rows.map(row => row.wordPreview.oldFrame.height);
+  const item = { latex: 'x_j' };
+  await assert.rejects(create({ compactInline: 1, equations: [item] }, input), /compactInline/);
+  await assert.rejects(create({ equations: [{ ...item, compactInline: null }] }, input), /compactInline/);
+  const generated = await create({ equations: [
+    item, { ...item, compactInline: false }, { ...item, layout: { mode: 'display' } },
+    { ...item, layout: { mode: 'numbered-right' }, compactInline: true },
+  ] }, input);
+  const rows = await inspect(input);
+  assert.deepEqual(heights(rows), [11, 18, 18, 18]);
+  await create({ compactInline: false, equations: [item, { ...item, compactInline: true }] }, output);
+  assert.deepEqual(heights(await inspect(output)), [18, 11]);
+  await writeFile(spec, JSON.stringify({ sourceSha256: generated.outputSha256, edits: [
+    { index: 1, expectedNativeSha256: rows[1].nativeSha256, latex: 'x_i', compactInline: true },
+  ] }));
+  const edited = join(dir, 'edited.docx');
+  await execFileAsync('sh', [join(repoRoot, 'skills/equation-lab/scripts/run'), 'cli', 'edit-batch', input, spec, edited]);
+  const revised = await inspect(edited);
+  assert.equal(revised[1].wordPreview.oldFrame.height, 9.75);
+  assert.equal(revised[0].nativeSha256, rows[0].nativeSha256);
+});
+
+test('Skill typography compacts alone or with font and size changes and the second pass is byte-identical', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'el-skill-compact-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const spec = join(dir, 'spec.json'), input = join(dir, 'input.docx');
+  const original = await createDocx(['inline', 'display', 'numbered-left'].map(mode => ({ latex: 'x_i', layout: { mode } })), { fragment: true });
+  await writeFile(input, original);
+  const transact = async (path, options, output) => {
+    await writeFile(spec, JSON.stringify({ sourceSha256: hash(await readFile(path)), ...options }));
+    return runSkill(['typography', path, spec, output]);
+  };
+  await assert.rejects(transact(input, { compactInline: 'true' }, join(dir, 'invalid.docx')), /compactInline/);
+  for (const combined of [false, true]) {
+    const path = join(dir, combined + '.docx'), copy = join(dir, combined + '-again.docx');
+    const options = { compactInline: true };
+    if (combined) options.typography = { fullSize: 14, styles: { 3: { font: 'Arial', style: 2 } } };
+    const first = await transact(input, options, path);
+    assert.equal(first.summary.ready, combined ? 3 : 1);
+    const bytes = await readFile(path);
+    const { objects } = await inspectDocx(bytes, { wordPreviewLimits: true });
+    const before = (await inspectDocx(original)).objects;
+    for (const row of objects) {
+      if (combined) assert.equal(row.typography.sizes[0].value, '14');
+      else assert.deepEqual(row.ole, before[row.index].ole);
+      const expected = await renderNative(row.ole, { raster: false, compactInline: row.index === 0 });
+      assert.equal(row.wordPreview.oldFrame.height, expected.height);
+    }
+    const again = await transact(path, options, copy);
+    assert.equal(again.changed, false);
+    assert.deepEqual(again.summary, { selected: 3, ready: 0, unchanged: 3, skipped: 0 });
+    assert.deepEqual(await readFile(copy), bytes);
+  }
 });
 
 test('single-process typography transaction enforces sourceSha256, allowSkipped guard, and writes verified new copy', async t => {

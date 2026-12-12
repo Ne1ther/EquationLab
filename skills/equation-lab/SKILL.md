@@ -23,6 +23,8 @@ A single inspection gives each formula's zero-based index, location (`part` or `
 
 Combine multiple edits to existing DOCX equations into one `edit-batch` call. Prefer the single-process `typography` and `numbering` transactions over two-step `plan-*` / `apply-*` so preview renders stay cached in one process; by default they refuse to write when any target is `skipped` unless `"allowSkipped": true` is set explicitly. Reuse the first inventory for operations on that version, and inspect the new copy after any structural change. Use single-index detail queries only for the chosen equation's characters, ruler, or typography.
 
+`create` uses compact inline boxes by default. Set `"compactInline": false` to keep classic padding. To tighten existing inline equations without changing Native data, run `typography` with `{"sourceSha256":"<hash from inspect>","compactInline":true}`.
+
 Each write operation creates a new `.docx` filename and never overwrites the source. Use live Word to resolve actual SEQ/REF field values, pagination, locking, or tracked changes.
 
 ## Verify and return the result
