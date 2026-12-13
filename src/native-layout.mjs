@@ -15,6 +15,7 @@ const {tables}=JSON.parse(readFileSync(new URL('./native-spacing-tables.json',im
 const {jstat,integralOverlays,jointGeometry}=JSON.parse(readFileSync(new URL('./native-template-pieces.json',import.meta.url)));
 const text=n=>n.getText?.()??n.childNodes?.map(text).join('')??'';
 const isInvisibleOperator=n=>n?.kind==='mo'&&/^[\u2061-\u2064]+$/.test(text(n));
+const isSpacingAtom=n=>n.kind!=='mspace'&&!isInvisibleOperator(n);
 const isBigOpNode=n=>{
  const base=['msub','msup','msubsup','munder','mover','munderover'].includes(n?.kind)?n.childNodes?.[0]:n;
  if(base?.kind!=='TeXAtom'||base.texClass!==1)return false;
@@ -72,9 +73,9 @@ export function createNativeLayout(prefs,full,nativeFaces,{functionFace:explicit
  // Function Full probes include style: Variable Italic often appears first
  // with the same family and must not replace Function Regular metrics.
  const functionStyle=prefs?.styles[1],functionFace=explicitFunctionFace??nativeFaces.find(f=>f.font===functionStyle?.font&&f.style===functionStyle?.style);
- const boundaryGap=(a,b,ratio,spacing)=>{
+ const boundaryGap=(a,b,ratio)=>{
   if(!a||!b)return 0;
-  const ef=spacing??tables[ratio<.9?1:0]?.[a-1]?.[b-1]??1,coefficient={2:16,3:22,4:27,5:100,6:200,7:8}[ef];if(!coefficient)return 0;
+  const ef=tables[ratio<.9?1:0]?.[a-1]?.[b-1]??1,coefficient={2:16,3:22,4:27,5:100,6:200,7:8}[ef];if(!coefficient)return 0;
   const baseAdvance=(functionFace?.glyphs?.[32]?.advance??250)*full32/1000;
   const advance=Math.trunc(baseAdvance*Math.trunc(full32*ratio)/full32),scaled=Math.trunc(advance*coefficient*4/100),factor=G([a,b].some(c=>c===5||c===6)?16:17)??3200;
   return Q((Math.trunc(factor*scaled/100)>>5)/(32*full));
@@ -239,24 +240,40 @@ export function createNativeLayout(prefs,full,nativeFaces,{functionFace:explicit
    return super.getBaseWidth()+gap;
   }
   isIntegralBase(){return !!glyphFace(baseGlyph(this.baseChild.node))?.stixIntegral;}
+  isCapitalBase(){return !!glyphFace(this.baseCore.node)?.mathCapital;}
+  capitalScriptClearance(script,x,y){
+   const base=this.baseCore.node;
+   const lead=firstGlyph(script.node),sg=glyphMetrics(lead),bg=glyphMetrics(base);
+   if(!bg||!sg)return 0;
+   const ratio=nativeRatio(base),unit=ratio/1000;
+   return unit*outlineLetterClearance(bg,sg,x/unit,nativeRatio(lead)/ratio,y/unit);
+  }
   getBaseWidth(){
    if(this.isIntegralBase()){
     if(this.node.kind==='msub')return this.nativeScriptX(this.scriptChild,true);
     if(this.node.kind==='msup')return this.nativeScriptX(this.scriptChild,false);
     if(this.subChild&&this.supChild)return this.nativeScriptX(this.subChild,true);
    }
-   return super.getBaseWidth()+(P(5,nativeRatio(this.baseChild.node))??0);
+   const width=super.getBaseWidth()+(P(5,nativeRatio(this.baseChild.node))??0);
+   // With both scripts MathJax places the lower at width and the upper
+   // at width + adjusted IC. Single scripts use getOffset instead.
+   if(this.subChild&&this.supChild&&this.isCapitalBase())return width+this.capitalScriptClearance(this.subChild,width,this.getUVQ()[1]);
+   return width;
   }
   getAdjustedIc(){
    if(this.isIntegralBase()){
     if(this.subChild&&this.supChild)return Math.max(0,this.nativeScriptX(this.supChild,false)-this.nativeScriptX(this.subChild,true));
     if(this.node.kind==='msup')return 0;
    }
-   return super.getAdjustedIc();
+   const ic=super.getAdjustedIc();
+   if(this.subChild&&this.supChild&&this.isCapitalBase())return ic+this.capitalScriptClearance(this.supChild,this.getBaseWidth()+ic,this.getUVQ()[0]);
+   return ic;
   }
   getOffset(){
    if(this.isIntegralBase()&&this.node.kind==='msup')return [0,this.getU()];
-   return super.getOffset();
+   if(!this.isCapitalBase())return super.getOffset();
+   const [x,y]=super.getOffset();
+   return [x+this.capitalScriptClearance(this.scriptChild,this.getBaseWidth()+x,y),y];
   }
   getU(){
    const ratio=nativeRatio(this.baseChild.node),prime=/[′″‴‵‶‷]/.test(text(this.scriptChild?.node??{}));
@@ -395,8 +412,95 @@ export function createNativeLayout(prefs,full,nativeFaces,{functionFace:explicit
  factory.setNodeClass('mfrac',Fraction);factory.setNodeClass('msqrt',rootClass(SVGmsqrt));factory.setNodeClass('mroot',rootClass(SVGmroot));factory.setNodeClass('mtable',Table);factory.setNodeClass('msub',scriptClass(SVGmsub));factory.setNodeClass('msup',scriptClass(SVGmsup));factory.setNodeClass('msubsup',scriptClass(SVGmsubsup));
  factory.setNodeClass('mover',markClass(SVGmover));factory.setNodeClass('munder',markClass(SVGmunder));factory.setNodeClass('munderover',markClass(SVGmunderover));
  factory.setNodeClass('mrow',RulerRow);
+ // Horizontal ink in the parent's em, relative to the operand's origin.
+ // Script widths include trailing scriptspace and possibly italic correction.
+ // Use the same offsets as SVG placement to find which stroke actually ends
+ // the operand, including when the shorter script has the wider ink.
+ function operandInk(wrapper){
+  const {node}=wrapper,glyph=glyphMetrics(node),{rscale}=wrapper.getOuterBBox();
+  if(glyph)return [glyph.left*rscale/1000,glyph.right*rscale/1000];
+  let offsets;
+  if(node.kind==='msubsup'){
+   const x=wrapper.getBaseWidth();
+   offsets=[0,x,x+wrapper.getAdjustedIc()];
+  }else if(node.kind==='msub'||node.kind==='msup'){
+   offsets=[0,wrapper.getBaseWidth()+wrapper.getOffset()[0]];
+  }else if(node.getProperty('elNativePrime')){
+   offsets=[0,wrapper.primeGeometry().x];
+  }else if(!['TeXAtom','inferredMrow','mrow','mstyle'].includes(node.kind)){
+   return null;
+  }
+  let left=Infinity,right=-Infinity,x=0;
+  for(const [i,child] of wrapper.childNodes.entries()){
+   const box=child.getOuterBBox(),origin=offsets?.[i]??x+box.L*box.rscale;
+   x+=(box.L+box.w+box.R)*box.rscale;
+   if(!isSpacingAtom(child.node))continue;
+   const ink=operandInk(child);
+   if(!ink)return null;
+   left=Math.min(left,origin+ink[0]);right=Math.max(right,origin+ink[1]);
+  }
+  return left<=right?[left*rscale,right*rscale]:null;
+ }
+ function isAlignedRightCell(node){
+  let current=node.parent;
+  while(current&&['TeXAtom','inferredMrow','mrow','mstyle'].includes(current.kind))current=current.parent;
+  if(current?.kind!=='mtd')return false;
+  const row=current.parent,table=row?.parent;
+  return row?.kind==='mtr'&&table?.kind==='mtable'&&table.getProperty('elPile')&&row.childNodes.length===2&&row.childNodes[1]===current;
+ }
+ function balanceEqualities(row,indices){
+  const atoms=row.childNodes.filter(child=>isSpacingAtom(child.node));
+  const alignedRight=isAlignedRightCell(row.node);
+  for(const i of indices){
+   const eq=atoms[i],right=atoms[i+1],left=i?atoms[i-1]:null;
+   const before=eq.node.getProperty('elGap'),after=right?.node.getProperty('elGap');
+   if(alignedRight&&!(before>0)&&after>0&&(!left||!text(left.node).trim())){
+    const eqInk=operandInk(eq),rightInk=operandInk(right);
+    if(!eqInk||!rightInk)continue;
+    const eqBox=eq.getOuterBBox(),rightBox=right.getOuterBBox();
+    const lead=eqInk[0],trail=eqBox.w*eqBox.rscale-eqInk[1];
+    const rightBlank=trail+rightInk[0];
+    const gap=after*rightBox.rscale;
+    const leftCell=row.parent?.parent?.childNodes?.[0]?.childNodes?.[0];
+    const leftInk=leftCell?operandInk(leftCell):null;
+    const leftBox=leftInk?leftCell.getOuterBBox():null;
+    const leftTrail=leftBox?Math.max(0,leftBox.w*leftBox.rscale-leftInk[1]):0;
+    const target=Math.max(rightBlank,leftInk?leftTrail+gap+lead:gap+(lead+trail)/4);
+    right.bbox.L=(target-rightBlank)/rightBox.rscale;
+    continue;
+   }
+   if(!left||!(before>0&&after>0))continue;
+   const leftInk=operandInk(left),eqInk=operandInk(eq),rightInk=operandInk(right);
+   if(!leftInk||!eqInk||!rightInk)continue; // Keep both table gaps when either edge is unknown.
+   const leftBox=left.getOuterBBox(),eqBox=eq.getOuterBBox(),rightBox=right.getOuterBBox();
+   const lead=eqInk[0],trail=eqBox.w*eqBox.rscale-eqInk[1];
+   const leftBlank=leftBox.w*leftBox.rscale-leftInk[1]+lead,rightBlank=trail+rightInk[0];
+   // Keep half the average equals bearing for optical clearance. At low
+   // spacing preferences the wider blank sets the minimum for both sides.
+   const gap=Math.max(before*eqBox.rscale,after*rightBox.rscale);
+   const target=Math.max(leftBlank,rightBlank,gap+(lead+trail)/4);
+   eq.bbox.L=(target-leftBlank)/eqBox.rscale;
+   right.bbox.L=(target-rightBlank)/rightBox.rscale;
+  }
+ }
  // Native boundary spacing is supplied for every atom, not only MathML mo.
- for(const kind of factory.getKinds()){const Base=factory.getNodeClass(kind);factory.setNodeClass(kind,class extends Base{getSpace(){const gap=this.node.getProperty('elGap');if(gap===undefined)super.getSpace();else {this.bbox.L=gap;this.bbox.R=0;}} computeBBox(bbox,recompute){super.computeBBox(bbox,recompute);bbox.w+=this.node.getProperty('elCharWidth')??0;const clearance=this.node.getProperty('elLetterClearance');if(clearance!==undefined)bbox.w+=clearance-bbox.ic;}});}
+ for(const kind of factory.getKinds()){
+  const Base=factory.getNodeClass(kind);
+  factory.setNodeClass(kind,class extends Base{
+   getSpace(){
+    const gap=this.node.getProperty('elGap');
+    if(gap===undefined)super.getSpace();else {this.bbox.L=gap;this.bbox.R=0;}
+   }
+   computeBBox(bbox,recompute){
+    const equalities=this.node.getProperty('elNumericEquals');
+    if(equalities)balanceEqualities(this,equalities);
+    super.computeBBox(bbox,recompute);
+    bbox.w+=this.node.getProperty('elCharWidth')??0;
+    const clearance=this.node.getProperty('elLetterClearance');
+    if(clearance!==undefined)bbox.w+=clearance-bbox.ic;
+   }
+  });
+ }
  const postFilter=({data})=>{
   data.root.walkTree(node=>{
    if(node.kind==='mo'){
@@ -413,11 +517,12 @@ export function createNativeLayout(prefs,full,nativeFaces,{functionFace:explicit
    if(node.kind==='menclose'){const notation=node.attributes.get('notation')??'',strike=/strike/.test(notation);node.attributes.set('data-thickness',Math.max(0,P(strike?26:25)??.04)+'em');node.attributes.set('data-padding',Math.max(0,P(20)??.1)+'em');}
    if(node.kind==='mtable')node.setProperty('useHeight',false);
    if(node.kind==='mrow'||node.kind==='inferredMrow'){
-    const children=node.childNodes.filter(c=>c.kind!=='mspace'&&!isInvisibleOperator(c));
+    const children=node.childNodes.filter(isSpacingAtom);
     const leftClasses=children.map(c=>tokenClass(c,'left')),rightClasses=children.map(c=>tokenClass(c,'right'));
+    const numericEquals=[];
     for(let i=0;i<leftClasses.length;i++)if(leftClasses[i]===5&&(!i||[4,5,6,7,9].includes(rightClasses[i-1])||[6,8,9].includes(leftClasses[i+1]))){leftClasses[i]=4;rightClasses[i]=4;}
     children.forEach((child,i)=>{
-     const rawRatio=nativeRatio(child),previous=children[i-1],previousGlyph=glyphMetrics(previous);
+     const rawRatio=nativeRatio(child),previous=children[i-1],previousGlyph=glyphMetrics(previous),glyph=glyphMetrics(child);
      const ratio=isBigOpNode(child)&&previous&&!isBigOpNode(previous)?nativeRatio(previous):isBigOpNode(child)?Math.min(1,rawRatio):rawRatio;
      let gap=i?boundaryGap(rightClasses[i-1],leftClasses[i],ratio):0;
      // Ensure a leading italic descender (e.g. f after \iint_D) clears the
@@ -427,31 +532,35 @@ export function createNativeLayout(prefs,full,nativeFaces,{functionFace:explicit
       const leadGlyph=glyphMetrics(firstGlyph(child));
       if(leadGlyph&&leadGlyph.left<0)gap=Math.max(gap,(-leadGlyph.left)/1000*ratio+.06*ratio);
      }
-     if(ratio>=.9&&leftClasses[i]===1&&text(previous??{})==='='&&previousGlyph&&glyphMetrics(child)){
-      // WMF draws equals-to-number with the smaller clearance measured
-      // from the relation ink. Preserve operator spacing preferences.
-      const trailingBearing=Math.max(0,previousGlyph.advance-previousGlyph.right)/1000*nativeRatio(previous);
-      gap=Math.max(0,boundaryGap(6,1,ratio,2)-trailingBearing);
-     }else if(ratio>=.9&&gap>0&&((leftClasses[i]===5&&/^[×⋅·]$/.test(text(child)))||(rightClasses[i-1]===5&&/^[×⋅·]$/.test(text(previous??{}))))){
+     // Give the serif or swash room before an opening fence (half a thin space).
+     if(leftClasses[i]===7&&glyphFace(previous)?.mathCapital)gap+=ratio/12;
+     if(ratio>=.9&&leftClasses[i]===6&&text(child)==='='&&children[i+1]){
+      if(previous&&(rightClasses[i-1]===1||leftClasses[i+1]===1))numericEquals.push(i);
+      else if(i===0&&leftClasses[i+1]===1&&isAlignedRightCell(node))numericEquals.push(0);
+     }
+     if(ratio>=.9&&gap>0&&((leftClasses[i]===5&&/^[×⋅·]$/.test(text(child)))||(rightClasses[i-1]===5&&/^[×⋅·]$/.test(text(previous??{}))))){
       // Multiplication dot/cross operators (×, ·) carry wide glyph sidebearings
       // in Symbol/STIX; trim double-counted bearings to match WMF ink clearance.
-      const curGlyph=glyphMetrics(child);
       const prevTrail=previousGlyph?Math.max(0,previousGlyph.advance-previousGlyph.right)/1000*nativeRatio(previous):0;
-      const curLead=curGlyph?Math.max(0,curGlyph.left)/1000*ratio:0;
+      const curLead=glyph?Math.max(0,glyph.left)/1000*ratio:0;
       gap=Math.max(0,gap-prevTrail-curLead);
      }
-     const next=children[i+1],nextLetter=next?.getProperty('elNativePrime')?baseGlyph(next):next;
-     // Consecutive same-face letters step by the glyph advance. The TeX
-     // italic correction is still useful for a letter carrying a script.
-     const glyph=glyphMetrics(child),nextGlyph=glyphMetrics(nextLetter);
-     const variant=glyph&&child.attributes.get('mathvariant');
-     if(rightClasses[i]===2&&leftClasses[i+1]===2&&glyph&&nextGlyph&&ratio===nativeRatio(nextLetter)&&variant===nextLetter.attributes.get('mathvariant')){
-      const widthAdjustment=P(18,ratio)??0,gapAfter=boundaryGap(2,2,ratio);
-      const advance=glyph.advance+1000*(gapAfter+widthAdjustment)/ratio;
-      child.setProperty('elLetterClearance',outlineLetterClearance(glyph,nextGlyph,advance)/1000);
+     if(rightClasses[i]===2&&leftClasses[i+1]===2&&glyph){
+      const next=children[i+1],nextLetter=baseGlyph(['msub','msup','msubsup'].includes(next.kind)?next.childNodes[0]:next);
+      const nextGlyph=glyphMetrics(nextLetter);
+      if(nextGlyph){
+       const nextRatio=nativeRatio(nextLetter),gapAfter=boundaryGap(2,2,nextRatio);
+       const advance=glyph.advance+1000*(gapAfter+(P(18,ratio)??0))/ratio;
+       const clearance=outlineLetterClearance(glyph,nextGlyph,advance,nextRatio/ratio);
+       // Preserve the compact advance for same-face letters and primes.
+       // Across faces or before scripts only widen a colliding pair.
+       const compact=(nextLetter===next||next.getProperty('elNativePrime'))&&ratio===nextRatio&&glyphFace(child)===glyphFace(nextLetter);
+       if(compact||clearance>Math.max(0,glyph.right-glyph.advance))child.setProperty('elLetterClearance',clearance/1000);
+      }
      }
      child.setProperty('elGap',gap);const width=P(18,nativeRatio(child));if(width&&child.getProperty('equationNativeSize'))child.setProperty('elCharWidth',width);
     });
+    if(numericEquals.length)node.setProperty('elNumericEquals',numericEquals);
    }
   });
  };

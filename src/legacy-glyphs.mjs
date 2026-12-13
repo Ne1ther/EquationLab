@@ -1,6 +1,6 @@
 // MathType 7.8's shipped MathJax-LaTeX / Texvc translator rules identify
-// these MTCode private characters. Unicode outlines come from licensed STIX,
-// while the original MTCode/font/position remain intact on a read or no-op save.
+// these MTCode private characters. Preview outlines are resolved separately
+// so the original MTCode/font/position remain intact on a read or no-op save.
 const doubleStruckExceptions={2:0x2102,7:0x210d,13:0x2115,15:0x2119,16:0x211a,17:0x211d,25:0x2124};
 const scriptExceptions={1:0x212c,4:0x2130,5:0x2131,7:0x210b,8:0x2110,11:0x2112,12:0x2133,17:0x211b};
 export function legacyGlyph(code){

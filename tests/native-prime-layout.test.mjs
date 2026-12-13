@@ -82,6 +82,22 @@ test('Identity matrix redraw keeps original letter, relation and full-size prime
  }
 });
 
+test('Math capitals clear adjacent italic strokes and scripts without widening ordinary scripts',async()=>{
+ for(const [latex,scriptX] of [
+  [tex`\mathbb{Q}f`],[tex`\mathbb{Q}j`],[tex`\mathcal{A}x`],[tex`\mathcal{D}^f`],
+  [tex`\mathbb{Q}f^2`],[tex`\mathcal{D}_i^f`],
+  [tex`\mathbb{R}^n`,800.1],[tex`\mathbb{E}_X`,745.1],[tex`\mathcal{L}_2`,768.1]
+ ]){
+  const preview=await renderNative(makeNewOle(latex),{raster:false});
+  const {vector}=vectorPdfRequest(preview.svg,preview.width,preview.height);
+  assert.ok(vector.length>=2,latex);
+  assert.equal(await overlapPixels(preview),0,latex);
+  // Original 12 pt script origins in 1/1000 em. A blanket increase in
+  // script spacing would pass the collision check but lose the fit.
+  if(scriptX!==undefined)near(vector[1].matrix[4],scriptX,1,latex);
+ }
+});
+
 test('The original MathType Identity matrix redraws and rebuilds from the historical Word copy',localLegacyOptions,async()=>{
  const file=new URL('../.local/word-catalog-skill-20261120/skill-编号完成.docx',import.meta.url);
  const zip=await JSZip.loadAsync(await readFile(file)),source=await zip.file('word/embeddings/oleObject6.bin').async('nodebuffer');

@@ -1,5 +1,17 @@
 # 版本记录
 
+## 0.8.7 · build125
+
+- **双线体 `\mathbb{}` 与花体 `\mathcal{}` 统一经典衬线数学字形（#7）**。保持底层 MTEF 二进制字节与 Windows MathType 兼容不变，将 Mac 端 SVG / PNG / Word 矢量 PDF 预览中的 `Euclid Math Two`（`\mathbb{A–Z}`）与 `Euclid Math One`（`\mathcal{A–Z}`）统一改用内置开源 MathJax AMS 衬线黑板粗体与 Calligraphic 矢量轮廓（Apache-2.0），彻底消除缺失商业字体时回退为 Helvetica / Menlo 等宽字体 / Apple Symbols 或细线无衬线紧贴方括号的问题；补充跨字体相邻斜体与上标轮廓避让，确保 `\mathbb{Q}f`、`\mathcal{A}x`、`\mathcal{D}^f` 等组合零笔画重叠。
+- **数字等式与多行 `aligned` 等号左右间距对称修复（#7）**。移除等号后接数字的过度压缩特例，改为按真实边缘墨迹对称平衡左右间隙：`v = 1 m/s`、`v = 2 m/s`、`1 = 1^2`、`x_1 = 2` 等单行与复合上下标公式等号左右精确一致，`\begin{aligned} v &= 1 \\ v &= 2 \end{aligned}`、`x_1 &= 1^2` 等多行等式在保持等号列严格垂直对齐的同时实现逐行左右平衡，并完整联动自定义运算符间距偏好。
+- **离线 WebKit CI 超时加固**。放宽 `desktop-preview-panels.test.mjs` 中的 `swiftc` 编译超时阈值，减少 macOS 共享 runner 并发构建下的偶发超时抖动。
+
+- **Unified classic serif `\mathbb{}` & `\mathcal{}` outlines on macOS (#7).** Keeps underlying MTEF bytes untouched for Windows MathType compatibility while mapping `Euclid Math Two` (`\mathbb{A–Z}`) and `Euclid Math One` (`\mathcal{A–Z}`) in macOS SVG, PNG, and Word vector PDF previews to bundled open-source MathJax AMS blackboard-bold and Calligraphic vector outlines (Apache-2.0), eliminating mixed Helvetica / Menlo / Apple Symbols fallbacks and tight bracket spacing; extends cross-font outline clearance so adjacent italics and superscripts (such as `\mathbb{Q}f`, `\mathcal{A}x`, `\mathcal{D}^f`) render with zero stroke overlap.
+- **Symmetric equals-sign spacing across numbers, scripts, and `aligned` rows (#7).** Replaces the over-compressed equals-to-digit rule with ink-edge balancing so `v = 1 m/s`, `v = 2 m/s`, `1 = 1^2`, `x_1 = 2`, and multi-line `aligned` rows maintain symmetric left/right clearance while preserving exact column alignment and operator-spacing preferences.
+- **More resilient macOS WebKit CI timing.** Widens the `swiftc` compile timeout in `desktop-preview-panels.test.mjs` to avoid spurious timeouts on busy macOS runners.
+
+[下载 0.8.7 · Download 0.8.7](https://github.com/Ne1ther/EquationLab/releases/tag/v0.8.7)
+
 ## 0.8.6 · build124
 
 - **长文档批量排版去重提速与 DOCX 引擎加固**。批量改字号/字体与一键瘦身改用按唯一公式与渲染参数去重缓存（8 MiB 预算逐项 FIFO 淘汰），并复用关系 ID / 文件名分配器与全故事字段书签索引：160 条（10 种复杂公式）统一改 14 pt 实测总耗时由 `5.26 s` 降至 `1.02 s`（下降约 **80.7%**，渲染助手调用 `320 → 10` 次），500 条不同公式提速 **13.8%**。同步修复三项存量 DOCX 边界：按主文档 `.rels` 关系统一枚举全故事部件（涵盖非标准文件名页眉/页脚的书签与 REF 更新）、OPC ZIP 部件与 Override 大小写不敏感防重名、以及窄页页眉/页脚与保留首行缩进（含样式继承）段落的精确限宽。

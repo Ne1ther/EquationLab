@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp, mkdir, writeFile, readFile, access, symlink, rm, realpath, readlink} from 'node:fs/promises';
+import {cp, mkdtemp, mkdir, writeFile, readFile, access, symlink, rm, realpath, readlink} from 'node:fs/promises';
+import {createRequire} from 'node:module';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {pruneDependencies} from '../packaging/prune-dependencies.mjs';
@@ -35,6 +36,22 @@ test('package pruning retains runtime modules, fonts, native binaries, data and 
   assert.equal(report.removedFiles, remove.length); assert.ok(report.removedBytes > 0);
   for (const [index, path] of keep.entries()) assert.deepEqual(await readFile(join(directory, path)), before[index]);
   for (const path of remove) await assert.rejects(access(join(directory, path)));
+});
+
+test('pruned production SVG fonts resolve every AMS and calligraphic capital without the source tree', async t => {
+  const {directory} = await fixture(t);
+  const target = join(directory, 'mathjax-full/js');
+  await cp(new URL('../node_modules/mathjax-full/js/', import.meta.url), target, {
+    recursive: true, filter: path => !/\.(?:map|d\.ts)$/.test(path)
+  });
+  await pruneDependencies(directory);
+  const {TeXFont} = createRequire(import.meta.url)(join(target, 'output/svg/fonts/tex.js'));
+  const font = new TeXFont();
+  for (let code = 65; code <= 90; code++) {
+    const unicode = font.getChar('double-struck', code)[3].smp;
+    assert.ok(font.getChar('normal', unicode)?.[3]?.p, 'AMS ' + String.fromCharCode(code));
+    assert.ok(font.getChar('-tex-calligraphic', code)?.[3]?.p, 'calligraphic ' + String.fromCharCode(code));
+  }
 });
 
 test('declared main, browser, bin and production export targets survive without metadata rewriting', async t => {

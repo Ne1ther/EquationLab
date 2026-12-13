@@ -240,3 +240,89 @@ test('Function Full font metrics use the declared style independently of glyph-f
  }
  assert.ok(gaps[0]>0);assert.equal(gaps[0],gaps[1]);
 });
+
+// Locate the transformed '=' outline, then scan the actual 8x PNG outwards.
+// A detached script can add several ink spans before the relation.
+async function equalityGaps(latex,percent){
+ const ole=makeNewOle(latex,{spaces:{16:{unit:'%',value:percent}}});
+ const preview=await renderNative(ole);
+ const dom=new DOMParser().parseFromString(preview.svg,'image/svg+xml');
+ for(const use of Array.from(dom.getElementsByTagName('use'))){
+  if(use.getAttribute('data-c')!=='3D')use.parentNode.removeChild(use);
+ }
+ const relation=vectorPdfRequest(new XMLSerializer().serializeToString(dom),preview.width,preview.height);
+ assert.equal(relation.vector.length,1,latex);
+ const [left,,right]=vectorInkBounds(relation),[x,,w]=relation.viewBox;
+ const {data,info:{width}}=await sharp(preview.png).extractChannel('alpha').raw().toBuffer({resolveWithObject:true});
+ const ink=new Uint8Array(width);
+ for(let i=0;i<data.length;i++)if(data[i]>=32)ink[i%width]=1;
+ const center=Math.floor(((left+right)/2-x)*width/w);
+ assert.ok(ink[center],latex);
+ let start=center,end=center;
+ while(ink[start-1])start--;
+ while(ink[end+1])end++;
+ const before=ink.lastIndexOf(1,start-1),after=ink.indexOf(1,end+1);
+ assert.ok(before>=0&&after>end,latex);
+ return [start-before-1,after-end-1];
+}
+
+test('Numeric equalities balance ink on both sides and track operator spacing',async()=>{
+ const unit=String.raw`\,\mathrm{m/s}`;
+ const formulas=['v=1'+unit,'v=2'+unit,'1=2','x=0','a=2','v=2','2=v',
+  '1=1^2','1=1^n','x_1=2','x=1^2','2^n=1','1^2=2','1=1_2','2=x',
+  'x_1^2=1_1^n','x_{12}^1=1','x_1^{11}=1'];
+ for(const [percent,min,max] of [[100,25,31],[50,13,16],[200,51,55]]){
+  for(const latex of formulas){
+   const [left,right]=await equalityGaps(latex,percent);
+   const label=`${latex} at ${percent}%: ${left} vs ${right} px`;
+   assert.ok(Math.abs(left-right)<=1,label);
+   for(const gap of [left,right])assert.ok(gap>=min&&gap<=max,label);
+  }
+ }
+ for(const percent of [75,100,150]){
+  const one=await equalityGaps('v=1',percent),two=await equalityGaps('v=2',percent);
+  const range=percent===75?[19,23]:percent===100?[25,31]:[38,43];
+  for(const gap of [...one,...two])assert.ok(gap>=range[0]&&gap<=range[1],`${percent}%: ${one} vs ${two}`);
+  assert.ok(Math.max(...one,...two)-Math.min(...one,...two)<=1);
+ }
+});
+
+test('Aligned numeric equalities keep column alignment and consistent right-side ink clearance',async()=>{
+ const cases=[
+  String.raw`\begin{aligned}v&=1\\v&=2\end{aligned}`,
+  String.raw`\begin{aligned}v&=1^2\\v&=2\end{aligned}`,
+  String.raw`\begin{aligned}x_1&=1^2\\x_1&=1^n\end{aligned}`,
+  String.raw`\begin{aligned}1&=1^2\\1&=2\end{aligned}`,
+ ];
+ for(const latex of cases){
+  const preview=await renderNative(makeOle(latex),{scale:8});
+  const dom=new DOMParser().parseFromString(preview.svg,'image/svg+xml');
+  for(const use of Array.from(dom.getElementsByTagName('use'))){
+   if(use.getAttribute('data-c')!=='3D')use.parentNode.removeChild(use);
+  }
+  const relations=vectorPdfRequest(new XMLSerializer().serializeToString(dom),preview.width,preview.height);
+  assert.equal(relations.vector.length,2,latex);
+  const {data,info:{width,height}}=await sharp(preview.png).extractChannel('alpha').raw().toBuffer({resolveWithObject:true});
+  const [vx,vy,vw,vh]=relations.viewBox;
+  const rows=relations.vector.map(v=>{
+   const [left,top,right,bottom]=vectorInkBounds({vector:[v]});
+   const cx=Math.floor(((left+right)/2-vx)*width/vw);
+   const y0=Math.max(0,Math.floor((top-vy-400)*height/vh));
+   const y1=Math.min(height,Math.ceil((bottom-vy+400)*height/vh));
+   const ink=new Uint8Array(width);
+   for(let y=y0;y<y1;y++)for(let x=0;x<width;x++)if(data[y*width+x]>=32)ink[x]=1;
+   assert.ok(ink[cx],latex);
+   let start=cx,end=cx;
+   while(ink[start-1])start--;
+   while(ink[end+1])end++;
+   const before=ink.lastIndexOf(1,start-1),after=ink.indexOf(1,end+1);
+   assert.ok(before>=0&&after>end,latex);
+   return {cx,leftGap:start-before-1,rightGap:after-end-1};
+  });
+  assert.equal(rows[0].cx,rows[1].cx,`${latex}: equals must stay aligned`);
+  assert.ok(Math.abs(rows[0].rightGap-rows[1].rightGap)<=1,`${latex}: right gaps ${rows[0].rightGap} vs ${rows[1].rightGap}`);
+  for(const row of rows){
+   assert.ok(Math.abs(row.leftGap-row.rightGap)<=1,`${latex}: left ${row.leftGap} vs right ${row.rightGap}`);
+  }
+ }
+});

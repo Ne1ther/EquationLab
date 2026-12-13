@@ -38,7 +38,7 @@ test('Preview controls remain outside any disclosure activation surface', () => 
 });
 
 test('Actual WebKit keeps the entire zoomed Word preview reachable at a narrow size', {
-  skip: process.platform !== 'darwin', timeout: 25000
+  skip: process.platform !== 'darwin', timeout: 45000
 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'equationlab-preview-panels-'));
   t.after(() => rm(directory, {recursive:true, force:true}));
@@ -114,7 +114,7 @@ globalThis.readout = () => readout;
   const execute = promisify(execFile);
   const input = join(directory, 'fixture.html'), output = join(directory, 'preview'), binary = join(directory, 'webkit');
   await writeFile(input, fixture);
-  await execute('/usr/bin/swiftc', [fileURLToPath(new URL('fixtures/radical-webkit.swift', import.meta.url)), '-o', binary], {timeout:12000});
+  await execute('/usr/bin/swiftc', [fileURLToPath(new URL('fixtures/radical-webkit.swift', import.meta.url)), '-o', binary], {timeout:30000});
   await execute(binary, [input, output], {timeout:10000});
   const result = JSON.parse(await readFile(output + '.json', 'utf8'));
   const [normal, larger, largest, restored] = result.zooms;

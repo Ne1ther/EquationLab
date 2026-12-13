@@ -60,16 +60,24 @@ function inkProfile(glyph) {
  return profile;
 }
 
-export function outlineLetterClearance(glyph,nextGlyph,advance){
+// advance and rise are in the first glyph's 1000-unit em. A script has
+// its own scale and baseline, but can reuse the same cached ink profile.
+export function outlineLetterClearance(glyph,nextGlyph,advance,scale=1,rise=0){
  // Bearings already separate most pairs. Y-strip bounds allow the slanted
  // portions of two outlines to share x extents while preserving clear ink.
- if(glyph.right+inkMargin<=advance+nextGlyph.left)return 0;
+ const excess=glyph.right+inkMargin-advance-nextGlyph.left*scale;
+ if(excess<=0)return 0;
  const first=inkProfile(glyph),second=inkProfile(nextGlyph);
- if(!first?.size||!second?.size)return Math.max(0,glyph.right-nextGlyph.left+inkMargin-advance);
+ if(!first?.size||!second?.size)return excess;
  let clearance=0;
- for(const [strip,[,right]] of first){
-  const next=second.get(strip);
-  if(next)clearance=Math.max(clearance,right-next[0]+inkMargin-advance);
+ for(const [strip,[left]] of second){
+  // Compare every base strip touched by the transformed strip, including
+  // both neighbours when a fractional baseline straddles a boundary.
+  const start=Math.floor(strip*scale+rise/band),end=Math.ceil((strip+1)*scale+rise/band);
+  for(let i=start;i<end;i++){
+   const base=first.get(i);
+   if(base)clearance=Math.max(clearance,base[1]-left*scale+inkMargin-advance);
+  }
  }
  return clearance;
 }

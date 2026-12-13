@@ -10,6 +10,8 @@ The root MIT license applies to original Equation Lab code and original artwork.
 
 ## Rendering resources
 
+The Mac renderer uses the AMS double-struck and TeX calligraphic capitals from MathJax 3.2.2 (`mathjax-full/js/output/svg/fonts/tex/normal.js` and `tex-calligraphic.js`). These runtime modules are distributed under Apache-2.0. Retain the MathJax package license and `assets/licenses/MathJax-LICENSE.txt`.
+
 `src/native-template-pieces.json` now contains three operator outlines derived from the bundled STIX Two Math font (OFL-1.1), and Equation Lab's original parametric bracket, ellipse and arrow constructions (MIT). Retain `assets/fonts/OFL-STIX.txt` and `assets/fonts/source.json` with the font-derived outlines. The JSON records the source font and SHA-256. It no longer contains MT Extra outlines.
 
 `src/native-spacing-tables.json` is derived from MathJax 3.2.2's TeX class spacing matrix in `ts/core/MmlTree/MmlNode.ts` (installed JavaScript: `js/core/MmlTree/MmlNode.js`). Copyright (c) 2017-2022 The MathJax Consortium. Licensed under Apache-2.0; retain `assets/licenses/MathJax-LICENSE.txt`. Equation Lab maps the eight TeX classes to its ten token classes and encodes normal/script spacing in its own format. These transformations replace the vendor-extracted tables.

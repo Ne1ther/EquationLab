@@ -13,10 +13,10 @@ import {CommandMap} from 'mathjax-full/js/input/tex/SymbolMap.js';
 import {Configuration} from 'mathjax-full/js/input/tex/Configuration.js';
 import {inspectOle,oleRenderLatex,makeOle,nativeRgbColor,usesBundledMathOutline} from './native.mjs';
 import {readTypography} from './typography-native.mjs';
-import {vectorPdfRequest,vectorInkBounds} from './vector-pdf.mjs';
+import {outlineCommands,vectorPdfRequest,vectorInkBounds} from './vector-pdf.mjs';
 import {nativeDimension32} from './native-dimensions.mjs';
 import {createNativeLayout} from './native-layout.mjs';
-import {legacyOutline} from './legacy-glyphs.mjs';
+import {legacyGlyph,legacyOutline} from './legacy-glyphs.mjs';
 import {wordPreviewBox} from './word-preview.mjs';
 import {eastAsianTextFont,textFontFallbacks} from './native-text-fonts.mjs';
 import {isStoredPreviewCandidate,pngPreviewDimensions,previewDataUrl} from './preview-images.mjs';
@@ -93,10 +93,39 @@ function helperRequest(request){
   return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{if(worker===current)worker=null;current.pending=null;current.child.kill();reject(Error('原生字体工具超时'));},15000);current.pending={resolve,reject,timer};current.child.stdout.ref?.();current.child.stdin.ref?.();current.child.stdin.write(JSON.stringify(request)+'\n',error=>{if(error){clearTimeout(timer);current.pending=null;if(worker===current)worker=null;reject(error);}});});
  });workerTail=result.catch(()=>{});return result;
 }
-function faceKey({font,style,fallbackFonts,stixIntegral}){
- return font.toLowerCase()+'\0'+style+'\0'+(fallbackFonts===undefined?'!':fallbackFonts.join('\0'))+(stixIntegral?'\0integral':'');
+// Match the resolved Unicode scalar, including the BMP exceptions that
+// MathType can store directly instead of using a private MTCode.
+const mathCapitals=new Map();
+for(const [start,font,variant] of [[0xf080,'MathJax AMS','normal'],[0xf100,'MathJax Calligraphic','-tex-calligraphic']]){
+ for(let i=0;i<26;i++){
+  const {unicode,position}=legacyGlyph(start+i);
+  // MathJax's double-struck variant redirects to normal[Unicode]. The
+  // calligraphic variant holds its own outlines at ASCII A through Z.
+  mathCapitals.set(unicode,{font,variant,index:variant==='normal'?unicode:position});
+ }
 }
-async function metrics(faces){
+function mathCapitalGlyph(texFont,code){
+ const {variant,index}=mathCapitals.get(code);
+ const entry=texFont.getChar(variant,index),p=entry?.[3]?.p;
+ if(!p)throw Error('Missing MathJax capital outline U+'+code.toString(16));
+ // SVGWrapper adds M and Z to its compact path; layout needs the full
+ // outline (including the closing segment) for ink and script clearance.
+ const path='M'+p+'Z',commands=outlineCommands(path);
+ const [left,bottom,right,top]=vectorInkBounds({vector:[{commands,matrix:[1,0,0,1,0,0]}]});
+ return {advance:entry[2]*1000,height:top,depth:Math.max(0,-bottom),bottom,left,right,path,mathJaxPath:p,trueType:false};
+}
+function faceKey({font,style,fallbackFonts,stixIntegral,mathCapital}){
+ return font.toLowerCase()+'\0'+style+'\0'+(fallbackFonts===undefined?'!':fallbackFonts.join('\0'))+(stixIntegral?'\0integral':mathCapital?'\0capital':'');
+}
+async function metrics(faces,texFont){
+ for(const face of faces)if(face.mathCapital){
+  const key=faceKey(face),glyphs={...glyphCache.get(key)?.glyphs};
+  for(const code of face.characters)if(!glyphs[code]){
+   glyphs[code]=mathCapitalGlyph(texFont,code);
+   glyphCount++;
+  }
+  glyphCache.set(key,{postscript:face.font.replace(' ','_')+'-Regular',syntheticItalic:false,syntheticBold:false,glyphs});
+ }
  // Pre-extracted OFL STIX Two Math upright display integrals: zero runtime
  // helper cost, pure vector paths (trueType: false), no CoreText lookup.
  for(const face of faces)if(face.stixIntegral){
@@ -255,8 +284,8 @@ async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnk
  // Full preference. The original explicit point sizes remain authoritative.
  if(!prefs){if(states.size!==1)throw Error('Preference-free rendering requires a single explicit native glyph');full=states.values().next().value.size;}
  const faces=[],faceIds=new Map();
- const registeredGlyph=(code,font,style,size,color,fallbackFonts=textFontFallbacks(font),{stixIntegral=false}={})=>{
-  const face={font,style,fallbackFonts,...stixIntegral?{stixIntegral:true}:{}},key=faceKey(face);let index=faceIds.get(key);
+ const registeredGlyph=(code,font,style,size,color,fallbackFonts=textFontFallbacks(font),{stixIntegral=false,mathCapital=false}={})=>{
+  const face={font,style,fallbackFonts,stixIntegral,mathCapital},key=faceKey(face);let index=faceIds.get(key);
   if(index===undefined){index=faces.length;faceIds.set(key,index);faces.push({...face,characters:[]});}
   if(!faces[index].characters.includes(code))faces[index].characters.push(code);
   return `\\elglyph{el${index}}{${size/full}}{${code.toString(16)}}{${color}}`;
@@ -290,6 +319,10 @@ async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnk
   const symbolAngle=symbol?symbolAngleOutlines[n.code]:undefined;
   const alias=legacyOutline(n.code,state.font),eastAsianMath=n.typeface===12&&[0x2223].includes(n.code),missing=n.code===0xf700,useSTIX=symbolStar||symbolStixIntegral||alias!==null||eastAsianMath||missing||usesBundledMathOutline(n.code,state.font,state.encoding);
   const code=missing?0x25a1:alias??symbolAngle??(symbolStar?0x2217:symbol&&n.code===0x2d?0x2212:n.code),fontName=useSTIX?'STIX Two Math':state.font,fontStyle=state.style;
+  // Only replace regular mathematical capitals. Explicit text fonts and
+  // styled glyphs still use their existing CoreText traits.
+  const capital=fontStyle===0&&(useSTIX||/^euclid math (one|two)$/.test(lowerFont))&&mathCapitals.get(code);
+  if(capital)return registeredGlyph(code,capital.font,0,state.size,state.color,undefined,{mathCapital:true});
   // The document's East Asian style can use an ordinary family such as Arial.
   // Allow a fallback for CJK in that slot without weakening explicit math fonts.
   const eastAsianFont=n.typeface===12&&eastAsianTextFont(String.fromCharCode(code));
@@ -334,11 +367,11 @@ async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnk
  // 677140 takes the mathematical axis from Symbol Full independently of the
  // Function Full ascent/x-height. Keep those two font probes separate.
  if(prefs?.styles[5]?.font){const definition=prefs.styles[5],probe={font:definition.font,style:definition.style,fallbackFonts:textFontFallbacks(definition.font)},probeKey=faceKey(probe);let index=faces.findIndex(f=>faceKey(f)===probeKey);if(index<0){index=faces.length;faces.push({...probe,characters:[61]});}else if(!faces[index].characters.includes(61))faces[index].characters.push(61);symbolFaceIndex=index;}
- const nativeFaces=await metrics(faces),font=formulaFont(),layout=createNativeLayout(prefs,full,nativeFaces,{functionFace:functionFaceIndex>=0?nativeFaces[functionFaceIndex]:undefined,symbolFace:symbolFaceIndex>=0?nativeFaces[symbolFaceIndex]:undefined});
+ const font=formulaFont(),nativeFaces=await metrics(faces,font),layout=createNativeLayout(prefs,full,nativeFaces,{functionFace:functionFaceIndex>=0?nativeFaces[functionFaceIndex]:undefined,symbolFace:symbolFaceIndex>=0?nativeFaces[symbolFaceIndex]:undefined});
  for(const [name,value]of Object.entries(layout.fontParameters??{}))if(value!==undefined)font.params[name]=value;
  for(let i=0;i<nativeFaces.length;i++){
   const name='el'+i; font.createVariant(name,'normal');font.variant[name].cacheID=name;
-  const chars={};for(const [code,g]of Object.entries(nativeFaces[i].glyphs))chars[code]=[g.height/1000,g.depth/1000,g.advance/1000,{p:g.path.replace(/^M/,''),ic:Math.max(0,g.right-g.advance)/1000}];font.defineChars(name,chars);
+  const chars={};for(const [code,g]of Object.entries(nativeFaces[i].glyphs))chars[code]=[g.height/1000,g.depth/1000,g.advance/1000,{p:g.mathJaxPath??g.path.replace(/^M/,''),ic:Math.max(0,g.right-g.advance)/1000}];font.defineChars(name,chars);
  }
  const tex=new TeX({packages:[...AllPackages.filter(p=>!['noerrors','noundefined'].includes(p)),'equation-native-fonts']});
  // MTEF supplies exact explicit point sizes (equationNativeSize / elNativeBoxRatio)

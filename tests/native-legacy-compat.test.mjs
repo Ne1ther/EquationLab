@@ -12,10 +12,12 @@ test('A Windows MathType ANSI SimSun FONT_DEF resolves without altering source b
  assert.equal(reader.b.subarray(font.start,font.end).toString('hex'),'1106cbcecce500');
 });
 
-test('MathType private blackboard/script characters use real STIX Unicode outlines without rewriting Native',async()=>{
+test('MathType private capitals use MathJax outlines and the center dot keeps STIX without rewriting Native',async()=>{
  const ole=makeOle('\\mathbb{E}+\\mathcal{N}+\\centerdot'),before=Buffer.from(ole),latex=oleLatex(ole);
  assert.match(latex,/\\mathbb\{E\}/);assert.match(latex,/\\mathcal\{N\}/);assert.match(latex,/\\centerdot/);
- const preview=await renderNative(ole,{raster:false});assert.ok(preview.faces.every(f=>f.font==='STIX Two Math'||f.font==='Symbol'));assert.ok(preview.svg.includes('1D53C'));assert.ok(preview.svg.includes('1D4A9'));
+ const preview=await renderNative(ole,{raster:false});
+ assert.deepEqual(preview.faces.map(f=>f.font),['MathJax AMS','Symbol','MathJax Calligraphic','STIX Two Math']);
+ assert.ok(preview.svg.includes('1D53C'));assert.ok(preview.svg.includes('1D4A9'));
  assert.deepEqual(replaceOleLatex(ole,latex),before);assert.deepEqual(ole,before);assert.ok((await nativePdf(ole)).pdf);
 });
 
