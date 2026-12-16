@@ -1,9 +1,24 @@
 import JSZip from 'jszip';
-import {inflateRaw} from 'node:zlib';
+import {inflateRaw,crc32} from 'node:zlib';
 import {promisify} from 'node:util';
+import {inspectDocx,hash} from './document.mjs';
+import {readTypographyPresetFromPackage} from './document-typography.mjs';
+import {encodeWordProjection,projectDocumentSnapshot} from './document-snapshot-cache.mjs';
 const inflate=promisify(inflateRaw),MAX_PACKED=34_000_000,MAX_EXPANDED=128*1024*1024;
-const crcTable=Uint32Array.from({length:256},(_,n)=>{for(let i=0;i<8;i++)n=n&1?0xedb88320^(n>>>1):n>>>1;return n>>>0;});
-function crc32(data){let value=0xffffffff;for(const byte of data)value=crcTable[(value^byte)&255]^(value>>>8);return (value^0xffffffff)>>>0;}
+const snapshotDate=new Date(Date.UTC(1980,0,1));
+
+// Validate all stories once. Keep only the checked native index in the session,
+// and a data-only projection for the separate desktop process. previewError is
+// the result of nativeLatex on this exact original Native stream.
+export async function inspectWordSnapshot(bytes){
+ const inspected=await inspectDocx(bytes,{wordPreviewLimits:true});
+ const preset=await readTypographyPresetFromPackage(inspected).catch(()=>null);
+ const sourceSha256=hash(bytes);
+ const objects=inspected.objects.map(({part,path,mainDocument,parseError,previewError,nativeSha256})=>
+  ({part,path,mainDocument:mainDocument===true,error:parseError,previewError,nativeSha256}));
+ const projection=encodeWordProjection(projectDocumentSnapshot(inspected,preset),sourceSha256);
+ return {objects,count:objects.filter(o=>o.mainDocument).length,sourceSha256,projection,projectionSha256:hash(projection)};
+}
 // The native reader has already removed images. Recheck all ZIP declarations
 // and inflate each retained part with an explicit bound before parsing XML.
 export async function checkedWordSnapshotZip(base64){
@@ -29,7 +44,7 @@ export async function checkedWordSnapshotZip(base64){
   try{data=method===8?await inflate(compressed,{maxOutputLength:Math.max(1,size)}):Buffer.from(compressed);}
   catch{throw Error('Invalid or oversized saved Word snapshot part');}
   if(data.length!==size||crc32(data)!==crc){data.fill(0);throw Error('Saved Word snapshot checksum mismatch');}
-  zip.file(name,data,{createFolders:false});position+=46+nameLength+extra+comment;
+  zip.file(name,data,{createFolders:false,date:snapshotDate});position+=46+nameLength+extra+comment;
  }
  if(position!==end||!names.has('_rels/.rels')||!names.has('[Content_Types].xml'))throw Error('Incomplete saved Word snapshot');
  return zip.generateAsync({type:'nodebuffer',compression:'STORE'});

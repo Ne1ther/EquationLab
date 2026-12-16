@@ -129,7 +129,7 @@ globalThis.readout = () => readout;
   assert.deepEqual(result.contrast,['rgb(37, 39, 42)','rgb(255, 255, 255)','rgb(119, 119, 119)']);
   assert.deepEqual(result.appearances, {
     light:{paper:'rgb(255, 255, 255)', editSurface:'rgb(255, 255, 255)', editInk:'rgb(32, 33, 36)'},
-    dark:{paper:'rgb(255, 255, 255)', editSurface:'rgb(36, 36, 37)', editInk:'rgb(243, 243, 244)'}
+    dark:{paper:'rgb(255, 255, 255)', editSurface:'rgba(0, 0, 0, 0.22)', editInk:'rgb(243, 243, 244)'}
   });
   assert.equal(result.previewFocusable, true);
 });

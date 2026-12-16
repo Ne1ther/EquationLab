@@ -1,6 +1,7 @@
 // Include the implementation to exercise its private production launcher;
 // no testing symbol or mutable launcher hook is added to the shipping bundle.
 #include "editor_transport.mm"
+#include "word_document_requests.mm"
 #include <iostream>
 #include <stdexcept>
 
@@ -8,7 +9,7 @@ namespace { NSDictionary* fixtureDocumentContext; BOOL fixtureSelectionPending=N
 void EquationLabDiscardDocumentParts(){}
 // This launcher fixture owns edit sessions only. The document request manager
 // also checks insertion ownership; insertion lifecycle has its own runner.
-std::int32_t EquationLabWordInsertionActive(){return 0;}
+bool EquationLabWordInsertionActive(){return false;}
 NSDictionary* EquationLabCapturedDocumentContext(){return fixtureDocumentContext;}
 BOOL EquationLabDocumentContextIsPendingSelection(NSDictionary* context){return context&&fixtureSelectionPending&&context==fixtureDocumentContext;}
 void EquationLabConsumeDocumentSelection(NSDictionary* context){if(EquationLabDocumentContextIsPendingSelection(context)){fixtureDocumentContext=nil;fixtureSelectionPending=NO;EquationLabDocumentContextDidClearSelection();}}
@@ -33,17 +34,21 @@ std::uint64_t editObjectIdentity(std::uint64_t){return fixtureLiveOwner;}
 bool canBindEditDocument(std::uint64_t,const char*){return fixtureAllowBindDocument;}
 bool bindEditDocument(std::uint64_t,const char*){return fixtureAllowBindDocument;}
 std::int32_t diagnosticValue(std::uint32_t){return 0;}
-HResult completeEdit(std::uint64_t session,const std::uint8_t*,std::size_t,bool,bool reopen){
-    ProbeEditState* old=transport.edits[@(session)];std::uint64_t owner=old.ownerIdentity;
-    [transport cleanup:session];
-    if(reopen&&emulateDeferredReopen){
+std::function<HResult()> retainEditReopen(std::uint64_t session){
+    const auto owner=transport.edits[@(session)].ownerIdentity;
+    return [session,owner]{
         ProbeEditState* fresh=[ProbeEditState new];fresh.sessionId=session+1000;fresh.activation=++transport.activation;fresh.ownerIdentity=owner;fresh.ticket=[@"e" stringByPaddingToLength:64 withString:@"e" startingAtIndex:0];
         fresh.documentContext=@{@"identity":reopenedDocumentIdentity,@"snapshot":@772,@"index":@12};transport.edits[@(fresh.sessionId)]=fresh;
         NSDictionary* handoff=transport.reopenToolHandoff;transport.reopenToolHandoff=nil;
         if([handoff[@"owner"] unsignedLongLongValue]==owner)fresh.deferredReopenTool=handoff;
         [transport openState:fresh];
-    }
-    return Ok;
+        return Ok;
+    };
+}
+HResult completeEdit(std::uint64_t session,const std::uint8_t*,std::size_t,bool,bool reopen){
+    auto resume=retainEditReopen(session);
+    [transport cleanup:session];
+    return reopen&&emulateDeferredReopen?resume():Ok;
 }
 EditCommitResult commitEdit(std::uint64_t session,const std::uint8_t*,std::size_t,const std::uint8_t*,std::size_t,SizeL,bool reopen,void(*afterCommit)(void*),void* afterCommitContext){
     EditCommitResult out=fixtureUseCustomCommit?fixtureCommitOutcome:EditCommitResult{};
@@ -97,6 +102,17 @@ HResult setSessionPreview(std::uint64_t,const std::uint8_t*,std::size_t,SizeL){r
 - (void)openState:(ProbeEditState*)state {if(state.documentContext)++self.openedContexts;}
 @end
 
+// Inspect the actual prepared HTTP packet without starting a network task.
+@interface PacketTestRequest : ProbeJsonRequest
+@property(nonatomic,strong) NSURLRequest* packet;
+@end
+@implementation PacketTestRequest
+- (void)start:(NSURLRequest*)request {
+    if(!request||self.cancelled){[super start:request];return;}
+    self.packet=request;
+}
+@end
+
 @interface ServiceBodyTestTransport : ProbeEditorTransport
 @property(nonatomic,strong) NSDictionary* submittedBody;
 @end
@@ -134,7 +150,11 @@ HResult setSessionPreview(std::uint64_t,const std::uint8_t*,std::size_t,SizeL){r
 }
 @end
 
-@interface RebindTestTransport : ProbeEditorTransport
+@interface RebindTestTransport : NumberingReceiptTestTransport
+@property(nonatomic) BOOL holdRebind;
+@property(nonatomic) NSUInteger polls;
+@property(nonatomic) NSUInteger receipts;
+@property(nonatomic,copy) ProbeReply heldReply;
 @property(nonatomic,strong) NSMutableArray<NSDictionary*>* rebindBodies;
 @property(nonatomic,strong) NSDictionary* pollReply;
 @property(nonatomic) BOOL failNextRebind;
@@ -143,8 +163,11 @@ HResult setSessionPreview(std::uint64_t,const std::uint8_t*,std::size_t,SizeL){r
 @implementation RebindTestTransport
 - (instancetype)init {if((self=[super init])){_rebindBodies=[NSMutableArray array];}return self;}
 - (ProbeJsonRequest*)request:(NSString*)path body:(NSDictionary*)body reply:(ProbeReply)reply {
+    if([path isEqual:@"/api/native-poll"])++self.polls;
+    if([path isEqual:@"/api/native-ack"])++self.receipts;
     if([path isEqual:@"/api/native-rebind"]){
         [self.rebindBodies addObject:body];
+        if(self.holdRebind&&body[@"document"]){self.heldReply=reply;return [ProbeJsonRequest new];}
         if(self.failNextRebind){
             self.failNextRebind=NO;
             NSInteger code=self.failNextRebindHttpCode?:400;
@@ -160,17 +183,35 @@ HResult setSessionPreview(std::uint64_t,const std::uint8_t*,std::size_t,SizeL){r
         reply(payload,nil);
         return nil;
     }
-    return nil;
+    return [super request:path body:body reply:reply];
 }
 @end
 
 @interface CommitOutcomeTestTransport : ProbeEditorTransport
+@property(nonatomic) NSUInteger forwards;
 @property(nonatomic,strong) NSDictionary* pollReply;
 @property(nonatomic,strong) NSMutableArray<NSDictionary*>* ackBodies;
+@property(nonatomic,strong) NSDictionary* lastPoll;
+@property(nonatomic,copy) ProbeReply inFlight;
+@property(nonatomic,copy) ProbeReply verification;
+@property(nonatomic) NSUInteger delay;
+@property(nonatomic) NSUInteger retired;
 @end
 @implementation CommitOutcomeTestTransport
+- (void)openEditorURL:(NSString*)url completion:(void(^)(NSError*))completion {
+    (void)url;++self.forwards;completion(nil);
+}
+- (void)schedule:(ProbeEditState*)state after:(std::uint32_t)delay {(void)state;self.delay=delay;}
+- (void)retireTicket:(NSString*)ticket state:(ProbeEditState*)state attempt:(NSUInteger)attempt {
+    (void)ticket;(void)state;(void)attempt;++self.retired;
+}
 - (instancetype)init {if((self=[super init])){_ackBodies=[NSMutableArray array];}return self;}
 - (ProbeJsonRequest*)request:(NSString*)path body:(NSDictionary*)body reply:(ProbeReply)reply {
+    if([path isEqual:@"/api/native-read"]){self.verification=reply;return [ProbeJsonRequest new];}
+    if([path isEqual:@"/api/native-poll"]){
+        self.lastPoll=body;
+        if(!self.pollReply)self.inFlight=reply;
+    }
     if([path isEqual:@"/api/native-ack"]){[self.ackBodies addObject:body];return nil;}
     if([path isEqual:@"/api/native-poll"]&&self.pollReply){
         NSDictionary* payload=self.pollReply;self.pollReply=nil;
@@ -306,6 +347,7 @@ void runDeferredReopenToolHandoffCases(){
     ProbeEditorTransport* savedTransport=transport;BOOL savedEmulation=emulateDeferredReopen;NSString* savedIdentity=reopenedDocumentIdentity;
     ReopenToolHandoffTestTransport* client=[ReopenToolHandoffTestTransport new];client.activation=91;transport=client;emulateDeferredReopen=YES;reopenedDocumentIdentity=@"process:77";
     ProbeEditState* old=[ProbeEditState new];old.sessionId=910;old.activation=91;old.ownerIdentity=77;old.reopenRequested=YES;old.bindingContext=@{@"identity":@"process:77",@"index":@12};client.edits[@910]=old;
+    old.reopenActivation=old.activation;
     check(EquationLabQueueEditorTool(@"spacing")==0,"same-owner deferred reopen rejected a current spacing intent");
     check([client completeCancelledState:old]==bridge_probe::Ok,"same-owner cancelled reopen did not complete");
     NSString* expected=[@"equationlab://word-edit/" stringByAppendingFormat:@"%@?tool=spacing",[@"e" stringByPaddingToLength:64 withString:@"e" startingAtIndex:0]];
@@ -313,6 +355,7 @@ void runDeferredReopenToolHandoffCases(){
 
     client.reopenedURL=nil;client.activation=92;reopenedDocumentIdentity=@"process:88";
     ProbeEditState* wrongDocument=[ProbeEditState new];wrongDocument.sessionId=911;wrongDocument.activation=92;wrongDocument.ownerIdentity=78;wrongDocument.reopenRequested=YES;wrongDocument.bindingContext=@{@"identity":@"process:77",@"index":@12};client.edits[@911]=wrongDocument;
+    wrongDocument.reopenActivation=wrongDocument.activation;
     check(EquationLabQueueEditorTool(@"export")==0,"mismatched-document test did not queue its tool intent");
     NSString* expectedWithoutTool=[@"equationlab://word-edit/" stringByAppendingString:[@"e" stringByPaddingToLength:64 withString:@"e" startingAtIndex:0]];
     check([client completeCancelledState:wrongDocument]==bridge_probe::Ok&&[client.reopenedURL isEqual:expectedWithoutTool],"deferred tool intent crossed a document identity");
@@ -380,6 +423,36 @@ void runTicketLaunchRetryCases(){
 ProbeEditState* cacheState(std::uint64_t owner,NSUInteger snapshot,NSUInteger index,NSString* xml){
     ProbeEditState* state=[ProbeEditState new];state.ownerIdentity=owner;state.openDigest=@"same-native-sha";
     state.documentContext=@{@"identity":@"process:1",@"snapshot":@(snapshot),@"index":@(index),@"name":@"same-name.docx",@"ooxml":xml};return state;
+}
+void runCaptureWatchCases(){
+    ProbeEditorTransport* previous=transport;transport=[ProbeEditorTransport new];
+    ELWordDocumentRequestManager* previousManager=bridge_probe::manager;
+    // Model a pending native-document-take without contacting a real service.
+    auto requests=[ELWordDocumentRequestManager new];bridge_probe::manager=requests;
+    requests.installed=YES;requests.taking=YES;
+    check(MathTypeBridgeCaptureWatch()==0,"idle installed request manager kept VBA polling");
+    NSDictionary* anchor=@{@"identity":@"process:42",@"snapshot":@5,@"index":@1};
+    for(unsigned owner=1;owner<=32;++owner)[transport rememberCaptureOwner:owner context:anchor digest:@"digest"];
+    check(transport.ownerCaptureBindings.count==32&&MathTypeBridgeCaptureWatch()==0,"cached owner bindings kept idle VBA polling");
+    requests.taking=NO;requests.claim=@{@"requestId":@"test"};requests.checking=YES;
+    check(MathTypeBridgeCaptureWatch()==1,"delivered document request lost its watch during revalidation");
+    [requests clearClaim];requests.taking=YES;
+    transport.edits[@1]=[ProbeEditState new];
+    check(MathTypeBridgeCaptureWatch()==1,"pending edit lost its watch");
+    [transport.edits removeAllObjects];
+    transport.captureRequest=[ProbeCaptureRequest new];
+    check(MathTypeBridgeCaptureWatch()==1,"pending capture lost its watch");
+    transport.captureRequest=nil;
+    transport.backgroundSave=[ProbeBackgroundSave new];
+    check(MathTypeBridgeCaptureWatch()==1,"pending background save lost its watch");
+    transport.backgroundSave=nil;
+    check(EquationLabArmDocumentActivationAnchor(anchor)&&MathTypeBridgeCaptureWatch()==1,"armed activation lost its watch");
+    EquationLabClearDocumentActivationAnchor();
+    fixturePreCapturedActivation=@{@"_preCapturedActivation":@YES};
+    check(MathTypeBridgeCaptureWatch()==1,"prepared activation lost its watch");
+    fixturePreCapturedActivation=nil;
+    check(MathTypeBridgeCaptureWatch()==0,"completed work left a cached owner watch alive");
+    bridge_probe::manager=previousManager;transport=previous;
 }
 void runDocumentCacheCases(){
     ProbeEditorTransport* client=[ProbeEditorTransport new];NSString* xml=@"<shared-document/>";
@@ -454,6 +527,13 @@ void runCaptureRequestCases(){
     client.testDocumentContext=@{@"identity":@"process:9",@"snapshot":@91,@"index":@4,@"captureToken":@(anchoredRetry),@"name":@"same-name.docx",@"ooxml":@"<identical-formula/>"};EquationLabDocumentContextDidCapture();
     check(MathTypeBridgeFinishDocumentCaptureRequest()==0&&anchored.documentContext&&[anchored.documentContext[@"snapshot"] intValue]==91&&[anchored.documentContext[@"index"] intValue]==4,"fresh ELCTX4 did not resolve the exact retained target after selection loss");
     [client cleanup:anchored.sessionId];
+
+    // A document can close during the delay before the first capture is issued.
+    auto beforeRequest=makePending(14);beforeRequest.documentContext=nil;beforeRequest.activationBinding=activation;
+    EquationLabDocumentContextDidCloseIdentity(9);
+    [client requestCapture:beforeRequest];
+    check(!beforeRequest.activationBinding&&!client.captureRequest,"closed activation issued a new capture without a cached owner");
+    [client cleanup:beforeRequest.sessionId];
 
     client.testDocumentContext=nil;documentCapturedAt=nil;ProbeEditState* foreign=makePending(12);[client requestCapture:foreign];check(client.captureRequest&&!client.captureRequest.binding,"an unbound owner did not receive its own on-demand capture request");
     auto foreignToken=MathTypeBridgeTakeDocumentCaptureRequest();
@@ -641,12 +721,165 @@ NSString* minimalSinglePagePdfBase64(){
     pdf+="trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n"+std::to_string(xref)+"\n%%EOF\n";
     return [[NSData dataWithBytes:pdf.data() length:pdf.size()] base64EncodedStringWithOptions:0];
 }
+void runEncodingCases(){
+    auto gate=dispatch_semaphore_create(0);
+    dispatch_async(wordEncodingQueue(),^{dispatch_semaphore_wait(gate,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC));});
+    auto payload=[ELWordPayload encodeBytes:MaxWordXMLBytes using:^NSString*{
+        return NSThread.isMainThread?nil:@"encoded";
+    }];
+    check(payload&&![ELWordPayload encodeBytes:1 using:^NSString*{return @"overflow";}],"pending XML exceeded the shared byte budget");
+    NSMutableDictionary* document=[@{@"ooxml":payload,@"captureToken":@5,@"snapshot":@6} mutableCopy];
+    NSMutableData* native=[[@"abc" dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+    NSMutableArray<PacketTestRequest*>* requests=[NSMutableArray array];
+    for(NSString* path in @[@"native-open",@"native-insert-open",@"native-rebind",@"native-enrich"]){
+        auto url=[NSURL URLWithString:[@"http://127.0.0.1:1/api/" stringByAppendingString:path]];
+        NSMutableDictionary* body=[@{@"document":document} mutableCopy];
+        if([path isEqual:@"native-open"])body[@"native"]=native;
+        auto request=[[PacketTestRequest alloc] initWithURL:url body:body completion:nil];
+        check(!request.packet&&!request.task,"queued XML blocked the owner thread");
+        [requests addObject:request];
+    }
+    document[@"snapshot"]=@7;[native setLength:0];
+    auto url=[NSURL URLWithString:@"http://127.0.0.1:1/api/native-open"];
+    __block BOOL cancelledCallback=NO;
+    auto cancelled=[[ProbeJsonRequest alloc] initWithURL:url body:@{@"document":document} completion:^(NSDictionary*,NSError*){cancelledCallback=YES;}];
+    [cancelled cancel];
+    __block BOOL rejected=NO;
+    auto invalid=[[ProbeJsonRequest alloc] initWithURL:url body:@{@"document":document} completion:^(NSDictionary*,NSError* error){
+        rejected=NSThread.isMainThread&&[error.domain isEqual:@"NativeEquationTransport"];
+    }];
+    invalid.maySend=^BOOL{return NO;};
+    dispatch_semaphore_signal(gate);
+    pumpUntil(^{return rejected&&requests.lastObject.packet!=nil;},3,"encoding did not finish on the main queue");
+    check(!cancelledCallback&&!cancelled.task&&!invalid.task,"cancelled or stale snapshot issued HTTP");
+    for(PacketTestRequest* request in requests){
+        NSDictionary* body=[NSJSONSerialization JSONObjectWithData:request.packet.HTTPBody options:0 error:nullptr];
+        check([body[@"document"][@"snapshot"] isEqual:@6]&&!body[@"document"][@"captureToken"]&&[body[@"document"][@"ooxml"] isEqual:@"encoded"],"HTTP encoding leaked private fields or sent a mutable snapshot");
+        if(request==requests.firstObject)check([body[@"native"] isEqual:@"YWJj"],"native base64 changed");
+    }
+    auto client=[ProbeEditorTransport new];auto state=[ProbeEditState new];state.sessionId=44;
+    state.ownerIdentity=fixtureLiveOwner;state.documentContext=[document copy];client.edits[@44]=state;
+    check([client currentSnapshot:state.documentContext forState:state],"live snapshot rejected");
+    check(![client currentSnapshot:document forState:state],"replacement snapshot borrowed a token");
+    [client invalidateDocuments];
+    check(![client currentSnapshot:state.documentContext forState:state],"previous epoch installed a late snapshot");
+    check(jsonRequest(url,[@"{}" dataUsingEncoding:NSUTF8StringEncoding],1500).timeoutInterval==6.5,"incorrect long poll timeout");
+}
+double runPollCases(){
+    ProbeEditorTransport* saved=transport;
+    auto client=[CommitOutcomeTestTransport new];transport=client;
+    auto start=[&](){
+        auto state=[ProbeEditState new];state.sessionId=77;state.activation=++client.activation;
+        state.expires=[NSDate dateWithTimeIntervalSinceNow:60];state.ticket=@"ticket";
+        client.edits[@77]=state;[client poll:state];return state;
+    };
+    auto state=start();
+    check([client.lastPoll[@"waitMs"] isEqual:@1500],"production poll must be bounded");
+    client.inFlight(@{@"state":@"editing"},nil);
+    check(client.delay>=145&&client.delay<=150,"fast empty poll must back off");
+    [client poll:state];
+    const auto startTime=NSProcessInfo.processInfo.systemUptime;
+    [NSThread sleepForTimeInterval:.065];
+    client.inFlight(@{@"state":@"editing"},nil);
+    const double idlePeriod=(NSProcessInfo.processInfo.systemUptime-startTime)*1000+client.delay;
+    check(idlePeriod>=148&&idlePeriod<=154,"65 ms empty poll missed the 150 ms period");
+    [client poll:state];
+    [NSThread sleepForTimeInterval:.160];
+    client.inFlight(@{@"state":@"editing"},nil);
+    check(client.delay==0,"long poll paid a second delay");
+    [client poll:state];client.inFlight(nil,[NSError errorWithDomain:@"NativeEquationHTTP" code:400 userInfo:nil]);
+    check(state.legacyPoll&&client.delay==0,"strict service did not downgrade");
+    [client poll:state];check(!client.lastPoll[@"waitMs"],"legacy service received waitMs");
+    client.inFlight(@{@"state":@"editing"},nil);check(client.delay>=145&&client.delay<=150,"legacy service busy loop");
+    [client poll:state];client.inFlight(@{@"state":@"cancelled"},nil);
+    check(!client.retired&&!client.edits.count,"consumed cancellation was retired twice");
+    client.interval=10;state=start();
+    check([client.lastPoll[@"waitMs"] isEqual:@10],"test interval ignored");
+    client.inFlight(@{@"state":@"navigate",@"index":@1},nil);
+    check(!client.retired&&!client.edits.count,"consumed navigation was retired twice");
+    state=start();client.inFlight(@{@"state":@"unknown"},nil);
+    check(client.retired==1&&!client.edits.count,"unknown state skipped retirement");
+    state=start();[client cleanup:state.sessionId];client.inFlight(@{@"state":@"complete"},nil);
+    check(client.retired==2&&client.ackBodies.count==1&&[client.ackBodies[0][@"ok"] isEqual:@NO],"Close lost a concurrent delivery");
+    client.inFlight(@{@"state":@"complete"},nil);
+    check(client.ackBodies.count==1,"late duplicate callback acknowledged twice");
+    for(auto code:{NSURLErrorTimedOut,NSURLErrorNetworkConnectionLost,NSURLErrorCancelled}){
+        state=start();auto expired=client.inFlight;
+        expired(nil,[NSError errorWithDomain:NSURLErrorDomain code:code userInfo:nil]);
+        check(state.failures==1&&client.delay==10,"transient poll failure did not back off");
+        [client poll:state];auto pending=[ProbeJsonRequest new];state.request=pending;
+        expired(@{@"state":@"complete"},nil);
+        check(state.request==pending&&[client active:state]&&client.ackBodies.count==1,"obsolete callback consumed the next poll");
+        client.inFlight(@{@"state":@"cancelled"},nil);
+        check(!client.edits.count,"replacement poll could not retire the owner");
+    }
+    const BOOL previous=emulateDeferredReopen;emulateDeferredReopen=YES;
+    state=start();state.request=[ProbeJsonRequest new];
+    [client begin:state.sessionId native:nil];
+    pumpUntil(^BOOL{return client.forwards==1;},.1,"in-flight poll delayed bringForward");
+    check(client.verification!=nil,"forwarding during a long poll skipped verification");
+    client.verification(@{@"verified":@"true"},nil);
+    client.inFlight(@{@"state":@"editing"},nil);
+    check([client wantsReopen:state]&&client.forwards==1,"old editing confirmed a new activation or launched twice");
+    [client poll:state];check(!client.lastPoll[@"waitMs"],"fresh ticket check waited on a long poll");
+    client.inFlight(@{@"state":@"editing"},nil);
+    check(![client wantsReopen:state]&&client.forwards==1,"fresh editing failed to clear cancel recovery");
+    [client poll:state];client.inFlight(@{@"state":@"cancelled"},nil);
+    check(!client.edits.count,"ordinary cancel reopened an already confirmed ticket");
+    // Two verbs may share both the ticket and the original long poll.
+    state=start();auto poll=[ProbeJsonRequest new];state.request=poll;
+    [client begin:state.sessionId native:nil];
+    pumpUntil(^BOOL{return client.forwards==2;},.1,"first activation was not forwarded");
+    auto older=client.verification;client.verification=nil;
+    [client begin:state.sessionId native:nil];
+    pumpUntil(^BOOL{return client.forwards==3;},.1,"second activation was not forwarded");
+    older(@{@"verified":@YES},nil);
+    check([client wantsReopen:state]&&client.verification,"old verification confirmed a later verb");
+    client.verification(@{@"verified":@YES},nil);client.verification=nil;
+    check(![client wantsReopen:state]&&state.request==poll,"verification lost the active poll or left recovery armed");
+    client.inFlight(@{@"state":@"cancelled"},nil);
+    check(!client.edits.count,"verified activation reopened on user cancel");
+    // Close may arrive after the poll retired the edit but before the read.
+    state=start();state.request=[ProbeJsonRequest new];state.ownerIdentity=77;
+    [client begin:state.sessionId native:nil];
+    pumpUntil(^BOOL{return client.forwards==4;},.1,"close test did not forward A");
+    auto read=client.reopenVerification.request;
+    client.inFlight(@{@"state":@"cancelled"},nil);
+    check(!client.edits.count&&read&&!read.cancelled,"cleanup lost the pending verification or kept an edit");
+    [client forgetOwner:77];
+    client.verification(nil,[NSError errorWithDomain:@"NativeEquationHTTP" code:400 userInfo:nil]);
+    check(read.cancelled&&!client.reopenVerification&&!client.edits.count,"late verification revived a closed owner");
+    client.verification=nil;
+    // Supersede A before its queued bring-forward or terminal callback runs.
+    for(NSString* status in @[@"editing",@"cancelled",@"navigate"]){
+        state=start();state.request=[ProbeJsonRequest new];state.ownerIdentity=1;
+        [client begin:state.sessionId native:nil];++client.activation;
+        check(![client wantsReopen:state],"superseded A still owns its reopen");
+        client.inFlight(@{@"state":status,@"index":@1},nil);
+        if([status isEqual:@"editing"]){[client poll:state];client.inFlight(@{@"state":@"cancelled"},nil);}
+        check(!client.edits.count&&!client.reopenToolHandoff,"late A recreated its session over B");
+    }
+    emulateDeferredReopen=previous;
+    client.inFlight=nil;transport=saved;lastError=0;
+    return idlePeriod;
+}
 void runCommitOutcomeAndReopenReceiptCases(){
     ProbeEditorTransport* saved=transport;
     std::uint8_t rawNative[29]={28};rawNative[8]=1;rawNative[28]=0x5a;
     NSString* nativeB64=[[NSData dataWithBytes:rawNative length:sizeof(rawNative)] base64EncodedStringWithOptions:0];
     NSString* pdfB64=minimalSinglePagePdfBase64();
     NSDictionary* completePayload=@{@"state":@"complete",@"native":nativeB64,@"pdf":pdfB64,@"width":@2540,@"height":@1270};
+    {
+        auto client=[CommitOutcomeTestTransport new];transport=client;
+        auto edit=[ProbeEditState new];edit.sessionId=95000;edit.activation=++client.activation;
+        edit.ticket=@"complete";edit.expires=[NSDate dateWithTimeIntervalSinceNow:60];client.edits[@95000]=edit;
+        [client poll:edit];edit.request=[ProbeJsonRequest new];
+        [client begin:edit.sessionId native:nil];
+        const BOOL previous=emulateDeferredReopen;emulateDeferredReopen=YES;
+        client.inFlight(completePayload,nil);client.inFlight=nil;emulateDeferredReopen=previous;
+        check(!client.edits.count&&client.ackBodies.count==1&&[client.ackBodies[0][@"ok"] isEqual:@YES],
+              "complete before queued bringForward lost the commit or reopened A");
+    }
     auto runPollCase=[&](std::uint64_t sid,BOOL reopen,bridge_probe::EditCommitResult outcome){
         CommitOutcomeTestTransport* client=[CommitOutcomeTestTransport new];transport=client;
         lastError=0;fixtureUseCustomCommit=YES;fixtureCommitOutcome=outcome;
@@ -654,11 +887,12 @@ void runCommitOutcomeAndReopenReceiptCases(){
         st.sessionId=sid;st.ownerIdentity=99;st.activation=++client.activation;
         st.ticket=[@"c" stringByPaddingToLength:64 withString:@"c" startingAtIndex:0];
         st.expires=[NSDate dateWithTimeIntervalSinceNow:60];
-        st.reopenRequested=reopen;
+        st.reopenRequested=reopen;st.reopenActivation=st.activation;
         client.edits[@(sid)]=st;
         client.pollReply=completePayload;
         [client poll:st];
         fixtureUseCustomCommit=NO;
+        check(client.retired==(outcome.commitResult==bridge_probe::Ok?0u:1u),"wrong cleanup for commit outcome");
         return client;
     };
     // Case 1: Clean rollback failure -> definite ok:false without uncertain.
@@ -700,6 +934,30 @@ void runCommitOutcomeAndReopenReceiptCases(){
     }
     transport=saved;
 }
+void runCaptureDeadlineCase(){
+    auto saved=transport;auto client=[CommitOutcomeTestTransport new];transport=client;
+    auto state=[ProbeEditState new];state.sessionId=95111;state.activation=++client.activation;
+    state.ownerIdentity=1;state.openNative=[NSMutableData dataWithLength:29];state.openDigest=nativeDigest(state.openNative);
+    state.awaitingDocument=YES;state.requiresDocumentCapture=YES;
+    state.expires=[NSDate dateWithTimeIntervalSinceNow:90];
+    state.documentDeadline=[NSDate dateWithTimeIntervalSinceNow:3];client.edits[@95111]=state;
+    [client scheduleCaptureDeadline:state];[client requestCapture:state];
+    const auto first=MathTypeBridgeTakeDocumentCaptureRequest();
+    check(first>0,"initial capture not claimed");
+    client.testDocumentContext=@{@"identity":@"process:11",@"snapshot":@91,@"index":@0,@"captureToken":@(first),@"scope":@"selection",@"count":@2,@"ooxml":@"<selection/>"};
+    EquationLabDocumentContextDidCapture();
+    check(MathTypeBridgeFinishDocumentCaptureRequest()==0&&state.opening&&!state.awaitingDocument,"initial selection capture did not finish");
+    state.ticket=@"deadline";state.opening=NO;state.bindingContext=state.documentContext;state.documentContext=nil;
+    client.pollReply=@{@"state":@"editing",@"loadDocument":@YES};[client poll:state];
+    const auto second=MathTypeBridgeTakeDocumentCaptureRequest();
+    check(second>0&&second!=first&&state.documentDeadline.timeIntervalSinceNow>59,"missing 60s enrichment deadline");
+    [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:3.2]];
+    check(state.enrichingDocument&&state.awaitingDocument&&MathTypeBridgeDocumentCaptureRequestToken()==second,"old 3s deadline killed active 60s enrichment");
+    client.testDocumentContext=@{@"identity":@"process:11",@"snapshot":@92,@"index":@0,@"captureToken":@(second),@"ooxml":@"<full/>"};
+    EquationLabDocumentContextDidCapture();
+    check(MathTypeBridgeFinishDocumentCaptureRequest()==0&&!state.awaitingDocument,"full capture rejected after original deadline");
+    [client cleanup:state.sessionId];transport=saved;
+}
 void runWordRebindRecoveryCases(){
     ProbeEditorTransport* saved=transport;
     RebindTestTransport* client=[RebindTestTransport new];transport=client;
@@ -723,10 +981,89 @@ void runWordRebindRecoveryCases(){
     check(token>0&&MathTypeBridgeDocumentCaptureIsEnrichment()==0&&MathTypeBridgeDocumentCaptureSnapshot()==500&&MathTypeBridgeDocumentCaptureIndex()==4,"rebind capture request lost retained anchor or set enrichment flag");
     client.testDocumentContext=@{@"identity":@"process:50",@"snapshot":@501,@"index":@3,@"captureToken":@(token),@"name":@"paper.docx",@"ooxml":@"<rebound-doc/>"};
     EquationLabDocumentContextDidCapture();
+    client.holdRebind=YES;
     check(MathTypeBridgeFinishDocumentCaptureRequest()==0,"rebind capture did not complete cleanly");
+    check(st.rebindRequest.maySend&&st.rebindRequest.maySend(),"fresh rebind blocked before submission");
+    EquationLabDocumentContextDidClear();
+    check(!st.rebindRequest.maySend(),"stale queued rebind allowed to send");
+    client.heldReply(@{@"ok":@YES},nil);client.heldReply=nil;
     check(client.rebindBodies.count==1&&!client.rebindBodies[0][@"document"][@"captureToken"]&&[client.rebindBodies[0][@"numberingSupport"] boolValue],"rebind request omitted capabilities or leaked captureToken");
     check(!st.retainedOwnerOnly&&!st.rebindingDocument&&[st.bindingContext[@"identity"] isEqual:@"process:50"]&&[st.bindingContext[@"snapshot"] isEqual:@501],"successful rebind did not upgrade active session out of single-equation mode");
-    [client cleanup:96001];
+    check(!client.documentSnapshots.count&&!client.ownerDocuments.count,"clear republished expired XML");
+    NSDictionary* targetSave=@{@"state":@"complete",@"native":[native base64EncodedStringWithOptions:0],
+                       @"pdf":minimalSinglePagePdfBase64(),@"width":@2540,@"height":@1270,
+                       @"target":@{@"index":@4,@"expectedNativeSha256":nativeDigest(native),@"documentIdentity":@"process:50"}};
+    client.pollReply=targetSave;
+    [client poll:st];
+    check(MathTypeBridgeTakeBackgroundSave()==501&&MathTypeBridgeBackgroundSaveIndex()==5,"post-clear sidebar target lost snapshot 501");
+    [client begin:97001 native:native];
+    check([client.receipt[@"ok"] isEqual:@YES]&&[client.receipt[@"session"] isEqual:@"96001"]&&!client.backgroundSave,"post-clear sidebar write failed ACK");
+
+    // Node has accepted snapshot 501, but the poll connection wins the race
+    // against the rebind HTTP response. Use the real target validation and ACK.
+    enum class Delivery { Accepted, Closed, Failed, CleanedUp, ClosedAfterBind, ClosedBeforeClaim, Foreign };
+    for(auto scenario:{Delivery::Accepted,Delivery::Closed,Delivery::Failed,Delivery::CleanedUp,
+                       Delivery::ClosedAfterBind,Delivery::ClosedBeforeClaim,Delivery::Foreign}){
+        client.receipt=nil;client.receipts=0;
+        auto edit=[ProbeEditState new];edit.sessionId=96101;edit.ownerIdentity=fixtureLiveOwner;
+        edit.activation=++client.activation;edit.expires=[NSDate dateWithTimeIntervalSinceNow:60];
+        edit.ticket=@"early-target";edit.openDigest=nativeDigest(native);edit.retainedOwnerOnly=YES;
+        edit.retainedActivationBinding=@{@"identity":@"process:50",@"snapshot":@500,@"index":@3};
+        client.edits[@96101]=edit;
+        client.pollReply=@{@"state":@"editing",@"rebindDocument":@YES};[client poll:edit];
+        token=MathTypeBridgeTakeDocumentCaptureRequest();
+        check(token>0&&MathTypeBridgeDocumentCaptureSnapshot()==500,"early save lost rebind anchor");
+        NSMutableDictionary* context=[client.testDocumentContext mutableCopy];context[@"captureToken"]=@(token);
+        client.testDocumentContext=context;EquationLabDocumentContextDidCapture();
+        check(MathTypeBridgeFinishDocumentCaptureRequest()==0&&client.heldReply&&edit.rebindRequest.maySend()&&
+              [client.rebindBodies.lastObject[@"document"][@"snapshot"] isEqual:@501],"missing in-flight snapshot 501");
+        auto respond=client.heldReply;client.heldReply=nil;
+        EquationLabDocumentContextDidClear();
+        if(scenario==Delivery::ClosedAfterBind){
+            respond(@{@"ok":@YES},nil);EquationLabDocumentContextDidCloseIdentity(50);
+            client.pollReply=targetSave;[client poll:edit];
+        }else{
+            NSMutableDictionary* payload=[targetSave mutableCopy];
+            if(scenario==Delivery::Foreign){
+                NSMutableDictionary* target=[targetSave[@"target"] mutableCopy];
+                target[@"documentIdentity"]=@"process:51";payload[@"target"]=target;
+            }
+            client.pollReply=payload;[client poll:edit];
+            check([client active:edit]&&!client.backgroundSave&&!client.receipts,"early target rejected or applied before rebind settled");
+            const auto polls=client.polls;
+            [client poll:edit];
+            check(client.polls==polls,"consumed target ticket was polled again");
+            if(scenario==Delivery::Closed)EquationLabDocumentContextDidCloseIdentity(50);
+            if(scenario==Delivery::CleanedUp)[client cleanup:edit.sessionId];
+            if(scenario==Delivery::Failed)respond(nil,[NSError errorWithDomain:@"NativeEquationHTTP" code:400 userInfo:nil]);
+            else respond(@{@"ok":@YES},nil);
+            if(scenario==Delivery::ClosedBeforeClaim)EquationLabDocumentContextDidCloseIdentity(50);
+        }
+        if(scenario==Delivery::Accepted){
+            check(!client.receipts&&MathTypeBridgeTakeBackgroundSave()==501&&MathTypeBridgeBackgroundSaveIndex()==5,
+                  "early target did not resume on snapshot 501");
+            [client begin:97101 native:native];
+        }
+        check(![client active:edit]&&!client.backgroundSave&&client.receipts==1&&[client.receipt[@"session"] isEqual:@"96101"]&&
+              [client.receipt[@"ok"] isEqual:@(scenario==Delivery::Accepted)]&&!client.receipt[@"uncertain"],
+              "deferred target received the wrong final acknowledgement");
+        check(!client.documentSnapshots.count&&!client.ownerDocuments.count,"deferred target cached expired XML");
+    }
+
+    for(BOOL closed:{YES,NO}){
+        auto pending=[ProbeEditState new];pending.sessionId=96100;pending.ownerIdentity=fixtureLiveOwner;
+        pending.activation=++client.activation;pending.documentEpoch=client.documentEpoch;
+        pending.ticket=@"held";pending.retainedOwnerOnly=YES;pending.rebindingDocument=YES;
+        pending.activationBinding=@{@"identity":@"process:50",@"snapshot":@500,@"index":@3};
+        pending.documentContext=client.testDocumentContext;client.edits[@96100]=pending;
+        [client rebindDocument:pending];
+        check(client.heldReply!=nil,"missing held rebind response");
+        if(closed)EquationLabDocumentContextDidCloseIdentity(50);else pending.ticket=@"replacement";
+        client.heldReply(@{@"ok":@YES},nil);client.heldReply=nil;
+        check(pending.retainedOwnerOnly&&!pending.bindingContext,"closed document or different ticket accepted late rebind");
+        [client cleanup:96100];
+    }
+    client.holdRebind=NO;
 
     // 2. Saved docx-base64 rejected with 400 triggers anchored live-XML retry once without cancelling session.
     client.rebindBodies=[NSMutableArray array];
@@ -818,6 +1155,36 @@ void runWordRebindRecoveryCases(){
     fixtureAllowBindDocument=YES;
     [client cleanup:96006];
 
+    // A first fallback has no cached owner binding. Close may precede rebind,
+    // race the host's claim, or leave only the capture's copy of the anchor.
+    fixtureLiveOwner=507;
+    enum class CloseAt { BeforeClaim, RequestOnly, BeforeRebind };
+    for(auto stage:{CloseAt::BeforeClaim,CloseAt::RequestOnly,CloseAt::BeforeRebind}){
+        auto edit=[ProbeEditState new];edit.sessionId=96007;edit.ownerIdentity=fixtureLiveOwner;
+        edit.activation=++client.activation;edit.openDigest=nativeDigest(native);
+        edit.retainedOwnerOnly=YES;edit.ticket=@"fallback";
+        edit.retainedActivationBinding=@{@"identity":@"process:57",@"snapshot":@901,@"index":@0};
+        client.edits[@96007]=edit;
+        check(!client.ownerCaptureBindings[@507],"unexpected cached owner before first rebind");
+        if(stage!=CloseAt::BeforeRebind){
+            [client startDocumentRebind:edit];
+            const auto pendingToken=client.captureRequest.token;
+            check(pendingToken>0&&!client.captureRequest.claimed&&[client.captureRequest.binding[@"identity"] isEqual:@"process:57"],
+                  "first fallback did not queue an anchored capture");
+            if(stage==CloseAt::RequestOnly){edit.activationBinding=nil;edit.retainedActivationBinding=nil;}
+            EquationLabDocumentContextDidCloseIdentity(58);
+            check(client.captureRequest.token==pendingToken,"closing another document revoked the pending capture");
+        }
+        EquationLabDocumentContextDidCloseIdentity(57);
+        check(MathTypeBridgeTakeDocumentCaptureRequest()==0&&!client.captureRequest,"closed fallback capture could still be claimed");
+        check([client active:edit]&&!edit.awaitingDocument&&!edit.captureRequested&&!edit.rebindingDocument&&
+              !edit.activationBinding&&!edit.retainedActivationBinding&&lastCaptureState!=CapturePending,
+              "document close lost the fallback draft or left a pending capture or stale anchor");
+        [client startDocumentRebind:edit];
+        check(!client.captureRequest&&!edit.rebindingDocument,"closed anchor reissued a capture on retry");
+        [client cleanup:edit.sessionId];
+    }
+
     client.testDocumentContext=nil;fixtureLiveOwner=0;transport=saved;
 }
 }
@@ -859,14 +1226,15 @@ int main(){@autoreleasepool{
         check(MathTypeBridgeFinishBackgroundNumberingDisplayOnly()==0&&[receiptClient.receipt[@"numberingLocal"] boolValue]&&!receiptClient.backgroundSave,"display-only numbering lost its local acknowledgement");
         receiptClient.receipt=nil;numberSave=[ProbeBackgroundSave new];numberSave.claimed=YES;numberSave.nativeApplied=YES;numberSave.ticket=@"ticket";numberSave.session=@"1";numberSave.numbering=@{@"format":@"(#E1)",@"side":@"right"};receiptClient.backgroundSave=numberSave;
         check(MathTypeBridgeFailBackgroundSave()==0&&[receiptClient.receipt[@"uncertain"] boolValue]&&![receiptClient.receipt[@"ok"] boolValue]&&!receiptClient.backgroundSave,"post-save numbering failure was incorrectly reported as a retryable failure");transport=previousTransport;
+        runCaptureWatchCases();
         runDocumentCacheCases();
         runCaptureRequestCases();
         runPreCapturedActivationCases();
         runSavedCaptureRetryCases();
         runRetainedOwnerCases();
         runSelectionSnapshotCases();
-        runCommitOutcomeAndReopenReceiptCases();
-        runWordRebindRecoveryCases();
+        runEncodingCases();const auto idlePeriod=runPollCases();runCommitOutcomeAndReopenReceiptCases();
+        runWordRebindRecoveryCases();runCaptureDeadlineCase();
         EnrichmentTestTransport* enrichment=[EnrichmentTestTransport new];ProbeEditState* partial=[ProbeEditState new];
         partial.sessionId=99001;partial.ownerIdentity=77;partial.openDigest=@"native-sha";partial.ticket=[@"d" stringByPaddingToLength:64 withString:@"d" startingAtIndex:0];
         partial.documentContext=@{@"scope":@"selection",@"count":@112,@"index":@25,@"identity":@"live:42",@"snapshot":@900,@"ooxml":@"fragment"};
@@ -875,8 +1243,11 @@ int main(){@autoreleasepool{
         partial.bindingContext=partial.documentContext;partial.enrichingDocument=YES;partial.awaitingDocument=YES;
         [enrichment captureFailed:partial];check([enrichment active:partial]&&!partial.awaitingDocument&&[enrichment.enrichmentBody[@"failed"] boolValue],"list failure cancelled the live owner instead of reporting metadata failure");
         partial.enrichingDocument=YES;partial.documentContext=@{@"count":@112,@"index":@25,@"identity":@"live:42",@"snapshot":@901,@"captureToken":@902,@"ooxml":@"full"};
+        fixtureLiveOwner=partial.ownerIdentity;
         [enrichment enrichDocument:partial];check([enrichment active:partial]&&!partial.enrichingDocument&&[partial.bindingContext[@"snapshot"] isEqual:@901]&&!enrichment.enrichmentBody[@"document"][@"captureToken"],"full list changed owner or lost the fresh snapshot binding");
-        std::cout<<"{\"on_demand_capture_cases\":16,\"timeout_owner_fallback_state_cases\":4,\"capture_written_owner_anchor_invalidated\":true,\"capture_request_latest_and_deduplicated\":true,\"capture_request_live_anchor_and_native_sha_guard\":true,\"capture_request_document_clear_close_release\":true,\"capture_request_no_xml_in_tiny_binding\":true,\"capture_request_rejects_old_or_foreign_snapshot\":true,\"capture_request_no_saveobject_reentry\":true,\"capture_request_failure_retryable\":true,\"capture_request_rebinds_fresh_index\":true,\"one_shot_activation_hint_consumed_at_DoVerb\":true,\"precaptured_ELCTX4_consumed_at_DoVerb\":true,\"service_rejection_does_not_fallback_to_post_DoVerb_capture\":true,\"ordinary_selection_clear_preserves_activation_anchor\":true,\"document_clear_close_clear_activation_anchor\":true,\"foreign_identical_formula_rejected\":true,\"fresh_ELCTX4_exact_target_after_selection_loss\":true,";
+        std::cout<<"{\"fresh_editing_confirms_activation\":true,\"verification_scoped_to_activation\":true,\"complete_before_forward_single_ack\":true,";
+        std::cout<<"\"document_close_revokes_unclaimed_capture\":true,\"closed_anchor_cannot_retry\":true,";
+        std::cout<<"\"early_target_501_ack\":true,\"early_target_close_rejected\":true,\"idle_65ms_period_ms\":"<<idlePeriod<<",\"rebind_clear_target_501_ack\":true,\"enrichment_survives_3s\":true,\"on_demand_capture_cases\":16,\"timeout_owner_fallback_state_cases\":4,\"capture_written_owner_anchor_invalidated\":true,\"capture_request_latest_and_deduplicated\":true,\"capture_request_live_anchor_and_native_sha_guard\":true,\"capture_request_document_clear_close_release\":true,\"capture_request_no_xml_in_tiny_binding\":true,\"capture_request_rejects_old_or_foreign_snapshot\":true,\"capture_request_no_saveobject_reentry\":true,\"capture_request_failure_retryable\":true,\"capture_request_rebinds_fresh_index\":true,\"one_shot_activation_hint_consumed_at_DoVerb\":true,\"precaptured_ELCTX4_consumed_at_DoVerb\":true,\"service_rejection_does_not_fallback_to_post_DoVerb_capture\":true,\"ordinary_selection_clear_preserves_activation_anchor\":true,\"document_clear_close_clear_activation_anchor\":true,\"foreign_identical_formula_rejected\":true,\"fresh_ELCTX4_exact_target_after_selection_loss\":true,";
         std::cout<<"\"cases\":16,\"cooperative_focus_yield_cases\":6,\"deferred_same_owner_reopen_preserves_tool_intent\":true,\"deferred_tool_intent_rejects_other_document\":true,\"ticket_launch_retry_recovers\":true,\"ticket_launch_retry_exhausts_cleanly\":true,\"ticket_launch_retry_stops_after_cancel_or_new_activation\":true,\"wake_and_inactive_host_do_not_yield\":true,\"stable_bundle_id\":\"app.equationlab.mac\",\"running_copy_preferred\":true,\"wake_and_edit_use_explicit_application\":true,\"foreground_deferred_until_app_accepts_ticket\":true,\"missing_app_is_launch_failure\":true,\"open_error_is_launch_failure\":true,\"missing_running_app_is_launch_failure\":true,\"default_handler_never_used\":true,\"document_request_url_cases\":3,\"document_cache_shared_snapshot\":true,\"document_cache_owner_limit\":32,\"document_cache_snapshot_limit\":4,\"document_cache_byte_limit\":33554432,\"document_cache_clear_and_close_release_xml\":true,\"document_cache_sha_guard\":true,\"elctx3_survives_ttl_once\":true,\"elctx3_requires_live_capture_timestamp\":true,\"selection_clear_preserves_owned_cache\":true,\"elctx2_ttl_unchanged\":true,\"late_exact_capture_beats_queued_deadline\":true,\"timeout_retirement_not_resurrected\":true,\"stale_legacy_capture_still_expires\":true,\"real_workspace_or_gui_used\":false}\n";
         return 0;
     }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}

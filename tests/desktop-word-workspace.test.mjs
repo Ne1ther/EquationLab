@@ -11,6 +11,7 @@ function setup(){
  const state={source:null,wordTicket:null,busy:false,outcomeUnknown:false,draftChanged:false};
  const api={state:()=>state,changed(){},message:(text,error)=>messages.push({text,error}),now:()=>0,pause:()=>new Promise(()=>{}),detach:async(options)=>{calls.push({action:'detach',options});state.wordTicket=null;state.source=null;return true;},native:async(action,payload)=>{
   calls.push({action,payload});if(behavior){const result=await behavior(action,payload);if(result!==undefined)return result;}
+  if(action==='wordDocumentCancel'&&payload.onlyQueued)return {ok:true,cancelled:true,state:'cancelled'};
   if(action==='confirmWordSessionSwitch')return {discard};if(action==='wordDocumentOpen')return {requestId,state:'queued'};if(action==='wordDocumentStatus')return {state:'queued'};return {};
  }};
  const workspace=context.window.createWordDocumentWorkspace(api);return {workspace,api,state,calls,messages,discard:()=>{discard=true;},behavior:fn=>{behavior=fn;}};
@@ -230,7 +231,7 @@ test('A Dock numbering readback rejects a capture of the previous revision',asyn
  e.workspace.rememberAfterSave(source,0,ack,'x+1',{format:'[#E1]',side:'right'});
  const {documentIdentity:identity,documentName:name}=source;
  let revision=3,connected=true,entry=true;
- e.behavior(action=>action==='wordWorkspaceStatus'?{connected,revision,active:connected?{identity,name}:null,
+ e.behavior(action=>action==='wordWorkspaceStatus'?{connected,revision,activeRevision:1,active:connected?{identity,name}:null,
   documents:entry?[{identity,name,readOnly:false,numberingRevision:revision}]:[]}:undefined);
  for(const [online,catalogued] of [[true,true],[false,false],[true,false]]){
   connected=online;entry=catalogued;
@@ -552,11 +553,13 @@ test('App insert rejects readonly, closed, stale, pending and unconfirmed destin
 test('A large cold Word capture stays valid past 25 seconds and still has a bounded cancellation deadline',async()=>{
  for(const elapsed of [30000,60001]){
   const e=setup();let now=0,wake;
+  e.behavior(action=>action==='wordWorkspaceStatus'?{connected:false,revision:0,activeRevision:0,active:null}:undefined);
   e.api.now=()=>now;e.api.pause=()=>new Promise(resolve=>{wake=resolve;});
   assert.equal(await e.workspace.resume(),true);await new Promise(resolve=>setImmediate(resolve));
   now=elapsed;wake();await new Promise(resolve=>setImmediate(resolve));
   if(elapsed===30000){
    assert.equal(e.workspace.pending,true);assert.equal(e.calls.some(c=>c.action==='wordDocumentCancel'),false);
+   e.behavior(action=>action==='wordWorkspaceStatus'?workspaceStatus(1,document().documentIdentity):undefined);
    assert.equal(await e.workspace.prepareIncoming({...document(),insertion:false,activeIndex:0},requestId),false);
   }else{
    assert.equal(e.workspace.pending,false);assert.ok(e.calls.some(c=>c.action==='wordDocumentCancel'));
@@ -567,9 +570,11 @@ test('A large cold Word capture stays valid past 25 seconds and still has a boun
 
 test('Ended insertion keeps display metadata, then Dock refresh accepts a new N+1 Word capture',async()=>{
  const e=setup(),before=document();e.workspace.remember(before);
+ e.behavior(action=>action==='wordWorkspaceStatus'?{connected:false,revision:0,activeRevision:0,active:null}:undefined);
  const display=e.workspace.visibleSource(null);assert.equal(display.objects.length,2);assert.equal(display.path,undefined);assert.equal(display.activePath,undefined);assert.equal(display.wordTicket,undefined);assert.equal(display.insertion,undefined);
  assert.equal(await e.workspace.resume(),true);assert.equal(e.workspace.pending,true);assert.equal(JSON.stringify(e.calls.find(c=>c.action==='wordDocumentOpen').payload),'{}');
  const after={...document(),insertion:false,activeIndex:2,documentSnapshot:18,objects:[...before.objects,{index:2,latex:'z+3',nativeSha256:'e'.repeat(64)}]};
+ e.behavior(action=>action==='wordWorkspaceStatus'?workspaceStatus(1,after.documentIdentity):undefined);
  assert.equal(await e.workspace.prepareIncoming(after,requestId),false);e.workspace.accepted(after);assert.equal(e.workspace.pending,false);assert.equal(e.workspace.visibleSource(null).objects.length,3);assert.equal(e.workspace.visibleSource(null).documentSnapshot,18);
 });
 
@@ -685,6 +690,292 @@ test('No running Word clears only the cached document, and keeps standalone draf
 });
 
 const workspaceStatus=(revision,identity,name='同名.docx',connected=true,retiredIdentities=[])=>({connected,revision,active:identity?{identity,name}:null,retiredIdentities});
+async function openProgressiveDockDocument(){
+ const e=setup(),frame=deferred();
+ const previous={...document(),wordTicket:'c'.repeat(64),documentIdentity:'word:A',insertion:false};
+ const partial={...document(),documentIdentity:'word:B',insertion:false,activeIndex:0,
+  documentLoading:true,documentPosition:1,documentTotal:3,objects:[document().objects[0]]};
+ const full={...partial,documentLoading:false,documentContext:{count:3},activeIndex:1,
+  objects:[{index:0,latex:'a'},{...partial.objects[0],index:1},{index:2,latex:'b'}]};
+ const status=workspaceStatus(2,'word:B',partial.documentName,true,['word:A']);
+ e.workspace.remember(previous);
+ e.behavior(action=>{
+  if(action==='wordWorkspaceStatus')return status;
+  if(action==='wordDocumentStatus')return {requestId,state:'opened'};
+  if(action==='wordSessionRead')return partial;
+  if(action==='wordSessionDocument')return {state:'available',document:full};
+ });
+ const app=await readFile(new URL('../desktop/app.js',import.meta.url),'utf8');
+ const c=vm.createContext(Object.assign(e.state,{
+  window:{wordDocumentWorkspace:e.workspace},native:e.api.native,message:e.api.message,
+  performance,setTimeout,clearTimeout,idleWaiters:new Set(),timer:null,revision:0,validationRequested:false,
+  wordNavigating:false,wordNavigationTimer:null,wordSaveQueued:false,wordOutcomeUnknown:false,wordCommitRunning:null,
+  validationRunning:null,validationPending:false,valid:false,selected:null,$:()=>({}),wordLayout:()=>({}),
+  selectObject(index){c.selected=c.source.objects[index];},validate:async()=>({publish:()=>frame.promise}),
+  loadObjectLayout(){},renderObjects(){},controls(){},loadWordThumbnails(){},requestWorkbenchSync(){}
+ }));
+ vm.runInContext(app.slice(app.indexOf('async function perform('),app.indexOf('function retireStandaloneDraft('))+
+  app.slice(app.indexOf('window.nativeOpenWordSession=async'),app.indexOf('async function loadWordThumbnails(')),c);
+ assert.equal(await e.workspace.resume(),true);
+ assert.equal(e.workspace.wordDocumentUnavailable,true);
+ const opening=c.window.nativeOpenWordSession(ticket,requestId);
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(e.workspace.pending,true);
+ assert.equal(c.source,partial);
+ assert.equal(e.workspace.wordDocumentUnavailable,false);
+ const reads=()=>e.calls.filter(call=>call.action==='wordSessionDocument').map(call=>call.payload.ticket);
+ assert.deepEqual(reads(),[ticket],'start exactly one read before the first frame finishes');
+ return {e,frame,opening,partial,full,reads};
+}
+
+test('Dock opens a progressive Word document after the previous cached document retired',async()=>{
+ const {e,frame,opening,partial,full,reads}=await openProgressiveDockDocument();
+ frame.resolve();
+ assert.equal(await opening,true,e.messages.map(m=>m.text).join(' | '));
+ await partial.documentReady;
+ const visible=e.workspace.visibleSource(e.state.source);
+ assert.deepEqual({reads:reads().length,count:visible.objects.length,loading:visible.documentLoading},{reads:1,count:3,loading:false});
+ assert.equal(e.state.source,full);
+ assert.equal(e.workspace.wordDocumentUnavailable,false);
+});
+
+test('Dock preserves retirement of the new Word document during first-frame delivery',async()=>{
+ const {e,frame,opening,partial}=await openProgressiveDockDocument();
+ e.behavior(action=>action==='wordWorkspaceStatus'?workspaceStatus(3,null,'',true,['word:A','word:B']):undefined);
+ await e.workspace.refreshList();
+ assert.equal(e.workspace.wordDocumentUnavailable,true);
+ // A later disconnect cannot undo the last confirmed retirement.
+ e.behavior(action=>action==='wordWorkspaceStatus'?{connected:false}:undefined);
+ frame.resolve();
+ await opening;
+ await partial.documentReady;
+ assert.equal(e.workspace.wordDocumentUnavailable,true);
+ assert.equal(e.state.source,partial);
+ assert.equal(e.workspace.visibleSource(e.state.source),null);
+});
+
+for(const mode of ['live','supplied']){
+ test(`recheckAutoFollow preserves ${mode} first-frame retirement when Word status disconnects`,async()=>{
+  const {e,frame,opening,partial,reads}=await openProgressiveDockDocument();
+  const retired=workspaceStatus(3,null,'',true,['word:A','word:B']);
+  if(mode==='live'){
+   e.behavior(action=>action==='wordWorkspaceStatus'?retired:undefined);
+   await e.workspace.recheckAutoFollow();
+  }else await e.workspace.recheckAutoFollow(retired);
+  const unavailableDuringFrame=e.workspace.wordDocumentUnavailable;
+  e.behavior(action=>{if(action==='wordWorkspaceStatus')throw Error('status disconnected');});
+  frame.resolve();
+  await opening;
+  await partial.documentReady;
+  assert.deepEqual({unavailableDuringFrame,unavailable:e.workspace.wordDocumentUnavailable,rows:e.state.source.objects.length},
+   {unavailableDuringFrame:true,unavailable:true,rows:1});
+  assert.equal(e.state.source,partial);
+  assert.equal(e.workspace.visibleSource(partial),null);
+  assert.deepEqual(reads(),[ticket]);
+ });
+}
+
+test('Cold Dock accepts the first matching Word foreground publication and keeps it pinned through commit',async()=>{
+ const e=setup(),incoming={...document(),documentIdentity:'word:A',insertion:false};
+ let status={...workspaceStatus(7,null),activeRevision:0};
+ e.behavior(action=>action==='wordWorkspaceStatus'?status:undefined);
+ assert.equal(await e.workspace.resume(),true);
+ const delivery=e.workspace.trackAutomaticDelivery(requestId);
+ status={...workspaceStatus(8,'word:A'),activeRevision:1};
+ assert.equal(await e.workspace.prepareIncoming(incoming,requestId),false);
+ assert.equal(delivery.canCommit(incoming,status),true);
+ assert.equal(delivery.canCommit(incoming,{...status,activeRevision:3}),false,'A → B → A invalidates the ticket');
+ delivery.finish();
+});
+
+test('Dock cannot establish a missing launch revision from a later foreground delivery',async()=>{
+ for(const [initial,revision] of [['failed',3],['failed',1],['missing',3],['missing',1]]){
+  const e=setup(),incoming={...document(),documentIdentity:'word:A',insertion:false};
+  const live=workspaceStatus(revision,'word:A');
+  let first=true;
+  e.behavior(action=>{
+   if(action!=='wordWorkspaceStatus')return;
+   if(!first)return live;
+   first=false;
+   if(initial==='failed')throw Error('connect ECONNREFUSED');
+   return {connected:true,active:null};
+  });
+  assert.equal(await e.workspace.resume(),true);
+  const delivery=e.workspace.trackAutomaticDelivery(requestId);
+  assert.equal(await e.workspace.prepareIncoming(incoming,requestId),null,`${initial}, revision ${revision}`);
+  assert.equal(delivery.canCommit(incoming,live),false);
+  assert.equal(e.workspace.pending,false);
+  assert.equal(e.calls.some(call=>call.action==='wordDocumentCancel'),false);
+  delivery.finish();
+ }
+});
+
+test('Dock can verify a legacy first publication only against an already bound Word owner',async()=>{
+ for(const scenario of ['matching','failed','cached only','different','switched','modern']){
+  const e=setup(),owner={...document(),documentIdentity:'word:A'};
+  if(scenario==='cached only')e.workspace.remember(owner);
+  else e.workspace.accepted(owner);
+  let published=false;
+  const identity=scenario==='different'?'word:B':'word:A';
+  const live=workspaceStatus(scenario==='switched'?3:1,identity);
+  if(scenario==='modern')live.activeRevision=1;
+  e.behavior(action=>{
+   if(action!=='wordWorkspaceStatus')return;
+   if(published)return live;
+   if(scenario==='failed')throw Error('status unavailable');
+   return {};
+  });
+  assert.equal(await e.workspace.resume(),true);
+  const delivery=e.workspace.trackAutomaticDelivery(requestId);
+  const incoming={...owner,documentIdentity:identity,insertion:false};
+  published=true;
+  assert.equal(await e.workspace.prepareIncoming(incoming,requestId),scenario==='matching'?false:null,scenario);
+  assert.equal(delivery.canCommit(incoming,live),scenario==='matching',scenario);
+  assert.equal(delivery.canCommit(incoming,workspaceStatus(3,identity)),false,scenario);
+  delivery.finish();
+ }
+});
+
+test('Cold Dock rejects a second foreground, a mismatched ticket and a retired first document',async()=>{
+ for(const scenario of ['switched','mismatched','retired']){
+  const e=setup();
+  let status={...workspaceStatus(7,null),activeRevision:0};
+  e.behavior(action=>action==='wordWorkspaceStatus'?status:undefined);
+  assert.equal(await e.workspace.resume(),true);
+  status={...workspaceStatus(8,'word:A'),activeRevision:1};
+  if(scenario==='switched'){
+   await e.workspace.syncCurrent();
+   status={...workspaceStatus(9,'word:B'),activeRevision:2};
+  }
+  if(scenario==='retired')status.retiredIdentities=['word:A'];
+  const incoming={...document(),documentIdentity:scenario==='retired'?'word:A':'word:B',insertion:false};
+  assert.equal(await e.workspace.prepareIncoming(incoming,requestId),null,scenario);
+  assert.equal(e.workspace.pending,false,scenario);
+  assert.equal(e.calls.some(c=>c.action==='wordDocumentCancel'),false,scenario);
+ }
+});
+
+test('Dock keeps a reported identity or a nonzero foreground revision pinned from launch',async()=>{
+ for(const [identity,activeRevision] of [['word:A',0],[null,1]]){
+  const e=setup(),incoming={...document(),documentIdentity:'word:A',insertion:false};
+  let status={...workspaceStatus(7,identity),activeRevision};
+  e.behavior(action=>action==='wordWorkspaceStatus'?status:action==='wordDocumentStatus'?{requestId,state:'opened'}:undefined);
+  assert.equal(await e.workspace.resume(),true);
+  status={...workspaceStatus(8,'word:A'),activeRevision:activeRevision+1};
+  assert.equal(await e.workspace.prepareIncoming(incoming,requestId),null);
+  assert.equal(e.workspace.pending,false);
+ }
+});
+
+test('A second foreground change during detach prevents a stale automatic Word capture',async()=>{
+ const e=setup(),old={...document(),documentIdentity:'A',insertion:false};
+ e.state.source=old;e.state.wordTicket=ticket;e.workspace.accepted(old);
+ await confirmPublished(e,old);
+ let active='B';
+ e.behavior(action=>action==='wordWorkspaceStatus'?workspaceStatus(2,active):undefined);
+ const detach=e.api.detach;
+ e.api.detach=async options=>{active='C';return detach(options);};
+ assert.equal(await e.workspace.syncCurrent(),false);
+ assert.equal(e.calls.some(call=>call.action==='wordDocumentOpen'),false);
+ assert.equal(e.workspace.pending,false);
+ assert.equal(await e.workspace.syncCurrent(),true);
+ assert.equal(e.calls.find(call=>call.action==='wordDocumentOpen').payload.documentIdentity,'C');
+});
+
+test('Request monitoring backs off and drops obsolete queued auto-follow without a Swift notification',async()=>{
+ const e=setup(),delays=[];
+ let now=0;
+ e.api.now=()=>now;
+ e.api.pause=async ms=>{delays.push(ms);now+=ms;};
+ e.behavior(action=>action==='wordWorkspaceStatus'?workspaceStatus(2,now<200?'A':'B'):undefined);
+ assert.equal(await e.workspace.syncCurrent(),true);
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(delays,[25,50,100,200]);
+ assert.equal(e.workspace.pending,false);
+ assert.equal(e.calls.filter(call=>call.action==='wordDocumentCancel').length,1);
+ assert.equal(e.calls.filter(call=>call.action==='wordDocumentOpen').length,1);
+ assert.deepEqual({...e.calls.find(call=>call.action==='wordDocumentCancel').payload},{requestId,onlyQueued:true});
+});
+
+test('A stale cancellation receipt or delivery check cannot clear a newer request',{timeout:3000},async()=>{
+ for(const operation of ['withdraw','delivery']){
+  const e=setup(),started=deferred(),reply=deferred(),nextId='f'.repeat(64);
+  let front='word:A',checking=false;
+  e.behavior(async(action,payload)=>{
+   if(action==='wordWorkspaceStatus'){
+    if(checking&&operation==='delivery'){started.resolve();return reply.promise;}
+    return catalogStatus(front);
+   }
+   if(action==='wordDocumentOpen')return {requestId:front==='word:A'?requestId:nextId,state:'queued'};
+   if(action==='wordDocumentCancel'&&payload.onlyQueued){started.resolve();return reply.promise;}
+  });
+  assert.equal(await e.workspace.resume(),true);
+  await new Promise(resolve=>setImmediate(resolve));
+  front='word:B';checking=true;
+  const incoming={...document(),documentIdentity:'word:A',insertion:false,activeIndex:0};
+  const late=operation==='withdraw'?e.workspace.recheckAutoFollow():e.workspace.prepareIncoming(incoming,requestId);
+  await started.promise;
+  assert.equal(e.workspace.pending,true);
+  await e.workspace.cancelPending();
+  assert.deepEqual({...e.calls.filter(c=>c.action==='wordDocumentCancel').at(-1).payload},{requestId});
+  checking=false;
+  assert.equal(await e.workspace.syncCurrent(),true);
+  reply.resolve(operation==='withdraw'?{cancelled:true}:catalogStatus('word:A'));
+  assert.equal(await late,operation==='withdraw'?false:null);
+  assert.equal(e.workspace.pending,true);
+  assert.equal(await e.workspace.prepareIncoming({...incoming,documentIdentity:front},nextId),false);
+ }
+});
+
+test('A switch observed while delivery is verifying A invalidates even a late A status',{timeout:3000},async()=>{
+ const e=setup(),started=deferred(),verification=deferred();
+ let front='word:A',verifying=false,changes=0;
+ e.api.changed=()=>{changes++;};
+ e.behavior(action=>{
+  if(action==='wordDocumentStatus')return {requestId,state:'opened'};
+  if(action==='wordWorkspaceStatus'){
+   if(verifying){verifying=false;started.resolve();return verification.promise;}
+   return catalogStatus(front);
+  }
+ });
+ await e.workspace.syncCurrent();
+ const before=changes;
+ assert.equal(await e.workspace.recheckAutoFollow(),false);
+ assert.equal(changes,before,'unchanged identity does not publish UI state');
+ verifying=true;
+ const incoming=e.workspace.prepareIncoming({...document(),documentIdentity:front,insertion:false},requestId);
+ await started.promise;
+ front='word:B';
+ await e.workspace.recheckAutoFollow();
+ verification.resolve(catalogStatus('word:A'));
+ assert.equal(await incoming,null);
+ assert.equal(e.workspace.pending,false);
+ assert.equal(e.calls.some(c=>c.action==='wordDocumentCancel'),false);
+});
+
+test('Automatic Dock withdrawal requires an explicit positive receipt and never cancels a claimed empty document',async()=>{
+ for(const reply of [{},{cancelled:1},{cancelled:false,state:'delivered'}]){
+  const e=setup(),cached={...document(),documentIdentity:'word:A',insertion:false};
+  let front='word:A',wake,finished=false;
+  e.workspace.remember(cached);
+  e.api.pause=()=>new Promise(resolve=>{wake=resolve;});
+  e.behavior(action=>{
+   if(action==='wordWorkspaceStatus')return catalogStatus(front);
+   if(action==='wordDocumentStatus')return {requestId,documentIdentity:'word:A',state:finished?'empty':'queued'};
+   if(action==='wordDocumentCancel')return reply;
+  });
+  await e.workspace.resume();
+  await new Promise(resolve=>setImmediate(resolve));
+  front='word:B';
+  assert.equal(await e.workspace.recheckAutoFollow(),false);
+  assert.equal(e.workspace.pending,true);
+  finished=true;wake();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(e.workspace.pending,false);
+  assert.equal(e.workspace.visibleSource(null).documentIdentity,'word:A','a stale empty response cannot clear the cache');
+  assert.deepEqual(e.calls.filter(c=>c.action==='wordDocumentCancel').map(c=>({...c.payload})),[{requestId,onlyQueued:true}]);
+ }
+});
 async function confirmPublished(e,doc){e.behavior(async action=>action==='wordWorkspaceStatus'?workspaceStatus(1,doc.documentIdentity,doc.documentName):undefined);await e.workspace.syncCurrent();}
 test('a fresh Word delivery is not detached by a workspace status from before its publication',async()=>{
  for(const stale of [workspaceStatus(4,null,'old',true,['A']),workspaceStatus(4,'B','old',true,['A'])]){
@@ -859,14 +1150,14 @@ test('Retirement clears stale cached rows while a busy session is preserved unti
  assert.equal(e.state.wordTicket,null);assert.equal(e.calls.filter(c=>c.action==='detach').length,1);
 });
 
-test('A pending Word request is not cancelled when a known cached source retires',async()=>{
+test('A claimed Dock request is retired locally when its cached source closes',async()=>{
  const e=setup(),old={...document(),documentIdentity:'A',insertion:false};e.workspace.remember(old);
- let statusCalls=0;e.behavior(async action=>action==='wordWorkspaceStatus'?++statusCalls===1?workspaceStatus(23,'A','A.docx'):workspaceStatus(24,'B','B.docx',true,['A']):undefined);
+ let statusCalls=0;e.behavior(async action=>action==='wordWorkspaceStatus'?++statusCalls===1?workspaceStatus(23,'A','A.docx'):workspaceStatus(24,'B','B.docx',true,['A']):action==='wordDocumentStatus'?{state:'delivered'}:undefined);
  assert.equal(await e.workspace.resume(),true);const request=e.calls.find(c=>c.action==='wordDocumentOpen');
  assert.equal(await e.workspace.syncCurrent(),false);assert.equal(e.workspace.wordDocumentUnavailable,true);
  assert.equal(e.workspace.pending,true);assert.equal(e.workspace.visibleSource(null),null);
  assert.equal(e.calls.some(c=>c.action==='wordDocumentCancel'),false);
- await assert.rejects(e.workspace.prepareIncoming(old,requestId),/连接已结束/);
+ assert.equal(await e.workspace.prepareIncoming(old,requestId),null);
  assert.equal(e.workspace.pending,false);assert.equal(e.calls.some(c=>c.action==='wordDocumentCancel'),false);
  assert.equal(request.payload.target,undefined);
 });

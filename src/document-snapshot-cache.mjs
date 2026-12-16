@@ -1,10 +1,18 @@
 import {createHash} from 'node:crypto';
-import {readFile,stat} from 'node:fs/promises';
+import {constants} from 'node:fs';
+import {lstat,readFile,stat} from 'node:fs/promises';
+import {serialize,deserialize} from 'node:v8';
 
-const OBJECT_FIELDS=['index','path','part','mainDocument','progId','ole','latex','previewLatex','previewIssue','previewError','parseError','layout','typography','typographyError','ruler','nativeSha256','characters','application','imagePath','wordPreview'];
+const OBJECT_FIELDS=['index','path','part','mainDocument','progId','ole','latex','previewLatex','previewIssue','previewError','parseError','layout','directoryLayout','directoryReferenceCount','typography','typographyError','ruler','nativeSha256','characters','application','imagePath','wordPreview'];
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
 const identity=info=>[info.dev,info.ino,info.size,info.mtimeNs,info.ctimeNs].join(':');
-const fileIdentity=async path=>identity(await stat(path,{bigint:true}));
+const privateRead={flag:constants.O_RDONLY|constants.O_NOFOLLOW};
+async function privateFileInfo(path,label){
+ const info=await lstat(path,{bigint:true});
+ if(info.isSymbolicLink()||!info.isFile())throw Error(`Word snapshot ${label} is unsafe`);
+ return info;
+}
+export const fileIdentity=async(path,wordBound=false)=>identity(wordBound?await privateFileInfo(path,'DOCX'):await stat(path,{bigint:true}));
 
 // Copy only data, never nodes, ZIP objects or references to their backing buffers.
 function copyData(value){
@@ -24,6 +32,29 @@ export function projectDocumentSnapshot(document,typographyPreset){
   hasLegacyNumbering:document.hasLegacyNumbering===true,
   typographyPreset:copyData(typographyPreset),
  };
+}
+
+// The local service and the desktop run in different Node processes. Only the
+// service writes this private companion file. Its digest comes from native-read,
+// independently of the digest of the staged DOCX. Never accept a path from it.
+export function encodeWordProjection(document,contentHash){
+ // Unlike JSON, this preserves optional character fields, Buffers and numeric
+ // geometry exactly. Both processes use the same bundled Node runtime.
+ return serialize({contentHash,document});
+}
+async function readWordProjection(path,contentHash,projectionSha256){
+ const projection=path+'.snapshot';
+ await privateFileInfo(projection,'projection');
+ // Also reject a link swapped in between lstat and open.
+ const bytes=await readFile(projection,privateRead);
+ try{
+  if(digest(bytes)!==projectionSha256)throw Error('Word snapshot projection changed while reading');
+  const data=deserialize(bytes);
+  if(data.contentHash!==contentHash)throw Error('Word snapshot projection belongs to another document');
+  // Deserialized Buffer views can alias the wire buffer we wipe below.
+  for(const object of data.document.objects)object.ole=Buffer.from(object.ole);
+  return data.document;
+ }finally{bytes.fill(0);}
 }
 
 // This is an accounting estimate for retained data, not a V8 heap measurement.
@@ -46,28 +77,33 @@ export function createDocumentSnapshotCache({inspect,readTypographyPreset=async(
  const entries=new Map(),files=new Map(),pendingPaths=new Map(),pendingContent=new Map(),previews=new Map();
  let retainedBytes=0,hits=0,misses=0,previewRetainedBytes=0,previewHits=0,previewMisses=0;
  const touch=(key,entry)=>{entries.delete(key);entries.set(key,entry);};
- const rememberFile=(path,id,key)=>{
-  files.delete(path);files.set(path,{id,key});
+ const rememberFile=(path,id,key,wordBound)=>{
+  files.delete(path);files.set(path,{id,key,wordBound});
   while(files.size>maxFiles)files.delete(files.keys().next().value);
  };
  const evict=()=>{
   while(entries.size>maxEntries||retainedBytes>maxBytes){const key=entries.keys().next().value;retainedBytes-=entries.get(key).size;entries.delete(key);}
  };
- async function readStable(path,id){
-  const bytes=await readFile(path);
-  if(await fileIdentity(path)!==id)throw Error('Document changed while reading');
+ async function readStable(path,id,wordBound){
+  const bytes=await readFile(path,wordBound?privateRead:undefined);
+  if(await fileIdentity(path,wordBound)!==id)throw Error('Document changed while reading');
   return bytes;
  }
- async function parse(bytes,key,{checkpoint}={}){
+ async function parse(bytes,key,{checkpoint,projectionSha256,path}){
   let entry=entries.get(key);
   if(entry){hits++;touch(key,entry);return entry.document;}
   let promise=pendingContent.get(key);
   if(!promise){
    misses++;
    promise=(async()=>{
-    const inspected=await inspect(bytes,{checkpoint});
-    let preset;try{preset=await readTypographyPreset(inspected);}catch{preset=null;}
-    const document=projectDocumentSnapshot(inspected,preset),size=estimateSnapshotBytes(document);
+    let document;
+    if(projectionSha256)document=await readWordProjection(path,key,projectionSha256);
+    else{
+     const inspected=await inspect(bytes,{checkpoint});
+     let preset;try{preset=await readTypographyPreset(inspected);}catch{preset=null;}
+     document=projectDocumentSnapshot(inspected,preset);
+    }
+    const size=estimateSnapshotBytes(document);
     if(size<=maxBytes&&maxEntries>0){entry={document,size};entries.set(key,entry);retainedBytes+=size;evict();}
     return document;
    })();
@@ -78,25 +114,35 @@ export function createDocumentSnapshotCache({inspect,readTypographyPreset=async(
   entry=entries.get(key);if(entry)touch(key,entry);
   return document;
  }
- async function get(path,{checkpoint}={}){
-  const id=await fileIdentity(path),previous=files.get(path);
+ async function get(path,{checkpoint,binding}={}){
+  const expected=binding?.sourceSha256??binding?.savedSha256;
+  const check=key=>{
+   if(expected!=null&&key!==expected)throw Error('Word 保存目标已变化，请重新打开文档');
+  };
+  const wordBound=Boolean(binding),id=await fileIdentity(path,wordBound),previous=files.get(path);
   if(previous?.id===id){
+   check(previous.key);
    const entry=entries.get(previous.key);
-   if(entry){hits++;touch(previous.key,entry);rememberFile(path,id,previous.key);return {document:entry.document,contentHash:previous.key};}
+   if(entry){hits++;touch(previous.key,entry);rememberFile(path,id,previous.key,wordBound);return {document:entry.document,contentHash:previous.key};}
   }
-  const inflightKey=JSON.stringify([path,id]);
+  // A bound read must never join a file-copy open that follows links.
+  const inflightKey=JSON.stringify([path,id,wordBound]);
   let promise=pendingPaths.get(inflightKey);
   if(!promise){
    promise=(async()=>{
-    const bytes=await readStable(path,id),key=digest(bytes),document=await parse(bytes,key,{checkpoint});
-    if(await fileIdentity(path)!==id)throw Error('Document changed while inspecting');
-    rememberFile(path,id,key);
+    const bytes=await readStable(path,id,wordBound),key=digest(bytes);
+    check(key);
+    const document=await parse(bytes,key,{checkpoint,path,projectionSha256:expected&&binding?.projectionSha256});
+    if(await fileIdentity(path,wordBound)!==id)throw Error('Document changed while inspecting');
+    rememberFile(path,id,key,wordBound);
     return {document,contentHash:key};
    })();
    pendingPaths.set(inflightKey,promise);
    promise.finally(()=>{if(pendingPaths.get(inflightKey)===promise)pendingPaths.delete(inflightKey);}).catch(()=>{});
   }
-  return promise;
+  const result=await promise;
+  check(result.contentHash);
+  return result;
  }
  function getContent(key){
   const entry=entries.get(key);
@@ -124,22 +170,22 @@ export function createDocumentSnapshotCache({inspect,readTypographyPreset=async(
   previews.set(key,{value:copy,size});previewRetainedBytes+=size;
   while(previews.size>maxPreviewEntries||previewRetainedBytes>maxPreviewBytes){const first=previews.keys().next().value;previewRetainedBytes-=previews.get(first).size;previews.delete(first);}
  };
- async function getStoredPreviews(path,contentHash,imagePaths){
+ async function getStoredPreviews(path,contentHash,imagePaths,binding){
   if(typeof extractPreviews!=='function')throw Error('Preview extraction is unavailable');
   if(!Array.isArray(imagePaths))throw TypeError('imagePaths must be an array');
   const paths=imagePaths.slice();
-  const id=await fileIdentity(path),key=previewKey(contentHash,paths),known=files.get(path);
+  const wordBound=Boolean(binding),id=await fileIdentity(path,wordBound),key=previewKey(contentHash,paths),known=files.get(path);
   // Cached results are usable only when this exact path identity was already
   // bound to the content hash by a stable, hashed read.
   if(known?.id===id&&known.key===contentHash){const cached=previewHit(key);if(cached)return cached.value;}
-  const bytes=await readStable(path,id);
+  const bytes=await readStable(path,id,wordBound);
   if(digest(bytes)!==contentHash)throw Error('Document changed before reading previews');
-  rememberFile(path,id,contentHash);
+  rememberFile(path,id,contentHash,wordBound);
   // A new path may contain identical bytes and safely reuse an existing batch.
   const cached=previewHit(key);if(cached)return cached.value;
   previewMisses++;
   const result=await extractPreviews(bytes,paths);
-  if(await fileIdentity(path)!==id)throw Error('Document changed while reading previews');
+  if(await fileIdentity(path,wordBound)!==id)throw Error('Document changed while reading previews');
   rememberPreview(key,result);
   return result;
  }
@@ -148,7 +194,7 @@ export function createDocumentSnapshotCache({inspect,readTypographyPreset=async(
   // expired private Word stage may be gone, or a file copy may be replaced.
   for(const [path,entry] of [...files].reverse()){
    if(entry.key!==contentHash)continue;
-   try{return await getStoredPreviews(path,contentHash,imagePaths);}
+   try{return await getStoredPreviews(path,contentHash,imagePaths,entry.wordBound);}
    catch{/* Try another known path for this same immutable content. */}
   }
   return null;

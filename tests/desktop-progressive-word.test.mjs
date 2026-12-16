@@ -18,6 +18,21 @@ test('A cancelled or superseded ticket cannot apply a late full list',async()=>{
  const e=editor((ctx,full)=>{ctx.wordTicket='b'.repeat(64);return {state:'available',document:full};});
  await e.context.loadWordDocument('a'.repeat(64),e.initial);assert.equal(e.context.source,e.initial);assert.equal(e.old.index,0);assert.equal(e.calls.length,0);
 });
+test('An unavailable current Word document blocks both starting and applying a full list',async()=>{
+ for(const alreadyUnavailable of [true,false]){
+  let reads=0;
+  const e=editor((ctx,full)=>{
+   reads++;
+   ctx.window.wordDocumentWorkspace.wordDocumentUnavailable=true;
+   return {state:'available',document:full};
+  });
+  e.context.window.wordDocumentWorkspace.wordDocumentUnavailable=alreadyUnavailable;
+  await e.context.loadWordDocument(e.context.wordTicket,e.initial);
+  assert.equal(reads,alreadyUnavailable?0:1);
+  assert.equal(e.context.source,e.initial);
+  assert.equal(e.calls.length,0);
+ }
+});
 test('A foreign or failed list preserves the partial owner and live draft',async()=>{
  for(const mode of ['foreign','failed']){
   const e=editor((ctx,full)=>mode==='failed'?{state:'failed'}:{state:'available',document:{...full,documentIdentity:'other:42'}});

@@ -3,6 +3,8 @@
 #include "word_insertion.hpp"
 #include "word_document_requests.hpp"
 #include "word_temporary_files.hpp"
+#include "native_poll.hpp"
+#include "word_document_encoding.hpp"
 #include <cstring>
 #include <cerrno>
 #include <climits>
@@ -49,6 +51,8 @@ void EquationLabDiscardDocumentParts();
 @property(nonatomic) BOOL ended;
 @property(nonatomic) NSUInteger attempts;
 @property(nonatomic) NSUInteger openRetries;
+@property(nonatomic) NSUInteger pollGeneration;
+@property(nonatomic) BOOL legacyPoll;
 @property(nonatomic) BOOL replayDelivery;
 @property(nonatomic,copy) NSDictionary* initialDocument;
 @property(nonatomic,strong) NSDate* enrichmentDeadline;
@@ -61,6 +65,7 @@ void EquationLabDiscardDocumentParts();
 @property(nonatomic) std::int32_t targetCheckClaim;
 @property(nonatomic,strong) NSNumber* targetCheckResult;
 - (void)poll;
+- (void)schedulePollAfter:(int)milliseconds;
 - (void)openWithBody:(NSDictionary*)body;
 - (void)checkServiceWakeDeadline;
 - (void)checkEditorLaunchDeadline;
@@ -99,6 +104,7 @@ static constexpr NSTimeInterval ServiceWakeSeconds=10.0;
 static constexpr NSTimeInterval EditorLaunchSeconds=15.0;
 static constexpr NSTimeInterval DeliveryCleanupSeconds=20.0;
 static constexpr NSTimeInterval ClaimCleanupSeconds=30.0;
+static constexpr int InsertionPollInterval=200;
 
 static bool isCurrentInsertion(ELWordInsertion* state) {
     return state&&state==insertion&&!state.ended&&state.generation==insertionGeneration;
@@ -345,6 +351,7 @@ static void queueAcknowledgement(NSString* ticket,NSString* session,ELWordInsert
 }
 - (void)openWithBody:(NSDictionary*)body {
     if(!isCurrentInsertion(self))return;
+    __weak ELWordInsertion* opening=self;
     // Keep the callback alive after cancellation to retire any ticket the
     // service issued just before Word cancelled the open.
     self.request=EquationLabTransportRequest(@"/api/native-insert-open",body,^(NSDictionary* result,NSError* error){
@@ -388,21 +395,35 @@ static void queueAcknowledgement(NSString* ticket,NSString* session,ELWordInsert
             [state poll];
         });
     });
+    if([self.request respondsToSelector:@selector(setMaySend:)])
+        [(id<ELWordQueuedRequest>)self.request setMaySend:^BOOL{return isCurrentInsertion(opening);}];
+}
+- (void)schedulePollAfter:(int)milliseconds {
+    // A target check may finish while an old-server retry is queued. Replace
+    // that timer and leave the VBA callback before posting the response.
+    const auto generation=++self.pollGeneration;
+    __weak ELWordInsertion* weak=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,milliseconds*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        ELWordInsertion* state=weak;
+        if(isCurrentInsertion(state)&&state.pollGeneration==generation)[state poll];
+    });
 }
 - (void)poll {
-    if(self.ended||self!=insertion||self.request||self.fragment)return;
+    if(!isCurrentInsertion(self)||self.request||self.fragment)return;
+    ++self.pollGeneration;
     if(self.deadline.timeIntervalSinceNow<=0){endInsertion(self,3,true);return;}
     // An App request can be cancelled before its delayed URL is delivered.
     // Bound the watch to that request's TTL; ordinary long editing sessions
     // must outlive the short-lived request catalog record.
-    if(self.documentRequestId.length&&self.documentRequestWatchUntil.timeIntervalSinceNow>0&&(!self.documentRequestCheckedAt||self.documentRequestCheckedAt.timeIntervalSinceNow< -0.5)){
+    const BOOL watchingRequest=self.documentRequestId.length&&self.documentRequestWatchUntil.timeIntervalSinceNow>0;
+    if(watchingRequest&&(!self.documentRequestCheckedAt||self.documentRequestCheckedAt.timeIntervalSinceNow< -0.5)){
         self.documentRequestCheckedAt=NSDate.date;__weak ELWordInsertion* weak=self;
         self.request=EquationLabTransportRequest(@"/api/native-document-status",@{@"requestId":self.documentRequestId},^(NSDictionary* status,NSError* error){
             ELWordInsertion* state=weak;if(!state||state.ended||state!=insertion)return;state.request=nil;
             if(error){if(++state.documentRequestFailures>3){endInsertion(state,4,true);return;}}
             else if(![@[@"queued",@"delivered",@"opened"] containsObject:status[@"state"]]){endInsertion(state,0,true);return;}
             else state.documentRequestFailures=0;
-            if(error)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250*NSEC_PER_MSEC),dispatch_get_main_queue(),^{[weak poll];});
+            if(error)[state schedulePollAfter:250];
             else [state poll];
         });
         return;
@@ -411,8 +432,19 @@ static void queueAcknowledgement(NSString* ticket,NSString* session,ELWordInsert
     NSMutableDictionary* body=[insertionPollBody(self.ticket,self.session,self.replayDelivery) mutableCopy];
     NSDictionary* targetCheck=self.targetCheckNonce&&self.targetCheckResult?@{@"nonce":self.targetCheckNonce,@"valid":self.targetCheckResult}:nil;
     if(targetCheck)body[@"insertionTargetCheck"]=targetCheck;
+    // The App request has a separate cancellation channel. Keep checking it
+    // every half second until its TTL expires, even during a quiet edit.
+    if(!self.legacyPoll)body[@"waitMs"]=@(watchingRequest?500:bridge_probe::native_poll::waitMilliseconds(InsertionPollInterval));
+    const NSTimeInterval started=NSProcessInfo.processInfo.systemUptime;
     self.request=EquationLabTransportRequest(@"/api/native-poll",body,^(NSDictionary* result,NSError* error){
-        ELWordInsertion* state=weak;if(!state||state.ended||state!=insertion)return;state.request=nil;
+        ELWordInsertion* state=weak;if(!isCurrentInsertion(state))return;state.request=nil;
+        const NSTimeInterval elapsed=NSProcessInfo.processInfo.systemUptime-started;
+        if(!state.legacyPoll&&[error.domain isEqual:@"NativeEquationHTTP"]&&error.code==400){
+            // Older strict services reject extra request fields.
+            state.legacyPoll=YES;[state schedulePollAfter:0];return;
+        }
+        NSString* previousNonce=state.targetCheckNonce;
+        BOOL newCapture=NO;
         if(error){if(++state.attempts>3){logInsertionFailure("poll",4,error);endInsertion(state,4,true);return;}}
         else if([result[@"state"] isEqual:@"complete"]){
             // A check only applies to a flow that received a challenge.
@@ -438,7 +470,7 @@ static void queueAcknowledgement(NSString* ticket,NSString* session,ELWordInsert
             logInsertionFailure("target-check-nonce",5);endInsertion(state,5,true);return;
         }else if([result[@"loadDocument"] boolValue]&&[state.initialDocument[@"scope"] isEqual:@"insertion"]&&!state.enrichmentFinished){
             if(!state.enrichmentDeadline){
-                state.enrichmentDeadline=[NSDate dateWithTimeIntervalSinceNow:60];EquationLabWakeWordHost();
+                newCapture=YES;state.enrichmentDeadline=[NSDate dateWithTimeIntervalSinceNow:60];EquationLabWakeWordHost();
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_SEC),dispatch_get_main_queue(),^{
                     ELWordInsertion* current=weak;
                     if(current&&current==insertion&&!current.ended&&!current.fragment&&!current.enrichmentFinished)EquationLabFailInsertionDocumentCapture();
@@ -446,7 +478,12 @@ static void queueAcknowledgement(NSString* ticket,NSString* session,ELWordInsert
             }else if(state.enrichmentDeadline.timeIntervalSinceNow<=0)EquationLabFailInsertionDocumentCapture();
         }
         if(!error)state.attempts=0;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,200*NSEC_PER_MSEC),dispatch_get_main_queue(),^{[weak poll];});
+        // Repeated challenges and loadDocument stay visible until Word has
+        // answered. Only a transition (or an unsent answer) bypasses backoff.
+        const BOOL changedNonce=(previousNonce||state.targetCheckNonce)&&![previousNonce isEqual:state.targetCheckNonce];
+        const BOOL changed=newCapture||changedNonce||(!targetCheck&&state.targetCheckResult);
+        const int idleDelay=bridge_probe::native_poll::idleDelay(InsertionPollInterval,[body[@"waitMs"] intValue],elapsed);
+        [state schedulePollAfter:error?InsertionPollInterval:(changed?0:idleDelay)];
     });
 }
 @end
@@ -557,6 +594,7 @@ std::int32_t EquationLabFinishInsertionTargetCheck(std::int32_t signedClaim){
     if(!isCurrentInsertion(insertion)||insertion.targetCheckClaim!=claim)return 1;
     insertion.targetCheckClaim=0;
     insertion.targetCheckResult=@(signedClaim>0);
+    if(!insertion.request)[insertion schedulePollAfter:0];
     return 0;
 }
 
@@ -588,5 +626,10 @@ std::int32_t EquationLabFinishInsertionDocumentCapture(NSDictionary* context){
         current.enrichmentRequest=nil;
         if(error){current.enrichmentFinished=NO;EquationLabFailInsertionDocumentCapture();}
     });
+    if([state.enrichmentRequest respondsToSelector:@selector(setMaySend:)])
+        [(id<ELWordQueuedRequest>)state.enrichmentRequest setMaySend:^BOOL{
+            ELWordInsertion* current=weak;
+            return isCurrentInsertion(current)&&current.token==token&&!current.fragment&&current.enrichmentDeadline.timeIntervalSinceNow>0;
+        }];
     return 0;
 }

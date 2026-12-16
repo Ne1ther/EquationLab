@@ -5,6 +5,7 @@ using namespace bridge_probe;
 namespace {
 void check(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
 struct Site final:OleClientSite {
+    OleObject* activateOnClose=nullptr;
     ULong refs=1;std::vector<std::int32_t> visibility;int saves=0;HResult saveResult=Ok;
     HResult QueryInterface(const Guid&,void** out)override{if(!out)return PointerError;*out=this;AddRef();return Ok;}
     ULong AddRef()override{return ++refs;}ULong Release()override{return --refs;}
@@ -12,7 +13,11 @@ struct Site final:OleClientSite {
     HResult GetMoniker(std::uint32_t,std::uint32_t,Unknown** out)override{if(out)*out=nullptr;return NotImplemented;}
     HResult GetContainer(Unknown** out)override{if(out)*out=nullptr;return NotImplemented;}
     HResult ShowObject()override{throw std::runtime_error("editor must not reveal its Word container");}
-    HResult OnShowWindow(std::int32_t value)override{visibility.push_back(value);return Ok;}
+    HResult OnShowWindow(std::int32_t value)override{
+        visibility.push_back(value);
+        if(!value&&activateOnClose)check(activateOnClose->DoVerb(0,nullptr,nullptr,0,nullptr,nullptr)==Ok,"nested activation");
+        return Ok;
+    }
     HResult RequestNewObjectLayout()override{return Ok;}
 };
 std::uint64_t session=0;
@@ -161,6 +166,17 @@ int main(){try{
     check(object->DoVerb(0,nullptr,&background,0,nullptr,nullptr)==Ok&&background.visibility.empty(),"synchronous background save reported a visible editor");object->Close(1);object->Release();
     Site failed;object=new EquationObject(ProbeClassId);setEditorHooks(failedOpen,nullptr);
     check(object->DoVerb(0,nullptr,&failed,0,nullptr,nullptr)==Unexpected&&failed.visibility.empty(),"failed launch left Word shaded");object->Close(1);object->Release();
+    for(bool save:{false,true}){
+        setEditorHooks(normalOpen,nullptr);
+        Site owner;auto* a=new EquationObject(ProbeClassId);auto* b=new EquationObject(ProbeClassId);
+        owner.activateOnClose=b;
+        check(a->DoVerb(0,nullptr,&owner,0,nullptr,nullptr)==Ok,"nested activation setup");
+        const auto data=makeNative(7);
+        if(save)check(commitEdit(session,data.data(),data.size(),data.data(),data.size(),{1,1},true).commitResult==Ok,"nested save");
+        else check(completeEdit(session,nullptr,0,false,true)==Ok,"nested cancel");
+        check(editObjectIdentity(session)==b->identity()&&owner.visibility==std::vector<std::int32_t>({1,0}),"late reopen overrode OnShowWindow activation");
+        a->Close(1);a->Release();b->Close(1);b->Release();
+    }
 
     // P0-5a: Short-write failure without host notifications rolls back native, preview, extent, and dirty, then closes cleanly.
     {

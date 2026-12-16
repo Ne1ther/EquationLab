@@ -1,6 +1,7 @@
-import test from 'node:test';import assert from 'node:assert/strict';import {readFile} from 'node:fs/promises';import JSZip from 'jszip';
-import {checkedWordSnapshotZip} from '../src/word-snapshot.mjs';import {inspectDocx} from '../src/document.mjs';import {inspectOle} from '../src/native.mjs';import {nativeSessionOperation} from '../src/word-native-session.mjs';
-import {desktopRequest} from '../src/desktop-rpc.mjs';
+import test from 'node:test';import assert from 'node:assert/strict';import {readFile,writeFile,stat,access} from 'node:fs/promises';import JSZip from 'jszip';
+import {checkedWordSnapshotZip} from '../src/word-snapshot.mjs';import {inspectDocx,createDocx,hash,compactInlineForEdit} from '../src/document.mjs';import {inspectOle} from '../src/native.mjs';import {nativeSessionOperation} from '../src/word-native-session.mjs';
+import {desktopRequest,documentSnapshotCacheStats} from '../src/desktop-rpc.mjs';
+import {nativePdf} from '../src/font-renderer.mjs';
 const source=await readFile(new URL('../docs/examples/equation-lab-30-formulas.docx',import.meta.url)),original=await inspectDocx(source),zip=await JSZip.loadAsync(source),compact=new JSZip();
 for(const [name,entry]of Object.entries(zip.files))if(/\.(xml|rels|bin)$/i.test(name))compact.file(name,await entry.async('nodebuffer'),{createFolders:false});
 const bytes=await compact.generateAsync({type:'nodebuffer',compression:'DEFLATE'}),encoded=bytes.toString('base64');
@@ -21,6 +22,8 @@ test('A saved Word directory supplies searchable numbers and its active equation
   assert.equal(initial.activeIndex,25);
   assert.ok(initial.objects[25].typography);
   assert.equal(initial.objects[0].editorDetailsLoaded,false);
+  const directory=await inspectDocx(bytes,{wordDirectoryActiveIndex:25});
+  assert.deepEqual(initial.objects.map(o=>o.layout),directory.objects.map(o=>o.layout));
   assert.deepEqual(initial.objects.map(row=>[row.nativeSha256,row.layout.numberText]),original.objects.map(row=>[row.nativeSha256,row.layout.numberText]));
   const full=await desktopRequest({action:'wordSessionDocument',payload:{ticket}});
   assert.equal(full.state,'available');
@@ -48,4 +51,112 @@ test('Saved snapshots reject noncanonical base64, invalid CRCs and lying inflate
 });
 test('Saved snapshots reject path traversal and unrelated media entries',async()=>{
  for(const name of ['../outside.xml','word/media/image.png']){const bad=new JSZip();bad.file(name,'x',{createFolders:false});const b=await bad.generateAsync({type:'nodebuffer'});await assert.rejects(checkedWordSnapshotZip(b.toString('base64')),/Invalid saved Word snapshot part/);}
+});
+
+test('private STORE packages are independent of ZIP dates and host compression',async()=>{
+ const stored=await checkedWordSnapshotZip(encoded);
+ const other=await JSZip.loadAsync(bytes);
+ for(const part of Object.values(other.files))part.date=new Date(Date.UTC(2025,10,20));
+ const rebuilt=await checkedWordSnapshotZip(await other.generateAsync({type:'base64',compression:'STORE'}));
+ assert.deepEqual(rebuilt,stored);
+ const checked=await JSZip.loadAsync(stored);
+ for(const part of Object.values(checked.files))assert.equal(part.date.toISOString(),'1980-01-01T00:00:00.000Z');
+});
+
+function localService(t){
+ t.mock.method(globalThis,'fetch',async(url,options)=>({ok:true,json:()=>nativeSessionOperation(new URL(url).pathname,JSON.parse(options.body))}));
+ return (action,payload)=>desktopRequest({action,payload});
+}
+async function close(ticket){
+ await nativeSessionOperation('native-cancel',{ticket}).catch(()=>{});
+ await nativeSessionOperation('native-poll',{ticket}).catch(()=>{});
+}
+
+test('directory limits references to the main story while the full snapshot keeps header and damaged rows',async t=>{
+ const call=localService(t),input=body(0),archive=await JSZip.loadAsync(bytes);
+ const bookmark=original.objects[0].layout.bookmarkName;
+ assert.ok(bookmark);
+ archive.file(original.objects[2].path,'broken OLE',{createFolders:false});
+ archive.file('word/header7.xml',`<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:p><w:fldSimple w:instr=" REF ${bookmark} "/><w:r><w:object><o:OLEObject ProgID="Equation.DSMT4" r:id="rEquation"/></w:object></w:r></w:p></w:hdr>`,{createFolders:false});
+ archive.file('word/_rels/header7.xml.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rEquation" Target="embeddings/header.bin" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject"/></Relationships>',{createFolders:false});
+ archive.file('word/embeddings/header.bin',original.objects[0].ole,{createFolders:false});
+ input.document.ooxml=await archive.generateAsync({type:'base64',compression:'DEFLATE'});
+ const {ticket}=await nativeSessionOperation('native-open',input);
+ t.after(()=>close(ticket));
+ const first=await call('wordSessionRead',{ticket});
+ const {document:full}=await call('wordSessionDocument',{ticket});
+ assert.equal(first.objects.length,30);
+ assert.equal(full.objects.length,30);
+ assert.equal(full.documentToolObjects.length,31);
+ assert.equal(full.documentToolObjects[30].nativeSha256,original.objects[0].nativeSha256);
+ assert.equal(full.objects[0].layout.referenceCount,first.objects[0].layout.referenceCount+1);
+ assert.ok(first.objects[2].error);
+ assert.equal(full.objects[2].error,first.objects[2].error);
+ assert.equal(full.objects[2].nativeSha256,null);
+ const target={index:30,expectedNativeSha256:first.objects[0].nativeSha256,documentIdentity:first.documentIdentity};
+ await assert.rejects(call('wordSessionSave',{ticket,input:first.activePath,mode:'characters',replacements:{},target}),/保存目标已变化/);
+ await assert.rejects(nativeSessionOperation('native-complete',{ticket,target,native:input.native,pdf:Buffer.from('%PDF-1.4\n').toString('base64'),width:1,height:1}),/does not match/);
+});
+
+test('a cold saved directory, idle verification and early target save use one full inspection with the exact retained box',async t=>{
+ const call=localService(t);
+ const document=await createDocx(Array.from({length:21},(_,i)=>({latex:i===1?'y_i':'x_i',layout:{mode:i===1?'inline':'display'},compactInline:i===1})),{fragment:true});
+ const {zip,objects}=await inspectDocx(document,{wordPreviewLimits:true});
+ const pack=new JSZip();
+ for(const [name,part] of Object.entries(zip.files)){
+  if(!part.dir&&/\.(xml|rels|bin)$/i.test(name))pack.file(name,await part.async('nodebuffer'),{createFolders:false});
+ }
+ const request=body(0);
+ request.native=inspectOle(objects[0].ole).native.toString('base64');
+ request.document={...request.document,count:21,ooxml:await pack.generateAsync({type:'base64',compression:'DEFLATE'})};
+ const object=objects[1];
+ assert.equal(await compactInlineForEdit(object),true);
+ assert.notEqual(object.wordPreview.retainedPosition,undefined);
+ const expected=await nativePdf(object.ole,{forWord:true,wordLayout:object.wordPreview,compactInline:true});
+ const stagedSize=(await checkedWordSnapshotZip(request.document.ooxml)).length;
+ const originalLoad=JSZip.loadAsync;
+ let opens=0;
+ t.mock.method(JSZip,'loadAsync',function(data,...args){
+  if(data.length===stagedSize)opens++;
+  return originalLoad.call(this,data,...args);
+ });
+ const {ticket}=await nativeSessionOperation('native-open',request);
+ t.after(()=>close(ticket));
+ const first=await call('wordSessionRead',{ticket});
+ assert.equal(first.savedCatalogue,true);
+ assert.equal(first.objects.length,21);
+ assert.equal(opens,1);
+ const before=documentSnapshotCacheStats();
+ assert.deepEqual(await call('wordSessionRead',{ticket,verifyOnly:true}),{verified:true,wordTicket:ticket});
+ assert.deepEqual(documentSnapshotCacheStats(),before);
+ await assert.rejects(call('wordSessionRead',{ticket,verifyOnly:true,documentSnapshot:999}),/快照/);
+ const target={index:1,expectedNativeSha256:object.nativeSha256,documentIdentity:first.documentIdentity};
+ await call('wordSessionSave',{ticket,input:first.activePath,mode:'characters',replacements:{},target});
+ const result=await nativeSessionOperation('native-poll',{ticket});
+ assert.equal(opens,1);
+ assert.deepEqual(result.target,target);
+ assert.equal(result.width,expected.width);
+ assert.equal(result.height,expected.height);
+ assert.equal(hash(Buffer.from(result.native,'base64')),object.nativeSha256);
+ await assert.rejects(call('wordSessionRead',{ticket,verifyOnly:true}),/expired/);
+});
+
+test('staging verifies the projection separately and rejects a changed DOCX even on direct completion',async t=>{
+ const call=localService(t),input=body(0),archive=await JSZip.loadAsync(bytes);
+ archive.file('word/change.xml','<change/>',{createFolders:false});
+ input.document.ooxml=await archive.generateAsync({type:'base64',compression:'DEFLATE'});
+ const {ticket}=await nativeSessionOperation('native-open',input);
+ const {document}=await nativeSessionOperation('native-read',{ticket});
+ const projection=document.path+'.snapshot';
+ try{
+  assert.equal((await stat(projection)).mode&0o777,0o600);
+  await writeFile(projection,'altered');
+  await assert.rejects(call('wordSessionRead',{ticket}),/projection changed/);
+  await writeFile(document.path,'changed');
+  await assert.rejects(call('wordSessionRead',{ticket,verifyOnly:true}),/changed/);
+  const target={index:1,expectedNativeSha256:original.objects[1].nativeSha256,documentIdentity:document.identity};
+  await assert.rejects(nativeSessionOperation('native-complete',{ticket,target,native:input.native,pdf:Buffer.from('%PDF-1.4\n').toString('base64'),width:1,height:1}),/equation changed/);
+  assert.equal((await nativeSessionOperation('native-poll',{ticket})).state,'editing');
+ }finally{await close(ticket);}
+ await assert.rejects(access(projection),{code:'ENOENT'});
 });

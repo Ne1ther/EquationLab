@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,writeFile,rename,rm} from 'node:fs/promises';
+import fs,{mkdtemp,writeFile,rename,rm,symlink} from 'node:fs/promises';
+import {syncBuiltinESMExports} from 'node:module';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {createDocumentSnapshotCache,estimateSnapshotBytes,projectDocumentSnapshot} from '../src/document-snapshot-cache.mjs';
+import {createHash} from 'node:crypto';
+import {createDocumentSnapshotCache,estimateSnapshotBytes,projectDocumentSnapshot,encodeWordProjection} from '../src/document-snapshot-cache.mjs';
 
 async function workspace(t){
  const dir=await mkdtemp(join(tmpdir(),'equationlab-snapshot-'));
@@ -14,6 +16,90 @@ function fixture(bytes){
  return {zip:{large:Buffer.alloc(4096)},doc:{nodeType:9},objects:[{index:0,ole:Buffer.from(bytes),latex:bytes.toString(),nativeSha256:'test',imagePath:'word/media/a.png',layout:{mode:'inline'},characters:[{text:'x'}],element:{nodeType:1},partDoc:{nodeType:9},rels:{nodeType:9}}],numberFormat:null,numberingRevision:0};
 }
 function deferred(){let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};}
+
+test('a private projection must match both digests, preserves geometry and does not retain the wire buffer',async t=>{
+ const w=await workspace(t),bytes=Buffer.from('immutable document');
+ const digest=data=>createHash('sha256').update(data).digest('hex'),sourceSha256=digest(bytes);
+ const data=fixture(bytes);
+ data.objects[0].wordPreview={inline:true,widthTwips:3100,retainedPosition:-7.5,oldFrame:{width:28,height:16}};
+ data.objects[0].characters[0].fontPosition=undefined;
+ const expected=projectDocumentSnapshot(data,null);
+ const encoded=encodeWordProjection(expected,sourceSha256);
+ const binding={sourceSha256,projectionSha256:digest(encoded)};
+ const cache=createDocumentSnapshotCache({inspect:async()=>assert.fail('unexpected DOCX parse')});
+ await w.write('doc',bytes);
+ const load=()=>cache.get(w.path('doc'),{binding});
+ await w.write('doc.snapshot',Buffer.from('corrupt'));
+ await assert.rejects(load(),/projection changed/);
+ const unrelated=encodeWordProjection(expected,digest('different document'));
+ await w.write('doc.snapshot',unrelated);
+ await assert.rejects(cache.get(w.path('doc'),{binding:{...binding,projectionSha256:digest(unrelated)}}),/another document/);
+ assert.equal(cache.stats().entries,0);
+ await w.write('doc.snapshot',encoded);
+ const [a,b]=await Promise.all([load(),load()]);
+ assert.deepEqual(a.document,expected);
+ assert.strictEqual(a.document,b.document);
+ await assert.rejects(cache.get(w.path('doc'),{binding:{...binding,sourceSha256:digest('different document')}}),/已变化/);
+ await w.write('doc',Buffer.from('different document'));
+ await assert.rejects(load(),/已变化/);
+});
+
+test('a private projection rejects a symlink even when the target matches both digests',async t=>{
+ const w=await workspace(t),bytes=Buffer.from('bound document');
+ const digest=data=>createHash('sha256').update(data).digest('hex'),sourceSha256=digest(bytes);
+ const encoded=encodeWordProjection(projectDocumentSnapshot(fixture(bytes),null),sourceSha256);
+ const binding={sourceSha256,projectionSha256:digest(encoded)};
+ const cache=createDocumentSnapshotCache({inspect:async()=>assert.fail('unexpected DOCX parse')});
+ await w.write('doc',bytes);
+ await w.write('other.snapshot',encoded);
+ await symlink(w.path('other.snapshot'),w.path('doc.snapshot'));
+ await assert.rejects(cache.get(w.path('doc'),{binding}),/projection.*unsafe/i);
+ assert.equal(cache.stats().entries,0);
+ assert.equal(cache.stats().files,0);
+ await rename(w.path('other.snapshot'),w.path('doc.snapshot'));
+ assert.equal((await cache.get(w.path('doc'),{binding})).contentHash,sourceSha256);
+});
+
+test('a Word-bound DOCX rejects same-byte symlinks even after an ordinary file-copy cache hit',async t=>{
+ const w=await workspace(t),bytes=Buffer.from('bound document'),path=w.path('document.docx');
+ const binding={sourceSha256:createHash('sha256').update(bytes).digest('hex')};
+ const cache=createDocumentSnapshotCache({inspect:fixture,extractPreviews:async bytes=>bytes.toString()});
+ await w.write('other.docx',bytes);
+ await symlink(w.path('other.docx'),path);
+ const load=()=>cache.get(path,{binding});
+ await assert.rejects(load(),/Word.*unsafe/i);
+ assert.equal(cache.stats().files,0);
+ assert.equal((await cache.get(path)).contentHash,binding.sourceSha256);
+ await assert.rejects(load(),/Word.*unsafe/i);
+ await w.write('stage.docx',bytes);
+ await rename(w.path('stage.docx'),path);
+ assert.equal((await load()).contentHash,binding.sourceSha256);
+ await symlink(w.path('other.docx'),w.path('swap'));
+ await rename(w.path('swap'),path);
+ await assert.rejects(cache.getStoredPreviews(path,binding.sourceSha256,['x'],binding),/Word.*unsafe/i);
+ assert.equal(await cache.getStoredPreviewsForContent(binding.sourceSha256,['x']),null);
+ assert.equal(await cache.getStoredPreviews(path,binding.sourceSha256,['x']),bytes.toString());
+});
+
+test('a Word-bound DOCX replaced by a symlink between lstat and open fails with ELOOP',async t=>{
+ const w=await workspace(t),bytes=Buffer.from('bound document'),path=w.path('document.docx');
+ const binding={savedSha256:createHash('sha256').update(bytes).digest('hex')};
+ const cache=createDocumentSnapshotCache({inspect:fixture});
+ await w.write('document.docx',bytes);
+ await w.write('other.docx',bytes);
+ await symlink(w.path('other.docx'),w.path('swap'));
+ // Swap at the read boundary, leaving the actual open and its flags to Node.
+ const read=fs.readFile;
+ const mock=t.mock.method(fs,'readFile',async(file,options)=>{
+  if(file===path)await rename(w.path('swap'),path);
+  return read(file,options);
+ });
+ syncBuiltinESMExports();
+ try{await assert.rejects(cache.get(path,{binding}),{code:'ELOOP'});}
+ finally{mock.mock.restore();syncBuiltinESMExports();}
+ assert.equal(cache.stats().files,0);
+ assert.equal(cache.stats().entries,0);
+});
 
 test('projection keeps independent metadata and OLE without DOM, ZIP or media',()=>{
  const original=fixture(Buffer.from('formula'));

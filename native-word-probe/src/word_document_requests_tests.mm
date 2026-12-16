@@ -164,6 +164,7 @@ static ELWordDocumentRequestMockBackend* installScenario(NSString* firstId,NSStr
     ELWordDocumentRequestMockBackend* backend=[ELWordDocumentRequestMockBackend new];backend.firstId=firstId;backend.replacementId=replacementId;backend.explicitIdentity=explicitIdentity;backend.insertionMode=insertionMode;backend.reveal=reveal;
     [ELWordDocumentRequestMockProtocol setHandler:^NSDictionary*(NSString* operation,NSDictionary* body){return [backend handle:operation body:body];}];
     check(bridge_probe::installWordDocumentRequests()==0,"native manager did not install");
+    check(bridge_probe::manager.taking&&bridge_probe::wordDocumentRequestWatch()==0,"installing the idle take loop started a VBA poll");
     if(reveal)bridge_probe::publishWordWorkspace(@{@"identity":@"process:42",@"name":@"A.docx"},nil,YES);
     waitUntil(^{@synchronized(backend){return backend.statusCount>=1;}},"delivered take was not revalidated");
     return backend;
@@ -178,6 +179,7 @@ static void testDelayedReleaseAndSingleClaim(){
     waitUntil(^{return readCount(backend,@"workspaceCount")>=1;},"initial workspace publish did not complete");
     waitUntil(^{return readCount(backend,@"statusCount")>=2;},"busy claim was not polled again");
     check(bridge_probe::manager.claim!=nil&&[bridge_probe::manager.claim[@"requestId"] isEqual:identifier],"busy take claim was discarded");
+    check(bridge_probe::wordDocumentRequestWatch()==1&&wakeCount.load()==0,"busy claim lost its watch or woke VBA before release");
     check(readCount(backend,@"finishCount")==0,"busy claim was force-cancelled");
     check(bridge_probe::takeWordDocumentRequest()==0,"busy claim produced a VBA token");
     check(bridge_probe::wordDocumentRequestEnvelope(1)==nil,"busy claim envelope reached VBA");
@@ -187,17 +189,22 @@ static void testDelayedReleaseAndSingleClaim(){
     waitUntil(^{return readCount(backend,@"workspaceCount")>=2;},"workspace heartbeat was not refreshed while waiting");
     transportActive.store(0);
     waitUntil(^{return wakeCount.load()==1&&bridge_probe::manager.revalidated;},"inactive fresh status did not wake the host exactly once");
+    check(bridge_probe::wordDocumentRequestWatch()==1,"revalidated request lost its watch before VBA pickup");
     runFor(0.35);check(wakeCount.load()==1,"claim generated repeated host wakes");
     std::int32_t token=bridge_probe::takeWordDocumentRequest();
     check(token>0&&bridge_probe::takeWordDocumentRequest()==0,"eligible claim was not exposed exactly once");
+    check(bridge_probe::wordDocumentRequestWatch()==1,"picked-up request lost its watch before begin");
     NSDictionary* envelope=bridge_probe::wordDocumentRequestEnvelope(token);
     check([envelope[@"requestId"] isEqual:identifier]&&[envelope[@"target"][ @"identity"] isEqual:@"process:42"]&&[envelope[@"target"][ @"index"] intValue]==3,"claim identity or target changed during deferral");
     check(bridge_probe::beginWordDocumentRequest(token)&&bridge_probe::wordDocumentRequestIsCurrent(token),"fresh single-use claim did not open");
+    check(bridge_probe::wordDocumentRequestWatch()==1,"executing request lost its watch");
     transportActive.store(1);
     check(bridge_probe::takeWordDocumentRequest()==0,"executing request was delivered twice");
     check(bridge_probe::wordDocumentRequestEnvelope(token)!=nil&&bridge_probe::wordDocumentRequestIsCurrent(token)&&bridge_probe::currentWordDocumentRequestToken()==token,"request's own OLE activation blocked its VBA finish callback");
     check(bridge_probe::finishWordDocumentRequest(token,@"opened")==0,"executing request could not finish");
+    check(bridge_probe::manager.finishing&&bridge_probe::wordDocumentRequestWatch()==0,"pending finish reply kept the VBA timer alive");
     waitUntil(^{return bridge_probe::manager.claim==nil;},"finished request retained its claim");
+    check(bridge_probe::manager.taking&&bridge_probe::wordDocumentRequestWatch()==0,"next idle long poll kept the VBA timer alive");
     check(readCount(backend,@"finishCount")==1,"request did not report its opened outcome exactly once");
 }
 
@@ -208,24 +215,26 @@ static void testNewRequestDoesNotInheritBusyTakeBackoff(){
     NSMutableDictionary<NSString*,NSString*>* states=[NSMutableDictionary dictionary];
     __block NSUInteger statusCount=0,workspaceCount=0;
     [ELWordDocumentRequestMockProtocol setHandler:^NSDictionary*(NSString* operation,NSDictionary* body){
-        if([operation isEqual:@"native-document-take"]){
-            [takeWaits addObject:body[@"waitMs"]?:@(-1)];
-            if(takeWaits.count==1){transportActive.store(1);return @{@"state":@"empty"};}
-            states[identifier]=@"delivered";
-            return @{@"state":@"delivered",@"requestId":identifier};
+        @synchronized(takeWaits){
+            if([operation isEqual:@"native-document-take"]){
+                [takeWaits addObject:body[@"waitMs"]?:@(-1)];
+                if(takeWaits.count==1){transportActive.store(1);return @{@"state":@"empty"};}
+                states[identifier]=@"delivered";
+                return @{@"state":@"delivered",@"requestId":identifier};
+            }
+            if([operation isEqual:@"native-document-status"]){
+                ++statusCount;NSString* request=body[@"requestId"];
+                return @{@"requestId":request?:@"",@"state":states[request]?:@"expired"};
+            }
+            if([operation isEqual:@"native-document-workspace"]){++workspaceCount;return @{@"revision":@(workspaceCount),@"connected":@YES};}
+            if([operation isEqual:@"native-document-finish"])return @{@"state":body[@"state"]?:@"failed"};
+            return @{@"state":@"empty"};
         }
-        if([operation isEqual:@"native-document-status"]){
-            ++statusCount;NSString* request=body[@"requestId"];
-            return @{@"requestId":request?:@"",@"state":states[request]?:@"expired"};
-        }
-        if([operation isEqual:@"native-document-workspace"]){++workspaceCount;return @{@"revision":@(workspaceCount),@"connected":@YES};}
-        if([operation isEqual:@"native-document-finish"])return @{@"state":body[@"state"]?:@"failed"};
-        return @{@"state":@"empty"};
     }];
     check(bridge_probe::installWordDocumentRequests()==0,"native manager did not install for active-session take");
-    waitUntil(^{return takeWaits.count>=2;},"new request waited behind a stale busy take backoff");
-    check([takeWaits[1] isEqual:@20000],"take did not remain long-polled while editor transport was active");
-    waitUntil(^{return bridge_probe::manager.waitingForTransportRelease&&statusCount>=1;},"delivered request was not safely deferred while busy");
+    waitUntil(^{@synchronized(takeWaits){return takeWaits.count>=2;}},"new request waited behind a stale busy take backoff");
+    @synchronized(takeWaits){check([takeWaits[1] isEqual:@20000],"take did not remain long-polled while editor transport was active");}
+    waitUntil(^{@synchronized(takeWaits){return bridge_probe::manager.waitingForTransportRelease&&statusCount>=1;}},"delivered request was not safely deferred while busy");
     runFor(2.25);
     NSDate* releasedAt=NSDate.date;transportActive.store(0);
     waitUntil(^{return bridge_probe::manager.revalidated;},"claim was not revalidated after transport became idle");
@@ -241,8 +250,16 @@ static void testTerminalWhileWaiting(NSString* terminal){
     waitUntil(^{return readCount(backend,@"statusCount")>=1;},"waiting claim was not checked");
     @synchronized(backend){backend.states[identifier]=terminal;}
     waitUntil(^{return bridge_probe::manager.claim==nil;},"terminal waiting claim remained retained");
+    check(bridge_probe::wordDocumentRequestWatch()==0&&wakeCount.load()==0,"terminal claim woke VBA or kept the timer alive");
     check(readCount(backend,@"finishCount")==0,"native side finished a cancelled or superseded request");
     check(bridge_probe::takeWordDocumentRequest()==0&&bridge_probe::wordDocumentRequestEnvelope(1)==nil,"terminal waiting claim remained available to VBA");
+}
+
+static void testExpiredWatchResumesTake(){
+    installScenario(requestId('6'));
+    ELWordDocumentRequestManager* manager=bridge_probe::manager;
+    manager.claimDeadline=[NSDate dateWithTimeIntervalSinceNow:-1];
+    check(bridge_probe::wordDocumentRequestWatch()==0&&!manager.claim&&manager.taking,"expired claim kept VBA polling or blocked the next take");
 }
 
 static void testRetiredDocumentMetadata(){
@@ -272,7 +289,7 @@ static void testExplicitDocumentIdentitySurvivesClaim(){
     std::int32_t token=bridge_probe::takeWordDocumentRequest();NSDictionary* envelope=bridge_probe::wordDocumentRequestEnvelope(token);
     check([envelope[@"documentIdentity"] isEqual:@"process:inactive-22"]&&!envelope[@"target"],"explicit identity changed or conflicted with formula target");
     check([envelope[@"insertionMode"] isEqual:@"numbered-right"],"App insertion intent disappeared before VBA delivery");
-    check([backend.lastWorkspace[@"insertionRequestSupport"] boolValue],"new host did not advertise App insertion support");
+    @synchronized(backend){check([backend.lastWorkspace[@"insertionRequestSupport"] boolValue],"new host did not advertise App insertion support");}
     check(bridge_probe::beginWordDocumentRequest(token),"explicit identity request did not begin");
     check(bridge_probe::finishWordDocumentRequest(token,@"empty")==0,"empty explicit request did not finish");
     waitUntil(^{return bridge_probe::manager.claim==nil;},"empty explicit request retained its claim");
@@ -289,12 +306,12 @@ static void testRevealDoesNotRequestAnEditorOrInterruptInsertion(){
     const std::int32_t token=bridge_probe::takeWordDocumentRequest(YES);
     NSDictionary* envelope=bridge_probe::wordDocumentRequestEnvelope(token);
     check(token>0&&[envelope[@"reveal"] isEqual:@YES]&&[envelope[@"target"][@"index"] isEqual:@3],"the reveal intent or target disappeared before VBA");
-    check([backend.lastWorkspace[@"revealRequestSupport"] boolValue],"reveal support was not published");
+    @synchronized(backend){check([backend.lastWorkspace[@"revealRequestSupport"] boolValue],"reveal support was not published");}
     check(bridge_probe::beginWordDocumentRequest(token)&&bridge_probe::openingWordDocumentRequestId()==nil,"revealing an equation opened an OLE edit request");
     check(bridge_probe::finishWordDocumentRequest(token,@"opened")==-2,"an open receipt acknowledged a reveal");
     check(bridge_probe::finishWordDocumentRequest(token,@"revealed")==0,"revealed request could not finish");
     waitUntil(^{return bridge_probe::manager.claim==nil;},"finished reveal held its claim");
-    check([backend.finishedState isEqual:@"revealed"]&&transportActive.load()!=0,"reveal lost its terminal receipt or ended the edit");
+    @synchronized(backend){check([backend.finishedState isEqual:@"revealed"]&&transportActive.load()!=0,"reveal lost its terminal receipt or ended the edit");}
 }
 
 static void testRevealFinishAcrossClaimDeadline(bool expirationFirst){
@@ -338,6 +355,7 @@ int main(){@autoreleasepool{try{
     testTerminalWhileWaiting(@"cancelled");resetManager();
     testTerminalWhileWaiting(@"superseded");resetManager();
     testTerminalWhileWaiting(@"expired");resetManager();
+    testExpiredWatchResumesTake();resetManager();
     testRetiredDocumentMetadata();resetManager();
     testExplicitDocumentIdentitySurvivesClaim();resetManager();
     testRevealDoesNotRequestAnEditorOrInterruptInsertion();resetManager();

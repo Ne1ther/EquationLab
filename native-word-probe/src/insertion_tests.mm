@@ -176,6 +176,68 @@ static void testTemporaryFileSweep(NSURL* directory,NSURL* fixture){
     check(![files fileExistsAtPath:active.path],"completed insertion did not retire its fragment after the sweep");
 }
 
+static double testInsertionPolling(){
+    auto respond=[](NSDictionary* result,NSError* error=nil){
+        check(pollReply!=nil,"missing insertion poll");
+        auto callback=pollReply;pollReply=nil;
+        callback(result,error);
+    };
+    auto immediate=[]{
+        check(waitUntil(^{return pollReply!=nil;},0.15),"insertion added a fixed delay to a long poll or new action");
+    };
+    auto backedOff=[]{
+        check(!waitUntil(^{return pollReply!=nil;},0.08),"fast idle or repeated insertion response caused a busy poll");
+        check(waitUntil(^{return pollReply!=nil;},1.0),"insertion did not retry after backoff");
+    };
+    reset();delayPoll=YES;
+    check(begin()==0&&[last(@"/api/native-poll")[@"waitMs"] isEqual:@1500],"ordinary insertion omitted its bounded long poll");
+    respond(@{@"state":@"editing"});backedOff();
+    const auto started=NSProcessInfo.processInfo.systemUptime;
+    [NSThread sleepForTimeInterval:0.065];
+    respond(@{@"state":@"editing"});backedOff();
+    const auto cycle=(NSProcessInfo.processInfo.systemUptime-started)*1000;
+    check(cycle>=185&&cycle<255,"65 ms idle insertion response did not complete a 200 ms period");
+    check(bridge_probe::native_poll::idleDelay(200,500,0.065)==135,"App cancellation poll did not account for elapsed time");
+    [NSThread sleepForTimeInterval:0.210];
+    respond(@{@"state":@"editing"});immediate();
+    respond(nil,[NSError errorWithDomain:@"NativeEquationHTTP" code:400 userInfo:nil]);immediate();
+    check(!last(@"/api/native-poll")[@"waitMs"],"strict legacy service did not get the original poll protocol");
+    respond(@{@"state":@"editing"});backedOff();
+    check(!last(@"/api/native-poll")[@"waitMs"],"legacy fallback did not persist for the ticket");
+    respond(@{@"state":@"cancelled"});
+    check(!EquationLabWordInsertionActive()&&!count(@"/api/native-cancel"),"consumed insertion cancellation sent redundant cleanup");
+
+    reset();delayPoll=YES;
+    check(beginPartial()==0&&[last(@"/api/native-poll")[@"waitMs"] isEqual:@1500],"legacy fallback leaked into another ticket");
+    hostPump=[ELWordHostPump new];
+    __block NSUInteger wakes=0;
+    hostPump.send=^OSStatus(NSString*){++wakes;[hostPump acknowledge];return noErr;};
+    NSDictionary* load=@{@"state":@"editing",@"loadDocument":@YES};
+    respond(load);immediate();
+    check(wakes==1&&EquationLabTakeInsertionDocumentRequest()==7,"new load signal did not wake Word for insertion capture");
+    respond(load);backedOff();
+    check(wakes==1&&!EquationLabTakeInsertionDocumentRequest(),"repeated load signal renewed a capture claim or woke Word twice");
+    EquationLabCancelWordInsertion();
+    check(!last(@"/api/native-poll")[@"waitMs"]&&count(@"/api/native-cancel")==1,"insertion cleanup used long polling or skipped retirement");
+
+    reset();delayPoll=YES;
+    check(begin(48,true)==0,"target-check polling fixture did not open");
+    NSDictionary* challenge=@{@"state":@"editing",@"verifyInsertionTarget":ticket};
+    respond(challenge);immediate();
+    auto claim=EquationLabTakeInsertionTargetCheck();
+    check(wakes==2&&claim>0,"new target signal did not wake Word for verification");
+    respond(challenge);
+    check(!waitUntil(^{return pollReply!=nil;},0.08)&&wakes==2,"unchanged target challenge caused a busy poll or duplicate wake");
+    check(EquationLabFinishInsertionTargetCheck(claim)==0,"target answer was rejected");
+    check(waitUntil(^{return pollReply!=nil;},0.08),"target answer did not bypass the old timer");
+    check([last(@"/api/native-poll")[@"insertionTargetCheck"][@"valid"] isEqual:@YES],"target answer waited for a stale timer");
+    const auto requests=count(@"/api/native-poll");
+    check(!waitUntil(^{return count(@"/api/native-poll")>requests;},0.24),"superseded target-check timer polled twice");
+    respond(@{@"state":@"cancelled"});
+    hostPump=nil;
+    return cycle;
+}
+
 static void testInsertionTargetCheck(){
     NSString* nonce=[@"a" stringByPaddingToLength:64 withString:@"a" startingAtIndex:0];
     NSString* replacement=[@"b" stringByPaddingToLength:64 withString:@"b" startingAtIndex:0];
@@ -261,7 +323,7 @@ int main(){@autoreleasepool{try{
     NSDictionary* opened=last(@"/api/native-insert-open");check([opened[@"document"][@"index"] intValue]==-1&&[opened[@"layout"][@"mode"] isEqual:@"inline"],"lost insertion context");
     check(!opened[@"insertionTargetCheckSupport"],"legacy insertion falsely advertised the new target check");
     check([last(@"launch")[@"url"] containsString:@"?request=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"],"insertion URL lost its App document request ownership");
-    check(count(@"/api/native-document-status")==1,"App insertion did not watch its cancelable request");openingRequestId=nil;
+    check(count(@"/api/native-document-status")==1&&[last(@"/api/native-poll")[@"waitMs"] isEqual:@500],"App insertion did not preserve its cancellation check interval");openingRequestId=nil;
     check(!opened[@"native"]&&!opened[@"docx"],"opening created a Word placeholder");
     check(EquationLabWordInsertionInline()==-1,"unclaimed insertion exposed a layout");
     check(begin(8)<0,"second insertion replaced the live Range owner");
@@ -467,7 +529,8 @@ int main(){@autoreleasepool{try{
     check(EquationLabFinishClaimedWordInsertion(20,WordInsertionOutcome::Committed)==0&&count(@"/api/native-ack")==2,"new claim did not complete independently");
     testUnclaimedInsertionTimeout(fileDirectory);
     testTemporaryFileSweep(fileDirectory,fixture);
+    const auto idleCycleMs=testInsertionPolling();
     testInsertionTargetCheck();
     [NSFileManager.defaultManager removeItemAtURL:fixture error:nil];
-    std::cout<<"{\"blank_open_without_placeholder\":true,\"token_bound_one_shot_fragment\":true,\"second_insertion_rejected\":true,\"late_open_retired_after_cancel\":true,\"launch_failure_cleanup\":true,\"malformed_fragment_rejected\":true,\"close_before_apply_fails_ack\":true,\"lost_ack_retry_success\":true,\"duplicate_finish_cancel_idempotent\":true,\"saved_ack_not_downgraded\":true,\"late_callback_new_insertion_isolated\":true,\"cancel_race_delivered_receipt_rejected\":true,\"all_five_ACKs_lost_reported\":true,\"uncertain_outcome_is_immutable\":true,\"uncertain_ACK_retries_preserve_body\":true,\"cold_service_recovered\":true,\"opening_and_staging_failures_allow_next_insertion\":true,\"lost_completion_delivery_retried\":true,\"successful_poll_resets_failure_budget\":true,\"background_launches_use_main_queue\":true,\"late_launches_respect_cancel_and_timeouts\":true,\"completion_retry_targets_only_its_claim\":true,\"lost_completion_notice_releases_claim\":true,\"bounded_stale_temp_sweep_preserves_active_and_unrelated_files\":true,\"real_word_or_gui_used\":false}\n";return 0;
+    std::cout<<"{\"idle_65ms_cycle_ms\":"<<idleCycleMs<<",\"blank_open_without_placeholder\":true,\"token_bound_one_shot_fragment\":true,\"second_insertion_rejected\":true,\"late_open_retired_after_cancel\":true,\"launch_failure_cleanup\":true,\"malformed_fragment_rejected\":true,\"close_before_apply_fails_ack\":true,\"lost_ack_retry_success\":true,\"duplicate_finish_cancel_idempotent\":true,\"saved_ack_not_downgraded\":true,\"late_callback_new_insertion_isolated\":true,\"cancel_race_delivered_receipt_rejected\":true,\"all_five_ACKs_lost_reported\":true,\"uncertain_outcome_is_immutable\":true,\"uncertain_ACK_retries_preserve_body\":true,\"cold_service_recovered\":true,\"opening_and_staging_failures_allow_next_insertion\":true,\"lost_completion_delivery_retried\":true,\"successful_poll_resets_failure_budget\":true,\"background_launches_use_main_queue\":true,\"late_launches_respect_cancel_and_timeouts\":true,\"completion_retry_targets_only_its_claim\":true,\"lost_completion_notice_releases_claim\":true,\"bounded_stale_temp_sweep_preserves_active_and_unrelated_files\":true,\"bounded_insertion_long_poll\":true,\"legacy_poll_backoff\":true,\"immediate_target_answer\":true,\"duplicate_actions_deduplicated\":true,\"real_word_or_gui_used\":false}\n";return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}}

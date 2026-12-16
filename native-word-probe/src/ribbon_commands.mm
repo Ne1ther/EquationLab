@@ -1,4 +1,5 @@
 #include "word_host_pump.hpp"
+#include "word_document_encoding.hpp"
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
@@ -46,8 +47,11 @@ constexpr NSTimeInterval ReusableSavedLifetime=300;
 void clearReusableSaved(){reusableSavedContext=nil;reusableSavedPath=nil;reusableSavedIdentity={};reusableSavedGeneration=-1;reusableSavedExpiry=nil;++reusableSavedEpoch;}
 void rememberReusableSaved(NSDictionary* context,NSString* path,const struct stat& identity){
     clearReusableSaved();
-    NSString* data=context[@"ooxml"];const auto generation=bridge_probe::diagnosticValue(static_cast<std::uint32_t>(bridge_probe::Metric::EditGeneration));
-    if(![data isKindOfClass:NSString.class]||data.length>MaxReusableSavedBytes/sizeof(unichar)||generation<0||![context[@"encoding"] isEqual:@"docx-base64"]||![context[@"identity"] isKindOfClass:NSString.class]||![context[@"snapshot"] isKindOfClass:NSNumber.class]||![context[@"count"] isKindOfClass:NSNumber.class]||!path)return;
+    id data=context[@"ooxml"];
+    if(!hasWordXML(data))return;
+    const NSUInteger length=[data isKindOfClass:ELWordPayload.class]?([(ELWordPayload*)data inputBytes]+2)/3*4:[data length];
+    const auto generation=bridge_probe::diagnosticValue(static_cast<std::uint32_t>(bridge_probe::Metric::EditGeneration));
+    if(length>MaxReusableSavedBytes/sizeof(unichar)||generation<0||![context[@"encoding"] isEqual:@"docx-base64"]||![context[@"identity"] isKindOfClass:NSString.class]||![context[@"snapshot"] isKindOfClass:NSNumber.class]||![context[@"count"] isKindOfClass:NSNumber.class]||!path)return;
     NSMutableDictionary* copy=[context mutableCopy];[copy removeObjectForKey:@"captureToken"];reusableSavedContext=[copy copy];reusableSavedPath=[path copy];reusableSavedIdentity=identity;reusableSavedGeneration=generation;reusableSavedExpiry=[NSDate dateWithTimeIntervalSinceNow:ReusableSavedLifetime];
     const NSUInteger epoch=reusableSavedEpoch;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,static_cast<std::int64_t>(ReusableSavedLifetime*NSEC_PER_SEC)),dispatch_get_main_queue(),^{if(epoch==reusableSavedEpoch)clearReusableSaved();});
@@ -62,7 +66,7 @@ void EquationLabConsumeDocumentSelection(NSDictionary* context){
     pendingDocument=nil;pendingDocumentSelection=NO;EquationLabDocumentContextDidClearSelection();
 }
 std::int32_t EquationLabNewDocumentToken(){return ++bindingToken;}
-void EquationLabSetNavigationTarget(std::int32_t index){navigationTarget=index+1;}
+void EquationLabSetNavigationTarget(std::int32_t index){navigationTarget=index+1;EquationLabWakeWordHost();}
 namespace {
 NSURL* startupDirectory(){
     Dl_info info{};
@@ -253,33 +257,55 @@ NSString* documentCaptureText(NSData* data){
     }
     return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
-NSMutableArray<NSString*>* documentParts=nil;
+NSMutableArray<ELWordPayload*>* documentParts=nil;
 NSString* documentPartsBinding=nil;
 NSUInteger documentPartsBytes=0;
 void clearDocumentParts(){documentParts=nil;documentPartsBinding=nil;documentPartsBytes=0;}
-NSString* withoutSnapshotPictures(NSString* xml){
+// Cached binary data is base64. Skip its long runs with a byte search when
+// Foundation exposes contiguous storage, without transcoding the whole image.
+NSUInteger skipPictureData(NSString* xml,NSUInteger start){
+    CFStringRef text=(__bridge CFStringRef)xml;
+    const auto* ascii=CFStringGetCStringPtr(text,kCFStringEncodingASCII);
+    const auto* wide=ascii?nullptr:CFStringGetCharactersPtr(text);
+    if(!ascii&&!wide)return start;
+    const char* bytes=ascii?:reinterpret_cast<const char*>(wide);
+    const NSUInteger stride=ascii?1:sizeof(unichar);
+    const auto* next=static_cast<const char*>(memchr(bytes+start*stride,'<',(xml.length-start)*stride));
+    return next?(next-bytes)/stride:xml.length;
+}
+NSString* withoutSnapshotPictures(NSString* xml,NSUInteger offset=0){
     static NSSet<NSString*>* extensions=[NSSet setWithArray:@[@"png",@"jpg",@"jpeg",@"emf",@"wmf",@"gif",@"tif",@"tiff",@"bmp",@"svg"]];
-    NSUInteger cursor=0,kept=0;NSMutableString* result=nil;
+    NSUInteger cursor=offset,kept=offset;NSMutableString* result=nil;
     // A literal scan is linear even when a part contains megabytes of base64.
     // XML/relationship/OLE parts are copied byte-for-byte; only cached pictures
     // from Word's fixed Flat OPC writer are omitted from this private snapshot.
     while(cursor<xml.length){
-        NSRange part=[xml rangeOfString:@"<pkg:part " options:0 range:NSMakeRange(cursor,xml.length-cursor)];if(part.location==NSNotFound)break;
-        NSRange end=[xml rangeOfString:@">" options:0 range:NSMakeRange(NSMaxRange(part),xml.length-NSMaxRange(part))];if(end.location==NSNotFound)return nil;
-        NSRange close=[xml rangeOfString:@"</pkg:part>" options:0 range:NSMakeRange(NSMaxRange(end),xml.length-NSMaxRange(end))];if(close.location==NSNotFound)return nil;
+        NSRange part=[xml rangeOfString:@"<pkg:part " options:NSLiteralSearch range:NSMakeRange(cursor,xml.length-cursor)];if(part.location==NSNotFound)break;
+        NSRange end=[xml rangeOfString:@">" options:NSLiteralSearch range:NSMakeRange(NSMaxRange(part),xml.length-NSMaxRange(part))];if(end.location==NSNotFound)return nil;
+        NSUInteger content=NSMaxRange(end);
+        static NSString* binary=@"<pkg:binaryData>";
+        if(xml.length-content>1024*1024){
+            NSRange tag=[xml rangeOfString:binary options:NSLiteralSearch|NSAnchoredSearch range:NSMakeRange(content,binary.length)];
+            if(tag.location!=NSNotFound)content=skipPictureData(xml,NSMaxRange(tag));
+        }
+        NSRange close=[xml rangeOfString:@"</pkg:part>" options:NSLiteralSearch range:NSMakeRange(content,xml.length-content)];if(close.location==NSNotFound)return nil;
         NSRange name=[xml rangeOfString:@"pkg:name=\"" options:0 range:NSMakeRange(NSMaxRange(part),end.location-NSMaxRange(part))];
         if(name.location!=NSNotFound){
             NSRange quote=[xml rangeOfString:@"\"" options:0 range:NSMakeRange(NSMaxRange(name),end.location-NSMaxRange(name))];if(quote.location==NSNotFound)return nil;
             NSString* path=[xml substringWithRange:NSMakeRange(NSMaxRange(name),quote.location-NSMaxRange(name))];
             if([extensions containsObject:path.pathExtension.lowercaseString]){
-                if(!result)result=[NSMutableString stringWithCapacity:xml.length/4];
+                if(!result)result=[NSMutableString string];
                 [result appendString:[xml substringWithRange:NSMakeRange(kept,part.location-kept)]];kept=NSMaxRange(close);
             }
         }
         cursor=NSMaxRange(close);
     }
-    if(!result)return xml;
-    [result appendString:[xml substringFromIndex:kept]];return result;
+    if(!result)return offset?[xml substringFromIndex:offset]:xml;
+    [result appendString:[xml substringFromIndex:kept]];return [result copy];
+}
+NSString* packXML(NSData* data){
+    NSData* packed=[data compressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nullptr];
+    return packed.length&&packed.length<=MaxWordPackedBytes?[packed base64EncodedStringWithOptions:0]:nil;
 }
 NSDictionary* decodeDocumentPart(NSString* text,BOOL* selectionBound){
     const BOOL insertionPart=[text hasPrefix:@"ELIPART1\n"];
@@ -291,20 +317,47 @@ NSDictionary* decodeDocumentPart(NSString* text,BOOL* selectionBound){
     NSString* binding=[NSString stringWithFormat:@"%@\n%@\n%@\n%@\n%@\n%@\n%@",fields[0],fields[1],fields[2],fields[3],fields[4],fields[5],fields[8]];
     if(values[5]==0&&![documentPartsBinding isEqual:binding]){clearDocumentParts();documentParts=[NSMutableArray array];documentPartsBinding=binding;}
     if(!documentParts||![documentPartsBinding isEqual:binding]||static_cast<NSUInteger>(values[5])!=documentParts.count){clearDocumentParts();return nil;}
-    NSString* xml=[text substringFromIndex:offset];
-    xml=withoutSnapshotPictures(xml);
-    const NSUInteger bytes=[xml lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-    documentPartsBytes+=bytes;
-    if(!xml.length||documentPartsBytes>128*1024*1024){clearDocumentParts();return nil;}
-    [documentParts addObject:xml];
+    // Keep stripping off the owner thread on the usual path. Under pressure,
+    // scan the incoming text in place before copying its (often huge) payload.
+    // Both the shared encoding queue and this assembly keep their 128 MiB cap.
+    const NSUInteger units=text.length-offset;
+    if(!units||units>MaxWordXMLBytes){clearDocumentParts();return nil;}
+    if(units>(MaxWordXMLBytes-documentPartsBytes)/3){
+        documentPartsBytes=0;
+        for(ELWordPayload* part in documentParts)documentPartsBytes+=part.retainedBytes;
+    }
+    const NSUInteger available=MaxWordXMLBytes-documentPartsBytes;
+    BOOL stripped=units>available;
+    NSString* xml=stripped?withoutSnapshotPictures(text,offset):[text substringFromIndex:offset];
+    NSUInteger bytes=[xml lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if(!stripped&&bytes>available){
+        xml=withoutSnapshotPictures(xml);stripped=YES;
+        bytes=[xml lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    }
+    if(!bytes||bytes>available){clearDocumentParts();return nil;}
+    ELWordPayload* range=[ELWordPayload encodeBytes:bytes using:^NSString*{
+        NSString* value=stripped?xml:withoutSnapshotPictures(xml);
+        return value.length?value:nil;
+    }];
+    if(!range){clearDocumentParts();return nil;}
+    documentPartsBytes+=bytes;[documentParts addObject:range];
     if(!values[6])return insertionPart?@{@"partPending":@YES}:@{
-        @"partPending":@YES,@"captureToken":@(values[0]),@"snapshot":@(values[2]),@"ordinal":@(values[5]),@"ooxml":xml,@"bytes":@(bytes)
+        @"partPending":@YES,@"captureToken":@(values[0]),@"snapshot":@(values[2]),@"ordinal":@(values[5]),@"ooxml":range
     };
-    NSData* json=[NSJSONSerialization dataWithJSONObject:documentParts options:0 error:nil];
-    NSData* packed=[json compressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
-    clearDocumentParts();if(!packed||packed.length>34000000)return nil;
+    // Freeze membership and release the VBA assembly slot synchronously.
+    // Each producer runs before this merge and before HTTP encoding.
+    NSArray<ELWordPayload*>* ranges=[documentParts copy];clearDocumentParts();
+    ELWordPayload* merged=[ELWordPayload encodeBytes:0 using:^NSString*{
+        NSMutableArray<NSString*>* parts=[NSMutableArray arrayWithCapacity:ranges.count];
+        for(ELWordPayload* part in ranges){
+            NSString* value=part.value;
+            if(!value)return nil;
+            [parts addObject:value];
+        }
+        return packXML([NSJSONSerialization dataWithJSONObject:parts options:0 error:nullptr]);
+    }];
     if(selectionBound)*selectionBound=YES;
-    return @{@"captureToken":@(values[0]),@"identity":[NSString stringWithFormat:@"%@:%ld",documentProcessIdentity(),static_cast<long>(values[1])],@"snapshot":@(values[2]),@"index":@(insertionPart?-1:values[3]),@"count":@(values[4]),@"name":fields[8],@"encoding":@"parts-deflate-base64",@"ooxml":[packed base64EncodedStringWithOptions:0]};
+    return @{@"captureToken":@(values[0]),@"identity":[NSString stringWithFormat:@"%@:%ld",documentProcessIdentity(),static_cast<long>(values[1])],@"snapshot":@(values[2]),@"index":@(insertionPart?-1:values[3]),@"count":@(values[4]),@"name":fields[8],@"encoding":@"parts-deflate-base64",@"ooxml":merged};
 }
 NSDictionary* decodeDocumentContext(NSString* text,BOOL* selectionBound=nullptr,NSString** savedPath=nullptr,struct stat* savedIdentity=nullptr){
     if([text hasPrefix:@"ELPART1\n"]||[text hasPrefix:@"ELIPART1\n"])return decodeDocumentPart(text,selectionBound);
@@ -341,7 +394,11 @@ NSDictionary* decodeDocumentContext(NSString* text,BOOL* selectionBound=nullptr,
         struct stat identity{};
         NSData* zip=bridge_probe::compactSavedWordDocument(fields[7],&stats,&identity);
         if(!zip)return nil;
-        NSMutableDictionary* context=[@{@"index":@(values[3]),@"count":@(values[4]),@"name":fields[6],@"ooxml":[zip base64EncodedStringWithOptions:0],@"encoding":@"docx-base64",@"identity":[NSString stringWithFormat:@"%@:%ld",documentProcessIdentity(),static_cast<long>(values[1])],@"snapshot":@(values[2])} mutableCopy];
+        ELWordPayload* saved=[ELWordPayload encodeBytes:zip.length using:^NSString*{
+            return [zip base64EncodedStringWithOptions:0];
+        }];
+        if(!saved)return nil;
+        NSMutableDictionary* context=[@{@"index":@(values[3]),@"count":@(values[4]),@"name":fields[6],@"ooxml":saved,@"encoding":@"docx-base64",@"identity":[NSString stringWithFormat:@"%@:%ld",documentProcessIdentity(),static_cast<long>(values[1])],@"snapshot":@(values[2])} mutableCopy];
         if(values[0])context[@"captureToken"]=@(values[0]);
         if(selectionBound)*selectionBound=values[0]>0;
         if(savedPath)*savedPath=fields[7];if(savedIdentity)*savedIdentity=identity;
@@ -370,16 +427,15 @@ NSDictionary* decodeDocumentContext(NSString* text,BOOL* selectionBound=nullptr,
     if(![scanner scanInteger:&number]||!scanner.isAtEnd||number<0||number>10000)return nil;
     NSMutableDictionary* context=[@{@"index":@(number),@"name":[text substringWithRange:NSMakeRange(NSMaxRange(first),second.location-NSMaxRange(first))],@"ooxml":[text substringFromIndex:NSMaxRange(second)]} mutableCopy];
     NSString* xml=context[@"ooxml"];
-    if(xml.length>128*1024*1024)return nil;
-    NSData* utf8=[xml dataUsingEncoding:NSUTF8StringEncoding];
-    if(!utf8||utf8.length>128*1024*1024)return nil;
-    // Foundation's zlib codec emits raw DEFLATE. Keep large captures compressed
-    // in every retained snapshot and on the HTTP wire; never expand JSON to a
-    // second 100 MB copy. Node validates the codec and bounds decompression.
-    if(utf8.length>4*1024*1024){
-        NSData* packed=[utf8 compressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
-        if(!packed||packed.length>34000000)return nil;
-        context[@"ooxml"]=[packed base64EncodedStringWithOptions:0];context[@"encoding"]=@"deflate-base64";
+    if(xml.length>MaxWordXMLBytes)return nil;
+    const NSUInteger bytes=[xml lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if(bytes>MaxWordXMLBytes||(!bytes&&xml.length))return nil;
+    if(bytes>4*1024*1024){
+        ELWordPayload* packed=[ELWordPayload encodeBytes:bytes using:^NSString*{
+            return packXML([xml dataUsingEncoding:NSUTF8StringEncoding]);
+        }];
+        if(!packed)return nil;
+        context[@"ooxml"]=packed;context[@"encoding"]=@"deflate-base64";
     }
     if(identity){context[@"identity"]=identity;context[@"snapshot"]=snapshot;}
     if(captureToken)context[@"captureToken"]=captureToken;
@@ -479,7 +535,18 @@ std::int32_t captureDocument(NSData* payload=nil,CFAbsoluteTime readStarted=0){
     if([context[@"partPending"] boolValue]){
         const CFAbsoluteTime completed=CFAbsoluteTimeGetCurrent();
         os_log_info(OS_LOG_DEFAULT,"WordHostChunk xml_ms=%.3f write_ms=%.3f decode_ms=%.3f total_ms=%.3f",(captureTiming.xmlReady-captureTiming.started)*1000.0,(captureTiming.fileReady-captureTiming.xmlReady)*1000.0,(completed-decodeStarted)*1000.0,(completed-captureTiming.started)*1000.0);
-        if(!insertionPart)EquationLabPublishDocumentCataloguePart(context);
+        if(!insertionPart){
+            dispatch_async(wordEncodingQueue(),^{
+                @autoreleasepool {
+                    NSString* xml=wordXML(context[@"ooxml"]);if(!xml)return;
+                    NSMutableDictionary* preview=[context mutableCopy];
+                    preview[@"ooxml"]=xml;
+                    preview[@"bytes"]=@([xml lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+                    // The consumer rechecks the claim, token, epoch and activation.
+                    dispatch_async(dispatch_get_main_queue(),^{EquationLabPublishDocumentCataloguePart(preview);});
+                }
+            });
+        }
         captureTiming={};return 1;
     }
     const CFAbsoluteTime decoded=CFAbsoluteTimeGetCurrent();
@@ -558,7 +625,7 @@ std::int32_t EquationLabCapturePreCapturedDocumentContext(NSDictionary* context)
     if(!preCaptureIssue||![token isKindOfClass:NSNumber.class]||token.integerValue!=[preCaptureIssue[@"nonce"] integerValue])return 0;
     if(preCaptureWasCaptured){preCaptureCandidate=nil;preCaptureWasRejected=YES;return -1;}
     BOOL fresh=preCaptureExpiry&&preCaptureExpiry.timeIntervalSinceNow>0&&documentCaptureSequence>[preCaptureIssue[@"sequence"] unsignedIntegerValue];
-    BOOL matches=fresh&&[context[@"identity"] isEqual:preCaptureIssue[@"identity"]]&&[context[@"index"] isEqual:preCaptureIssue[@"index"]]&&[context[@"snapshot"] isKindOfClass:NSNumber.class]&&[context[@"snapshot"] integerValue]>0&&[context[@"ooxml"] isKindOfClass:NSString.class];
+    BOOL matches=fresh&&[context[@"identity"] isEqual:preCaptureIssue[@"identity"]]&&[context[@"index"] isEqual:preCaptureIssue[@"index"]]&&[context[@"snapshot"] isKindOfClass:NSNumber.class]&&[context[@"snapshot"] integerValue]>0&&hasWordXML(context[@"ooxml"]);
     preCaptureWasCaptured=YES;
     if(!matches){preCaptureCandidate=nil;preCaptureWasRejected=YES;return -1;}
     preCaptureCandidate=[context copy];return 1;
@@ -638,6 +705,7 @@ std::int32_t prepareDocumentActivation(){
     BOOL fast=context[@"nonce"]!=nil;
     if(!fast)EquationLabClearPreCapturedDocumentActivation();
     BOOL armed=fast?EquationLabArmPreCapturedDocumentActivation(context):EquationLabArmDocumentActivationAnchor(context);
+    if(armed)EquationLabWakeWordHost();
     os_log_info(OS_LOG_DEFAULT,"WordHostCapture prepare armed=%d",armed);
     return armed?0:-4;
 }
@@ -664,7 +732,9 @@ void EquationLabClearDocumentActivationAnchor(){
     if(validHost()){NSURL* startup=startupDirectory();if(startup){NSURL* directory=[startup URLByAppendingPathComponent:@".EquationLab"];unlink([[directory URLByAppendingPathComponent:@"document-activation.txt"] fileSystemRepresentation]);}}
 }
 BOOL EquationLabActivationAnchorIsPending(){
-    if(!activationAnchor||!activationAnchorExpiry||activationAnchorExpiry.timeIntervalSinceNow<=0){EquationLabClearDocumentActivationAnchor();return NO;}
+    // Probing an empty legacy slot must not consume an ELACT2 nonce in flight.
+    if(!activationAnchor)return NO;
+    if(!activationAnchorExpiry||activationAnchorExpiry.timeIntervalSinceNow<=0){EquationLabClearDocumentActivationAnchor();return NO;}
     return YES;
 }
 BOOL EquationLabArmDocumentActivationAnchor(NSDictionary* context){

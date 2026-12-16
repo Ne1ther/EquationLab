@@ -2,9 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile,lstat,access} from 'node:fs/promises';
 import {dirname,basename} from 'node:path';
+import {Worker} from 'node:worker_threads';
 import {nativeSessionOperation as operation} from '../src/word-native-session.mjs';
 import {makeOle,inspectOle} from '../src/native.mjs';
-import {inspectDocx} from '../src/document.mjs';
+import {createDocx,flatOpc,inspectDocx} from '../src/document.mjs';
 
 const initial=inspectOle(makeOle('x^3')).native,changed=inspectOle(makeOle('x^4')).native;
 const pdf=Buffer.from('%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n').toString('base64');
@@ -21,6 +22,241 @@ async function close(ticket){
 test.afterEach(async()=>{for(const ticket of tickets)await close(ticket);});
 const resultBody=ticket=>({ticket,native:changed.toString('base64'),pdf,width:1500,height:700});
 async function gone(path){await assert.rejects(access(path),error=>error.code==='ENOENT');}
+
+async function assertWaiting(poll){
+ const tick=Symbol();
+ assert.equal(await Promise.race([poll,new Promise(resolve=>setImmediate(resolve,tick))]),tick,'poll returned before the event');
+}
+async function within80ms(action){
+ const start=performance.now(),result=await action(),elapsed=performance.now()-start;
+ assert.ok(elapsed<80,`expected immediate poll delivery, took ${elapsed.toFixed(2)} ms`);
+ return result;
+}
+async function pollOn(host,send){
+ const poll=operation('native-poll',{...host,waitMs:2000});
+ await assertWaiting(poll);
+ const [result]=await within80ms(()=>Promise.all([poll,send()]));
+ return result;
+}
+
+test('native-poll wakes on completion with the full one-shot result in under 80 ms',async()=>{
+ const {ticket,session}=await open();
+ const result=await pollOn({ticket,session},()=>operation('native-complete',resultBody(ticket)));
+ assert.deepEqual(result,{state:'complete',native:changed.toString('base64'),pdf,width:1500,height:700});
+ await assert.rejects(operation('native-poll',{ticket,waitMs:2000}),/Unknown or expired/);
+});
+
+test('concurrent native-poll requests wake together but only one consumes the completed session',async()=>{
+ const {ticket}=await open();
+ const polls=[2000,5000].map(waitMs=>operation('native-poll',{ticket,waitMs}));
+ await assertWaiting(Promise.race(polls));
+ const [results]=await within80ms(()=>Promise.all([Promise.allSettled(polls),operation('native-complete',resultBody(ticket))]));
+ assert.equal(results.filter(result=>result.status==='fulfilled').length,1);
+ assert.equal(results.find(result=>result.status==='fulfilled').value.state,'complete');
+ assert.match(results.find(result=>result.status==='rejected').reason.message,/Unknown or expired native session/);
+});
+
+test('aborting native-poll releases all waiter slots without waiting for a host event',async()=>{
+ const {ticket,session}=await open(),controller=new AbortController();
+ const poll=()=>operation('native-poll',{ticket,session,waitMs:1500},{signal:controller.signal});
+ const waiting=Array.from({length:8},poll);
+ await assert.rejects(poll(),/busy/);
+ controller.abort();
+ await within80ms(()=>Promise.all(waiting.map(p=>assert.rejects(p,{name:'AbortError'}))));
+ assert.deepEqual(await pollOn({ticket,session},()=>operation('native-cancel',{ticket})),{state:'cancelled'});
+});
+
+test('aborting a woken or pre-aborted native-poll leaves the result and receipt queued',async()=>{
+ const session=String(next++),native=initial.toString('base64');
+ const {ticket}=await operation('native-open',{session,native,acknowledgement:true});
+ tickets.add(ticket);
+ const blocker=await open(),controller=new AbortController(),binding={ticket,session};
+ const poll=()=>operation('native-poll',{...binding,waitMs:1500},{signal:controller.signal});
+ const waiting=poll();
+ await assertWaiting(waiting);
+ const complete=operation('native-complete',resultBody(ticket));
+ // The woken poll must re-enter serial() behind this asynchronous staging job.
+ const reading=operation('native-read',{ticket:blocker.ticket});
+ await complete;
+ controller.abort();
+ await Promise.all([reading,assert.rejects(waiting,{name:'AbortError'})]);
+ await assert.rejects(poll(),{name:'AbortError'});
+ assert.deepEqual(await operation('native-status',binding),{state:'queued'});
+ assert.deepEqual(await operation('native-poll',binding),{state:'complete',native:changed.toString('base64'),pdf,width:1500,height:700});
+ assert.deepEqual(await operation('native-status',binding),{state:'delivered'});
+ await operation('native-ack',{...binding,ok:true});
+});
+
+test('native-poll wakes on cancellation and leaves the queue free for another session',async()=>{
+ const {ticket}=await open();
+ const poll=operation('native-poll',{ticket,waitMs:2000});
+ await assertWaiting(poll);
+ const other=await open();
+ assert.equal((await operation('native-read',{ticket:other.ticket})).session,other.session);
+ await operation('native-complete',resultBody(other.ticket));
+ assert.equal((await operation('native-poll',{ticket:other.ticket,waitMs:2000})).state,'complete');
+ await assertWaiting(poll);
+ const [result]=await within80ms(()=>Promise.all([poll,operation('native-cancel',{ticket})]));
+ assert.deepEqual(result,{state:'cancelled'});
+});
+
+test('native-poll wakes on navigation with the requested index',async()=>{
+ const session=String(next++),ooxml=await flatOpc(await createDocx([{ole:makeOle('x^3')},{ole:makeOle('y+5')}]));
+ const {ticket}=await operation('native-open',{session,native:initial.toString('base64'),document:{ooxml,index:0,name:'navigate'}});
+ tickets.add(ticket);
+ const result=await pollOn({ticket,session},()=>operation('native-navigate',{ticket,index:1}));
+ assert.deepEqual(result,{state:'navigate',index:1});
+});
+
+test('native-poll wakes on enrichment and immediately repeats pending catalogue signals',async()=>{
+ const session=String(next++),ooxml=await flatOpc(await createDocx([{ole:makeOle('x^3')}]));
+ const document={ooxml,index:0,name:'partial',identity:'word:partial',snapshot:1,count:2,scope:'selection'};
+ const {ticket}=await operation('native-open',{session,native:initial.toString('base64'),document});
+ tickets.add(ticket);
+ const result=await pollOn({ticket,session},()=>operation('native-enrich-request',{ticket,catalogueCount:0}));
+ assert.deepEqual(result,{state:'editing',loadDocument:true,cataloguePreview:true,catalogueEncoding:'deflate-base64'});
+ assert.deepEqual(await within80ms(()=>operation('native-poll',{ticket,session,waitMs:2000})),result);
+});
+
+test('native-poll bounds concurrent waiters and wakes all of them on rebind',async()=>{
+ const session=String(next++),ownerAnchor={identity:'word:77',snapshot:200,index:0};
+ const {ticket}=await operation('native-open',{session,native:initial.toString('base64'),ownerAnchor});
+ tickets.add(ticket);
+ const poll=()=>operation('native-poll',{ticket,session,waitMs:2000});
+ const waiting=Array.from({length:8},poll);
+ await assert.rejects(poll(),/busy/);
+ await assertWaiting(Promise.race(waiting));
+ const expected={state:'editing',rebindDocument:true};
+ const [results]=await within80ms(()=>Promise.all([Promise.all(waiting),operation('native-rebind-request',{ticket,start:true})]));
+ for(const result of results)assert.deepEqual(result,expected);
+ assert.deepEqual(await within80ms(poll),expected);
+});
+
+test('native-poll wakes for insertion verification and accepts the answer without waiting again',async()=>{
+ const session=String(next++),document={ooxml:await flatOpc(await createDocx([])),index:-1,name:'insert',identity:'word:insert',snapshot:1};
+ const {ticket}=await operation('native-insert-open',{session,acknowledgement:true,insertionTargetCheckSupport:true,layout:{mode:'inline'},document});
+ tickets.add(ticket);
+ const host={ticket,session,insertionReplay:true};
+ let verification;
+ const challenge=await pollOn(host,()=>{verification=operation('native-insert-verify',{ticket});});
+ const nonce=challenge.verifyInsertionTarget;
+ assert.match(nonce,/^[a-f0-9]{64}$/);
+ assert.deepEqual(await within80ms(()=>operation('native-poll',{...host,waitMs:2000})),challenge);
+ const answer=await within80ms(()=>operation('native-poll',{...host,waitMs:2000,insertionTargetCheck:{nonce,valid:true}}));
+ assert.deepEqual(answer,{state:'editing'});
+ assert.deepEqual(await verification,{verified:true});
+});
+
+async function replayInsertion(){
+ const session=String(next++),document={ooxml:await flatOpc(await createDocx([])),index:-1,name:'insert',identity:'word:insert',snapshot:1};
+ const {ticket}=await operation('native-insert-open',{session,acknowledgement:true,layout:{mode:'inline'},document});
+ tickets.add(ticket);
+ const binding={ticket,session},host={...binding,insertionReplay:true};
+ const docx=(await createDocx([{ole:makeOle('x^4')}],{fragment:true})).toString('base64');
+ return {binding,host,docx,complete:()=>operation('native-complete',{...resultBody(ticket),docx})};
+}
+
+test('a rejected ninth replay poll leaves all eight legacy insertion waiters in one-shot mode',async()=>{
+ const {binding,host,docx,complete}=await replayInsertion();
+ const waiting=Array.from({length:8},()=>operation('native-poll',{...binding,waitMs:1500}));
+ await assert.rejects(operation('native-poll',{...host,waitMs:1500}),/busy/);
+ const [results]=await Promise.all([Promise.allSettled(waiting),complete()]);
+ const delivered=results.filter(r=>r.status==='fulfilled');
+ const receipt=await operation('native-status',binding);
+ assert.deepEqual({count:delivered.length,receipt:receipt.state},{count:1,receipt:'delivered'});
+ assert.deepEqual(delivered[0].value,{state:'complete',native:changed.toString('base64'),pdf,width:1500,height:700,docx,insertionMode:'inline',insertionNumberFormat:null});
+ for(const result of results)if(result.status==='rejected')assert.match(result.reason.message,/Unknown or expired native session/);
+ assert.deepEqual(await operation('native-ack',{...binding,ok:true}),{state:'committed'});
+});
+
+test('a legacy poll queued immediately after completion cannot steal any of eight waiting Word insertion replays',async()=>{
+ const {binding,host,docx,complete}=await replayInsertion();
+ const waiting=Array.from({length:8},()=>operation('native-poll',{...host,waitMs:1500}));
+ await assertWaiting(Promise.race(waiting));
+ const [deliveries]=await Promise.all([Promise.all(waiting),complete(),assert.rejects(operation('native-poll',binding),/replay-capable polling/)]);
+ const expected={state:'complete',docx,insertionMode:'inline',insertionNumberFormat:null};
+ for(const delivery of deliveries)assert.deepEqual(delivery,expected);
+ assert.deepEqual(await operation('native-poll',host),expected);
+ assert.deepEqual(await operation('native-status',binding),{state:'delivered'});
+ assert.deepEqual(await operation('native-ack',{...binding,ok:true}),{state:'committed'});
+ await assert.rejects(operation('native-poll',host),/Unknown or expired/);
+});
+
+test('a disconnected replay host keeps its insertion queued for a replay-capable retry',async()=>{
+ const {binding,host,docx,complete}=await replayInsertion(),controller=new AbortController();
+ const waiting=operation('native-poll',{...host,waitMs:1500},{signal:controller.signal});
+ await assertWaiting(waiting);
+ controller.abort();
+ await assert.rejects(waiting,{name:'AbortError'});
+ await complete();
+ await assert.rejects(operation('native-poll',{ticket:binding.ticket}),/replay-capable polling/);
+ assert.deepEqual(await operation('native-status',binding),{state:'queued'});
+ assert.equal((await operation('native-poll',host)).docx,docx);
+ assert.deepEqual(await operation('native-ack',{...binding,ok:true}),{state:'committed'});
+});
+
+test('native-poll validates waitMs and keeps zero and omitted waits immediate',async()=>{
+ const {ticket,session}=await open();
+ for(const waitMs of [undefined,null,false,true,'1',{},[],NaN,Infinity,-1,1.5,5001,Number.MAX_SAFE_INTEGER+1]){
+  await assert.rejects(operation('native-poll',{ticket,waitMs}),/waitMs/);
+ }
+ await assert.rejects(operation('native-read',{ticket,waitMs:0}),/request fields/);
+ await assert.rejects(operation('native-poll',{ticket,session:String(next++),waitMs:2000}),/Unknown or expired/);
+ await assert.rejects(operation('native-poll',{ticket,session,insertionReplay:true,waitMs:2000}),/Only Word insertions/);
+ for(const body of [{ticket},{ticket,waitMs:0}])assert.deepEqual(await within80ms(()=>operation('/api/native-poll',body)),{state:'editing'});
+});
+
+test('native-poll observes each deadline independently and expires with its session',async t=>{
+ t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()});
+ const {ticket}=await open();
+ const long=operation('native-poll',{ticket,waitMs:5000}),short=operation('native-poll',{ticket,waitMs:25});
+ await assertWaiting(short);
+ t.mock.timers.tick(24);
+ await assertWaiting(short);
+ t.mock.timers.tick(1);
+ assert.deepEqual(await short,{state:'editing'});
+ await assertWaiting(long);
+ t.mock.timers.tick(4975);
+ assert.deepEqual(await long,{state:'editing'});
+ t.mock.timers.tick(20*60*1000-5000-1);
+ const expiring=operation('native-poll',{ticket,waitMs:2000});
+ await assertWaiting(expiring);
+ t.mock.timers.tick(1);
+ await assert.rejects(expiring,/Unknown or expired native session/);
+});
+
+test('a reserved cold open shares one worker and cannot queue ahead of a save or expose another owner',{timeout:10000},async t=>{
+ const active=await open();
+ const xml=await flatOpc(await createDocx([{ole:makeOle('x^3')},{ole:makeOle('x^4')}]));
+ const body={session:String(next++),native:initial.toString('base64'),document:{ooxml:xml,index:0,count:2,name:'shared',identity:'shared:A',snapshot:1}};
+ const post=Worker.prototype.postMessage,started=Promise.withResolvers();
+ let jobs=0;
+ t.mock.method(Worker.prototype,'postMessage',function(data,...args){
+  if(data.xml!==xml)return post.call(this,data,...args);
+  jobs++;
+  started.resolve(()=>post.call(this,data,...args));
+ });
+ const first=operation('native-open',body);
+ const resume=await started.promise;
+ const second=operation('native-open',{...body,session:String(next++),native:changed.toString('base64'),document:{...body.document,index:1,identity:'shared:B'}});
+ try{
+  await assert.rejects(operation('native-open',body),/already exists/);
+  const complete=await operation('native-complete',resultBody(active.ticket));
+  assert.equal(complete.state,'complete');
+  assert.equal((await operation('native-poll',{ticket:active.ticket})).state,'complete');
+  assert.equal(jobs,1);
+ }finally{resume();}
+ const entries=await Promise.all([first,second]);
+ for(const {ticket} of entries)tickets.add(ticket);
+ assert.deepEqual(entries.map(entry=>entry.documentContext.index),[0,1]);
+ assert.deepEqual(entries.map(entry=>entry.documentContext.identity),['shared:A','shared:B']);
+ const a=await operation('native-read',{ticket:entries[0].ticket});
+ await close(entries[0].ticket);
+ const b=await operation('native-read',{ticket:entries[1].ticket});
+ assert.notEqual(a.document.path,b.document.path);
+ assert.equal(a.document.sourceSha256,b.document.sourceSha256);
+ assert.equal(b.native,changed.toString('base64'));
+});
 
 test('Native open/read stages a private DOCX with the exact original Equation Native and stable ticket',async()=>{
  const session=await open();assert.match(session.ticket,/^[a-f0-9]{64}$/);assert.equal(session.editorUrl,'equationlab://word-edit/'+session.ticket);
@@ -176,6 +412,13 @@ test('P2-1: concurrent read-only waitForAck observers share one bounded wait Pro
  assert.deepEqual(r2,{state:'committed'});
 });
 
+test('an explicit no-document render accepts a null snapshot and rejects mixed bindings',async()=>{
+ const {ticket}=await open(),body={...resultBody(ticket),renderedDocumentScope:'none'};
+ await assert.rejects(operation('native-complete',{...body,renderedDocumentSnapshot:80}),/rendered document/i);
+ await assert.rejects(operation('native-complete',{...resultBody(ticket),renderedDocumentSnapshot:null}),/rendered document/i);
+ assert.equal((await operation('native-complete',{...body,renderedDocumentSnapshot:null})).state,'complete');
+});
+
 test('P0-2: single-equation Word session safely rebinds document context after SHA verification and rejects mismatch',async()=>{
  const {createDocx,flatOpc}=await import('../src/document.mjs');
  const eq1=makeOle('x^{2}+1'),eq2=makeOle('y^{2}+2');
@@ -263,6 +506,13 @@ test('P0-2: single-equation Word session safely rebinds document context after S
  assert.equal(afterRead.numberingSupport,true);
  assert.equal(afterRead.numberingContextSupport,true);
  assert.equal(afterRead.numberingExistingSupport,true);
+ const stale={...resultBody(opened.ticket),session,renderedDocumentScope:'none'};
+ await assert.rejects(operation('native-complete',{...stale,renderedDocumentSnapshot:202}),/rendered document/i);
+ await assert.rejects(operation('native-complete',stale),{code:'SNAPSHOT_UPGRADED',statusCode:409,submissionState:'rejected'});
+ await assert.rejects(operation('native-status',{ticket:opened.ticket}),/Unknown or expired native receipt/);
+ await access(initialRead.path);
+ await access(afterRead.document.path);
+ assert.deepEqual(await operation('native-read',{ticket:opened.ticket}),afterRead);
  const poll2=await operation('native-poll',{ticket:opened.ticket,session});
  assert.equal(poll2.rebindDocument,undefined);
  await close(opened.ticket);

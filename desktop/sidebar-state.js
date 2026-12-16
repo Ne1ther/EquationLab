@@ -4,6 +4,8 @@
  root.createSidebarPublisher=function(revealBinding){
   const origin=root.crypto?.randomUUID?.()??(Date.now().toString(36)+Math.random().toString(36).slice(2));
   let current,numberFreshness,rows=[],epoch=0,revision=0,reset=true;const dirty=new Set(),previewDirty=new Set();
+  const thumbnails=new Set();
+  const thumbnailsReady=()=>thumbnails.size>0&&!root.isEditorTypingActive?.();
   const numberStatus=(freshness,numberText)=>freshness==='stale'?'stale':freshness==='loading'&&!numberText?'pending':'snapshot';
   const row=(object,document,freshness,id=object.index)=>{
    const rawNumber=typeof object.layout?.numberText==='string'?object.layout.numberText:typeof object.numberText==='string'?object.numberText:'';
@@ -30,19 +32,38 @@
   }
   return {
    reset(){reset=true;},
-   invalidate(document,indices){if(document!==current)return;if(indices)for(const index of indices)dirty.add(index);else reset=true;},
+   adoptContentSave(previous,document){
+    const index=document?.retainedSelectedIndex;
+    if(reset||previous!==current||!Number.isInteger(index)||rows[index]?.id!==index||
+       !document.documentIdentity||previous.documentIdentity!==document.documentIdentity||
+       document.documentSnapshot==null||previous.documentSnapshot!==document.documentSnapshot||
+       previous.catalogProof||previous.documentPosition!==undefined||document.objects.length!==rows.length||
+       document.objects[index]?.index!==index||numberFreshness!=='snapshot'||document.numberingRefreshNeeded)return false;
+    // Keep pending thumbnail invalidations in this generation as well.
+    current=document;
+    dirty.add(index);
+    return true;
+   },
+   get pendingThumbnails(){return thumbnails.size>0;},
+   invalidate(document,indices,{thumbnail=false}={}){
+    if(document!==current)return;
+    if(!indices){reset=true;return;}
+    const changes=thumbnail?thumbnails:dirty;
+    for(const index of indices)changes.add(index);
+   },
    invalidateCatalogue(document,start,end){
     if(document!==current)return;
     for(let index=start;index<end;index++)previewDirty.add(index);
    },
    isDirty(document){
     const nextFreshness=document?.numberingRefreshNeeded?'stale':document?.documentLoading||document?.catalogProof?'loading':'snapshot';
-    return reset||document!==current||nextFreshness!==numberFreshness||dirty.size>0||previewDirty.size>0;
+    return reset||document!==current||nextFreshness!==numberFreshness||dirty.size>0||previewDirty.size>0||thumbnailsReady();
    },
    snapshot(document){
     const nextFreshness=document?.numberingRefreshNeeded?'stale':document?.documentLoading||document?.catalogProof?'loading':'snapshot';
     const freshnessChanged=nextFreshness!==numberFreshness;
     if(document!==current){
+     thumbnails.clear();
      // A save can replace the editor source with its cached copy. Preserve the
      // row generation and existing images when the Word snapshot is the same.
      const sameSnapshot=document?.documentIdentity&&document.documentIdentity===current?.documentIdentity
@@ -57,6 +78,13 @@
       }
      }else reset=true;
      current=document;
+    }
+    // A key can land between the image reply and the 16 ms bridge frame.
+    // Only delay thumbnails. Edits and explicit list changes remain immediate.
+    if(reset)thumbnails.clear();
+    else if(thumbnailsReady()){
+     for(const index of thumbnails)dirty.add(index);
+     thumbnails.clear();
     }
     let delta=null;
     if(reset){rows=rowsFor(document,nextFreshness);epoch++;revision=1;delta={generation:origin+':'+epoch,baseRevision:0,revision,reset:rows};reset=false;dirty.clear();previewDirty.clear();}

@@ -47,6 +47,8 @@ std::atomic<std::uint32_t> live{0};
 // retained by an earlier host process, including unconsumed cancellations.
 std::uint64_t firstSession(){std::uint64_t value;arc4random_buf(&value,sizeof(value));return (value&0x7fffffffffffffffull)|1;}
 std::atomic<std::uint64_t> nextSession{firstSession()};
+// SaveObject and OnShowWindow can synchronously activate another OLE owner.
+thread_local std::uint64_t verbGeneration=0;
 class EquationObject;
 std::mutex sessionMutex;
 std::map<std::uint64_t,EquationObject*> sessions;
@@ -211,6 +213,7 @@ public:
         if(!correctThread())return WrongThread;if(noScribble_)return Unexpected;
         if(verb!=0&&verb!=1&&verb!=-1&&verb!=-2)return static_cast<HResult>(0x80040181u);
         if(closed_&&!site)return Unexpected;if(!openEditor)return NotImplemented;
+        ++verbGeneration;
         if(site)SetClientSite(site);if(closed_)closed_=false;
         // An external editor may be behind Word or hidden. Re-activation must
         // bring that SAME session back, without allocating another OLE owner.
@@ -340,6 +343,17 @@ void setEditorCancelHook(CancelEditor cancel){cancelEditor=cancel;}
 void setEditorOwnerForgetHook(ForgetEditorOwner forget){forgetEditorOwner=forget;}
 void setEditorOwnerWrittenHook(EditorOwnerWritten written){editorOwnerWritten=written;}
 std::uint64_t editObjectIdentity(std::uint64_t session){std::lock_guard lock(sessionMutex);auto it=sessions.find(session);return it==sessions.end()?0:it->second->identity();}
+std::function<HResult()> retainEditReopen(std::uint64_t session){
+    std::lock_guard lock(sessionMutex);
+    auto it=sessions.find(session);
+    if(it==sessions.end()||!it->second->correctThread())return {};
+    // Keep only the OLE owner across finish(), never a slot in sessions.
+    // OnShowWindow may run another DoVerb synchronously during that finish.
+    return [owner=Ref<EquationObject>(it->second),generation=verbGeneration]{
+        if(generation!=verbGeneration)return Ok;
+        return owner->DoVerb(0,nullptr,nullptr,0,nullptr,nullptr);
+    };
+}
 bool canBindEditDocument(std::uint64_t session,const char* identity){std::lock_guard lock(sessionMutex);auto it=sessions.find(session);return it!=sessions.end()&&it->second->canBindDocument(identity);}
 bool bindEditDocument(std::uint64_t session,const char* identity){std::lock_guard lock(sessionMutex);auto it=sessions.find(session);return it!=sessions.end()&&it->second->bindDocument(identity);}
 std::uint32_t liveEquationObjects(){return live.load();}
@@ -347,6 +361,7 @@ std::int32_t diagnosticValue(std::uint32_t metric){if(metric==0)return 2;return 
 HResult makeEquationObject(const Guid& clsid,const Guid& iid,void** out){if(!out)return PointerError;*out=nullptr;auto* object=new EquationObject(clsid);auto hr=object->QueryInterface(iid,out);object->Release();return hr;}
 HResult completeEdit(std::uint64_t id,const std::uint8_t* data,std::size_t size,bool apply,bool reopen){
     EquationObject* object=nullptr;{std::lock_guard lock(sessionMutex);auto it=sessions.find(id);if(it==sessions.end())return NoConnection;object=it->second;object->AddRef();}
+    const auto generation=verbGeneration;
     const auto finishHr=object->finish(id,data,size,apply);
     if(finishHr==Ok){bool removed=false;{std::lock_guard lock(sessionMutex);removed=sessions.erase(id)>0;}if(removed){if(cancelEditor)cancelEditor(id,editorContext);object->Release();}}
     // A new user activation can arrive while the previous cancellation/save
@@ -354,7 +369,7 @@ HResult completeEdit(std::uint64_t id,const std::uint8_t* data,std::size_t size,
     // session on this SAME live OLE object and client site. Never let a reopen
     // failure overwrite a committed save HRESULT.
     HResult result=finishHr;
-    if(finishHr==Ok&&reopen){
+    if(finishHr==Ok&&reopen&&generation==verbGeneration){
         const auto reopenHr=object->DoVerb(0,nullptr,nullptr,0,nullptr,nullptr);
         if(!apply)result=reopenHr;
     }
@@ -363,12 +378,13 @@ HResult completeEdit(std::uint64_t id,const std::uint8_t* data,std::size_t size,
 EditCommitResult commitEdit(std::uint64_t id,const std::uint8_t* data,std::size_t size,const std::uint8_t* pdf,std::size_t pdfSize,SizeL extent,bool reopen,void(*afterCommit)(void*),void* afterCommitContext){
     EditCommitResult result{};
     EquationObject* object=nullptr;{std::lock_guard lock(sessionMutex);auto it=sessions.find(id);if(it==sessions.end()){result.commitResult=NoConnection;return result;}object=it->second;object->AddRef();}
+    const auto generation=verbGeneration;
     result.commitResult=object->finish(id,data,size,true,pdf,pdfSize,extent,&result);
     if(result.commitResult==Ok){
         bool removed=false;{std::lock_guard lock(sessionMutex);removed=sessions.erase(id)>0;}
         if(removed){if(cancelEditor)cancelEditor(id,editorContext);object->Release();}
         if(afterCommit)afterCommit(afterCommitContext);
-        if(reopen)result.reopenResult=object->DoVerb(0,nullptr,nullptr,0,nullptr,nullptr);
+        if(reopen&&generation==verbGeneration)result.reopenResult=object->DoVerb(0,nullptr,nullptr,0,nullptr,nullptr);
     }
     object->Release();
     return result;

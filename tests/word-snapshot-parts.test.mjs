@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {DOMParser,XMLSerializer} from '@xmldom/xmldom';
 import {deflateRawSync} from 'node:zlib';
+import {Worker} from 'node:worker_threads';
 import JSZip from 'jszip';
 import {combineWordSnapshotParts} from '../src/word-snapshot-parts.mjs';
-import {inspectDocx,flatOpc,NS} from '../src/document.mjs';
+import {inspectDocx,createDocx,flatOpc,NS} from '../src/document.mjs';
 import {nativeSessionOperation as op} from '../src/word-native-session.mjs';
 import {inspectOle} from '../src/native.mjs';
 import {desktopRequest} from '../src/desktop-rpc.mjs';
@@ -15,6 +16,31 @@ function ranges(){
  return Array.from({length:4},(_,i)=>{const clone=doc.cloneNode(true),target=Array.from(clone.getElementsByTagNameNS(NS.pkg,'part')).find(n=>n.getAttributeNS(NS.pkg,'name')==='/word/document.xml').getElementsByTagNameNS(NS.w,'body')[0];while(target.firstChild)target.removeChild(target.firstChild);for(const node of children.slice(Math.floor(children.length*i/4),Math.floor(children.length*(i+1)/4)))target.appendChild(clone.importNode(node,true));return serializer.serializeToString(clone);});
 }
 const parts=ranges();
+test('catalogue pages reuse a single parser and remain scoped to their ordered session',async t=>{
+ const workers=[],post=Worker.prototype.postMessage;
+ t.mock.method(Worker.prototype,'postMessage',function(data,...args){
+  if(data.cataloguePart!==undefined)workers.push(this);
+  return post.call(this,data,...args);
+ });
+ const session='99177809',native=inspectOle(original.objects[0].ole).native.toString('base64');
+ const {ticket}=await op('native-open',{session,native,document:{identity:'catalogue:1',index:0,snapshot:1,count:30,name:'ranges',scope:'selection',
+  ooxml:await flatOpc(await createDocx([{ole:original.objects[0].ole}]))}});
+ try{
+  await op('native-enrich-request',{ticket,catalogueCount:0});
+  for(const ordinal of parts.keys()){
+   const job={ticket,session,initialSnapshot:1,snapshot:2,ordinal,ooxml:parts[ordinal]};
+   await op('native-catalogue-part',job);
+   await assert.rejects(op('native-catalogue-part',job),/out of order/);
+  }
+  assert.equal(workers.length,parts.length);
+  assert.equal(new Set(workers).size,1);
+  const {catalogue}=await op('native-enrich-request',{ticket,catalogueCount:0});
+  assert.deepEqual(catalogue.rows.map(row=>row.nativeSha256),original.objects.map(row=>row.nativeSha256));
+ }finally{
+  await op('native-cancel',{ticket});
+  await op('native-poll',{ticket});
+ }
+});
 const settingsName='/word/settings.xml';
 function editPart(range,name,edit){
  const xml=new DOMParser().parseFromString(range,'application/xml');

@@ -5,6 +5,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <thread>
+#include <chrono>
 #include <vector>
 #include <memory>
 #include <fstream>
@@ -49,11 +50,15 @@ bool ownerAddressReuseObserved=false;
 enum class WakeMode {Start,Cancel,Timeout};WakeMode wakeMode=WakeMode::Start;OleObject* cancelOnWake=nullptr;
 std::string textFile(const char* path){std::ifstream input(path,std::ios::binary);return {std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>()};}
 std::vector<std::uint8_t> byteFile(const char* path){auto text=textFile(path);return {text.begin(),text.end()};}
-std::string control(const char* command){
+std::string control(const char* command,int verifyDelayMs=0,int cancelAfterMs=0){
     int fd=socket(AF_INET,SOCK_STREAM,0);check(fd>=0,"control socket");timeval timeout{2,0};setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
     sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(controlPort);address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
     if(connect(fd,reinterpret_cast<sockaddr*>(&address),sizeof(address))!=0){close(fd);check(false,"loopback test control unavailable");}
-    std::string body=std::string("{\"command\":\"")+command+"\"}",request="POST /control HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "+std::to_string(body.size())+"\r\n\r\n"+body;
+    std::string body=std::string("{\"command\":\"")+command+"\"";
+    if(verifyDelayMs)body+=",\"verifyDelayMs\":"+std::to_string(verifyDelayMs);
+    if(cancelAfterMs)body+=",\"cancelAfterMs\":"+std::to_string(cancelAfterMs);
+    body+="}";
+    std::string request="POST /control HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "+std::to_string(body.size())+"\r\n\r\n"+body;
     auto sent=send(fd,request.data(),request.size(),0);std::string response;char buffer[4096];for(;;){auto got=recv(fd,buffer,sizeof(buffer),0);if(got<=0)break;response.append(buffer,static_cast<std::size_t>(got));}close(fd);
     check(sent==static_cast<ssize_t>(request.size())&&response.starts_with("HTTP/1.1 200"),"test control did not acknowledge service state");
     const auto separator=response.find("\r\n\r\n");
@@ -162,6 +167,155 @@ void runTransportTests(void* bundle,const InteropHooks& api,const std::vector<st
         spin([&]{auto counts=control("counts");return counts.find("\"cancel\":23")!=std::string::npos&&counts.find("\"poll\":23")!=std::string::npos;});
         std::cerr<<"CANCEL_SLOT_DRAINED {\"completedCleanups\":"<<completedCleanups
                  <<",\"finalOpenLaunched\":true,\"closedOwnerLaunchedAfterDelayedResponse\":false,\"http\":"<<control("counts")<<"}\n";
+        struct CancelTiming { int delayMs,verifyDelayMs; };
+        for(auto [delayMs,verifyDelayMs]:{CancelTiming{200,0},{200,160},{200,240},{200,350},{1800,0}}){
+            control("start-race",verifyDelayMs,delayMs);
+            check(install(port,launch,nullptr,150)==Ok,"install verified cancellation test");
+            TestObject a(getClass,api,native,27);
+            const auto before=launches;
+            a.begin();spin([&]{return control("race-status").find("\"longPolls\":1")!=std::string::npos;});
+            const auto url=lastEditorUrl;
+            a.begin();spin([&]{return launches==before+2;});
+            check(lastEditorUrl==url&&active()==1,"activation did not forward the existing ticket");
+            spin([&]{
+                const auto result=control("race-status");
+                return launches>before+2||result.find("\"verifyAborted\":true")!=std::string::npos||
+                       (!active()&&result.find("\"verifySent\":true")!=std::string::npos);
+            });
+            // Zero active edits while the read is pending is not the verdict.
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode,.100,false);
+            const double elapsed=std::stod(control("cancel-elapsed"));
+            check(elapsed>=delayMs-2&&elapsed<delayMs+150,"desktop cancellation missed its deadline");
+            const auto metrics=control("race-status");
+            check(active()==0&&launches==before+2&&metrics.find("\"opens\":1,")!=std::string::npos,
+                  "user cancellation after successful verification reopened A");
+            check(metrics.find("\"verifyStatus\":200")!=std::string::npos&&metrics.find("\"verifySent\":true")!=std::string::npos&&
+                  metrics.find(verifyDelayMs>delayMs?"\"terminalBeforeVerify\":true":"\"terminalBeforeVerify\":false")!=std::string::npos,
+                  "verification was aborted or delivered in the wrong order");
+            const std::string expectedPolls=delayMs==200?"1,":"2,";
+            check(metrics.find("\"verified\":1,")!=std::string::npos&&metrics.find("\"polls\":"+expectedPolls)!=std::string::npos&&
+                  metrics.find("\"longPolls\":"+expectedPolls)!=std::string::npos,
+                  "expected one helper verification and no competing poll");
+            check(!a.site.saves&&a.saved()==a.original,"verified cancellation changed Word storage");
+            std::cout<<",\"cancel_after_"<<delayMs<<"ms";
+            if(verifyDelayMs)std::cout<<"_verify_"<<verifyDelayMs<<"ms";
+            std::cout<<"\":{\"elapsed_ms\":"<<elapsed<<",\"active\":"<<active()<<",\"http\":"<<metrics<<"}";
+        }
+        double slowestReopenMs=0;
+        for(int scenario=0;scenario<3;++scenario){
+            control("start-race");
+            check(install(port,launch,nullptr,150)==Ok,"install production long polling");
+            TestObject a(getClass,api,native,27),b(getClass,api,native,28);
+            const auto before=launches;
+            a.begin();spin([&]{return control("race-status").find("\"longPolls\":1")!=std::string::npos;});
+            const auto aURL=lastEditorUrl;
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode,.100,false);
+            const auto started=std::chrono::steady_clock::now();
+            a.begin();spin([&]{return launches==before+2;});
+            double elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+            slowestReopenMs=std::max(slowestReopenMs,elapsed);
+            check(elapsed<100&&aURL==lastEditorUrl&&active()==1,"same-owner activation waited for the 1500 ms poll or changed tickets");
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode,.130,false);
+            b.begin();spin([&]{return launches==before+3;});const auto bURL=lastEditorUrl;
+            check(bURL!=aURL&&active()==2&&control("race-status").find("\"polls\":1")!=std::string::npos,"reopen competed with the original long poll");
+            if(scenario==0)spin([&]{return control("race-status").find("\"longPolls\":2")!=std::string::npos;});
+            const bool save=scenario==2;
+            control(save?"save-first":"cancel-first");
+            spin([&]{return active()==1;});
+            if(save)spin([&]{return control("race-status").find("\"after\":\"committed\"")!=std::string::npos;});
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode,.1,false);
+            const auto metrics=control("race-status");
+            check(launches==before+3&&lastEditorUrl==bURL&&metrics.find("\"opens\":2")!=std::string::npos,"old A relaunched or created a third session over B");
+            auto expected=a.original;if(save)expected[27]=29;
+            check(a.site.saves==(save?1:0)&&a.saved()==expected&&!b.site.saves&&b.saved()==b.original,"old A lost its terminal result or wrote B");
+            control("cancel-second");spin([&]{return active()==0;});
+        }
+        std::cout<<",\"same_ticket_reopen_max_ms\":"<<slowestReopenMs<<",\"a_reopen_b_terminal_cases\":3";
+        double delayedForwardMs=0;
+        enum class Delayed { ReopenA, SwitchToB, SaveA, SwitchAfterCancel, Timeout };
+        struct TerminalTiming { Delayed scenario;int verifyDelayMs; };
+        for(auto [scenario,verifyDelayMs]:{TerminalTiming{Delayed::ReopenA,0},{Delayed::ReopenA,100},
+                {Delayed::SwitchToB,0},{Delayed::SwitchAfterCancel,350},{Delayed::SaveA,0},{Delayed::SaveA,350},{Delayed::Timeout,4000}}){
+            const bool save=scenario==Delayed::SaveA,switchOwner=scenario==Delayed::SwitchToB||scenario==Delayed::SwitchAfterCancel;
+            control("delay-terminal",verifyDelayMs);
+            check(install(port,launch,nullptr,150)==Ok,"install delayed terminal test");
+            TestObject a(getClass,api,native,27),b(getClass,api,native,28);
+            const auto before=launches;
+            a.begin();spin([&]{return control("race-status").find("\"longPolls\":1")!=std::string::npos;});
+            const auto oldURL=lastEditorUrl;
+            const auto oldOwner=ownerIdentity();
+            control(save?"save-first":"cancel-first");
+            spin([&]{return control("race-status").find(save?"\"held\":\"complete\"":"\"held\":\"cancelled\"")!=std::string::npos;});
+            const auto started=std::chrono::steady_clock::now();
+            a.begin();spin([&]{return launches==before+2;});
+            const double elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+            delayedForwardMs=std::max(delayedForwardMs,elapsed);
+            check(elapsed<1&&lastEditorUrl==oldURL&&active()==1,"bringForward waited for the delayed terminal reply");
+            if(scenario==Delayed::SwitchToB){b.begin();spin([&]{return launches==before+3;});}
+            check(control("race-status").find("\"released\"")==std::string::npos,"activation missed the held HTTP reply");
+            if(verifyDelayMs&&!save){
+                spin([&]{return active()==0||launches>before+2;});
+                check(!active()&&launches==before+2,"cancelled A occupied an edit slot or reopened before verification");
+            }
+            if(scenario==Delayed::SwitchAfterCancel)b.begin();
+            spin([&]{return save?active()==0:launches==before+3&&active()==1;});
+            if(save)spin([&]{return control("race-status").find("\"after\":\"committed\"")!=std::string::npos;});
+            if(verifyDelayMs&&scenario!=Delayed::ReopenA){
+                spin([&]{return control("race-status").find("\"verifyAborted\":true")!=std::string::npos;});
+                if(scenario==Delayed::Timeout){
+                    const auto seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
+                    check(seconds>=1.9&&seconds<3,"stalled verification did not use the short deadline");
+                }else CFRunLoopRunInMode(kCFRunLoopDefaultMode,.400,false);
+            }
+            const auto metrics=control("race-status");
+            check(metrics.find("\"released\":true")!=std::string::npos,"terminal response was not released");
+            if(scenario!=Delayed::SwitchToB)check(metrics.find("\"expiredReads\":1,")!=std::string::npos&&
+                metrics.find("\"verifyStatus\":400")!=std::string::npos&&
+                metrics.find(verifyDelayMs?"\"terminalBeforeVerify\":true":"\"terminalBeforeVerify\":false")!=std::string::npos,
+                "consumed ticket did not reject the helper's verification in the expected order");
+            if(scenario==Delayed::ReopenA)check(metrics.find("\"verifySent\":true")!=std::string::npos,"lost the delayed HTTP 400");
+            std::cout<<",\"held_"<<(save?"save":switchOwner?"switch":"cancel")<<"_verify_"<<verifyDelayMs
+                     <<"ms\":{\"active\":"<<active()<<",\"http\":"<<metrics<<"}";
+            if(save){
+                auto expected=a.original;expected[27]=29;
+                check(a.site.saves==1&&a.saved()==expected&&launches==before+2&&metrics.find("\"opens\":1")!=std::string::npos&&
+                      metrics.find("\"acks\":1")!=std::string::npos,"delayed complete lost the write or reopened A");
+            }else{
+                check(active()==1&&launches==before+3&&lastEditorUrl!=oldURL&&oldOwner&&(ownerIdentity()!=oldOwner)==switchOwner&&
+                      metrics.find("\"opens\":2,")!=std::string::npos&&
+                      metrics.find(switchOwner?"\"secondMarker\":28":"\"secondMarker\":27")!=std::string::npos,
+                      "delayed cancellation lost the current owner or opened a third session");
+                check(!a.site.saves&&!b.site.saves&&a.saved()==a.original&&b.saved()==b.original&&
+                      metrics.find("\"acks\":0")!=std::string::npos,"delayed cancellation wrote to a client site");
+                control("cancel-second");spin([&]{return active()==0;});
+            }
+        }
+        std::cout<<",\"delayed_55ms_forward_max_ms\":"<<delayedForwardMs
+                 <<",\"delayed_cancel_active\":1,\"delayed_switch_opens\":2,\"delayed_complete_writes\":1";
+        {
+            control("interrupt-race");check(install(port,launch,nullptr,150)==Ok,"install interrupted long poll test");
+            TestObject a(getClass,api,native,27);a.begin();
+            spin([&]{return control("race-status").find("\"longPolls\":2")!=std::string::npos;});
+            control("save-first");spin([&]{return active()==0;});
+            std::string result;
+            spin([&]{result=control("race-status");return result.find("\"after\":\"committed\"")!=std::string::npos;});
+            auto expected=a.original;expected[27]=29;
+            check(a.site.saves==1&&a.saved()==expected&&result.find("\"interrupted\":1")!=std::string::npos&&
+                  result.find("\"acks\":1")!=std::string::npos,"disconnected poll stole delivery or duplicated the write");
+            std::cout<<",\"interrupted_poll\":"<<result;
+        }
+        {
+            control("start-race");check(install(port,launch,nullptr,150)==Ok,"install lost delivery test");
+            TestObject a(getClass,api,native,27);a.begin();
+            spin([&]{return control("race-status").find("\"longPolls\":1")!=std::string::npos;});
+            control("drop-first");spin([&]{return active()==0;});
+            std::string result;
+            spin([&]{result=control("race-status");return result.find("\"after\":\"failed\"")!=std::string::npos;});
+            check(result.find("\"dropped\":1")!=std::string::npos&&result.find("\"before\":\"delivered\"")!=std::string::npos&&
+                  result.find("\"queries\":1")!=std::string::npos&&result.find("\"acks\":1")!=std::string::npos&&
+                  !a.site.saves&&a.saved()==a.original,"dropped complete did not converge to failed with zero writes");
+            std::cout<<",\"lost_complete\":"<<result;
+        }
         return;
     }
     if(const char* documentPath=std::getenv("PROBE_NO_EVENT_DOCUMENT")){

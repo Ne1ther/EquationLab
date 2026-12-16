@@ -2,9 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {access,readFile} from 'node:fs/promises';
 import {deflateRawSync} from 'node:zlib';
+import JSZip from 'jszip';
 import {nativeSessionOperation as op} from '../src/word-native-session.mjs';
 import {createDocx,flatOpc,inspectDocx,hash} from '../src/document.mjs';
-import {inspectOle} from '../src/native.mjs';
+import {inspectOle,makeOle} from '../src/native.mjs';
 import {desktopRequest} from '../src/desktop-rpc.mjs';
 import {MAX_COMPRESSED_CATALOGUE_PAGE_BYTES} from '../src/word-catalogue-limits.mjs';
 
@@ -15,7 +16,16 @@ let seq=99100000n;
 const context=(partial=true)=>({ooxml:partial?fragment:full,index,count:30,name:'Live thesis.docx',identity:'live:42',snapshot:partial?100:101,...partial?{scope:'selection'}:{}});
 async function open(){return op('native-open',{session:String(seq++),native,document:context()});}
 async function close(ticket){await op('native-cancel',{ticket}).catch(()=>{});await op('native-poll',{ticket}).catch(()=>{});}
-async function local(fn){const old=globalThis.fetch;globalThis.fetch=async(url,options)=>{try{return {ok:true,json:()=>op(new URL(url).pathname,JSON.parse(options.body))};}catch(error){return {ok:false,json:async()=>({error:error.message})};}};try{return await fn();}finally{globalThis.fetch=old;}}
+async function local(fn,dispatch=op){
+ const old=globalThis.fetch;
+ globalThis.fetch=async(url,options)=>{
+  try{
+   const result=await dispatch(new URL(url).pathname.slice('/api/'.length),JSON.parse(options.body));
+   return {ok:true,json:async()=>result};
+  }catch(error){return {ok:false,status:error.statusCode??400,json:async()=>({error:error.message})};}
+ };
+ try{return await fn();}finally{globalThis.fetch=old;}
+}
 
 test('A partial owner write retains its display binding through concurrent full-document enrichment',async()=>{
  const owner=doc.objects[index];
@@ -41,6 +51,163 @@ test('A partial owner write retains its display binding through concurrent full-
    assert.match(thumbnail.image,/^data:image\/png;base64,iVBORw0KGgo/);
   }finally{await close(ticket);}
  }
+});
+
+async function inlineOwner(t,{anchored=false,compactInline=false}={}){
+ const ole=makeOle('\\frac{a}{b}'),native=inspectOle(ole).native.toString('base64');
+ const session=String(seq++),owner={ole,layout:{mode:'inline'}};
+ const document={identity:'word-process-a:inline',index:0,count:2,name:'inline.docx'};
+ async function capture(rows,position=-12){
+  const zip=await JSZip.loadAsync(await createDocx(rows,{fragment:true}));
+  const xml=(await zip.file('word/document.xml').async('string'))
+   .replace(/<w:position w:val="[^"]*"\/>/,'<w:position w:val="'+(position*2)+'"/>')
+   .replace(/width:[\d.]+pt;height:[\d.]+pt/,'width:30pt;height:30pt');
+  zip.file('word/document.xml',xml);
+  return flatOpc(await zip.generateAsync({type:'nodebuffer'}));
+ }
+ const anchor={identity:document.identity,index:document.index,snapshot:80};
+ const {ticket}=await op('native-open',{session,native,acknowledgement:true,
+  ...anchored?{ownerAnchor:anchor}:{document:{...document,snapshot:80,scope:'selection',ooxml:await capture([owner])}}});
+ t.after(()=>close(ticket));
+ const source=await op('native-read',{ticket});
+ const upgrade=async position=>op(anchored?'native-rebind':'native-enrich',{ticket,session,...anchored?{anchor}:{initialSnapshot:80},
+  document:{...document,snapshot:81,ooxml:await capture([owner,{latex:'y'}],position)}});
+ const save=()=>desktopRequest({action:'wordSessionSave',payload:{ticket,input:source.path,mode:'rebuild',latex:'x',compactInline}});
+ return {ticket,session,save,upgrade};
+}
+
+for(const [scope,compactInline,width,height] of [['selection',false,353,741],['none',false,353,741],['none',true,273,450]]){
+ test('upgrade between native-read and native-complete delivers one full-layout PDF and matching receipt ('+scope+', compactInline='+compactInline+')',async t=>{
+  const anchored=scope==='none',snapshot=anchored?undefined:80;
+  const {ticket,session,save,upgrade}=await inlineOwner(t,{anchored,compactInline}),attempts=[];
+  let reads=0;
+  await local(save,async(operation,body)=>{
+   if(operation==='native-complete')attempts.push(body);
+   const result=await op(operation,body);
+   if(operation==='native-read'){
+    if(++reads===1){
+     assert.equal(result.document?.scope??'none',scope);
+     assert.equal(result.document?.snapshot,snapshot);
+     await upgrade();
+    }else{
+     assert.equal(result.document.snapshot,81);
+     assert.deepEqual(await op('native-poll',{ticket}),{state:'editing'});
+     await assert.rejects(op('native-status',{ticket}),/Unknown or expired native receipt/);
+    }
+   }
+   return result;
+  });
+  assert.deepEqual(await op('native-status',{ticket}),{state:'queued'});
+  const delivery=await op('native-poll',{ticket});
+  assert.deepEqual([delivery.width,delivery.height],[width,height]);
+  const box=/\/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)\s*\]/.exec(Buffer.from(delivery.pdf,'base64').toString('latin1'));
+  assert.deepEqual(box?.slice(1).map(Number),compactInline?[7.75,12.75]:[10,21]);
+  assert.equal(reads,2);
+  assert.deepEqual(attempts.map(b=>[b.renderedDocumentScope,b.renderedDocumentSnapshot,b.width,b.height]),
+   [[scope,snapshot,353,494],['full',81,width,height]]);
+  assert.equal(attempts[0].native,attempts[1].native);
+  assert.equal(delivery.pdf,attempts[1].pdf);
+  await assert.rejects(op('native-poll',{ticket}),/Unknown or expired/);
+  await op('native-ack',{ticket,session,ok:true});
+  const {state,change}=await op('native-status',{ticket});
+  assert.equal(state,'committed');
+  assert.equal(change.documentSnapshot,81);
+  assert.equal(change.selectionSnapshot,snapshot);
+  assert.equal(change.displayOnly,undefined);
+  assert.equal(change.nativeSha256,hash(Buffer.from(delivery.native,'base64')));
+ });
+}
+
+for(const scope of ['selection','none']){
+ test('the retry reads the full baseline and a second rejection cannot trigger a third submission ('+scope+')',async t=>{
+  const {ticket,save,upgrade}=await inlineOwner(t,{anchored:scope==='none'}),calls=[];
+  await assert.rejects(local(save,async(operation,body)=>{
+   calls.push(operation);
+   if(operation==='native-complete'){
+    if(body.renderedDocumentScope===scope)await upgrade(-8);
+    else{
+     assert.equal(body.height,670,'the full paragraph retains -8 pt');
+     throw Object.assign(Error('SNAPSHOT_UPGRADED'),{statusCode:409});
+    }
+   }
+   return op(operation,body);
+  }),{submissionState:'rejected',code:'SNAPSHOT_UPGRADED'});
+  assert.deepEqual(calls,['native-read','native-complete','native-read','native-complete']);
+  assert.deepEqual(await op('native-poll',{ticket}),{state:'editing'});
+  await assert.rejects(op('native-status',{ticket}),/Unknown or expired native receipt/);
+ });
+}
+
+for(const scenario of ['selection','none','rebind']){
+ test('a lost native-complete reply never triggers a retry, even with a matching error code ('+scenario+')',async t=>{
+  const {ticket,session,save,upgrade}=await inlineOwner(t,{anchored:scenario!=='selection'}),calls=[];
+  const rebind=scenario==='rebind';
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+   const operation=new URL(url).pathname.slice('/api/'.length);
+   calls.push(operation);
+   if(rebind&&calls.length===2)await upgrade();
+   let result;
+   try{result=await op(operation,JSON.parse(options.body));}
+   catch(error){return {ok:false,status:error.statusCode,json:async()=>({error:error.message})};}
+   if(operation==='native-complete')throw Object.assign(Error('SNAPSHOT_UPGRADED'),{code:'SNAPSHOT_UPGRADED'});
+   return {ok:true,json:async()=>result};
+  });
+  await assert.rejects(save(),{submissionState:'unknown'});
+  const attempt=['native-read','native-complete'];
+  assert.deepEqual(calls,rebind?[...attempt,...attempt]:attempt);
+  assert.deepEqual(await op('native-status',{ticket}),{state:'queued'});
+  assert.equal((await op('native-poll',{ticket})).height,rebind?741:494);
+  await op('native-ack',{ticket,session,ok:true});
+ });
+}
+
+test('an anchored owner without rebind explicitly saves with no document layout',async t=>{
+ const {ticket,session,save}=await inlineOwner(t,{anchored:true}),attempts=[];
+ await local(save,(operation,body)=>{
+  if(operation==='native-complete')attempts.push(body);
+  return op(operation,body);
+ });
+ assert.deepEqual(attempts.map(b=>[b.renderedDocumentScope,b.renderedDocumentSnapshot]),[['none',undefined]]);
+ const delivery=await op('native-poll',{ticket});
+ assert.deepEqual([delivery.width,delivery.height],[353,494]);
+ await op('native-ack',{ticket,session,ok:true});
+ assert.deepEqual(await op('native-status',{ticket}),{state:'committed'});
+});
+
+test('a rebind retry refuses a changed owner or incomplete document before resubmitting',async t=>{
+ for(const change of [read=>read.session='0',read=>read.path+='x',read=>read.native=native,
+  read=>read.document.path='',read=>read.document.scope='selection',read=>read.document.index=1]){
+  const {ticket,save,upgrade}=await inlineOwner(t,{anchored:true}),calls=[];
+  await assert.rejects(local(save,async(operation,body)=>{
+   calls.push(operation);
+   if(calls.length===2)await upgrade();
+   const result=await op(operation,body);
+   if(calls.length===3)change(result);
+   return result;
+  }),/保存目标已变化/);
+  assert.deepEqual(calls,['native-read','native-complete','native-read']);
+  assert.deepEqual(await op('native-poll',{ticket}),{state:'editing'});
+  await assert.rejects(op('native-status',{ticket}),/Unknown or expired native receipt/);
+ }
+});
+
+test('native-complete rejects stale render bindings before removing the stage or creating any receipt',async()=>{
+ const session=String(seq++),{ticket}=await op('native-open',{session,native,acknowledgement:true,document:context()});
+ try{
+  const staged=await op('native-read',{ticket});
+  const complete={ticket,session,native,pdf:Buffer.from('%PDF-1.7\n').toString('base64'),width:353,height:494,
+   renderedDocumentScope:'selection',renderedDocumentSnapshot:100};
+  await assert.rejects(op('native-complete',{...complete,renderedDocumentSnapshot:99}),/rendered document/i);
+  await op('native-enrich',{ticket,session,initialSnapshot:100,document:context(false)});
+  const full=await op('native-read',{ticket});
+  await assert.rejects(op('native-complete',complete),{code:'SNAPSHOT_UPGRADED',statusCode:409});
+  await assert.rejects(op('native-complete',{...complete,renderedDocumentScope:'full'}),/rendered document/i);
+  assert.deepEqual(await op('native-poll',{ticket}),{state:'editing'});
+  await assert.rejects(op('native-status',{ticket}),/Unknown or expired native receipt/);
+  assert.deepEqual(await op('native-read',{ticket}),full);
+  await access(staged.path);
+  await access(full.document.path);
+ }finally{await close(ticket);}
 });
 
 test('The exact current owner is editable before the full list; enrichment retains its ticket and all native bytes',async()=>{

@@ -1,6 +1,7 @@
 #pragma once
 #include "storage_abi.hpp"
 #include <cstddef>
+#include <functional>
 
 namespace bridge_probe {
 constexpr Guid oleIid(std::uint32_t first) { return {first,0,0,{0xc0,0,0,0,0,0,0,0x46}}; }
@@ -122,6 +123,7 @@ void setEditorCancelHook(CancelEditor);
 void setEditorOwnerForgetHook(ForgetEditorOwner);
 void setEditorOwnerWrittenHook(EditorOwnerWritten);
 std::uint64_t editObjectIdentity(std::uint64_t);
+std::function<HResult()> retainEditReopen(std::uint64_t session);
 bool canBindEditDocument(std::uint64_t,const char*);
 bool bindEditDocument(std::uint64_t,const char*);
 struct EditCommitResult {

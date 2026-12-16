@@ -112,7 +112,7 @@ export function createWordDocumentRequests({now=Date.now,makeId=()=>randomBytes(
  if(maxWaiters!==1)throw new TypeError('the native document protocol supports exactly one long-poll waiter');
  const records=new Map();
  const retiredHosts=new Map();
- let activeId=null,hostId=null,waiter=null,hostLastSeenAt=null,workspaceRevision=0,activeWorkspace=null,workspaceDocuments=[],retiredIdentities=[],insertionRequestSupport=false,revealRequestSupport=false;
+ let activeId=null,hostId=null,waiter=null,hostLastSeenAt=null,workspaceRevision=0,activeRevision=0,activeWorkspace=null,workspaceDocuments=[],retiredIdentities=[],insertionRequestSupport=false,revealRequestSupport=false;
 
  function touchHost(id){hostId=id;hostLastSeenAt=now();}
  function setWorkspace(value,documents=null,retired=[]){
@@ -120,6 +120,8 @@ export function createWordDocumentRequests({now=Date.now,makeId=()=>randomBytes(
   const nextDocuments=documents===null?workspaceDocuments.map(document=>({...document})):documents.map(document=>({...document}));
   const same=JSON.stringify(activeWorkspace)===JSON.stringify(value)&&JSON.stringify(workspaceDocuments)===JSON.stringify(nextDocuments)&&JSON.stringify(retiredIdentities)===JSON.stringify(nextRetired);
   if(same)return false;
+  // Remember even a round trip between two reads of the same foreground.
+  if(activeWorkspace?.identity!==value?.identity)activeRevision++;
   activeWorkspace=value?{identity:value.identity,name:value.name}:null;workspaceDocuments=nextDocuments;retiredIdentities=nextRetired;workspaceRevision++;return true;
  }
  function expireWorkspace(){
@@ -128,7 +130,7 @@ export function createWordDocumentRequests({now=Date.now,makeId=()=>randomBytes(
  function workspaceStatus(){
   expireWorkspace();
   const connected=!!hostId&&hostLastSeenAt!==null&&now()-hostLastSeenAt<workspaceHeartbeatMs;
-  return {connected,revision:workspaceRevision,active:connected&&activeWorkspace?{...activeWorkspace}:null,documents:connected?workspaceDocuments.map(document=>({...document})):[],retiredIdentities:connected?[...retiredIdentities]:[],...connected&&insertionRequestSupport?{insertionRequestSupport:true}:{},...connected&&revealRequestSupport?{revealRequestSupport:true}:{}};
+  return {connected,revision:workspaceRevision,activeRevision,active:connected&&activeWorkspace?{...activeWorkspace}:null,documents:connected?workspaceDocuments.map(document=>({...document})):[],retiredIdentities:connected?[...retiredIdentities]:[],...connected&&insertionRequestSupport?{insertionRequestSupport:true}:{},...connected&&revealRequestSupport?{revealRequestSupport:true}:{}};
  }
  function publishWorkspace(body){
   const update=copyWorkspace(body);trimRetiredHosts();expireWorkspace();
@@ -270,6 +272,13 @@ export function createWordDocumentRequests({now=Date.now,makeId=()=>randomBytes(
  function cancel(body){
   expire();if(!isRecord(body))throw protocolError('JSON object required');
   const requestId=requireId(body.requestId,'request id');const record=records.get(requestId);
+  if(body.onlyQueued!==undefined&&typeof body.onlyQueued!=='boolean')throw protocolError('Invalid onlyQueued flag');
+  if(body.onlyQueued===true){
+   // A host can claim the request after the client's last status read.
+   if(record?.state!=='queued')return {ok:true,cancelled:false,state:record?.state??'expired'};
+   terminal(record,'cancelled','client-cancelled');
+   return {ok:true,cancelled:true,state:record.state};
+  }
   if(record&&!['cancelled','superseded','expired'].includes(record.state)){
    record.state='cancelled';record.reason='client-cancelled';record.finishedAt=now();
    if(activeId===record.requestId)activeId=null;

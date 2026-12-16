@@ -46,6 +46,47 @@ std::int32_t finishWordDocumentRequest(std::int32_t,NSString*,NSString*){return 
 }
 namespace {
 void check(bool value,const char* message){if(!value)throw std::runtime_error(message);}
+// Test-only barrier. Production never waits for encoding in a Word callback.
+NSString* resolvedXML(id value){
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    __block NSString* resolved=nil;
+    dispatch_async(wordEncodingQueue(),^{
+        if(!NSThread.isMainThread)resolved=wordXML(value);
+        dispatch_semaphore_signal(done);
+    });
+    check(!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC)),"encoding timeout");
+    return resolved;
+}
+double testPictureRangeBudget(){
+    @autoreleasepool {
+        constexpr NSUInteger MiB=1024*1024;
+        NSString* first=[@"<a/>" stringByPaddingToLength:4*MiB withString:@" " startingAtIndex:0];
+        NSString* last=[@"<b/>" stringByPaddingToLength:5*MiB withString:@" " startingAtIndex:0];
+        NSString* header=@"ELPART1\n93\n2\n9\n0\n2\n1\n1\nLarge.docx\n";
+        NSString* prefix=[header stringByAppendingString:last];
+        NSString* picture=@"<pkg:part pkg:name=\"/word/media/image.PNG\"><pkg:binaryData>";
+        NSString* tail=@"</pkg:binaryData></pkg:part>";
+        NSMutableString* packet=[prefix mutableCopy];
+        [packet appendString:[picture stringByPaddingToLength:120*MiB-tail.length withString:@"A" startingAtIndex:0]];
+        [packet appendString:tail];
+        NSString* start=[@"ELPART1\n93\n2\n9\n0\n2\n0\n0\nLarge.docx\n" stringByAppendingString:first];
+        check(packet.length-header.length==125*MiB,"picture budget fixture length");
+        dispatch_semaphore_t gate=dispatch_semaphore_create(0);
+        dispatch_async(wordEncodingQueue(),^{dispatch_semaphore_wait(gate,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC));});
+        check([decodeDocumentContext(start)[@"partPending"] boolValue],"first 4 MiB part failed");
+        const auto began=CFAbsoluteTimeGetCurrent();
+        NSDictionary* merged=decodeDocumentContext(packet);
+        const auto ms=(CFAbsoluteTimeGetCurrent()-began)*1000;
+        dispatch_semaphore_signal(gate);
+        check(merged&&!documentParts,"strippable picture counted against document or shared queue limit");
+        NSData* packed=[[NSData alloc] initWithBase64EncodedString:resolvedXML(merged[@"ooxml"]) options:0];
+        NSData* json=[packed decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
+        check(json&&[[NSJSONSerialization JSONObjectWithData:json options:0 error:nil] isEqual:@[first,last]],"4+125 MiB merge lost XML or retained the 120 MiB picture");
+        [packet replaceCharactersInRange:NSMakeRange(prefix.length,picture.length) withString:@"<not-an-image>"];
+        check([decodeDocumentContext(start)[@"partPending"] boolValue]&&!decodeDocumentContext(packet)&&!documentParts,"net XML over 128 MiB bypassed the hard limit");
+        return ms;
+    }
+}
 NSString* captureViaMemory(NSString* text){
     NSMutableData* bytes=nil;
     if(text.length>4096){
@@ -167,9 +208,12 @@ int main(int argc,char** argv){@autoreleasepool{try{
     check([documentCaptureText(unicodeBytes) isEqual:unicodeCapture],"bulk VBA UTF-16 capture changed Unicode or retained its BOM");
     check([documentCaptureText([unicodeCapture dataUsingEncoding:NSUTF8StringEncoding]) isEqual:unicodeCapture],"legacy UTF-8 capture failed");
     NSString* largeXML=[@"<package>" stringByPaddingToLength:5*1024*1024 withString:@" " startingAtIndex:0];
+    dispatch_semaphore_t gate=dispatch_semaphore_create(0);
+    dispatch_async(wordEncodingQueue(),^{dispatch_semaphore_wait(gate,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC));});
     NSDictionary* largeContext=decodeDocumentContext(captureViaMemory([@"ELCTX4\n1\n2\n3\n0\nLarge.docx\n" stringByAppendingString:largeXML]));
-    check([largeContext[@"encoding"] isEqual:@"deflate-base64"],"large capture was not compressed before retention/transport");
-    NSData* packed=[[NSData alloc] initWithBase64EncodedString:largeContext[@"ooxml"] options:0];
+    check([largeContext[@"encoding"] isEqual:@"deflate-base64"]&&!wordXML(largeContext[@"ooxml"]),"VBA waited for deflate");
+    dispatch_semaphore_signal(gate);
+    NSData* packed=[[NSData alloc] initWithBase64EncodedString:resolvedXML(largeContext[@"ooxml"]) options:0];
     NSData* expanded=[packed decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
     check([[[NSString alloc] initWithData:expanded encoding:NSUTF8StringEncoding] isEqual:largeXML],"compressed capture changed its UTF-8 XML");
     check([largeContext[@"captureToken"] intValue]==1&&[largeContext[@"snapshot"] intValue]==3,"compression changed activation binding");
@@ -182,9 +226,16 @@ int main(int argc,char** argv){@autoreleasepool{try{
     check([decodeDocumentContext(captureViaMemory(partA))[@"partPending"] boolValue],"first range exposed an incomplete document");
     BOOL partsSelected=NO;NSDictionary* parts=decodeDocumentContext(captureViaMemory(partB),&partsSelected);
     check(partsSelected&&[parts[@"encoding"] isEqual:@"parts-deflate-base64"]&&[parts[@"captureToken"] intValue]==91&&[parts[@"count"] intValue]==2,"range document lost its token/count");
-    NSData* partJSON=[[[NSData alloc] initWithBase64EncodedString:parts[@"ooxml"] options:0] decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
+    NSData* partJSON=[[[NSData alloc] initWithBase64EncodedString:resolvedXML(parts[@"ooxml"]) options:0] decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
     NSArray* partValues=[NSJSONSerialization JSONObjectWithData:partJSON options:0 error:nil];
     check(partValues.count==2&&[partValues[0] isEqual:@"<a>first</a>"]&&[partValues[1] isEqual:@"<b>second</b>"],"range assembly changed order or bytes");
+    NSString* pictured=[@"ELPART1\n92\n2\n8\n0\n2\n0\n1\nParts.docx\n" stringByAppendingString:withPictures];
+    NSDictionary* filtered=decodeDocumentContext(pictured);clearDocumentParts();
+    NSData* cleaned=[[[NSData alloc] initWithBase64EncodedString:resolvedXML(filtered[@"ooxml"]) options:0] decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
+    check([[NSJSONSerialization JSONObjectWithData:cleaned options:0 error:nil] isEqual:@[noPictures]],"range encoding retained pictures or changed OLE");
+    const auto pictureMs=testPictureRangeBudget();
+    NSDictionary* truncated=decodeDocumentContext([pictured substringToIndex:[pictured rangeOfString:@"</pkg:part>"].location]);
+    check(truncated&&!resolvedXML(truncated[@"ooxml"]),"malformed deferred XML reached the wire");
     check(!decodeDocumentContext(partB),"orphan final range was accepted");
     check([decodeDocumentContext(partA)[@"partPending"] boolValue],"range restart failed");
     check(!decodeDocumentContext(partA),"duplicate range accepted");
@@ -299,6 +350,7 @@ int main(int argc,char** argv){@autoreleasepool{try{
     clearDocumentContextState();
     NSString* fastIdentity=[NSString stringWithFormat:@"%@:%d",documentProcessIdentity(),42];NSDictionary* fastBinding=@{@"identity":fastIdentity,@"index":@12};
     std::int32_t fastNonce=EquationLabIssuePreCapturedDocumentActivationNonce(fastBinding);
+    check(!EquationLabActivationAnchorIsPending()&&preCaptureIssue, "idle watch cleared the in-flight pre-capture nonce");
     NSDictionary* fastContext=@{@"identity":fastIdentity,@"snapshot":@901,@"index":@12,@"captureToken":@(fastNonce),@"name":@"same-name.docx",@"ooxml":@"<same-formula/>"};
     check(fastNonce>0&&EquationLabCapturePreCapturedDocumentContext(fastContext)==1&&documentCaptureSequence>[preCaptureIssue[@"sequence"] unsignedIntegerValue],"fresh ELCTX4 did not register after nonce issuance");
     check(preparedDocumentActivationNonce()==0,"unarmed pre-capture candidate exposed a reusable nonce");
@@ -333,5 +385,5 @@ int main(int argc,char** argv){@autoreleasepool{try{
     std::int32_t replacementNonce=EquationLabIssuePreCapturedDocumentActivationNonce(@{@"identity":fastIdentity,@"index":@13});
     check(replacementNonce>0&&replacementNonce!=fastNonce&&!EquationLabArmPreCapturedDocumentActivation(@{@"nonce":@(fastNonce),@"identity":fastIdentity,@"snapshot":@906,@"index":@12})&&[EquationLabTakePreCapturedDocumentActivation()[@"_preCaptureRejected"] boolValue],"superseded nonce retained or consumed the earlier candidate");
     for(NSString* invalid in @[@"ELCTX2\n0\n2\n0\nfile\n<xml/>",@"ELCTX2\n1\n0\n0\nfile\n<xml/>",@"ELCTX2\n1\n2\n10001\nfile\n<xml/>",@"ELCTX2\n1\n2\n-1\nfile\n<xml/>",@"ELCTX2\n1\n2\n0",@"ELCTX2\n1bad\n2\n0\nfile\n<xml/>",@"invalid"]){check(!decodeDocumentContext(invalid),"malformed context accepted");}
-    std::cout<<"{\"saved_snapshot_reuse_fresh_nonce_and_private_identity\":true,\"saved_snapshot_peek_commit_races_rejected\":true,\"saved_snapshot_modified_replaced_symlink_unlinked_rejected\":true,\"saved_snapshot_memory_expiry_generation_clear\":true,\"legacy_context_preserved\":true,\"bound_context_header_and_xml_preserved\":true,\"elctx3_selection_marker_is_sidechannel_only\":true,\"elctx4_request_token_and_document_fields_preserved\":true,\"elact1_exact_activation_coordinates_and_validation\":true,\"elact2_nonce_and_binding_validation\":true,\"precapture_candidate_is_independent_and_one_shot\":true,\"prepared_activation_nonce_getter_is_read_only_and_one_shot\":true,\"ordinary_selection_clear_preserves_prepared_nonce\":true,\"document_clear_removes_prepared_nonce\":true,\"precapture_mismatch_expiry_clear_supersession_and_cross_document_rejected\":true,\"elctx3_consumption_requires_same_dictionary\":true,\"elsel3_index_marker_preserved\":true,\"elsel4_cached_snapshot_selection\":true,\"text_clear_requires_explicit_matching_tokens\":true,\"document_clear_and_token_mismatch_rejected\":true,\"ordinary_selection_clear_preserves_activation_hint\":true,\"fresh_activation_replaces_previous_hint\":true,\"activation_hint_expiry_and_explicit_clear\":true,\"elctx2_remains_unanchored\":true,\"same_named_documents_have_distinct_identities\":true,\"malformed_bindings_rejected\":10,\"memory_capture_ffi_and_owned_unicode_bytes\":true,\"legacy_capture_concurrent_replacement_preserved\":true,\"real_word_or_gui_used\":false}\n";return 0;
+    std::cout<<"{\"picture_4_plus_125_mib_main_ms\":"<<pictureMs<<",\"saved_snapshot_reuse_fresh_nonce_and_private_identity\":true,\"saved_snapshot_peek_commit_races_rejected\":true,\"saved_snapshot_modified_replaced_symlink_unlinked_rejected\":true,\"saved_snapshot_memory_expiry_generation_clear\":true,\"legacy_context_preserved\":true,\"bound_context_header_and_xml_preserved\":true,\"elctx3_selection_marker_is_sidechannel_only\":true,\"elctx4_request_token_and_document_fields_preserved\":true,\"elact1_exact_activation_coordinates_and_validation\":true,\"elact2_nonce_and_binding_validation\":true,\"precapture_candidate_is_independent_and_one_shot\":true,\"prepared_activation_nonce_getter_is_read_only_and_one_shot\":true,\"ordinary_selection_clear_preserves_prepared_nonce\":true,\"document_clear_removes_prepared_nonce\":true,\"precapture_mismatch_expiry_clear_supersession_and_cross_document_rejected\":true,\"elctx3_consumption_requires_same_dictionary\":true,\"elsel3_index_marker_preserved\":true,\"elsel4_cached_snapshot_selection\":true,\"text_clear_requires_explicit_matching_tokens\":true,\"document_clear_and_token_mismatch_rejected\":true,\"ordinary_selection_clear_preserves_activation_hint\":true,\"fresh_activation_replaces_previous_hint\":true,\"activation_hint_expiry_and_explicit_clear\":true,\"elctx2_remains_unanchored\":true,\"same_named_documents_have_distinct_identities\":true,\"malformed_bindings_rejected\":10,\"memory_capture_ffi_and_owned_unicode_bytes\":true,\"legacy_capture_concurrent_replacement_preserved\":true,\"real_word_or_gui_used\":false}\n";return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}}

@@ -1,6 +1,7 @@
 /* The native window owns chrome. This one WebKit view retains MathLive's live session. */
-.native-layout{height:100vh;min-height:0;margin:0;overflow:hidden;background:var(--native-surface,#f5f5f5);font:12px -apple-system,BlinkMacSystemFont,sans-serif;color:var(--native-label,#222);color-scheme:light;--line:var(--native-separator,#dfe2e6);--formula-size:29px;--preview-height:clamp(118px,32vh,190px);--editor-paper:#fff;--editor-ink:#202124;--editor-muted:#666970;--editor-track:#eff1f4;--editor-thumb:#a6adb8;--editor-selection:#cbe1ff;--editor-highlight:#edf4ff;--editor-accent:#176ccf}
-:root[data-appearance="dark"] .native-layout{color-scheme:dark;--editor-paper:#242425;--editor-ink:#f3f3f4;--editor-muted:#a5a5ad;--editor-track:#303033;--editor-thumb:#686875;--editor-selection:#224e7e;--editor-highlight:#28394e;--editor-accent:#71b1ff}
+:root:has(> .native-layout),.native-layout{background:transparent}
+.native-layout{height:100vh;min-height:0;margin:0;overflow:hidden;font:12px -apple-system,BlinkMacSystemFont,sans-serif;color:var(--native-label,#222);color-scheme:light;--line:var(--native-separator,#dfe2e6);--formula-size:29px;--preview-height:clamp(118px,32vh,190px);--editor-paper:#fff;--editor-ink:#202124;--editor-muted:#666970;--editor-track:#eff1f4;--editor-thumb:#a6adb8;--editor-selection:#cbe1ff;--editor-highlight:#edf4ff;--editor-accent:#176ccf}
+:root[data-appearance="dark"] .native-layout{color-scheme:dark;--editor-paper:rgba(0,0,0,.22);--editor-ink:#f3f3f4;--editor-muted:#a5a5ad;--editor-track:rgba(255,255,255,.07);--editor-thumb:rgba(255,255,255,.28);--editor-selection:#224e7e;--editor-highlight:#28394e;--editor-accent:#71b1ff}
 .native-layout>main>header,.native-layout>main>.tabs,.native-layout>main>.palette,.native-layout .editor-toolbar,.native-layout .editor-hint,.native-layout>main>.native-status,.native-layout #native-preferences,.native-layout .layout-settings,.native-layout .actions,.native-layout>main>.toast,.native-layout>main>footer{display:none!important}
 .native-layout>main{margin:0;padding:12px 0 0;box-sizing:border-box;width:100%;max-width:none;height:100%;display:flex;flex-direction:column;overflow:hidden;background:transparent}
 .native-layout .editor-card{display:flex;flex-direction:column;flex:1;min-height:0;margin:0;border:0;border-radius:0;box-shadow:none;background:transparent;overflow:hidden}
@@ -17,7 +18,7 @@
 .native-layout math-field{width:100%;min-width:0;font-size:var(--formula-size);padding:8px 0;border:0;background:transparent;color:var(--editor-ink);text-align:center;--selection-background-color:var(--editor-selection);--selection-color:var(--editor-ink);--caret-color:var(--editor-accent);--contains-highlight-background-color:var(--editor-highlight);--placeholder-color:var(--editor-accent);--smart-fence-color:var(--editor-accent)}
 .native-layout math-field::part(menu-toggle){display:none}
 .native-layout math-field::part(content){overflow:hidden;padding:.3em .12em;min-height:1.8em}
-.native-layout .equation-scrollbar{position:absolute;left:12px;right:12px;bottom:4px;height:14px;overflow-x:scroll;overflow-y:hidden;scrollbar-width:thin;background:var(--editor-paper);border-radius:5px}
+.native-layout .equation-scrollbar{position:absolute;left:12px;right:12px;bottom:4px;height:14px;overflow-x:scroll;overflow-y:hidden;scrollbar-width:thin;background:transparent;border-radius:5px}
 .native-layout .equation-scrollbar>div{height:1px;pointer-events:none}
 .native-layout .equation-scrollbar::-webkit-scrollbar{height:7px}
 .native-layout .equation-scrollbar::-webkit-scrollbar-thumb{background:var(--editor-thumb);border-radius:4px}
@@ -27,8 +28,9 @@
 .native-layout[data-dock-mode="preview"] #latex-details,.native-layout[data-dock-mode="latex"] #word-preview{display:none}
 .native-layout[data-dock-mode="focus"] .workbench-previews{height:0;margin-bottom:0;opacity:0;overflow:hidden;pointer-events:none}
 .native-layout #word-preview,.native-layout #latex-details{display:flex;flex-direction:column;min-width:0;height:100%;margin:0;padding:0;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--native-control,#f9fafb);color:var(--native-label,#222);font-size:12px;box-shadow:0 1px 2px rgba(15,23,42,.03);transition:border-color .14s ease,box-shadow .16s ease}
-:root[data-appearance="dark"] .native-layout #word-preview,:root[data-appearance="dark"] .native-layout #latex-details{box-shadow:inset 0 1px 0 rgba(255,255,255,.045),0 1px 3px rgba(0,0,0,.18)}
-.native-layout .preview-panel-header{box-sizing:border-box;height:35px;padding:0 12px;display:flex;align-items:center;gap:7px;flex:none;font-weight:600;cursor:default;user-select:none;border-bottom:1px solid var(--line);background:var(--native-surface,#f7f8fa)}
+:root[data-appearance="dark"] .native-layout #word-preview,:root[data-appearance="dark"] .native-layout #latex-details{background:rgba(0,0,0,.24);box-shadow:inset 0 1px 0 rgba(255,255,255,.045),0 1px 3px rgba(0,0,0,.18)}
+.native-layout .preview-panel-header{box-sizing:border-box;height:35px;padding:0 12px;display:flex;align-items:center;gap:7px;flex:none;font-weight:600;cursor:default;user-select:none;border-bottom:1px solid var(--line);background:rgba(15,23,42,.03)}
+:root[data-appearance="dark"] .native-layout .preview-panel-header{background:rgba(255,255,255,.04)}
 .native-layout .preview-panel-header>h2{flex:1;min-width:0;margin:0;font:inherit;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .native-layout .preview-panel-header:before{content:'';width:15px;height:15px;flex:none;display:block;background:transparent center/contain no-repeat}
 .native-layout #word-preview .preview-panel-header:before{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='2.2' y='1.4' width='11.6' height='13.2' rx='2.6' fill='%232169DB' fill-opacity='.17'/%3E%3Cpath d='M4.8 5.2h6.4M4.8 8.1h6.4M4.8 11h4.1' fill='none' stroke='%232169DB' stroke-width='1.55' stroke-linecap='round'/%3E%3C/svg%3E")}
@@ -60,7 +62,7 @@
 .native-layout #desktop-font-preview[data-backdrop="dark"][data-ink-mode="mixed"] img{filter:none}
 .native-layout #desktop-font-preview[data-backdrop-mode="auto"][data-backdrop="light"][data-ink-mode="light"]{--word-preview-paper:#25272a;background:#25272a;color-scheme:dark}
 .native-layout #desktop-font-preview[data-backdrop-mode="auto"][data-backdrop="light"][data-ink-mode="mixed"]{--word-preview-paper:#7c828d;background:#7c828d}
-.native-layout #latex-details textarea{box-sizing:border-box;display:block;resize:none;width:100%;flex:1;min-height:0;max-height:none;padding:16px;margin:0;border:0;border-radius:0;outline:none;background:var(--native-control,#f7f9fb);color:var(--native-label,#26364b);font:12px/1.7 'SFMono-Regular',Menlo,monospace;tab-size:2;overflow-x:hidden;overflow-y:auto;scrollbar-width:none}
+.native-layout #latex-details textarea{box-sizing:border-box;display:block;resize:none;width:100%;flex:1;min-height:0;max-height:none;padding:16px;margin:0;border:0;border-radius:0;outline:none;background:transparent;color:var(--native-label,#26364b);font:12px/1.7 'SFMono-Regular',Menlo,monospace;tab-size:2;overflow-x:hidden;overflow-y:auto;scrollbar-width:none}
 .native-layout #latex-details textarea::-webkit-scrollbar{display:none;width:0;height:0}
 .native-layout #source-panel{scrollbar-width:none}
 .native-layout #source-panel::-webkit-scrollbar{display:none;width:0;height:0}
@@ -101,11 +103,13 @@ button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px soli
 .editor-structure-path{font-weight:600;color:var(--native-label,#26364b);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .editor-structure-hint{font-size:11px}
 .editor-structure-actions{display:flex;align-items:center;flex:none;gap:6px;flex-wrap:wrap;justify-content:flex-end}
-.editor-structure-actions button,.editor-structure-actions select{min-height:25px;margin:0;padding:3px 7px;border:1px solid var(--native-separator,#dfe2e6);border-radius:7px;background:var(--native-control,#f9fafb);color:var(--native-label,#26364b);box-shadow:none;font:11px -apple-system,BlinkMacSystemFont,sans-serif}
+.editor-structure-actions button,.editor-structure-actions select{min-height:25px;margin:0;padding:3px 7px;border:1px solid var(--native-separator,#dfe2e6);border-radius:7px;background:rgba(15,23,42,.04);color:var(--native-label,#26364b);box-shadow:none;font:11px -apple-system,BlinkMacSystemFont,sans-serif}
+:root[data-appearance="dark"] .editor-structure-actions button,:root[data-appearance="dark"] .editor-structure-actions select{background:rgba(255,255,255,.06)}
 .editor-structure-actions button:disabled,.editor-structure-actions select:disabled{opacity:.45}
 .editor-structure-actions label{display:flex;align-items:center;gap:5px;white-space:nowrap}
 .editor-structure-divider{width:1px;height:14px;flex:none;background:var(--native-separator,#dfe2e6);margin:0 1px}
-.workbench-dock-modes{display:inline-flex;align-items:center;gap:2px;padding:2px;border:1px solid var(--native-separator,#dfe2e6);border-radius:7px;background:var(--native-surface,#edf1f6)}
+.workbench-dock-modes{display:inline-flex;align-items:center;gap:2px;padding:2px;border:1px solid var(--native-separator,#dfe2e6);border-radius:7px;background:rgba(15,23,42,.04)}
+:root[data-appearance="dark"] .workbench-dock-modes{background:rgba(255,255,255,.06)}
 .workbench-dock-modes button{min-height:21px;padding:2px 7px;border:0;border-radius:5px;background:transparent;color:var(--native-secondary,#657186);font:500 11px/1.2 -apple-system,BlinkMacSystemFont,sans-serif;white-space:nowrap;box-shadow:none;transition:background-color .12s,color .12s,box-shadow .12s}
 .workbench-dock-modes button:hover{color:var(--native-label,#222);background:rgba(15,23,42,.05)}
 :root[data-appearance="dark"] .workbench-dock-modes button:hover{background:rgba(255,255,255,.07)}

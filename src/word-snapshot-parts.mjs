@@ -1,7 +1,7 @@
 import JSZip from 'jszip';
 import path from 'node:path';
 import {DOMParser,XMLSerializer} from '@xmldom/xmldom';
-import {NS,MAX_FLAT_OPC_BYTES} from './document.mjs';
+import {NS,MAX_FLAT_OPC_BYTES,fixSnapshotDates} from './document.mjs';
 const typesNS='http://schemas.openxmlformats.org/package/2006/content-types';
 const drawingNS='http://schemas.openxmlformats.org/drawingml/2006/main';
 const corePropsNS='http://schemas.openxmlformats.org/package/2006/metadata/core-properties';
@@ -326,5 +326,7 @@ export async function combineWordSnapshotParts(parts){
  }
  zip.file('word/document.xml',serialize(main));zip.file('word/_rels/document.xml.rels',serialize(relationships));addType('word/_rels/document.xml.rels','application/vnd.openxmlformats-package.relationships+xml');
  zip.file('_rels/.rels',`<Relationships xmlns="${NS.rels}">${rootRelationTags.join('')}</Relationships>`);addType('_rels/.rels','application/vnd.openxmlformats-package.relationships+xml');
- zip.file('[Content_Types].xml',serialize(types));return zip.generateAsync({type:'nodebuffer',compression:'DEFLATE',compressionOptions:{level:1}});
+ zip.file('[Content_Types].xml',serialize(types));
+ fixSnapshotDates(zip);
+ return zip.generateAsync({type:'nodebuffer',compression:'DEFLATE',compressionOptions:{level:1}});
 }

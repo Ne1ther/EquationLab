@@ -120,6 +120,36 @@ test('128 completed reveals cannot fill the shared pool or evict a live open req
  assert.equal(queue.status({requestId:open.requestId}).state,'opened','a pruned completion cannot affect a newer receipt');
 });
 
+test('onlyQueued cancels atomically even if the host claims a request after the last status',async()=>{
+ const queue=fixture(),hostId=hex(94),take=()=>queue.take({hostId,waitMs:0});
+ const cancel=requestId=>queue.handle('native-document-cancel',{requestId,onlyQueued:true});
+ const queued=queue.request({}).requestId;
+ assert.deepEqual(cancel(queued),{ok:true,cancelled:true,state:'cancelled'});
+ assert.deepEqual(cancel(queued),{ok:true,cancelled:false,state:'cancelled'});
+ assert.deepEqual(await take(),{state:'empty'});
+
+ const {requestId}=queue.request({});
+ const stale=queue.status({requestId});
+ assert.equal((await take()).requestId,requestId);
+ assert.equal(stale.state,'queued');
+ assert.deepEqual(cancel(stale.requestId),{ok:true,cancelled:false,state:'delivered'});
+ assert.equal(queue.status({requestId}).state,'delivered');
+ assert.equal(queue.finish({requestId,hostId,state:'opened'}).state,'opened');
+ assert.deepEqual(cancel(requestId),{ok:true,cancelled:false,state:'opened'});
+ assert.equal(queue.status({requestId}).state,'opened');
+ assert.deepEqual(queue.cancel({requestId,onlyQueued:false}),{requestId,state:'cancelled'});
+ assert.deepEqual(cancel(hex(999)),{ok:true,cancelled:false,state:'expired'});
+});
+
+test('onlyQueued also protects a waiting host claim and rejects non-boolean flags',async()=>{
+ const queue=fixture(),hostId=hex(95),waiting=queue.take({hostId,waitMs:20000});
+ const {requestId}=queue.request({});
+ assert.equal((await waiting).requestId,requestId);
+ assert.throws(()=>queue.cancel({requestId,onlyQueued:'true'}),/onlyQueued/);
+ assert.deepEqual(queue.cancel({requestId,onlyQueued:true}),{ok:true,cancelled:false,state:'delivered'});
+ assert.deepEqual(queue.cancel({requestId,onlyQueued:false}),{requestId,state:'cancelled'});
+});
+
 test('cancel is idempotent and terminal cancellation rejects host finish',async()=>{
  const queue=fixture(),host=hex(94),created=queue.request({});
  await queue.take({hostId:host,waitMs:0});
@@ -176,11 +206,31 @@ test('server operations expose the agreed request, status, and cancel routes',as
 
 test('workspace metadata requires a current host and reports an empty initial status',async()=>{
  const queue=fixture();
- assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:false,revision:0,active:null,documents:[],retiredIdentities:[]});
+ assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:false,revision:0,activeRevision:0,active:null,documents:[],retiredIdentities:[]});
  assert.throws(()=>queue.handle('native-document-workspace',{hostId:hex(110),active:null}),/current native host/);
  await queue.take({hostId:hex(110),waitMs:0});
- assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:true,revision:0,active:null,documents:[],retiredIdentities:[]});
- assert.deepEqual(queue.handle('native-document-workspace',{hostId:hex(110),active:{identity:'word-process:73',name:'draft.docx'}}),{connected:true,revision:1,active:{identity:'word-process:73',name:'draft.docx'},documents:[],retiredIdentities:[]});
+ assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:true,revision:0,activeRevision:0,active:null,documents:[],retiredIdentities:[]});
+ assert.deepEqual(queue.handle('native-document-workspace',{hostId:hex(110),active:{identity:'word-process:73',name:'draft.docx'}}),{connected:true,revision:1,activeRevision:1,active:{identity:'word-process:73',name:'draft.docx'},documents:[],retiredIdentities:[]});
+});
+
+test('activeRevision counts only foreground identity transitions, including leaving and returning to A',async()=>{
+ const queue=fixture(),hostId=hex(150),a={identity:'word:A',name:'A.docx'},b={identity:'word:B',name:'B.docx'};
+ await queue.take({hostId,waitMs:0});
+ const publish=(active,items,options={})=>queue.handle('native-document-workspace',{
+  hostId,active,documents:items.map(item=>({...item,readOnly:false})),...options
+ });
+ assert.equal(publish(a,[a]).activeRevision,1);
+ assert.equal(publish(a,[a,b]).activeRevision,1);
+ const renamed={...a,name:'renamed.docx'};
+ const metadata=publish(renamed,[renamed],{retiredIdentities:[b.identity],insertionRequestSupport:true,revealRequestSupport:true});
+ assert.ok(metadata.revision>2);
+ assert.equal(metadata.activeRevision,1);
+ assert.equal(publish(b,[a,b],{retiredIdentities:[]}).activeRevision,2);
+ assert.equal(publish(a,[a,b]).activeRevision,3);
+ assert.equal(publish(null,[a,b]).activeRevision,4);
+ assert.equal(publish(null,[]).activeRevision,4);
+ assert.equal(publish(a,[a]).activeRevision,5);
+ assert.equal(queue.handle('native-document-workspace-status',{}).activeRevision,5);
 });
 
 test('workspace publication heartbeats without changing revision and host takeover resets metadata',async()=>{
@@ -188,10 +238,10 @@ test('workspace publication heartbeats without changing revision and host takeov
  await queue.take({hostId:first,waitMs:0});
  queue.handle('native-document-workspace',{hostId:first,active,documents});
  time+=30_000;
- assert.deepEqual(queue.handle('native-document-workspace',{hostId:first,active,documents}),{connected:true,revision:1,active,documents,retiredIdentities:[]});
- assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:true,revision:1,active,documents,retiredIdentities:[]});
+ assert.deepEqual(queue.handle('native-document-workspace',{hostId:first,active,documents}),{connected:true,revision:1,activeRevision:1,active,documents,retiredIdentities:[]});
+ assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:true,revision:1,activeRevision:1,active,documents,retiredIdentities:[]});
  await queue.take({hostId:second,waitMs:0});
- assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:true,revision:2,active:null,documents:[],retiredIdentities:[]});
+ assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:true,revision:2,activeRevision:2,active:null,documents:[],retiredIdentities:[]});
  assert.throws(()=>queue.handle('native-document-workspace',{hostId:first,active}),/current native host/);
  assert.throws(()=>queue.handle('native-document-workspace',{hostId:second,active:null,extra:true}));
 });
@@ -201,24 +251,24 @@ test('workspace status expires after 45 seconds and clears active metadata',asyn
  await queue.take({hostId:host,waitMs:0});
  queue.handle('native-document-workspace',{hostId:host,active:{identity:'word-process:73',name:'draft.docx'}});
  time+=44_999;
- assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:true,revision:1,active:{identity:'word-process:73',name:'draft.docx'},documents:[],retiredIdentities:[]});
+ assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:true,revision:1,activeRevision:1,active:{identity:'word-process:73',name:'draft.docx'},documents:[],retiredIdentities:[]});
  time++;
- assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:false,revision:2,active:null,documents:[],retiredIdentities:[]});
+ assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:false,revision:2,activeRevision:2,active:null,documents:[],retiredIdentities:[]});
 });
 
 test('workspace retirements are host-bound, revisioned, cumulative-compatible and cleared on reset',async()=>{
  let time=30_000;const queue=fixture({now:()=>time}),host=hex(116),next=hex(117),active={identity:'word-process:B',name:'B.docx'};
  await queue.take({hostId:host,waitMs:0});
  const first=queue.handle('native-document-workspace',{hostId:host,active,documents:[{...active,readOnly:false}],retiredIdentities:['word-process:A']});
- assert.deepEqual(first,{connected:true,revision:1,active,documents:[{...active,readOnly:false}],retiredIdentities:['word-process:A']});
+ assert.deepEqual(first,{connected:true,revision:1,activeRevision:1,active,documents:[{...active,readOnly:false}],retiredIdentities:['word-process:A']});
  assert.deepEqual(queue.handle('native-document-workspace',{hostId:host,active}),first,'a legacy publisher without the field preserves known retirements');
- assert.deepEqual(queue.handle('native-document-workspace',{hostId:host,active:{identity:'word-process:A',name:'A.docx'}}),{connected:true,revision:2,active:{identity:'word-process:A',name:'A.docx'},documents:[{...active,readOnly:false}],retiredIdentities:[]},'a legacy publisher without documents preserves the known catalog');
+ assert.deepEqual(queue.handle('native-document-workspace',{hostId:host,active:{identity:'word-process:A',name:'A.docx'}}),{connected:true,revision:2,activeRevision:2,active:{identity:'word-process:A',name:'A.docx'},documents:[{...active,readOnly:false}],retiredIdentities:[]},'a legacy publisher without documents preserves the known catalog');
  queue.handle('native-document-workspace',{hostId:host,active,retiredIdentities:['word-process:A']});
  await queue.take({hostId:next,waitMs:0});
- assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:true,revision:4,active:null,documents:[],retiredIdentities:[]});
+ assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:true,revision:4,activeRevision:4,active:null,documents:[],retiredIdentities:[]});
  assert.throws(()=>queue.handle('native-document-workspace',{hostId:host,active,retiredIdentities:['word-process:A']}),/current native host/);
  time+=45_000;
- assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:false,revision:4,active:null,documents:[],retiredIdentities:[]});
+ assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:false,revision:4,activeRevision:4,active:null,documents:[],retiredIdentities:[]});
 });
 
 test('workspace metadata rejects malformed hosts, keys, identities, names, controls and objects',async()=>{
@@ -250,7 +300,7 @@ test('workspace metadata rejects malformed hosts, keys, identities, names, contr
 
 test('workspace operation names are routed through the server operation dispatcher',async()=>{
  const status=await operation('native-document-workspace-status',{});
- assert.deepEqual(status,{connected:false,revision:0,active:null,documents:[],retiredIdentities:[]});
+ assert.deepEqual(status,{connected:false,revision:0,activeRevision:0,active:null,documents:[],retiredIdentities:[]});
  await assert.rejects(()=>operation('native-document-workspace-status-extra',{}),/Unknown document request operation/);
 });
 
@@ -276,7 +326,7 @@ test('closed inactive and retired identities fail without falling back; host res
  assert.throws(()=>queue.request({documentIdentity:inactive.identity}),/not open in the current host/);
  assert.throws(()=>queue.request({documentIdentity:'word:999'}),/not open in the current host/);
  await queue.take({hostId:nextHost,waitMs:0});
- assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:true,revision:3,active:null,documents:[],retiredIdentities:[]});
+ assert.deepEqual(queue.handle('native-document-workspace-status',{}),{connected:true,revision:3,activeRevision:2,active:null,documents:[],retiredIdentities:[]});
 });
 
 test('malformed and conflicting request bodies are rejected and stale claimed requests cannot finish after cancellation',async()=>{

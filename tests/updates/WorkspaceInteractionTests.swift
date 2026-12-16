@@ -5,6 +5,73 @@ import XCTest
 
 @MainActor
 final class WorkspaceInteractionTests: XCTestCase {
+    func testWordRequestKeepsRecheckingThroughFirstFrameWithoutPublishing() throws {
+        let bridge = DesktopBridge()
+        let ticket = String(repeating: "a", count: 64)
+        let requestID = String(repeating: "b", count: 64)
+        _ = bridge.updateWordSessionState(["wordDocumentRequestPending": true])
+        XCTAssertEqual(bridge.wordWorkspaceSyncOperation(editorIsFrontmost: false), "nativeRecheckWordAutoFollow")
+        bridge.openWordURL(URL(string: "equationlab://word-edit/\(ticket)?request=\(requestID)")!)
+        // A sidebar acknowledgement can clear pending before WebKit returns.
+        _ = bridge.updateWordSessionState(["wordDocumentRequestPending": false])
+        XCTAssertEqual(bridge.wordWorkspaceSyncOperation(editorIsFrontmost: true), "nativeRecheckWordAutoFollow")
+
+        var updates = 0
+        let observers = [
+            bridge.objectWillChange.sink { _ in updates += 1 },
+            bridge.sidebarStore.objectWillChange.sink { _ in updates += 1 },
+            bridge.inspectorStore.objectWillChange.sink { _ in updates += 1 },
+            bridge.templateShelfStore.objectWillChange.sink { _ in updates += 1 }
+        ]
+        defer { observers.forEach { $0.cancel() } }
+        let delivery = try XCTUnwrap(bridge.beginWordTicketDelivery())
+        XCTAssertEqual(delivery.ticket, ticket)
+        XCTAssertEqual(delivery.requestID, requestID)
+        for frontmost in [false, true] {
+            XCTAssertEqual(bridge.wordWorkspaceSyncOperation(editorIsFrontmost: frontmost), "nativeRecheckWordAutoFollow")
+            XCTAssertNotNil(bridge.workspacePollInterval(editorIsFrontmost: frontmost, windowVisible: false, windowMiniaturized: true))
+        }
+        bridge.finishWordTicketDelivery(ticket)
+        XCTAssertEqual(updates, 0)
+        XCTAssertFalse(bridge.hasWordSessionOrRequest)
+        XCTAssertNil(bridge.workspacePollInterval(editorIsFrontmost: false, windowVisible: false, windowMiniaturized: true))
+        XCTAssertEqual(bridge.wordWorkspaceSyncOperation(editorIsFrontmost: true), "nativeSyncWordWorkspace")
+    }
+
+    func testEndingOldDeliveryDoesNotStopRecheckingItsReplacement() throws {
+        let bridge = DesktopBridge()
+        let first = String(repeating: "a", count: 64)
+        let second = String(repeating: "b", count: 64)
+        let requestID = String(repeating: "c", count: 64)
+        bridge.openWordURL(URL(string: "equationlab://word-edit/\(first)")!)
+        XCTAssertEqual(try XCTUnwrap(bridge.beginWordTicketDelivery()).ticket, first)
+        XCTAssertNil(bridge.wordWorkspaceSyncOperation(editorIsFrontmost: true))
+        bridge.openWordURL(URL(string: "equationlab://word-edit/\(second)?request=\(requestID)")!)
+        XCTAssertEqual(bridge.wordWorkspaceSyncOperation(editorIsFrontmost: true), "nativeRecheckWordAutoFollow")
+        _ = bridge.updateWordSessionState(["wordSession": false, "wordSessionEnded": true, "endedWordTicket": first])
+        bridge.finishWordTicketDelivery(first)
+        XCTAssertEqual(try XCTUnwrap(bridge.beginWordTicketDelivery()).requestID, requestID)
+        XCTAssertEqual(bridge.wordWorkspaceSyncOperation(editorIsFrontmost: false), "nativeRecheckWordAutoFollow")
+        bridge.finishWordTicketDelivery(second)
+        XCTAssertEqual(bridge.wordWorkspaceSyncOperation(editorIsFrontmost: false), "nativeRefreshWordDocumentList")
+    }
+
+    func testPendingWordOpenOnlyRechecksTheForegroundEvenWithATicketWaiting() {
+        let bridge = DesktopBridge()
+        let ticket = String(repeating: "a", count: 64)
+        bridge.openWordURL(URL(string: "equationlab://word-edit/" + ticket)!)
+        XCTAssertNil(bridge.wordWorkspaceSyncOperation(editorIsFrontmost: true))
+        _ = bridge.updateWordSessionState(["wordSession": false, "wordDocumentRequestPending": true])
+        for frontmost in [false, true] {
+            XCTAssertEqual(bridge.wordWorkspaceSyncOperation(editorIsFrontmost: frontmost), "nativeRecheckWordAutoFollow")
+        }
+        _ = bridge.updateWordSessionState(["wordSession": false, "wordDocumentRequestPending": false])
+        XCTAssertNil(bridge.wordWorkspaceSyncOperation(editorIsFrontmost: false))
+        _ = bridge.updateWordSessionState(["wordSession": false, "wordSessionEnded": true, "endedWordTicket": ticket])
+        XCTAssertEqual(bridge.wordWorkspaceSyncOperation(editorIsFrontmost: true), "nativeSyncWordWorkspace")
+        XCTAssertEqual(bridge.wordWorkspaceSyncOperation(editorIsFrontmost: false), "nativeRefreshWordDocumentList")
+    }
+
     func testFileCopyAndSingleOwnerNeverDisableTheCachedWordChoice() throws {
         let bridge = DesktopBridge()
         try bridge.applyWorkbenchStatePayload(["activeHost": "word", "wordDocumentIdentity": "word:A"])

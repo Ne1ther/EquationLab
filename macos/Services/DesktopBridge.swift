@@ -803,7 +803,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     }
 
     func workspacePollInterval(editorIsFrontmost: Bool, windowVisible: Bool, windowMiniaturized: Bool) -> TimeInterval? {
-        guard windowVisible && !windowMiniaturized else { return nil }
+        guard needsWordFollowRecheck || (windowVisible && !windowMiniaturized) else { return nil }
         return editorIsFrontmost ? 2.0 : 4.0
     }
 
@@ -875,18 +875,37 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
                 }
             }
             officeAppObservers = [
+                center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] notification in
+                    let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                    guard app?.bundleIdentifier == "com.microsoft.Word" else { return }
+                    Task { @MainActor [weak self] in self?.recheckPendingWordFollow() }
+                },
                 center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main, using: handleOfficeLifecycle),
                 center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main, using: handleOfficeLifecycle)
             ]
         }
         updateWorkspacePollingSchedule()
     }
+    // The sidebar and the WebKit delivery callback are independent. Keep the
+    // request binding through first-frame validation even if pending clears.
+    // JavaScript filters out manual choices before reading workspace status.
+    private var needsWordFollowRecheck: Bool {
+        wordDocumentRequestPending || !wordDocumentRequestIDs.isEmpty
+    }
+    private func recheckPendingWordFollow() {
+        guard editorReady, needsWordFollowRecheck, !filePanelPending else { return }
+        webView?.evaluateJavaScript("void window.nativeRecheckWordAutoFollow?.()", completionHandler: nil)
+    }
     func shouldPollWordWorkspace(wordRunning: Bool, powerPointRunning: Bool = false) -> Bool {
         hasWordSessionOrRequest || state.wordWorkspaceConnected || !state.openWordDocuments.isEmpty ||
             state.powerPointWorkspaceConnected || !state.openPowerPointPresentations.isEmpty ||
             wordRunning || powerPointRunning
     }
-    func wordWorkspaceSyncOperation(editorIsFrontmost: Bool) -> String {
+    func wordWorkspaceSyncOperation(editorIsFrontmost: Bool) -> String? {
+        // Switching windows inside Word does not activate the application again.
+        // Poll just the pending automatic target, without publishing the picker.
+        if needsWordFollowRecheck { return "nativeRecheckWordAutoFollow" }
+        guard deliveringWordTicket == nil, pendingWordTickets.isEmpty else { return nil }
         if wordSessionActive && activeNativeHost == "powerpoint" {
             return "nativeRefreshWordDocumentList"
         }
@@ -900,14 +919,14 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             wordWorkspaceTimerInterval = nil
             return
         }
-        guard editorReady, let webView, editorWindow?.isVisible == true, editorWindow?.isMiniaturized != true,
-              deliveringWordTicket == nil, pendingWordTickets.isEmpty, !wordDocumentRequestPending, !filePanelPending else { return }
+        guard editorReady, let webView, !filePanelPending,
+              needsWordFollowRecheck || (editorWindow?.isVisible == true && editorWindow?.isMiniaturized != true) else { return }
         // Keep the picker current while the window is visible behind Word or
         // while a PowerPoint session owns the editor. Only a foreground editor
         // outside a PowerPoint session may follow another Word document.
         let editorIsFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
-        let operation = wordWorkspaceSyncOperation(editorIsFrontmost: editorIsFrontmost)
-        webView.evaluateJavaScript("window.\(operation)?.()", completionHandler: nil)
+        guard let operation = wordWorkspaceSyncOperation(editorIsFrontmost: editorIsFrontmost) else { return }
+        webView.evaluateJavaScript("void window.\(operation)?.()", completionHandler: nil)
     }
     deinit {
         wordWorkspaceTimer?.invalidate()
@@ -1005,6 +1024,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
               }) else { return }
         let ticket = String(url.path.dropFirst())
         guard ticket.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else { return }
+        let wasRechecking = needsWordFollowRecheck
         if let tool = query.first(where: { $0.name == "tool" })?.value { wordToolIntents[ticket] = tool }
         if let request = query.first(where: { $0.name == "request" })?.value { wordDocumentRequestIDs[ticket] = request }
         guard deliveringWordTicket != ticket, !pendingWordTickets.contains(ticket) else { return }
@@ -1013,6 +1033,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         // superseded requests instead of replaying every click through Word.
         for obsolete in pendingWordTickets { wordToolIntents.removeValue(forKey: obsolete); wordDocumentRequestIDs.removeValue(forKey: obsolete); cancelUndeliveredWordTicket(obsolete) }
         pendingWordTickets = [ticket]
+        if editorReady && wasRechecking != needsWordFollowRecheck { updateWorkspacePollingSchedule() }
         if editorReady { deliverWordSession() }
     }
     static let deferredReturnHideTimeout: TimeInterval = 0.45
@@ -1104,6 +1125,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         // releases this session and block the next Word insertion.
         guard !hasWordSessionOrRequest else {
             refreshWordDocumentAfterLoad = false
+            recheckPendingWordFollow()
             return
         }
         refreshWordDocumentAfterLoad = true
@@ -1113,6 +1135,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         guard refreshWordDocumentAfterLoad, editorReady, let webView, editorWindow?.isVisible == true,
               !wordSessionActive, deliveringWordTicket == nil, pendingWordTickets.isEmpty else { return }
         refreshWordDocumentAfterLoad = false
+        if wordDocumentRequestPending { recheckPendingWordFollow(); return }
         let wordRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word").isEmpty
         webView.callAsyncJavaScript("return await window.nativeResumeWordDocument(wordRunning)", arguments: ["wordRunning": wordRunning], in: nil, in: .page) { [weak self] result in
             if case .failure(let error) = result { self?.state.message = "未能恢复 Word 文档：\(error.localizedDescription)"; self?.state.messageError = true }
@@ -1120,6 +1143,10 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     }
     // Returns whether this state update should hand the visible editor back to Word.
     func updateWordSessionState(_ payload: [String: Any]) -> Bool {
+        let wasRechecking = needsWordFollowRecheck
+        defer {
+            if editorReady && wasRechecking != needsWordFollowRecheck { updateWorkspacePollingSchedule() }
+        }
         if let pending = payload["wordDocumentRequestPending"] as? Bool, wordDocumentRequestPending != pending {
             wordDocumentRequestPending = pending
         }
@@ -1175,20 +1202,30 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         }
         showInspector = true
     }
-    private func deliverWordSession() {
-        guard editorReady, deliveringWordTicket == nil, !pendingWordTickets.isEmpty, let web = webView else { return }
+    func beginWordTicketDelivery() -> (ticket: String, requestID: String?)? {
+        guard deliveringWordTicket == nil, !pendingWordTickets.isEmpty else { return nil }
         let ticket = pendingWordTickets.removeFirst()
-        let presentationGeneration = wordPresentationGeneration
         deliveringWordTicket = ticket
+        return (ticket, wordDocumentRequestIDs[ticket])
+    }
+    func finishWordTicketDelivery(_ ticket: String) {
+        guard deliveringWordTicket == ticket else { return }
+        deliveringWordTicket = nil
+        if wordDocumentRequestIDs.removeValue(forKey: ticket) != nil && editorReady && !needsWordFollowRecheck {
+            updateWorkspacePollingSchedule()
+        }
+    }
+    private func deliverWordSession() {
+        guard editorReady, let web = webView, let (ticket, requestID) = beginWordTicketDelivery() else { return }
+        let presentationGeneration = wordPresentationGeneration
         wordOpenStarted = CFAbsoluteTimeGetCurrent()
         recordWindowEvent("word_delivery_begin", reason: "word-activation")
         recordWordConnectionOperation(kind: "open", stage: "editor-launch", state: "not-observed", editorAccepted: false)
-        let requestID = wordDocumentRequestIDs.removeValue(forKey: ticket)
         var arguments: [String: Any] = ["ticket": ticket]
         arguments["documentRequestId"] = requestID.map { $0 as Any } ?? NSNull()
         web.callAsyncJavaScript("return await window.nativeOpenWordSession(ticket, documentRequestId)", arguments: arguments, in: nil, in: .page) { [weak self] result in
             guard let self else { return }
-            self.deliveringWordTicket = nil
+            self.finishWordTicketDelivery(ticket)
             guard presentationGeneration == self.wordPresentationGeneration else {
                 self.recordWindowEvent("word_delivery_ignored", reason: "editor-ended")
                 self.cancelUndeliveredWordTicket(ticket); self.deliverWordSession(); return
@@ -1312,6 +1349,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         editorReady = true
+        if needsWordFollowRecheck { updateWorkspacePollingSchedule() }
         (webView as? EquationWKWebView)?.recordLifecycle("loaded")
         webView.appearance = appearance.nsAppearance
         (webView as? EquationWKWebView)?.syncAppearance(override: appearance.nsAppearance)
@@ -1356,6 +1394,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
                 if let ticket = deliveringWordTicket { cancelUndeliveredWordTicket(ticket) }
                 for ticket in pendingWordTickets { cancelUndeliveredWordTicket(ticket) }
                 pendingWordTickets.removeAll()
+                wordDocumentRequestIDs.removeAll()
                 completion(true); return
             }
             state.message = "公式仍在载入，请稍后关闭窗口。"; state.messageError = true; completion(false); return

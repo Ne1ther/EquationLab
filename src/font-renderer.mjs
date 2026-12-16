@@ -2,6 +2,7 @@ import {access} from 'node:fs/promises';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {readFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
 import {mathjax} from 'mathjax-full/js/mathjax.js';
 import {TeX} from 'mathjax-full/js/input/tex.js';
 import {SVG} from 'mathjax-full/js/output/svg.js';
@@ -13,7 +14,7 @@ import {CommandMap} from 'mathjax-full/js/input/tex/SymbolMap.js';
 import {Configuration} from 'mathjax-full/js/input/tex/Configuration.js';
 import {inspectOle,oleRenderLatex,makeOle,nativeRgbColor,usesBundledMathOutline} from './native.mjs';
 import {readTypography} from './typography-native.mjs';
-import {outlineCommands,vectorPdfRequest,vectorInkBounds} from './vector-pdf.mjs';
+import {outlineCommands,parseVectorSvg,vectorPdfRequest,vectorRequestForViewport,vectorInkBounds} from './vector-pdf.mjs';
 import {nativeDimension32} from './native-dimensions.mjs';
 import {createNativeLayout} from './native-layout.mjs';
 import {legacyGlyph,legacyOutline} from './legacy-glyphs.mjs';
@@ -74,8 +75,10 @@ Configuration.create('equation-native-fonts',{handler:{macro:['equation-native-g
 // Bounded glyph cache survives formula ordering and only asks CoreText for new
 // font/style/codepoint combinations. Color and point size do not change outlines.
 const glyphCache=new Map();let glyphCount=0,binaryPromise,worker,workerTail=Promise.resolve();
-const stats={helperStarts:0,helperRequests:0,glyphMisses:0,glyphHits:0};
-export function nativeRendererStats(){return {...stats,cachedFaces:glyphCache.size,cachedGlyphs:glyphCount};}
+const renderCache=new Map(),renderBudget=4*1024*1024;
+let renderBytes=0;
+const stats={helperStarts:0,helperRequests:0,glyphMisses:0,glyphHits:0,renderHits:0,renderMisses:0};
+export function nativeRendererStats(){return {...stats,cachedFaces:glyphCache.size,cachedGlyphs:glyphCount,cachedRenders:renderCache.size,renderBytes};}
 async function fontBinary(){
  if(!binaryPromise)binaryPromise=(async()=>{for(const candidate of ['../bin/EquationFontMetrics','../.build/release/EquationFontMetrics','../.build/out/Products/Release/EquationFontMetrics','../.build/debug/EquationFontMetrics']){const path=fileURLToPath(new URL(candidate,import.meta.url));if(await access(path).then(()=>true,()=>false))return path;}throw Error('原生字体工具尚未构建，请运行项目构建脚本');})();
  return binaryPromise;
@@ -221,14 +224,101 @@ function createBaseFont(){
  return font;
 }
 
-/** Actual CoreText outlines/advances drive MathJax's layout. This does not
- * claim pixel-identical MathType spacing or replace stretchy template pieces. */
-export async function renderNative(ole,options={}){
- const {textGlyphs,...result}=await renderNativeInternal(ole,options);
- return result;
+// MathJax 3 registers tagformat/mathtools classes that close over each TeX
+// instance for the life of the process. Use one private input for the fixed
+// vocabulary emitted by oleRenderLatex. Never feed editor LaTeX to this jax.
+// Keep this section synchronous: fonts are resolved before entering it.
+let nativeTex;
+function nativeSvg(latex,font,layout,hasPreferences){
+ const tex=nativeTex??=new TeX({packages:[...AllPackages.filter(p=>!['noerrors','noundefined'].includes(p)),'equation-native-fonts']});
+ // MTEF already supplies absolute sizes. Avoid scaling nested templates a
+ // second time by MathJax's script factor.
+ const applySizes=({data})=>data.root.walkTree(node=>{
+  const ratio=node.getProperty('equationNativeSize');
+  if(ratio){node.attributes.set('scriptlevel',0);node.attributes.set('mathsize',ratio+'em');}
+  else if(hasPreferences&&['mfrac','msqrt','mroot','mtable','mrow','inferredMrow','msub','msup','msubsup','munder','mover','munderover','menclose','mpadded'].includes(node.kind)){
+   node.attributes.set('scriptlevel',0);
+  }
+ });
+ tex.postFilters.add(applySizes,10);
+ tex.postFilters.add(layout.postFilter,20);
+ try{
+  // Each formula has its own font variants, wrappers and local SVG id space.
+  const doc=mathjax.document('',{InputJax:tex,OutputJax:new SVG({fontCache:'local',font,wrapperFactory:layout.factory,mathmlSpacing:true})});
+  return adaptor.outerHTML(doc.convert(latex,{display:false}));
+ }finally{
+  tex.postFilters.remove(layout.postFilter);
+  tex.postFilters.remove(applySizes);
+  tex.reset();
+  tex.parseOptions.clear();
+  tex.mathNode=null;
+  tex.latex='';
+  const text=tex.parseOptions.packageData.get('textmacros');
+  if(text){text.texParser=null;text.parseOptions.clear();}
+ }
 }
 
-async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnknownExtensions=false,compactInline=false}={}){
+/** Actual CoreText outlines/advances drive MathJax's layout. This does not
+ * claim pixel-identical MathType spacing or replace stretchy template pieces. */
+export async function renderNative(ole,{raster=true,scale,maxWidth,maxHeight,allowUnknownExtensions=false,compactInline=false}={}){
+ const {preview,outlines}=await renderNativeInternal(ole,{allowUnknownExtensions,compactInline});
+ // Raster options never enter the cache. Each consumer gets a fresh buffer
+ // and its own copies of the only mutable public metadata.
+ const png=raster?await rasterizeOutlines(outlines,preview,{scale,maxWidth,maxHeight}):undefined;
+ const {svg,width,height,depth,warnings,faces,fullSize,sizeSource}=preview;
+ return {svg,png,width,height,depth,warnings:[...warnings],faces:faces.map(face=>({...face})),fullSize,sizeSource};
+}
+
+// Reserve both possible boxed SVG strings up front. Charge for JS arrays,
+// command objects (at most six coordinates each), transforms and clip stacks,
+// not just the much smaller serialized path strings.
+function renderCost({svg,outlines,faces,warnings,textGlyphs}){
+ let bytes=4096+6*svg.length;
+ const paths=new Set();
+ for(const {commands,clips} of outlines.vector){
+  bytes+=1024+512*clips.length;
+  if(!paths.has(commands)){paths.add(commands);bytes+=384*commands.length;}
+ }
+ for(const face of faces)bytes+=512+2*(face.font.length+(face.postscript?.length??0));
+ for(const [id,glyph] of textGlyphs)bytes+=512+2*(id.length+glyph.postscript.length);
+ for(const warning of warnings)bytes+=128+2*warning.length;
+ return bytes;
+}
+
+function cacheRender(key,raw,boxes){
+ // A concurrent request can finish while waiting for CoreText.
+ if(renderCache.has(key))return;
+ const bytes=renderCost(raw);
+ if(bytes>renderBudget)return;
+ while(renderCache.size>=16||renderBytes+bytes>renderBudget){
+  const oldest=renderCache.keys().next().value;
+  renderBytes-=renderCache.get(oldest).bytes;
+  renderCache.delete(oldest);
+ }
+ renderCache.set(key,{raw,boxes,bytes});
+ renderBytes+=bytes;
+}
+
+async function renderNativeInternal(ole,{allowUnknownExtensions=false,compactInline=false}){
+ // Font, style, size and color are in the OLE. Bundled resources and the
+ // CoreText glyph cache are process-local. Never mix extension policies.
+ const key=Number(!!allowUnknownExtensions)+':'+createHash('sha256').update(ole).digest('hex');
+ const entry=renderCache.get(key);
+ if(entry){
+  stats.renderHits++;
+  renderCache.delete(key);
+  renderCache.set(key,entry);
+ }else stats.renderMisses++;
+ // Validation normally asks for the classic box even for a subsequent
+ // compact inline save. The two share ink and paths but never geometry.
+ const raw=entry?.raw??await layoutNative(ole,allowUnknownExtensions);
+ const boxes=entry?.boxes??[];
+ const preview=boxes[compactInline?1:0]??=boxNative(raw,compactInline);
+ if(!entry)cacheRender(key,raw,boxes);
+ return {preview,outlines:raw.outlines,textGlyphs:raw.textGlyphs};
+}
+
+async function layoutNative(ole,allowUnknownExtensions){
  const inspected=inspectOle(ole),{parsed}=inspected;
  function validatePreferenceDigits(nodes){for(const n of nodes){
   // MTEF defines numeric digits0..9, decimal A and minus B. C/D/E in
@@ -373,68 +463,10 @@ async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnk
   const name='el'+i; font.createVariant(name,'normal');font.variant[name].cacheID=name;
   const chars={};for(const [code,g]of Object.entries(nativeFaces[i].glyphs))chars[code]=[g.height/1000,g.depth/1000,g.advance/1000,{p:g.mathJaxPath??g.path.replace(/^M/,''),ic:Math.max(0,g.right-g.advance)/1000}];font.defineChars(name,chars);
  }
- const tex=new TeX({packages:[...AllPackages.filter(p=>!['noerrors','noundefined'].includes(p)),'equation-native-fonts']});
- // MTEF supplies exact explicit point sizes (equationNativeSize / elNativeBoxRatio)
- // on every glyph and template. Keep MathJax template containers at scriptlevel=0 so
- // radicals/fractions/tables inside fractions or scripts are not double-scaled by 0.71x.
- tex.postFilters.add(({data})=>data.root.walkTree(node=>{
-  const ratio=node.getProperty('equationNativeSize');
-  if(ratio){node.attributes.set('scriptlevel',0);node.attributes.set('mathsize',ratio+'em');}
-  else if(prefs&&['mfrac','msqrt','mroot','mtable','mrow','inferredMrow','msub','msup','msubsup','munder','mover','munderover','menclose','mpadded'].includes(node.kind)){
-   node.attributes.set('scriptlevel',0);
-  }
- }),10);
- tex.postFilters.add(layout.postFilter,20);
- const doc=mathjax.document('',{InputJax:tex,OutputJax:new SVG({fontCache:'local',font,wrapperFactory:layout.factory,mathmlSpacing:true})});
- let svg=adaptor.outerHTML(doc.convert(latex,{display:false}));if(svg.includes('data-mjx-error'))throw Error('原生字体排版失败: '+(svg.match(/data-mjx-error="([^"]*)"/)?.[1]??'unknown layout error'));
+ let svg=nativeSvg(latex,font,layout,!!prefs);
+ if(svg.includes('data-mjx-error'))throw Error('原生字体排版失败: '+(svg.match(/data-mjx-error="([^"]*)"/)?.[1]??'unknown layout error'));
  svg=svg.slice(svg.indexOf('<svg'),svg.lastIndexOf('</svg>')+6);
- const [,view]=/viewBox="([^"]+)"/.exec(svg),[x,y,w,h]=view.split(/\s+/).map(Number);
- // MathType 7.8 picture box contract (mathtype.ex_ 0x679aa0 -> 0x69a2a0 ->
- // 0x698380 PicturePadding default 2pt -> USER32!InflateRect(rc, +2pt, +2pt);
- // LineBoxClass 0x67b430 initializes line top to baseline - M0).
- // Union layout box with actual transformed vector ink first (which already
- // captures any leading negative left bearing or trailing overhang without
- // adding phantom left padding for mid-equation italic letters), enforce the
- // top-line M0 ascent floor, round ascent/descent/width UP to whole points,
- // then inflate all four sides by 2pt so Word line spacing and baseline depth
- // match Windows MathType WMF boxes.
- const ink=vectorInkBounds(vectorPdfRequest(svg,1,1)),unitsPerPt=1000/full;
- let ascent,descent,width,height,depth,boxMinX,boxMinY;
- if(compactInline){
-  const padV=0.5,padH=1.0;
-  const [minX,minY,maxX,maxY]=ink??[x,y,x+w,y+h];
-  const q=v=>Math.ceil(Math.max(0,v)*4-1e-6)/4;
-  ascent=Math.max(0.5,q(-minY*full/1000)+padV);
-  descent=q(maxY*full/1000)+padV;
-  width=Math.max(2,q((maxX-minX)*full/1000)+2*padH);
-  height=Math.max(2,ascent+descent);
-  depth=descent;
-  boxMinX=minX-padH*unitsPerPt;
-  boxMinY=-ascent*unitsPerPt;
- }else{
-  const picturePadding=2;
-  const minX=Math.min(x,ink?.[0]??x),minY=Math.min(y,ink?.[1]??y),maxX=Math.max(x+w,ink?.[2]??x+w),maxY=Math.max(y+h,ink?.[3]??y+h);
-  const ceilPt=v=>Math.ceil(Math.max(0,v)-1e-6);
-  const lineMinAscentPt=(layout.lineMinAscent??0)*full;
-  const rawWidthPt=Math.max(0,(maxX-minX)*full/1000);
-  const rawAscentPt=Math.max(lineMinAscentPt,-minY*full/1000);
-  const rawDescentPt=Math.max(0,maxY*full/1000);
-  const totalBodyHeight=ceilPt(rawAscentPt+rawDescentPt);
-  const bodyDescent=Math.min(totalBodyHeight,ceilPt(rawDescentPt));
-  ascent=totalBodyHeight-bodyDescent+picturePadding;
-  descent=bodyDescent+picturePadding;
-  width=Math.max(2,ceilPt(rawWidthPt))+2*picturePadding;
-  height=ascent+descent;
-  depth=descent;
-  boxMinX=minX-picturePadding*unitsPerPt;
-  boxMinY=-ascent*unitsPerPt;
- }
- svg=svg.replace(/viewBox="[^"]+"/,`viewBox="${boxMinX} ${boxMinY} ${width*unitsPerPt} ${height*unitsPerPt}"`);
- svg=svg.replace(/width="[^"]+"/,`width="${width}pt"`).replace(/height="[^"]+"/,`height="${height}pt"`);
- if(width*height*16>32_000_000)throw Error('公式预览超过像素限制，请减小字号或拆分公式');
- // Editor validation displays SVG directly. Rasterize only for an actual PNG
- // consumer, rather than doing unused image encoding after every keystroke.
- const png=raster?await rasterizeNativeSvg(svg,width,height,{maxWidth,maxHeight}):undefined;
+ const outlines=parseVectorSvg(svg,{sharePaths:true}),ink=vectorInkBounds(outlines);
  const warnings=[];function missingGlyphs(nodes){for(const n of nodes){if(n.type===2&&n.code===0xf700&&!warnings.length)warnings.push('原公式含未映射字符，方框为占位显示；原始字符数据已保留。');if(n.children)missingGlyphs(n.children);}}missingGlyphs(parsed.records);
  const missingOutlineCodes=[];
  for(const face of nativeFaces.slice(0,usedFaceCount)){
@@ -453,15 +485,73 @@ async function renderNativeInternal(ole,{raster=true,maxWidth,maxHeight,allowUnk
    }
   }
  }
- return {svg,png,width,height,depth,warnings,faces:nativeFaces.slice(0,usedFaceCount).map(({font,style,postscript,syntheticItalic,syntheticBold})=>({font,style,postscript,syntheticItalic,syntheticBold})),fullSize:prefs?full:null,sizeSource:prefs?'equation-preferences':'explicit-native-glyph-state',textGlyphs};
+ const usedFaces=nativeFaces.slice(0,usedFaceCount).map(({font,style,postscript,syntheticItalic,syntheticBold})=>({font,style,postscript,syntheticItalic,syntheticBold}));
+ return {svg,outlines,ink,full,lineMinAscent:layout.lineMinAscent??0,textGlyphs,warnings,faces:usedFaces,fullSize:prefs?full:null,sizeSource:prefs?'equation-preferences':'explicit-native-glyph-state'};
+}
+
+function boxNative({svg,outlines,ink,full,lineMinAscent,warnings,faces,fullSize,sizeSource},compactInline){
+ const [x,y,w,h]=outlines.viewBox;
+ // MathType 7.8 picture box contract (mathtype.ex_ 0x679aa0 -> 0x69a2a0 ->
+ // 0x698380 PicturePadding default 2pt -> USER32!InflateRect(rc, +2pt, +2pt);
+ // LineBoxClass 0x67b430 initializes line top to baseline - M0).
+ // Union layout box with actual transformed vector ink first (which already
+ // captures any leading negative left bearing or trailing overhang without
+ // adding phantom left padding for mid-equation italic letters), enforce the
+ // top-line M0 ascent floor, round ascent/descent/width UP to whole points,
+ // then inflate all four sides by 2pt so Word line spacing and baseline depth
+ // match Windows MathType WMF boxes.
+ const unitsPerPt=1000/full;
+ let ascent,descent,width,height,depth,boxMinX,boxMinY;
+ if(compactInline){
+  const padV=0.5,padH=1.0;
+  const [minX,minY,maxX,maxY]=ink??[x,y,x+w,y+h];
+  const q=v=>Math.ceil(Math.max(0,v)*4-1e-6)/4;
+  ascent=Math.max(0.5,q(-minY*full/1000)+padV);
+  descent=q(maxY*full/1000)+padV;
+  width=Math.max(2,q((maxX-minX)*full/1000)+2*padH);
+  height=Math.max(2,ascent+descent);
+  depth=descent;
+  boxMinX=minX-padH*unitsPerPt;
+  boxMinY=-ascent*unitsPerPt;
+ }else{
+  const picturePadding=2;
+  const minX=Math.min(x,ink?.[0]??x),minY=Math.min(y,ink?.[1]??y),maxX=Math.max(x+w,ink?.[2]??x+w),maxY=Math.max(y+h,ink?.[3]??y+h);
+  const ceilPt=v=>Math.ceil(Math.max(0,v)-1e-6);
+  const lineMinAscentPt=lineMinAscent*full;
+  const rawWidthPt=Math.max(0,(maxX-minX)*full/1000);
+  const rawAscentPt=Math.max(lineMinAscentPt,-minY*full/1000);
+  const rawDescentPt=Math.max(0,maxY*full/1000);
+  const totalBodyHeight=ceilPt(rawAscentPt+rawDescentPt);
+  const bodyDescent=Math.min(totalBodyHeight,ceilPt(rawDescentPt));
+  ascent=totalBodyHeight-bodyDescent+picturePadding;
+  descent=bodyDescent+picturePadding;
+  width=Math.max(2,ceilPt(rawWidthPt))+2*picturePadding;
+  height=ascent+descent;
+  depth=descent;
+  boxMinX=minX-picturePadding*unitsPerPt;
+  boxMinY=-ascent*unitsPerPt;
+ }
+ svg=svg.replace(/viewBox="[^"]+"/,`viewBox="${boxMinX} ${boxMinY} ${width*unitsPerPt} ${height*unitsPerPt}"`);
+ svg=svg.replace(/width="[^"]+"/,`width="${width}pt"`).replace(/height="[^"]+"/,`height="${height}pt"`);
+ if(width*height*16>32_000_000)throw Error('公式预览超过像素限制，请减小字号或拆分公式');
+ return {svg,width,height,depth,warnings,faces,fullSize,sizeSource};
+}
+
+function viewport(svg){
+ return /viewBox="([^"]+)"/.exec(svg)[1].split(/\s+/).map(Number);
+}
+
+async function rasterizeOutlines(outlines,{svg,width,height},options){
+ const scale=rasterScale(width,height,options);
+ const request=outlines?vectorRequestForViewport(outlines,width,height,{viewBox:viewport(svg)}):vectorPdfRequest(svg,width,height);
+ const response=await helperRequest({...request,format:'png',scale});
+ return decodedPng(response,width,height,scale);
 }
 
 /** CoreGraphics PNG from the same vector vocabulary used by Word PDF.
  * maxWidth/maxHeight are pixel bounds; point geometry is kept unchanged. */
-export async function rasterizeNativeSvg(svg,width,height,{maxWidth,maxHeight,scale=8}={}){
- scale=rasterScale(width,height,{maxWidth,maxHeight,scale});
- const response=await helperRequest({...vectorPdfRequest(svg,width,height),format:'png',scale});
- return decodedPng(response,width,height,scale);
+export async function rasterizeNativeSvg(svg,width,height,options={}){
+ return rasterizeOutlines(null,{svg,width,height},options);
 }
 
 function rasterScale(width,height,{maxWidth,maxHeight,scale=8}){
@@ -515,10 +605,10 @@ export function alignWordPreviewBaseline(rendered,wordLayout){
 }
 
 export async function nativePdf(ole,{forWord=false,wordLayout,thumbnail,compactInline=false}={}){
- const rawRendered=await renderNativeInternal(ole,{raster:false,compactInline});
+ const {preview:rawRendered,outlines,textGlyphs}=await renderNativeInternal(ole,{compactInline});
  const rendered=forWord?alignWordPreviewBaseline(rawRendered,wordLayout):rawRendered;
  const {width,height}=forWord?wordPreviewBox(rendered,wordLayout):rendered;
- const request=vectorPdfRequest(rendered.svg,width,height,{textGlyphs:rawRendered.textGlyphs});
+ const request=vectorRequestForViewport(outlines,width,height,{viewBox:viewport(rendered.svg),textGlyphs});
  // PDF baseline padding can change its viewport. The thumbnail keeps the
  // original viewport and dimensions while sharing the same decoded outlines.
  let raster;
@@ -527,7 +617,7 @@ export async function nativePdf(ole,{forWord=false,wordLayout,thumbnail,compactI
    const {width,height,svg}=rawRendered;
    const scale=rasterScale(width,height,thumbnail);
    if(Math.ceil(width*scale)*Math.ceil(height*scale)<=512*512){
-    raster={width,height,scale,viewBox:/viewBox="([^"]+)"/.exec(svg)[1].split(/\s+/).map(Number)};
+    raster={width,height,scale,viewBox:viewport(svg)};
    }
   }catch{} // Invalid optional thumbnail settings still allow a valid PDF.
  }
@@ -539,7 +629,7 @@ export async function nativePdf(ole,{forWord=false,wordLayout,thumbnail,compactI
   try {
    // Older helpers ignore the extra field and return only the PDF.
    png=response.png&&raster?decodedPng(response,raster.width,raster.height,raster.scale)
-    :await rasterizeNativeSvg(rawRendered.svg,rawRendered.width,rawRendered.height,thumbnail);
+    :await rasterizeOutlines(outlines,rawRendered,thumbnail);
   }catch{} // A failed optional thumbnail never discards a valid PDF.
  }
  return {pdf:response.pdf,width:Math.max(1,Math.round(width*2540/72)),height:Math.max(1,Math.round(height*2540/72)),...png?{png}:{}};

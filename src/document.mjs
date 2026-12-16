@@ -591,14 +591,20 @@ async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCata
       paragraphPreviews.set(paragraph,details);
     }
     const {owned=false,bookmark,numberText=null,numberFormat:format,alignment,inline=false,sequence,afterBookmark}=details??{};
-    if(catalogue){
+    let directoryLayout;
+    if(catalogue||wordPreviewLimits&&numberingScan&&part===mainPart){
       // Read the visible field result only. The live chunk may start after
       // chapter/section counters, and may contain incomplete or ambiguous fields.
       const {objectCounts,objectByNode}=numberingScan.index;
       const unambiguous=objectCounts.get(objectByNode.get(e).location.paragraph)===1;
       const display=unambiguous?(mathTypeNumberLayout(numberingScan,e)?.numberText??(format?numberText:null)):null;
-      objects.push({index:objects.length,part,mainDocument:true,path,progId,nativeSha256,latex,previewLatex,numberText:display,parseError,previewError,previewIssue,imagePath,
-        layout:{numberText:display,bookmarkName:bookmark?.getAttributeNS(NS.w,'name')??null}});
+      directoryLayout={numberText:display,bookmarkName:bookmark?.getAttributeNS(NS.w,'name')??null};
+      // The first directory historically counts main-story REF fields only.
+      // Later stories contribute to the full layout, never to this projection.
+      if(!catalogue&&directoryLayout.bookmarkName)directoryLayout.referenceCount=references.get(asciiLower(directoryLayout.bookmarkName))??0;
+    }
+    if(catalogue){
+      objects.push({index:objects.length,part,mainDocument:true,path,progId,nativeSha256,latex,previewLatex,numberText:directoryLayout.numberText,parseError,previewError,previewIssue,imagePath,layout:directoryLayout});
       if(checkpoint)await checkpoint();
       continue;
     }
@@ -621,6 +627,11 @@ async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCata
     if(mathTypeLayout)Object.assign(layout,mathTypeLayout);
     let typography,typographyError;try{typography=readTypography(ole,inspected);}catch(error){typographyError=error.message;}
     objects.push({index:objects.length,path,part,mainDocument:part===mainPart,progId,ole,latex,previewLatex,previewError,previewIssue,parseError,layout,wordPreview,typography,typographyError,ruler:inspected?nativeRuler(inspected.parsed):[],nativeSha256,characters:inspected?characters(inspected.parsed):[],application:inspected?.parsed.application,element:e,shape,image,imagePath,partDoc,rels,relPart});
+    if(directoryLayout){
+      const row=objects.at(-1);
+      row.directoryLayout=directoryLayout;
+      if(layout.bookmarkName||layout.numberingFamily==='mathtype')row.directoryReferenceCount=references.get(asciiLower(layout.bookmarkName??''))??0;
+    }
     if(checkpoint)await checkpoint();
   }
   }
@@ -1065,7 +1076,15 @@ function flatOpcPackage(xml,{wordSnapshot=false}={}) {
   return zip;
 }
 export async function fromFlatOpc(xml,options) {
-  return flatOpcPackage(xml,options).generateAsync({type:'nodebuffer',compression:'DEFLATE'});
+  const zip=flatOpcPackage(xml,options);
+  if(options?.wordSnapshot)fixSnapshotDates(zip);
+  return zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
+}
+// Include JSZip's implicitly created folder entries. Exported documents use
+// their ordinary dates; private in-memory snapshots are content-addressed.
+export function fixSnapshotDates(zip){
+ const date=new Date(Date.UTC(1980,0,1));
+ for(const file of Object.values(zip.files))file.date=date;
 }
 export async function inspectFlatOpcWordCatalogue(xml) {
   return inspectWordPackage(flatOpcPackage(xml),{wordCatalogueOnly:true});

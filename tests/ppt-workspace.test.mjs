@@ -391,6 +391,37 @@ test('PowerPoint fetches the first page and visible rows and retires thumbnails 
  assert.equal(requests.length,2);
 });
 
+test('PowerPoint prioritizes the current viewport and defers late thumbnail publication while typing',async()=>{
+ const context=vm.createContext({window:{}});
+ vm.runInContext(await readFile(new URL('../desktop/word-document-workspace.js',import.meta.url),'utf8'),context);
+ const identity='ppt:/tmp/scroll.pptx',requests=[],updates=[];
+ let deck,typing=false;
+ const ppt=context.window.createPowerPointWorkspace({
+  now:Date.now,state:()=>({source:deck}),changed(){},message(){},showDeck:value=>{deck=value;},
+  isTypingActive:()=>typing,invalidateSidebar:(_,rows)=>updates.push([...rows]),
+  async native(action,payload){
+   if(action==='pptWorkspaceStatus')return {connected:true,presentations:[{identity,name:'scroll.pptx'}]};
+   if(action==='pptDocumentOpen')return {identity,objects:Array.from({length:100},(_,index)=>({index,nativeSha256:index.toString(16).padStart(64,'0')}))};
+   assert.equal(action,'pptDocumentThumbnails');
+   return new Promise(resolve=>requests.push({indices:[...payload.indices],finish:()=>resolve({
+    images:payload.indices.map(index=>({index,image:'img-'+index}))
+   })}));
+  }
+ });
+ await ppt.openPresentation(identity);
+ ppt.thumbnailVisibility(deck,50,true);ppt.thumbnailVisibility(deck,50,false);
+ ppt.thumbnailVisibility(deck,90,true);
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(requests.map(r=>r.indices),[[0,1,2,3,4,5,6,7],[90]]);
+ typing=true;
+ requests[1].finish();await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(updates,[]);
+ typing=false;ppt.resumeThumbnails();
+ assert.deepEqual(updates,[[90]]);
+ requests[0].finish();await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(deck.objects[90].image,'img-90');assert.equal(requests.length,2);
+});
+
 test('refreshing the same PowerPoint deck accepts only visibility events and thumbnails for its new snapshot',async()=>{
  const context=vm.createContext({window:{},source:null});
  const workspaceCode=await readFile(new URL('../desktop/word-document-workspace.js',import.meta.url),'utf8');

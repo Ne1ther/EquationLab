@@ -88,7 +88,12 @@ export function vectorInkBounds({vector}){
    const points=[];for(let i=0;i<values.length;i+=2)points.push(point(item.matrix,values[i],values[i+1]));
    if(op==='M'){current=start=points[0];continue;}
    if(op==='Z')points.push(start);
-   const p=[current,...points],times=[0,1];
+   // Endpoints are already transformed. Only interior Bézier extrema
+   // require interpolation, and straight segments have none.
+   const end=points.at(-1);
+   box=merge(box,[Math.min(current[0],end[0]),Math.min(current[1],end[1]),Math.max(current[0],end[0]),Math.max(current[1],end[1])]);
+   if(points.length===1){current=end;continue;}
+   const p=[current,...points],times=[];
    for(let axis=0;axis<2;axis++){
     const v=p.map(x=>x[axis]);
     if(op==='Q'){const denominator=v[0]-2*v[1]+v[2];if(denominator)times.push((v[0]-v[1])/denominator);}
@@ -97,8 +102,8 @@ export function vectorInkBounds({vector}){
      if(Math.abs(a)<1e-12){if(b)times.push(-c/b);}else {const discriminant=b*b-4*a*c;if(discriminant>=0)times.push((-b+Math.sqrt(discriminant))/(2*a),(-b-Math.sqrt(discriminant))/(2*a));}
     }
    }
-   for(const t of times)if(t>=0&&t<=1){const [x,y]=curve(p,t);box=merge(box,[x,y,x,y]);}
-   current=points.at(-1);
+   for(const t of times)if(t>0&&t<1){const [x,y]=curve(p,t);box=merge(box,[x,y,x,y]);}
+   current=end;
   }
   if(!box)continue;
   if(stroked){const [a,b,c,d]=item.matrix,margin=item.strokeWidth/2*Math.max(Math.hypot(a,b),Math.hypot(c,d))*(item.lineJoin==='miter'?10:1);box=[box[0]-margin,box[1]-margin,box[2]+margin,box[3]+margin];}
@@ -108,14 +113,21 @@ export function vectorInkBounds({vector}){
  return bounds;
 }
 
-export function vectorPdfRequest(svg,width,height,{textGlyphs}={}){
- if(!Number.isFinite(width)||!Number.isFinite(height)||width<=0||height<=0)throw Error('Invalid vector output dimensions');
- if(width>10000||height>10000)throw Error('Formula exceeds the 10,000 pt image/PDF size limit; add line breaks or reduce the font size.');
+function validateViewBox(view){
+ if(view.length!==4||view[2]<=0||view[3]<=0||!view.every(Number.isFinite))throw Error('Invalid vector viewBox');
+}
+
+// Root padding and page fitting only change the viewport. Resolve nested
+// viewports, references and paint once, without retaining any DOM nodes.
+export function parseVectorSvg(svg,{sharePaths=false}={}){
  if(typeof svg!=='string'||svg.length>24_000_000||/<!DOCTYPE|<!ENTITY/i.test(svg))throw Error('Invalid vector document');
  const doc=new DOMParser().parseFromString(svg,'image/svg+xml'),root=doc.documentElement,view=numbers(root.getAttribute('viewBox'));
- if(root.tagName!=='svg'||view.length!==4||view[2]<=0||view[3]<=0||!view.every(Number.isFinite))throw Error('Invalid vector viewBox');
- const sx=width/view[2],sy=-height/view[3];
- const vector=[],ids=new Map();let visits=0;
+ if(root.tagName!=='svg')throw Error('Invalid vector viewBox');
+ validateViewBox(view);
+ const vector=[],glyphIds=new Map(),ids=new Map();let visits=0;
+ // Private render requests can share a definition's normalized path across
+ // <use> elements. Public vectorPdfRequest results remain independently editable.
+ const paths=sharePaths?new Map():null;
  function index(el){if(el.nodeType!==1)return;const id=el.getAttribute('id');if(id){if(ids.has(id))throw Error('Duplicate vector reference');ids.set(id,el);}for(const c of el.childNodes)index(c);}index(root);
  function visit(el,parent,fill,stroke,strokeWidth,clips=[],references=[]){
   if(el.nodeType!==1)return;
@@ -145,27 +157,58 @@ export function vectorPdfRequest(svg,width,height,{textGlyphs}={}){
   const color=c=>c==='currentColor'?'#000000':c;
   if(['path','rect','line','polyline','polygon'].includes(el.tagName)){
    let commands;
-   if(el.tagName==='path')commands=outlineCommands(el.getAttribute('d'));
+   if(el.tagName==='path'){
+    commands=paths?.get(el);
+    if(!commands){
+     commands=outlineCommands(el.getAttribute('d'));
+     paths?.set(el,commands);
+    }
+   }
    else if(el.tagName==='line'){const p=['x1','y1','x2','y2'].map(k=>Number(el.getAttribute(k)||0));commands=outlineCommands(`M${p[0]} ${p[1]}L${p[2]} ${p[3]}`);}
    else if(el.tagName==='polyline'||el.tagName==='polygon'){const p=numbers(el.getAttribute('points'));if(p.length<4||p.length%2)throw Error('Invalid vector polygon');commands=outlineCommands('M'+p.slice(0,2).join(' ')+'L'+p.slice(2).join(' ')+(el.tagName==='polygon'?'Z':''));}
    else commands=rectangleCommands(el);
-   if(![...matrix,strokeWidth,...commands.flatMap(c=>c.values)].every(Number.isFinite))throw Error('Invalid vector geometry');
+   if(!matrix.every(Number.isFinite)||!Number.isFinite(strokeWidth)||!commands.every(c=>c.values.every(Number.isFinite)))throw Error('Invalid vector geometry');
    if(el.tagName==='path'&&commands.length===0)return;
    const resolvedFill=color(fill),resolvedStroke=color(stroke);
-   let glyph;
-   if(textGlyphs&&el.tagName==='path'&&commands.length>0&&resolvedFill!=='none'&&(resolvedStroke==='none'||strokeWidth===0)){
+   if(el.tagName==='path'&&resolvedFill!=='none'&&(resolvedStroke==='none'||strokeWidth===0)){
     const match=/^MJX-\d+-(el\d+-[0-9A-F]+)$/.exec(el.getAttribute('id')||'');
-    const candidate=match?textGlyphs.get(match[1]):undefined;
-    if(candidate){
-     const a0=sx*matrix[0],b0=sy*matrix[1],c0=sx*matrix[2],d0=sy*matrix[3],det=a0*d0-b0*c0,fontSize=1000*Math.hypot(c0,d0);
-     if(det>0&&Number.isFinite(fontSize)&&fontSize>=1&&fontSize<=1000)glyph=candidate;
-    }
+    if(match)glyphIds.set(vector.length,match[1]);
    }
-   vector.push({matrix,commands,fill:resolvedFill,stroke:resolvedStroke,strokeWidth,clips,lineCap:el.getAttribute('stroke-linecap')||'butt',lineJoin:el.getAttribute('stroke-linejoin')||'miter',...glyph?{glyph}:{}});
+   vector.push({matrix,commands,fill:resolvedFill,stroke:resolvedStroke,strokeWidth,clips,lineCap:el.getAttribute('stroke-linecap')||'butt',lineJoin:el.getAttribute('stroke-linejoin')||'miter'});
   }else if(!['svg','g','title','desc'].includes(el.tagName))throw Error('Unsupported vector element '+el.tagName);
   for(const child of el.childNodes)visit(child,matrix,fill,stroke,strokeWidth,clips,references);
  }
  visit(root,identity,'#000000','none',0);
  if(!vector.length||vector.length>50000)throw Error('Invalid vector outline count');
- return {vector,viewBox:view,width,height};
+ return {vector,viewBox:view,glyphIds};
+}
+
+function validateDimensions(width,height){
+ if(!Number.isFinite(width)||!Number.isFinite(height)||width<=0||height<=0)throw Error('Invalid vector output dimensions');
+ if(width>10000||height>10000)throw Error('Formula exceeds the 10,000 pt image/PDF size limit; add line breaks or reduce the font size.');
+}
+
+export function vectorRequestForViewport(outlines,width,height,{viewBox=outlines.viewBox,textGlyphs}={}){
+ validateDimensions(width,height);
+ validateViewBox(viewBox);
+ // A glyph eligible at preview size can become too small after Word fitting.
+ // Never attach glyphs to the shared paths used for ink measurement or PNG.
+ let vector=outlines.vector;
+ if(textGlyphs&&outlines.glyphIds.size){
+  const sx=width/viewBox[2],sy=-height/viewBox[3];
+  vector=vector.slice();
+  for(const [index,id] of outlines.glyphIds){
+   const glyph=textGlyphs.get(id);
+   if(!glyph)continue;
+   const {matrix}=vector[index];
+   const a0=sx*matrix[0],b0=sy*matrix[1],c0=sx*matrix[2],d0=sy*matrix[3],det=a0*d0-b0*c0,fontSize=1000*Math.hypot(c0,d0);
+   if(det>0&&Number.isFinite(fontSize)&&fontSize>=1&&fontSize<=1000)vector[index]={...vector[index],glyph};
+  }
+ }
+ return {vector,viewBox,width,height};
+}
+
+export function vectorPdfRequest(svg,width,height,{textGlyphs}={}){
+ validateDimensions(width,height);
+ return vectorRequestForViewport(parseVectorSvg(svg),width,height,{textGlyphs});
 }

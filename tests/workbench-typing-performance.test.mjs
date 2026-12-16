@@ -320,6 +320,137 @@ function createTypingWorkbenchHarness({ equationCount = 150 } = {}) {
  };
 }
 
+test('Initial empty typography validation and programmatic selection do not start a typing cooldown',async()=>{
+ const h=createTypingWorkbenchHarness(),c=h.context;
+ c.source=null;c.selected=null;c.wordTicket=null;c.mf.value='';
+ await c.validate();
+ c.changed();
+ assert.equal(h.win.isEditorTypingActive(),false);
+ await h.advance(1);
+ c.source=h.docSource;c.selected=h.objects[4];c.mf.value=c.selected.latex;
+ c.changed(false,{typing:false});
+ assert.equal(h.win.isEditorTypingActive(),false);
+ c.mf.value='';c.commitEditorInput(c.mf);
+ assert.equal(h.win.isEditorTypingActive(),true,'deleting the entire formula is still user input');
+ h.win.nativeStopWordThumbnails();
+});
+
+test('Clipped rows and a changed selection precede the nearby window and the idle pass',async()=>{
+ const h=createTypingWorkbenchHarness(),c=h.context;
+ c.selected=h.objects[80];h.docSource.activeIndex=80;
+ const visible=(index,shown)=>h.win.nativeWordThumbnailVisibility(JSON.stringify({
+  path:h.docSource.path,documentIdentity:h.docSource.documentIdentity,index,visible:shown
+ }));
+ h.win.updateWordThumbnails();
+ visible(100,true);visible(101,true);visible(100,false);
+ c.selected=h.objects[120];h.win.updateWordThumbnails();
+ visible(103,true);
+ await h.advance(16);
+ await new Promise(resolve=>setImmediate(resolve));
+ const batches=h.nativeCalls.filter(call=>call.action==='wordSessionThumbnails');
+ assert.deepEqual([...batches[0].payload.indices],[120,101,103]);
+ const idle=h.nativeCalls.filter(call=>call.action==='wordDocumentThumbnail');
+ assert.equal(idle[0].payload.index,117);
+ assert.deepEqual(idle.slice(0,7).map(call=>call.payload.index),[117,118,119,121,122,123,124]);
+ assert.ok(idle.findIndex(call=>call.payload.index===5)>=7);
+ h.win.nativeStopWordThumbnails();
+});
+
+test('A new viewport bypasses an unresolved old batch with at most two batches in flight',async()=>{
+ const h=createTypingWorkbenchHarness(),c=h.context,requests=[];
+ c.native=async(action,payload)=>{
+  if(action!=='wordSessionThumbnails')return {};
+  return new Promise(resolve=>requests.push({indices:[...payload.indices],finish:()=>resolve({
+   images:payload.indices.map(index=>({index,image:'image-'+index}))
+  })}));
+ };
+ const move=(from,to)=>{
+  if(from!=null)h.win.nativeReleaseWordThumbnail(from);
+  h.win.nativeRequestWordThumbnail(to);
+ };
+ move(null,10);await h.advance(16);
+ move(10,70);await h.advance(1);
+ assert.deepEqual(requests.map(r=>r.indices),[[10],[70]]);
+ move(70,90);move(90,101);await h.advance(1);
+ assert.equal(requests.length,2);
+ requests[1].finish();await h.advance(1);
+ assert.deepEqual(requests[2].indices,[101]);
+ requests[2].finish();await h.advance(1);
+ assert.equal(h.objects[101].image,'image-101');
+ assert.equal(h.objects[10].image,null);
+ h.win.nativeStopWordThumbnails();
+ requests[0].finish();await h.advance(1);
+ assert.equal(h.objects[10].image,null);
+});
+
+test('Visible, file-copy and idle thumbnails stay bound to the row hash through deferred publication',async()=>{
+ for(const route of ['wordSessionThumbnails','fileCopyThumbnails','wordDocumentThumbnail']){
+  const h=createTypingWorkbenchHarness(),c=h.context;
+  if(route==='fileCopyThumbnails'){c.wordTicket=null;h.docSource.fileCopyGeneration=1;}
+  const idle=route==='wordDocumentThumbnail',index=idle?5:71;
+  if(!idle)h.docSource.sourceSha256=null;
+  let finish;
+  c.native=async(action,payload)=>{
+   if(action!==route)return {};
+   return new Promise(resolve=>{
+    assert.equal(idle?payload.index:payload.indices[0],index);
+    finish=()=>resolve(idle?{image:'old'}:{images:[{index,image:'old'},{index:72,image:'unchanged'}]});
+   });
+  };
+  if(idle)h.win.updateWordThumbnails();
+  else{h.win.nativeRequestWordThumbnail(index);h.win.nativeRequestWordThumbnail(72);}
+  await h.advance(36);
+  assert.equal(typeof finish,'function',route);
+  c.validationPending=true;
+  if(route==='wordSessionThumbnails')h.objects[index].nativeSha256='c'.repeat(64);
+  finish();await h.flushMicrotasks();
+  assert.equal(h.objects[index].image,null);
+  h.objects[index].nativeSha256='d'.repeat(64);
+  c.validationPending=false;await h.advance(61);
+  assert.equal(h.objects[index].image,null,route);
+  if(!idle)assert.equal(h.objects[72].image,'unchanged','valid rows in the batch still publish');
+  h.win.nativeStopWordThumbnails();
+ }
+});
+
+test('Input between image delivery and the next bridge frame defers thumbnail-only deltas',async()=>{
+ const h=createTypingWorkbenchHarness(),c=h.context;
+ c.publishWorkbenchState();
+ h.objects[64].image='reply';
+ h.win.sidebarPublisher.invalidate(h.docSource,[64],{thumbnail:true});
+ c.requestWorkbenchSync();
+ c.mf.value='x+1';c.changed();
+ await h.advance(200);
+ assert.equal(h.sidebarSnapshotCalls,1);
+ assert.equal(h.messages.slice(1).some(message=>message.payload?.objectsDelta),false);
+ await h.advance(417);
+ assert.equal(h.messages.at(-1).payload.objectsDelta.upserts[0].id,64);
+ h.win.nativeStopWordThumbnails();
+});
+
+test('An in-flight visible thumbnail cannot publish during 25 rapid inputs',async()=>{
+ const h=createTypingWorkbenchHarness(),c=h.context,original=c.native;
+ let finish;
+ c.native=async(action,payload)=>{
+  if(action!=='wordSessionThumbnails')return original(action,payload);
+  return new Promise(resolve=>{finish=()=>resolve({images:[{index:71,image:'late'}]});});
+ };
+ c.publishWorkbenchState();
+ h.win.nativeRequestWordThumbnail(71);
+ await h.advance(16);
+ for(let i=0;i<25;i++){
+  c.mf.value='x+'+i;c.changed();
+  if(!i)finish();
+  await h.advance(60);
+ }
+ assert.equal(h.objects[71].image,null);
+ assert.equal(h.sidebarSnapshotCalls,1);
+ assert.equal(h.messages.slice(1).some(message=>message.payload?.objectsDelta),false);
+ await h.advance(680);
+ assert.equal(h.objects[71].image,'late');
+ h.win.nativeStopWordThumbnails();
+});
+
 test('Rapid typing suppresses background thumbnail restarts during 16ms syncs and resumes only after cooldown', async () => {
  const h = createTypingWorkbenchHarness({ equationCount: 120 });
 

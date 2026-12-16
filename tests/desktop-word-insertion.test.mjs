@@ -6,6 +6,7 @@ import {readFile} from 'node:fs/promises';
 
 const appSource=await readFile(new URL('../desktop/app.js',import.meta.url),'utf8');
 const workspaceSource=await readFile(new URL('../desktop/word-document-workspace.js',import.meta.url),'utf8');
+const sidebarSource=await readFile(new URL('../desktop/sidebar-state.js',import.meta.url),'utf8');
 const slice=(from,to)=>appSource.slice(appSource.indexOf(from),appSource.indexOf(to));
 const ticket='a'.repeat(64);
 const freshTicket='b'.repeat(64);
@@ -92,6 +93,7 @@ function createEditor({recoverDrafts=false}={}){
   if(action==='confirmWordSessionSwitch')return {discard:discardDraftOnSwitch};
   if(action==='wordSessionRead'){
    const result=await behavior(action,payload);
+   if(payload.verifyOnly)return result;
    if(result?.hasDocumentContext||result?.insertion)return result;
    return {...insertionDocument,objects:insertionDocument.objects.map(object=>({...object}))};
   }
@@ -162,6 +164,147 @@ test('Inherited typography keeps cold-open, confirmed-save and repeated Ribbon i
  assert.equal(await c.window.nativeOpenWordSession('d'.repeat(64)),false);
  assert.equal(c.wordTicket,freshTicket);
  assert.equal(editor.calls.filter(call=>call.action==='confirmWordSessionSwitch').length,1);
+});
+
+test('Accepted tickets start enrichment during initial validation and apply only after delivery',async()=>{
+ for(const switching of [false,true]){
+  const editor=createEditor(),c=editor.context,preview=deferred(),next=switching?freshTicket:ticket;
+  if(switching)assert.equal(await c.window.nativeOpenWordSession(ticket),true);
+  const partial={...insertionDocument,wordTicket:next,documentLoading:true,documentTotal:3,objects:[]};
+  const full={...insertionDocument,wordTicket:next,documentContext:{count:3},objects:documentObjects.map(row=>({...row,mainDocument:true}))};
+  const calls=[];
+  c.validationRunning=null;c.formulaKey=()=>c.mf.value;
+  c.validate=async()=>{await preview.promise;c.validationPending=false;};
+  editor.setNativeBehavior(async(action,payload)=>{
+   if(action==='wordSessionRead')return partial;
+   if(action==='wordSessionDocument'){calls.push([payload.ticket,editor.now()]);return {state:'available',document:full};}
+   return {};
+  });
+  const opened=c.window.nativeOpenWordSession(next);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(calls,[[next,0]]);
+  assert.equal(typeof partial.documentReady?.then,'function');
+  assert.equal(c.source,partial,'a fast reply cannot replace the validating editor');
+  preview.resolve();
+  assert.equal(await opened,true);
+  await partial.documentReady;
+  assert.equal(c.source,full);assert.equal(editor.now(),0);
+ }
+});
+
+test('Polling backs off from 25 ms, resets on catalogue progress and stops on readiness',async()=>{
+ const editor=createEditor(),c=editor.context;
+ const partial={...insertionDocument,wordTicket:ticket,documentLoading:true,cataloguePreviewAvailable:true,documentTotal:3,objects:[]};
+ const full={...insertionDocument,wordTicket:ticket,documentContext:{count:3},objects:documentObjects.map(row=>({...row,mainDocument:true}))};
+ const times=[],counts=[];
+ Object.assign(c,{source:partial,wordTicket:ticket,validationRunning:null,formulaKey:()=>c.mf.value});
+ editor.setNativeBehavior(async(action,payload)=>{
+  assert.equal(action,'wordSessionDocument');
+  times.push(editor.now());counts.push(payload.catalogueCount);
+  if(times.length===5)return {state:'pending',catalogue:{start:0,rows:[{latex:'x',nativeSha256:null,numberText:null}]}};
+  return times.length===6?{state:'available',document:full}:{state:'pending'};
+ });
+ await c.loadWordDocument(ticket,partial);
+ assert.equal(c.source,full);
+ assert.deepEqual(times,[0,25,75,175,375,400]);
+ assert.deepEqual(counts,[0,0,0,0,0,1]);
+ assert.equal(editor.now(),400);
+});
+
+test('Repeated ticket requires positive verification or a matching session binding and retains the draft',async()=>{
+ for(const [reply,accepted] of [
+  [{ok:true},true],[{verified:true,wordTicket:ticket},true],[{ticket},true],[documentSnapshotFor(2),true],
+  [{},false],[null,false],[{verified:true},false],[{verified:false},false],[{ok:1},false],[{ok:false,wordTicket:ticket},false],
+  [{ok:true,ticket:freshTicket},false],[{verified:true,wordTicket:freshTicket},false],
+  [{hasDocumentContext:true,objects:[],activeIndex:0},false],[{...documentSnapshotFor(1),documentIdentity:'word:other'},false],
+ ]){
+  const editor=createEditor(),c=editor.context,original=documentSnapshotFor(1);
+  editor.setNativeBehavior(async(action,payload)=>action==='wordSessionRead'?(payload.verifyOnly?reply:original):{});
+  assert.equal(await c.window.nativeOpenWordSession(ticket),true);
+  c.mf.value='unsaved';const before=editor.calls.length;
+  assert.equal(await c.window.nativeOpenWordSession(ticket),accepted,JSON.stringify(reply));
+  assert.deepEqual(JSON.parse(JSON.stringify(editor.calls.slice(before))),[{action:'wordSessionRead',payload:{ticket,verifyOnly:true}}]);
+  assert.equal(c.source,original);assert.equal(c.selected,original.objects[1]);assert.equal(c.mf.value,'unsaved');
+ }
+});
+
+test('A claimed automatic ticket rechecks the foreground at delivery while a picker may open a background document',{timeout:3000},async()=>{
+ for(const scenario of ['follow','dock','picker','disconnected','failed-check','claim-race']){
+  const editor=createEditor(),c=editor.context,w=c.window,requestId='c'.repeat(64);
+  const documents=['word:A','word:B'].map(identity=>({identity,name:'Same.docx',readOnly:false}));
+  const incoming={...documentSnapshotFor(0),documentIdentity:'word:A',wordTicket:ticket};
+  const cancelStarted=deferred(),cancelResponse=deferred(),poll=deferred();
+  let front=0,delivering=false;
+  editor.setNativeBehavior(async(action,payload)=>{
+   if(action==='wordWorkspaceStatus'){
+    if(delivering&&scenario==='failed-check')throw Error('offline');
+    return {connected:!(delivering&&scenario==='disconnected'),revision:front+1,active:documents[front],documents,retiredIdentities:[]};
+   }
+   if(action==='wordDocumentOpen')return {requestId,state:'queued'};
+   if(action==='wordDocumentStatus'){
+    if(scenario!=='claim-race')return {requestId,state:'opened'};
+    return front===0?poll.promise:{requestId,state:'queued'};
+   }
+   if(action==='wordDocumentCancel'){cancelStarted.resolve(payload);return cancelResponse.promise;}
+   if(action==='wordSessionRead')return incoming;
+   return {};
+  });
+  if(scenario==='picker')front=1;
+  const opened=scenario==='picker'?w.nativeChooseWordDocument('word:A'):scenario==='dock'?w.nativeResumeWordDocument(true):w.nativeSyncWordWorkspace();
+  assert.equal(await opened,true,scenario);
+  assert.equal(editor.calls.find(call=>call.action==='wordDocumentOpen').payload.documentIdentity,'word:A');
+  if(scenario!=='disconnected'&&scenario!=='failed-check')front=1;
+  if(scenario==='claim-race'){
+   const checking=w.nativeRecheckWordAutoFollow();
+   assert.deepEqual({...await cancelStarted.promise},{requestId,onlyQueued:true});
+   assert.equal(w.wordDocumentWorkspace.pending,true,'keep tracking until the conditional cancel completes');
+   cancelResponse.resolve({ok:true,cancelled:false,state:'delivered'});
+   assert.equal(await checking,false);
+   assert.equal(w.wordDocumentWorkspace.pending,true);
+   front=0;
+  }
+  delivering=true;
+  assert.equal(await w.nativeOpenWordSession(ticket,requestId),scenario==='picker',scenario);
+  assert.equal(w.wordDocumentWorkspace.pending,false);
+  assert.equal(c.wordTicket,scenario==='picker'?ticket:null);
+  assert.equal(c.source,scenario==='picker'?incoming:null);
+  assert.equal(c.mf.value,scenario==='picker'?incoming.objects[0].latex:'');
+  assert.deepEqual(editor.calls.filter(call=>call.action==='wordSessionCancel').map(call=>call.payload.ticket),scenario==='picker'?[]:[ticket]);
+  assert.equal(editor.calls.some(call=>call.action==='wordDocumentCancel'&&!call.payload.onlyQueued),false);
+  assert.equal(editor.calls.some(call=>call.action==='confirmWordSessionSwitch'),false);
+  poll.resolve({state:'opened'});
+ }
+});
+
+test('A confirmed content edit hands off 150 rows with one upsert and no second state RPC',async()=>{
+ const editor=createEditor(),c=editor.context,index=93;
+ const original={...documentSnapshotFor(index),documentNumberingRevision:3,
+  objects:Array.from({length:150},(_,index)=>({index,latex:'old-'+index,nativeSha256:index.toString(16).padStart(64,'0'),image:'img-'+index}))};
+ const hash='f'.repeat(64),image='data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==';
+ const change={documentIdentity,documentSnapshot,index,previousNativeSha256:original.objects[index].nativeSha256,nativeSha256:hash,numberingChanged:false};
+ editor.setNativeBehavior(async action=>{
+  if(action==='wordSessionRead')return original;
+  if(action==='wordSessionSave')return {acknowledgement:true};
+  if(action==='wordSessionStatus')return {state:'committed',change,thumbnail:{nativeSha256:hash,image}};
+  return {};
+ });
+ assert.equal(await c.window.nativeOpenWordSession(ticket),true);
+ vm.runInContext(sidebarSource,c);
+ const visited=[],workspace=c.window.wordDocumentWorkspace;
+ const publisher=c.window.sidebarPublisher=c.window.createSidebarPublisher((doc,id)=>{visited.push(id);return workspace.revealBinding(doc,id);});
+ const first=publisher.snapshot(original).delta;
+ visited.length=0;
+ const before=editor.calls.length;
+ c.mf.value='x+7';
+ assert.equal(await c.window.nativeCommitWordSession(),true,editor.messages.at(-1)?.text);
+ const cached=workspace.visibleSource(c.source),delta=publisher.snapshot(cached).delta;
+ assert.deepEqual(visited,[index]);assert.equal(delta.reset,undefined);
+ assert.equal(delta.generation,first.generation);assert.equal(delta.baseRevision,first.revision);
+ assert.equal(delta.upserts.length,1);assert.equal(delta.upserts[0].id,index);
+ assert.equal(delta.upserts[0].image,image);assert.equal(delta.upserts[0].latex,'x+7');
+ assert.equal(cached.objects[0].image,'img-0');assert.equal(publisher.snapshot(cached).delta,null);
+ assert.equal(editor.calls.slice(before).filter(call=>call.action==='state').length,1);
+ assert.equal(editor.calls.some(call=>call.action==='wordDocumentOpen'),false);
 });
 
 test('Progressive Word typography enrichment becomes the baseline of a blank insertion',async()=>{
@@ -875,7 +1018,9 @@ test('Insertion submits the formula and layout, waits for Word acknowledgement, 
  assert.equal(retained.objects.length,3,'the cached list stays at version N until Word sends a fresh document read');
  assert.equal(Object.hasOwn(retained,'path'),false);assert.equal(Object.hasOwn(retained,'activePath'),false);
  const refreshRequestId='c'.repeat(64),refreshStatus=deferred(),refreshStatusStarted=deferred(),updated=documentSnapshotFor(3,{snapshot:'word-document-snapshot-N-plus-1',extraObject:true});
+ let published=false;
  editor.setNativeBehavior(async(action,payload={})=>{
+  if(action==='wordWorkspaceStatus'&&published)return {connected:true,revision:1,active:{identity:documentIdentity,name:updated.documentName}};
   if(action==='wordDocumentOpen')return {requestId:refreshRequestId};
   if(action==='wordDocumentStatus'){refreshStatusStarted.resolve(payload.requestId);return refreshStatus.promise;}
   if(action==='wordSessionRead'&&payload.ticket===freshTicket)return updated;
@@ -887,6 +1032,7 @@ test('Insertion submits the formula and layout, waits for Word acknowledgement, 
  assert.deepEqual(JSON.parse(JSON.stringify(refreshOpen.payload)),{},'a Dock refresh reopens the document without reusing an old OLE path or ticket');
  assert.equal(c.wordTicket,null);assert.strictEqual(c.window.wordDocumentWorkspace.visibleSource(c.source),retained);
  assert.equal(c.window.wordDocumentWorkspace.visibleSource(c.source).documentSnapshot,documentSnapshot);
+ published=true;
  assert.equal(await c.window.nativeOpenWordSession(freshTicket,refreshRequestId),true);
  refreshStatus.resolve({state:'pending'});
  assert.notEqual(c.wordTicket,ticket);assert.equal(c.wordTicket,freshTicket);
@@ -955,6 +1101,25 @@ test('Unconfirmed insertion stays locked until explicit detach; safe Cancel pres
  assert.equal(editor.calls.filter(call=>call.action==='wordSessionInsert').length,1);
  editor.discardDraftOnSwitch();assert.equal(await c.window.nativeOpenWordSession(nextTicket),true,'a later Word session can start after the explicit ending');
  assert.equal(c.wordTicket,nextTicket);assert.equal(editor.calls.filter(call=>call.action==='wordSessionInsert').length,1);
+});
+
+test('Save confirmation uses immediate ACKs or short legacy polling without resubmission',async()=>{
+ for(const waitForAck of [true,false]){
+  const editor=createEditor(),c=editor.context,times=[];
+  await c.window.nativeOpenWordSession(ticket);c.mf.value='x+2';
+  editor.setNativeBehavior(async(action,payload)=>{
+   if(action==='wordSessionInsert')return {acknowledgement:true};
+   if(action==='wordSessionStatus'){
+    times.push(editor.now());
+    assert.equal(!!payload.waitForAck,waitForAck||times.length===1);
+    return times.length===4?{state:'committed'}:{state:'delivered',waitForAck};
+   }
+   return {};
+  });
+  assert.equal(await c.window.nativeCommitWordSession(),true);
+  assert.deepEqual(times,waitForAck?[0,0,0,0]:[0,25,75,175]);
+  assert.equal(editor.calls.filter(call=>call.action==='wordSessionInsert').length,1);
+ }
 });
 
 test('A request rejected before acceptance keeps the insertion draft retryable',async()=>{
@@ -1043,6 +1208,134 @@ test('a newly delivered Word ticket survives stale workspace metadata before its
  assert.equal(editor.calls.some(call=>call.action==='wordSessionCancel'),false);
  status={connected:true,revision:3,active:{identity:'word:new',name:'new.docx'},retiredIdentities:[]};
  assert.equal(await c.window.nativeSyncWordWorkspace(),false);assert.equal(c.wordTicket,ticket);
+});
+
+function automaticDeliveryEditor({legacy=false}={}){
+ const editor=createEditor(),c=editor.context,documents=['A','B'].map(name=>({identity:'word:'+name,name:name+'.docx',readOnly:false}));
+ let front=0,revision=1,activeRevision=1,sequence=0;
+ let target;
+ editor.setNativeBehavior(async(action,payload)=>{
+  if(action==='wordWorkspaceStatus')return {connected:true,revision,...legacy?{}:{activeRevision},active:documents[front],documents,retiredIdentities:[]};
+  if(action==='wordDocumentOpen'){
+   const requestId=String(++sequence).padStart(64,'0');
+   target=payload.documentIdentity;
+   return {requestId,state:'queued'};
+  }
+  if(action==='wordDocumentStatus')return {requestId:payload.requestId,state:'opened'};
+  if(action==='wordSessionRead')return {...documentSnapshotFor(target==='word:A'?0:1),documentIdentity:target};
+  if(action==='editPreview')return {svg:payload.latex};
+  return {};
+ });
+ return {...editor,open:ticket=>c.window.nativeOpenWordSession(ticket,String(sequence).padStart(64,'0')),
+  publish(index){revision++;if(front!==index)activeRevision++;front=index;}};
+}
+
+for(const entry of ['follow','Dock'])for(const change of ['B','A → B → A','legacy A → B → A']){
+ test(entry+' rejects a ticket superseded during first validation by '+change,{timeout:3000},async()=>{
+  const e=automaticDeliveryEditor({legacy:change.startsWith('legacy')}),c=e.context,w=c.window.wordDocumentWorkspace;
+  const started=deferred(),release=deferred(),validate=c.validate;
+  c.validate=async()=>{started.resolve();await release.promise;};
+  assert.equal(await (entry==='Dock'?c.window.nativeResumeWordDocument(true):c.window.nativeSyncWordWorkspace()),true);
+  const opening=e.open(ticket);
+  await started.promise;
+  const during={ticket:c.wordTicket,source:c.source,latex:c.mf.value,pending:w.pending};
+  e.publish(1);
+  if(change==='B')await c.window.nativeRecheckWordAutoFollow();
+  else e.publish(0); // No activation notification or poll during the round trip.
+  release.resolve();
+  assert.equal(await opening,false);
+  assert.deepEqual(during,{ticket:null,source:null,latex:'',pending:true});
+  assert.equal(w.pending,false);assert.equal(c.wordTicket,null);assert.equal(c.source,null);
+  assert.equal(c.mf.value,'');assert.equal(w.visibleSource(null),null);
+  assert.equal(e.calls.some(call=>call.action==='state'&&call.payload.wordTicket===ticket),false);
+  assert.equal(e.calls.some(call=>call.action==='wordDocumentCancel'),false);
+  assert.deepEqual(e.calls.filter(call=>call.action==='wordSessionCancel').map(call=>call.payload.ticket),[ticket]);
+  c.validate=validate;
+  assert.equal(await c.window.nativeSyncWordWorkspace(),true);
+  assert.equal(await e.open(freshTicket),true);
+  assert.equal(c.wordTicket,freshTicket);assert.equal(c.source.documentIdentity,change==='B'?'word:B':'word:A');
+  assert.equal(w.pending,false);
+ });
+}
+
+test('Automatic delivery waits for preview decoding and ignores a late A status after an observed switch',{timeout:3000},async()=>{
+ for(const timing of ['decode','last check','disconnected','success']){
+  const e=automaticDeliveryEditor(),c=e.context,w=c.window.wordDocumentWorkspace;
+  const decoding=deferred(),decoded=deferred(),checking=deferred(),checked=deferred();
+  Object.assign(c,{validationRunning:null,formulaKey:()=>c.mf.value,status(){}});
+  vm.runInContext(slice('async function validate(','function changed('),c);
+  const restored=[];
+  c.window.desktopFontPreview=async svg=>{decoding.resolve(svg);await decoded.promise;return true;};
+  e.element('desktop-font-preview-image').getAttribute=()=> 'prior-preview';
+  c.window.desktopStoredPreview=async url=>{restored.push(url);};
+  if(timing==='decode'){
+   c.validationPending=true;
+   c.timer=c.setTimeout(()=>assert.fail('old debounce ran during first-frame decoding'),5000);
+  }
+  assert.equal(await w.syncCurrent(),true);
+  const opening=e.open(ticket);
+  assert.equal(await decoding.promise,documentObjects[0].latex);
+  assert.equal(c.wordTicket,null);assert.equal(c.source,null);assert.equal(w.pending,true);
+  if(timing==='decode'){await e.advance(5000);e.publish(1);e.publish(0);}
+  if(timing==='disconnected'){
+   const original=c.native;
+   c.native=async(action,payload)=>{
+    if(action==='wordWorkspaceStatus')throw Error('host disconnected');
+    return original(action,payload);
+   };
+  }
+  if(timing==='last check'){
+   const original=c.native;
+   c.native=async(action,payload)=>{
+    const result=await original(action,payload);
+    if(action==='wordWorkspaceStatus'){checking.resolve();await checked.promise;}
+    return result;
+   };
+  }
+  decoded.resolve();
+  if(timing==='last check'){
+   await checking.promise;
+   e.publish(1);
+   await c.window.nativeRecheckWordAutoFollow();
+   checked.resolve();
+  }
+  assert.equal(await opening,timing==='success',timing);
+  assert.equal(c.wordTicket,timing==='success'?ticket:null);
+  assert.equal(w.pending,false);
+  assert.equal(e.calls.filter(call=>call.action==='editPreview').length,1);
+  assert.deepEqual(restored,timing==='success'?[]:['prior-preview']);
+  assert.equal(c.validationPending,false);
+  if(timing==='success')assert.equal(c.valid,true);
+ }
+});
+
+test('A validation exception releases only the incoming automatic ticket and allows the next follow',async()=>{
+ const e=automaticDeliveryEditor(),c=e.context,w=c.window.wordDocumentWorkspace;
+ assert.equal(await w.syncCurrent(),true);
+ e.failNextValidation();
+ assert.equal(await e.open(ticket),false);
+ assert.equal(w.pending,false);assert.equal(c.wordTicket,null);assert.equal(c.source,null);
+ assert.deepEqual(e.calls.filter(call=>call.action==='wordSessionCancel').map(call=>call.payload.ticket),[ticket]);
+ e.publish(1);
+ assert.equal(await w.syncCurrent(),true);
+ assert.equal(await e.open(freshTicket),true);
+ assert.equal(c.source.documentIdentity,'word:B');
+});
+
+test('First validation allows background updates and an explicit picker choice despite foreground switches',async()=>{
+ for(const manual of [false,true]){
+  const e=automaticDeliveryEditor(),c=e.context,w=c.window.wordDocumentWorkspace,started=deferred(),release=deferred();
+  c.validate=async()=>{started.resolve();await release.promise;};
+  assert.equal(await (manual?w.chooseDocument('word:B'):w.syncCurrent()),true);
+  const opening=e.open(ticket);await started.promise;
+  if(manual)e.publish(1);
+  e.publish(0);
+  await c.window.nativeRecheckWordAutoFollow();release.resolve();
+  assert.equal(await opening,true);
+  assert.equal(c.source.documentIdentity,manual?'word:B':'word:A');
+  assert.equal(c.wordTicket,ticket);assert.equal(w.pending,false);
+  assert.equal(e.calls.some(call=>call.action==='wordSessionCancel'),false);
+ }
 });
 
 test('Clean A to B document following keeps old content until a new Word ticket is validated',async()=>{

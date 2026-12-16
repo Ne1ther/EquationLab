@@ -253,7 +253,12 @@ std::int32_t installWordDocumentRequests(){
     if(!manager){manager=[ELWordDocumentRequestManager new];manager.http=[ELWordDocumentRequestHTTP new];manager.hostId=randomHostId();manager.generation=1;}
     manager.installed=YES;[manager startTake];return 0;
 }
-std::uint32_t wordDocumentRequestWatch(){return NSThread.isMainThread&&manager.installed?1:0;}
+std::uint32_t wordDocumentRequestWatch(){
+    // Idle take/retry and finish replies run independently of VBA. Keep a
+    // delivered claim watched through revalidation, transport release and begin.
+    if(!NSThread.isMainThread||!manager.installed||!manager.claim||manager.finishing)return 0;
+    return [manager expireClaimIfNeeded]?0:1;
+}
 std::int32_t takeWordDocumentRequest(BOOL revealOnly){
     if(!NSThread.isMainThread||!manager.installed)return 0;
     if([manager expireClaimIfNeeded])return 0;

@@ -8,7 +8,7 @@ import {wordDocumentRequests} from './word-document-requests.mjs';
 import {pptWorkspace} from './ppt-workspace.mjs';
 import {MAX_CATALOGUE_REQUEST_BYTES} from './word-catalogue-limits.mjs';
 
-export async function operation(path,body) {
+export async function operation(path,body,options) {
  if(path.startsWith('native-document-'))return wordDocumentRequests.handle(path,body);
  if(path.startsWith('ppt-'))return pptWorkspace.handle(path,body);
  const {createDocx,chapterDocx,numberDocx,flatOpc}=await import('./document.mjs');
@@ -18,7 +18,7 @@ export async function operation(path,body) {
   const docx=path==='ribbon-number'?await numberDocx({...numberOptions,numberingFamily:'mathtype'}):path==='ribbon-chapter'?await chapterDocx({chapter:numberOptions.chapter,section:numberOptions.section,resetEquation:true,numberingFamily:'mathtype'}):await createDocx([{latex:'x',layout:body.layout}],{fragment:true,initializeContext:false,numberingFamily:'mathtype'});
   return {docx:docx.toString('base64'),ooxml:await flatOpc(docx)};
  }
- if(path.startsWith('native-'))return nativeSessionOperation(path,body);
+ if(path.startsWith('native-'))return nativeSessionOperation(path,body,options);
  throw Error('未知操作');
 }
 
@@ -43,15 +43,20 @@ export function localServer({port=37952}={}) {
     const ribbonRequest=/^\/api\/ribbon-(create|number|chapter)$/.test(req.url);
     if(!nativeRequest&&!pptRequest&&!ribbonRequest){res.writeHead(404);return res.end();}
     if(currentPort!==37952)throw Error('原生 Word 服务只在本机 37952 端口提供');
+    // IncomingMessage closes on normal body completion, even for a live poll.
+    const controller=req.url==='/api/native-poll'?new AbortController():null;
+    if(controller)res.once('close',()=>{if(!res.writableEnded)controller.abort();});
     const limit=catalogueRequest?MAX_CATALOGUE_REQUEST_BYTES:pptResultRequest?96_000_000:(nativeRequest||pptRequest)?48_000_000:30_000_000;
     let chunks=[],size=0;for await(const c of req){size+=c.length;if(size>limit)throw Error('请求过大');chunks.push(c);}
     const body=JSON.parse(Buffer.concat(chunks).toString());
     let result;
-    try{result=await operation(req.url.replace(/^\/api\//,''),body);}
+    try{result=await operation(req.url.replace(/^\/api\//,''),body,{signal:controller?.signal});}
     catch(error){
+     if(controller?.signal.aborted)return;
      if(nativeRequest||pptRequest)trace({stage:pptRequest?'ppt':'native',operation:req.url,state:'rejected',status:error.statusCode||400});
      throw error;
     }
+    if(res.destroyed)return;
     trace({stage:pptRequest?'ppt':nativeRequest?'native':'ribbon',operation:req.url,state:result.state||'opened'});
     res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify(result));
    }
@@ -59,7 +64,7 @@ export function localServer({port=37952}={}) {
    const pathname=new URL(req.url,origin).pathname;
    if(pathname==='/api/health'){res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify({app:'Equation Lab',version:APP_VERSION}));}
    res.writeHead(404);return res.end();
-  }catch(e){res.writeHead(e.statusCode||400,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:e.message}));}
+  }catch(e){if(res.destroyed)return;res.writeHead(e.statusCode||400,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:e.message}));}
  };
  server=http.createServer(handler);
  return server;

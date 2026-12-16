@@ -147,8 +147,8 @@ const documentCache=createDocumentSnapshotCache({
 function checkDocumentHash(expected,actual){
  if(expected!==undefined&&expected!==actual)throw Error('源 Word 文件已变更，请重新打开文件副本。');
 }
-async function readDocument(path,sourceSha256){
- const {document,contentHash}=await documentCache.get(path);
+async function readDocument(path,sourceSha256,binding){
+ const {document,contentHash}=await documentCache.get(path,{binding});
  checkDocumentHash(sourceSha256,contentHash);
  return document;
 }
@@ -211,7 +211,12 @@ async function nativeWordRequest(path,payload,timeoutMs=15000){
  try{
   response=await fetch('http://127.0.0.1:37952/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(timeoutMs)});
   const result=await response.json();
-  if(!response.ok)throw Object.assign(Error(result.error||'Word 会话服务不可用'),{submissionState:'rejected'});
+  if(!response.ok){
+   const error=Object.assign(Error(result.error||'Word 会话服务不可用'),{submissionState:'rejected'});
+   // The native HTTP error envelope carries the service's message in "error".
+   if(path==='native-complete'&&result.error==='SNAPSHOT_UPGRADED')error.code='SNAPSHOT_UPGRADED';
+   throw error;
+  }
   return result;
  }catch(error){if(path==='native-complete'&&!error.submissionState)error.submissionState='unknown';throw error;}
 }
@@ -236,11 +241,11 @@ async function checkedDocumentToolsSource(payload){
 async function readWordSession(ticket,execution={},initial=false){
  const session=await wordSession('native-read',{ticket});checkedWordSource(session,ticket);
  const insertion=session.insertion===true,powerpoint=session.host==='powerpoint',activeIndex=insertion?null:session.document?.index??0;
- // Read the directory and one selected equation from the exact checked
- // saved snapshot. An existing full parse is cheaper than making a directory.
+ // Preserve the first-read directory contract. The directory is a view of
+ // the already checked full snapshot, including the owner's paragraph limits.
  const savedSha256=initial?session.document?.savedSha256:null;
  const savedCatalogue=!!savedSha256&&!documentCache.hasContent(savedSha256);
- const useOptions={...execution,wordMainStoryOnly:true,...session.document?.identity&&session.document.snapshot!=null?{wordActiveIndex:activeIndex}:{},...savedCatalogue?{wordDirectorySha256:savedSha256}:{}};
+ const useOptions={...execution,wordMainStoryOnly:true,wordBinding:session.document,...session.document?.identity&&session.document.snapshot!=null?{wordActiveIndex:activeIndex}:{},savedCatalogue};
  const result=await desktopRequest({action:'inspect',payload:{path:session.document?.path??session.path,thumbnails:false}},useOptions);
  if(insertion){
   if(!powerpoint&&(session.document?.index!==-1||!session.layout))throw Error('Word 插入会话源数据无效');
@@ -251,7 +256,7 @@ async function readWordSession(ticket,execution={},initial=false){
  const documentIdentity=session.document?.identity??null;
  const hasDocumentContext=Boolean(session.document&&!powerpoint&&session.document.path);
  const documentContext=session.documentContext??{state:hasDocumentContext?'available':'missing',reason:hasDocumentContext?'legacy-capture':'not-captured',identity:documentIdentity,snapshot:null,count:hasDocumentContext?result.objects.filter(object=>object.mainDocument===true).length:0,index:hasDocumentContext?activeIndex:null};
- if(savedCatalogue&&result.objects.length!==documentContext.count)throw Error('Word directory count changed while reading');
+ if(session.document?.savedSha256&&result.objects.length!==documentContext.count)throw Error('Word directory count changed while reading');
  return {...result,documentNumberingRevision:session.document?.numberingRevision??result.documentNumberingRevision,...insertion&&(session.document?.scope==='insertion'||powerpoint)?{objects:[]}:{},activePath:session.path,activeIndex,documentName:session.document?.name??null,documentIdentity,documentSnapshot:session.document?.snapshot??null,...powerpoint?{host:'powerpoint',...session.document?.requestId?{requestId:session.document.requestId}:{},...session.document?.activationMatch?{activationMatch:session.document.activationMatch}:{},...session.document?.slideId!==undefined?{slideId:session.document.slideId}:{},...session.document?.slideIndex!==undefined?{slideIndex:session.document.slideIndex}:{},...session.document?.shapeId!==undefined?{shapeId:session.document.shapeId}:{},...session.document?.slideWidthPt100!==undefined?{slideWidthPt100:session.document.slideWidthPt100}:{},...session.document?.slideHeightPt100!==undefined?{slideHeightPt100:session.document.slideHeightPt100}:{}}:{},...['selection','insertion'].includes(session.document?.scope)?{documentLoading:true,documentPosition:session.document.position,documentTotal:session.document.count}:{},...savedCatalogue?{savedCatalogue:true,documentLoading:true,documentPosition:activeIndex,documentTotal:documentContext.count}:{},...session.document?.scope==='selection'&&typeof session.catalogProof==='string'?{catalogProof:session.catalogProof,cataloguePreviewAvailable:session.cataloguePreviewAvailable===true}:{},documentContext,hasDocumentContext,wordNumberingSupported:session.numberingSupport===true,wordNumberingContextSupported:session.numberingContextSupport===true,wordNumberingExistingSupported:session.numberingExistingSupport===true&&session.acknowledgement===true,...insertion?{insertion:true,...session.layout?{insertionLayout:session.layout}:{},wordInsertionTargetCheckSupported:session.insertionTargetCheckSupport===true}:{},wordTicket:ticket};
 }
 
@@ -396,7 +401,24 @@ export async function desktopRequest(request,execution={}) {
   else await writeFile(output,bytes);
   return {path:payload.output,bytes:bytes.length};
  }
- if(action==='wordSessionRead')return readWordSession(payload.ticket,{},true);
+ if(action==='wordSessionRead'){
+  if(payload.verifyOnly!==true)return readWordSession(payload.ticket,execution,true);
+  const {ticket,documentIdentity,documentSnapshot}=payload;
+  let live;
+  try{live=await wordSession('native-read',{ticket,verifyOnly:true});}
+  catch(error){
+   if(error.message!=='Invalid native session request fields')throw error;
+   // A still-running older service only supports a regular native read.
+   live=await wordSession('native-read',{ticket});
+   checkedWordSource(live,ticket);
+   live={...live,verified:true};
+  }
+  const context=live.documentContext;
+  if(live.ticket!==ticket||live.verified!==true||
+     documentIdentity!==undefined&&documentIdentity!==context?.identity||
+     documentSnapshot!==undefined&&documentSnapshot!==context?.snapshot)throw Error('Word 文档快照已变化，请重新打开文档');
+  return {verified:true,wordTicket:ticket};
+ }
  if(action==='wordSessionVerifyInsertion')return wordSession('native-insert-verify',{ticket:payload.ticket});
  if(action==='wordSessionDocument'){
   const status=await wordSession('native-enrich-request',{ticket:payload.ticket,...payload.catalogueCount!==undefined?{catalogueCount:payload.catalogueCount}:{}});
@@ -412,7 +434,7 @@ export async function desktopRequest(request,execution={}) {
   const session=await wordSession('native-read',{ticket});checkedWordSource(session,ticket);
   const document=session.document;
   if(!document||document.scope||document.identity!==documentIdentity||document.snapshot!==documentSnapshot)throw Error('Word 文档快照已变化，请重新打开文档');
-  const object=(await readDocument(document.path)).objects[index];
+  const object=(await readDocument(document.path,undefined,document)).objects[index];
   if(!object?.mainDocument||object.nativeSha256!==nativeSha256)throw Error('Word 公式与文档快照不一致，请重新打开文档');
   return {characters:object.characters,typography:object.typography,ruler:object.ruler??[]};
  }
@@ -438,7 +460,7 @@ export async function desktopRequest(request,execution={}) {
    };
    return execution.scheduleThumbnail?execution.scheduleThumbnail(run):run();
   };
-  const result=await desktopRequest({action:'inspect',payload:{path:initial.path,thumbnailIndices:payload.indices,onlyIndices:payload.indices}},{wordMainStoryOnly:true,snapshotCheckpoint:execution.snapshotCheckpoint,renderThumbnail});
+  const result=await desktopRequest({action:'inspect',payload:{path:initial.path,thumbnailIndices:payload.indices,onlyIndices:payload.indices}},{wordMainStoryOnly:true,wordBinding:initial.session.document,snapshotCheckpoint:execution.snapshotCheckpoint,renderThumbnail});
   if(scheduled>0)await verifyWordThumbnailSession(payload,initial);
   return {images:result.objects.map(o=>({index:o.index,image:o.image}))};
  }
@@ -495,7 +517,10 @@ export async function desktopRequest(request,execution={}) {
   const sourcePath=await realpath(session.path),inputPath=await realpath(payload.input);
   if(inputPath!==sourcePath)throw Error('编辑源文件不属于当前 Word 会话');
   if(!['characters','rebuild'].includes(payload.mode))throw Error('未知的 Word 原生编辑模式');
-  const {objects}=await inspectDocx(await readFile(sourcePath));
+  // Re-read the private owner, including after a preview. Only reuse its
+  // inspection when every byte still matches what was already inspected.
+  const ownerBytes=await readFile(sourcePath);
+  const {objects}=documentCache.getContent(hash(ownerBytes))??await inspectDocx(ownerBytes);
   if(objects.length!==1||payload.index!==undefined&&payload.index!==0)throw Error('Word 编辑会话必须只包含一个原生公式');
   const owner=objects[0];
   if(owner.parseError)throw Error('Word 会话源公式已变化，已阻止写回');
@@ -504,7 +529,7 @@ export async function desktopRequest(request,execution={}) {
   if(!same)throw Error('Word 会话源公式已变化，已阻止写回');
   // The staged owner is an artificial single-equation document. Only the
   // bound Word paragraph can establish inline layout for an existing object.
-  let o=owner,layoutObject,target,wordLayout;
+  let o=owner,target;
   if(payload.target!==undefined){
    const value=payload.target;
    if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!['index','expectedNativeSha256','documentIdentity'].includes(k))||!Number.isInteger(value.index)||value.index<0||typeof value.expectedNativeSha256!=='string'||!/^[a-f0-9]{64}$/.test(value.expectedNativeSha256)||typeof value.documentIdentity!=='string')throw Error('Word 保存目标无效');
@@ -522,37 +547,54 @@ export async function desktopRequest(request,execution={}) {
    if(existingNumberOnly)checkExistingWordNumberingTarget(numbering,session.document,target);
    else{
     if(session.document.scope!==undefined)throw Error('Word 文档快照尚未载入完整，已阻止写回');
-    const document=await readDocument(session.document.path);o=document.objects[target.index];
-    layoutObject=o;
-    wordLayout=o?.wordPreview;
+    const document=await readDocument(session.document.path,undefined,session.document);o=document.objects[target.index];
    }
    if(!o||o.mainDocument!==true||o.parseError||o.nativeSha256!==target.expectedNativeSha256)throw Error('Word 保存目标已变化，已阻止写回');
   }
-  if(!existingNumberOnly&&o===owner&&session.document?.path){
-   const document=await readDocument(session.document.path),bound=document.objects[session.document.index];
-   if(bound?.mainDocument&&bound.nativeSha256===owner.nativeSha256){
-    layoutObject=bound;
-    wordLayout=bound.wordPreview;
-   }
-  }
-  if(session.document?.scope==='selection'&&!existingNumberOnly)wordLayout={...wordLayout,pendingOwnerCapture:true};
   assertEditableFormula(o);
   const ole=applyRuler(editExistingFormula(o.ole,payload),payload);
   const editedNative=inspectOle(ole).native;
   let submittedNative,nativeSha256;
   try{submittedNative=editedNative.toString('base64');nativeSha256=hash(editedNative);}finally{editedNative.fill(0);}
   if(existingNumberOnly&&submittedNative!==session.native)throw Error('仅改编号时不能修改公式内容');
-  const needsThumbnail=session.acknowledgement===true&&(!!session.document?.identity||session.host==='powerpoint')&&!thumbnailCache.has(nativeSha256);
-  let png,preview;
-  if(existingNumberOnly){
-   preview=numberOnlyPreview;
-   if(needsThumbnail)png=(await renderNative(owner.ole,thumbnailSize).catch(()=>null))?.png;
-  }else{
-   const compactInline=session.host!=='powerpoint'&&!numbering&&await compactInlineForEdit(layoutObject,payload.compactInline);
-   ({png,...preview}=await nativePdf(ole,{forWord:true,wordLayout,compactInline,thumbnail:needsThumbnail?thumbnailSize:undefined}));
+  async function prepareCompletion(document){
+   const needsThumbnail=session.acknowledgement===true&&(!!document?.identity||session.host==='powerpoint')&&!thumbnailCache.has(nativeSha256);
+   let png,preview,binding;
+   if(existingNumberOnly){
+    preview=numberOnlyPreview;
+    if(needsThumbnail)png=(await renderNative(owner.ole,thumbnailSize).catch(()=>null))?.png;
+   }else{
+    let layoutObject=target?o:undefined;
+    if(!target&&document?.path){
+     const bound=await readDocument(document.path,undefined,document);
+     layoutObject=bound.objects[document.index];
+     if(!layoutObject?.mainDocument||layoutObject.parseError||layoutObject.nativeSha256!==owner.nativeSha256)throw Error('Word 保存目标已变化，已阻止写回');
+    }
+    if(document?.path)binding={renderedDocumentScope:document.scope??'full',renderedDocumentSnapshot:document.snapshot??document.path};
+    else if(session.host!=='powerpoint')binding={renderedDocumentScope:'none'};
+    const wordLayout=document?.scope==='selection'?{...layoutObject?.wordPreview,pendingOwnerCapture:true}:layoutObject?.wordPreview;
+    const compactInline=session.host!=='powerpoint'&&!numbering&&await compactInlineForEdit(layoutObject,payload.compactInline);
+    ({png,...preview}=await nativePdf(ole,{forWord:true,wordLayout,compactInline,thumbnail:needsThumbnail?thumbnailSize:undefined}));
+   }
+   if(png)cacheThumbnail(nativeSha256,previewDataUrl(png));
+   return {ticket:payload.ticket,session:session.session,native:submittedNative,...preview,...binding,...target?{target}:{},...numbering?{numbering}:{}};
   }
-  if(png)cacheThumbnail(nativeSha256,previewDataUrl(png));
-  const result=await wordSession('native-complete',{ticket:payload.ticket,session:session.session,native:submittedNative,...preview,...target?{target}:{},...numbering?{numbering}:{}});
+  const completion=await prepareCompletion(session.document);
+  let result;
+  try{result=await wordSession('native-complete',completion);}
+  catch(error){
+   // Only the service's explicit pre-queue rejection permits one more submission.
+   const scope=completion.renderedDocumentScope;
+   if(error.submissionState!=='rejected'||error.code!=='SNAPSHOT_UPGRADED'||!['selection','none'].includes(scope))throw error;
+   const latest=await wordSession('native-read',{ticket:payload.ticket});
+   checkedWordSource(latest,payload.ticket);
+   const full=latest.document;
+   if(latest.session!==session.session||latest.path!==session.path||latest.native!==session.native||
+      !full?.path||(full.scope??'full')!=='full'||
+      (scope==='selection'&&(full.identity!==session.document.identity||full.index!==session.document.position||
+       full.snapshot===session.document.snapshot)))throw Error('Word 保存目标已变化，已阻止写回');
+   result=await wordSession('native-complete',await prepareCompletion(full));
+  }
   markWordTicketEnded(payload.ticket);
   const pptThumb=session.host==='powerpoint'&&thumbnailCache.has(nativeSha256)?{thumbnail:{nativeSha256,image:thumbnailCache.get(nativeSha256)}}:{};
   return {...result,...session.host==='powerpoint'?{host:'powerpoint',nativeSha256,...pptThumb}:{},...session.acknowledgement?{acknowledgement:true}:{}};
@@ -569,14 +611,7 @@ export async function desktopRequest(request,execution={}) {
   return {images:result.objects.map(({index,image})=>({index,image}))};
  }
  if(action==='inspect') {
-  const directoryHash=execution.wordDirectorySha256;
-  let snapshot;
-  if(directoryHash){
-   const bytes=await readDocumentBytes(payload.path,directoryHash);
-   const directory=await inspectDocx(bytes,{wordDirectoryActiveIndex:execution.wordActiveIndex});
-   const typographyPreset=await readTypographyPresetFromPackage(directory).catch(()=>null);
-   snapshot={document:{...directory,typographyPreset},contentHash:directoryHash};
-  }else snapshot=await documentCache.get(payload.path,{checkpoint:execution.snapshotCheckpoint});
+  const snapshot=await documentCache.get(payload.path,{checkpoint:execution.snapshotCheckpoint,binding:execution.wordBinding});
   const {document:{objects,numberFormat,numberingRevision,typographyPreset,hasLegacyNumbering},contentHash}=snapshot;
   checkDocumentHash(payload.sourceSha256,contentHash);
   // Old Word documents commonly carry EMF/WMF previews. Render their real
@@ -621,13 +656,16 @@ export async function desktopRequest(request,execution={}) {
    if(preserveStored&&storedPreviewType(o.imagePath))storedPaths.set(o.index,o.imagePath);
    if(o.ole&&o.nativeSha256&&canRenderProtectedThumbnail(o))protectedPreviews.set(o.index,o);
    const detailsLoaded=execution.wordActiveIndex===undefined||o.index===execution.wordActiveIndex;
+   const directory=execution.savedCatalogue&&!detailsLoaded;
+   const layout=directory?o.directoryLayout:execution.savedCatalogue&&o.directoryReferenceCount!==undefined
+    ?{...o.layout,referenceCount:o.directoryReferenceCount}:o.layout;
    const issue=o.previewIssue,messages=issue?formulaMessages(issue,{readOnly:true,copyable:!!o.previewLatex}):null;
-   const entry={index:o.index,part:o.part,mainDocument:o.mainDocument===true,path:o.path,progId:o.progId,latex:o.latex??o.previewLatex??null,error:messages?.zh??null,...issue?{formulaIssue:issue,formulaMessages:messages}:{},nativeSha256:o.nativeSha256,application:o.application,layout:o.layout,image:null,...detailsLoaded?{characters:o.characters,typography:o.typography,ruler:o.ruler??[]}:{editorDetailsLoaded:false}};
+   const entry={index:o.index,part:o.part,mainDocument:o.mainDocument===true,path:o.path,progId:o.progId,latex:o.latex??o.previewLatex??null,error:messages?.zh??null,...issue?{formulaIssue:issue,formulaMessages:messages}:{},nativeSha256:o.nativeSha256,application:directory?undefined:o.application,layout,image:null,...detailsLoaded?{characters:o.characters,typography:o.typography,ruler:o.ruler??[]}:{editorDetailsLoaded:false}};
    deliverImage(entry,image);
    entries.push(entry);
   }
   if(storedPaths.size){
-   const paths=[...new Set(storedPaths.values())].sort(),images=await documentCache.getStoredPreviews(payload.path,contentHash,paths);
+   const paths=[...new Set(storedPaths.values())].sort(),images=await documentCache.getStoredPreviews(payload.path,contentHash,paths,execution.wordBinding);
    for(const entry of entries)if(storedPaths.has(entry.index)){
     const path=storedPaths.get(entry.index);
     if(Object.hasOwn(images,path))deliverImage(entry,images[path]);
@@ -646,7 +684,7 @@ export async function desktopRequest(request,execution={}) {
     catch(error){if(error?.thumbnailAborted)throw error;}
    }
   }
-  const documentToolObjects=mainStoryOnly&&payload.onlyIndices===undefined&&objects.length!==entries.length?objects.map(({index,nativeSha256})=>({index,nativeSha256})):null;
+  const documentToolObjects=mainStoryOnly&&!execution.savedCatalogue&&payload.onlyIndices===undefined&&objects.length!==entries.length?objects.map(({index,nativeSha256})=>({index,nativeSha256})):null;
   return {path:payload.path,sourceSha256:contentHash,objects:entries,...documentToolObjects?{documentToolObjects}:{},...mainStoryOnly?{wordHasLegacyNumbering:hasLegacyNumbering}:{},documentNumberFormat:numberFormat,documentNumberingRevision:numberingRevision,documentTypographyPreset:typographyPreset};
  }
  if(action==='export') {

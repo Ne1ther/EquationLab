@@ -1,5 +1,5 @@
 import {randomBytes,createHash} from 'node:crypto';
-import {mkdtemp,chmod,readFile,writeFile,rm,lstat} from 'node:fs/promises';
+import {mkdtemp,chmod,writeFile,rm,lstat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import JSZip from 'jszip';
@@ -8,9 +8,10 @@ import {promisify} from 'node:util';
 import {Worker} from 'node:worker_threads';
 import {parseNative,wrapNative,inspectOle,nativeLatex} from './native.mjs';
 import {makeNewOle} from './new-formula.mjs';
-import {fromFlatOpc,inspectDocx,MAX_FLAT_OPC_BYTES} from './document.mjs';
+import {fromFlatOpc,inspectDocx,MAX_FLAT_OPC_BYTES,fixSnapshotDates,hash} from './document.mjs';
 import {previewNumberFormat} from './layout.mjs';
-import {checkedWordSnapshotZip} from './word-snapshot.mjs';
+import {fileIdentity} from './document-snapshot-cache.mjs';
+import {checkedWordSnapshotZip,inspectWordSnapshot} from './word-snapshot.mjs';
 import {checkedWordNumbering,checkExistingWordNumberingTarget} from './word-numbering.mjs';
 import {wordCatalogProof} from './word-document-requests.mjs';
 import {MAX_CATALOGUE_PAGE_BASE64} from './word-catalogue-limits.mjs';
@@ -31,81 +32,132 @@ function timing(event){
  if(process.env.EQUATIONLAB_HOST_TRACE!=='1')return;
  try{process.stderr.write(JSON.stringify({event:'word-native-timing',...event})+'\n');}catch{}
 }
-let activeSnapshotWorkers=0,activeCatalogueWorkers=0;
+// One catalogue parser and at most two full inspections. A worker belongs
+// exclusively to a job until its reply (or until exit on cancellation).
+const catalogueWorkers=new Set(),snapshotWorkers=new Set();
+function idleWorker(slot){
+ slot.worker.unref();
+ slot.timer=setTimeout(()=>{
+  slot.closing=true;
+  void slot.worker.terminate();
+ },30_000);
+ slot.timer.unref();
+}
+function workerSlot(pool){
+ for(const slot of pool)if(!slot.closing&&!slot.job)return slot;
+ if(pool.size>=(pool===catalogueWorkers?1:2))return null;
+ const worker=new Worker(new URL('./word-snapshot-worker.mjs',import.meta.url),{execArgv:[]});
+ const slot={worker,job:null,closing:false};
+ pool.add(slot);
+ worker.on('message',result=>{
+  if(slot.closing)return;
+  slot.job.finish(result.error?Error(result.error):null,result);
+ });
+ worker.on('error',error=>{slot.closing=true;slot.job?.finish(error);});
+ worker.on('exit',()=>{
+  clearTimeout(slot.timer);pool.delete(slot);slot.closing=true;
+  slot.job?.finish(Error('Word document loading worker exited'));
+ });
+ idleWorker(slot);
+ return slot;
+}
 function snapshotWorker(data,signal){
  if(signal?.aborted)throw Error('Word document loading request is no longer current');
- const catalogue=typeof data==='object';
- if(catalogue?activeCatalogueWorkers>=1:activeSnapshotWorkers>=2)throw Error('Word document loading is busy');
- const worker=new Worker(new URL('./word-snapshot-worker.mjs',import.meta.url),{workerData:data,execArgv:[]});
- if(catalogue)activeCatalogueWorkers++;else activeSnapshotWorkers++;
- // Keep a slot until the worker has stopped, even after cancellation.
- worker.once('exit',()=>{if(catalogue)activeCatalogueWorkers--;else activeSnapshotWorkers--;});
+ const slot=workerSlot(data.cataloguePart!==undefined?catalogueWorkers:snapshotWorkers);
+ if(!slot)throw Error('Word document loading is busy');
+ clearTimeout(slot.timer);slot.worker.ref();
  return new Promise((resolve,reject)=>{
-  let catalogueResult;
-  const abort=()=>{void worker.terminate();reject(Error('Word document loading request is no longer current'));};
-  const cleanup=()=>signal?.removeEventListener('abort',abort);
+  const abort=()=>{
+   slot.closing=true;
+   void slot.worker.terminate();
+   finish(Error('Word document loading request is no longer current'));
+  };
+  function finish(error,result){
+   signal?.removeEventListener('abort',abort);
+   slot.job=null;
+   if(!slot.closing)idleWorker(slot);
+   if(error)reject(error);
+   else resolve(result);
+  }
+  slot.job={finish};
   signal?.addEventListener('abort',abort,{once:true});
-  worker.once('message',result=>{
-   // The helper can send the next page as soon as it receives our response.
-   // Keep the page in flight until the parser has released its worker slot.
-   if(catalogue&&!result.error){catalogueResult=result;return;}
-   cleanup();
-   if(result.error)reject(Error(result.error));
-   else resolve(result.bytes?{...result,bytes:Buffer.from(result.bytes.buffer,result.bytes.byteOffset,result.bytes.byteLength)}:result);
-  });
-  worker.once('error',error=>{cleanup();reject(error);});
-  worker.once('exit',code=>{
-   cleanup();
-   if(code===0&&catalogueResult)resolve(catalogueResult);
-   else reject(Error('Word document loading worker exited'));
-  });
+  try{slot.worker.postMessage(data);}catch(error){finish(error);}
  });
 }
+function wipeSnapshot(snapshot){
+ snapshot?.bytes?.fill(0);
+ snapshot?.projection?.fill(0);
+}
+async function buildSnapshot(value,signal){
+ if(value.encoding==='parts-deflate-base64')return snapshotWorker({parts:value.ooxml},signal);
+ let xml=value.ooxml;
+ if(value.encoding==='deflate-base64'){
+  const packed=Buffer.from(xml,'base64');
+  if(!packed.length||packed.length>MAX_COMPRESSED_CONTEXT||packed.toString('base64')!==xml)throw Error('Invalid compressed Word document context');
+  let expanded;
+  try{expanded=await inflateContext(packed,{maxOutputLength:MAX_FLAT_OPC_BYTES});xml=new TextDecoder('utf-8',{fatal:true}).decode(expanded);}
+  catch{throw Error('Invalid or oversized compressed Word document context');}
+  finally{packed.fill(0);expanded?.fill(0);}
+ }
+ const conversionStart=performance.now(),saved=value.encoding==='docx-base64';
+ if(!saved&&(sessions.size||opening.size>1))return snapshotWorker({xml},signal);
+ // Overlap worker startup with bounded ZIP validation for large documents.
+ if(saved&&xml.length>512*1024&&sessions.size)workerSlot(snapshotWorkers);
+ const bytes=saved?await checkedWordSnapshotZip(xml):await fromFlatOpc(xml,{wordSnapshot:true});
+ const inspectStart=performance.now();
+ try{
+  // A host repack can change the compressed input without changing a single
+  // checked part. Reuse the normalized snapshot only after full ZIP validation.
+  if(saved&&documentSnapshots.size){
+   const contentHash=hash(bytes);
+   for(const prior of documentSnapshots.values())if(prior.sourceSha256===contentHash){
+    return {...prior,bytes,projection:Buffer.from(prior.projection),conversionMs:inspectStart-conversionStart,inspectMs:0};
+   }
+  }
+  // With no live ticket there is no save to interrupt. Avoid creating a
+  // second JS runtime for that first open. Never run a competing cold index
+  // on the service event loop while another editor can submit.
+  const result=sessions.size||opening.size>1
+   ?await snapshotWorker({bytes},signal):await inspectWordSnapshot(bytes);
+  return {...result,bytes,conversionMs:inspectStart-conversionStart,inspectMs:performance.now()-inspectStart};
+ }catch(error){bytes.fill(0);throw error;}
+}
+const pendingSnapshots=new Map();
 async function snapshot(value,signal){
- const started=performance.now();let conversionMs=0,inspectMs=0;
+ const started=performance.now();
  const key=createHash('sha256').update(value.encoding??'xml').update('\0').update(value.ooxml).digest('hex');
  let cached=documentSnapshots.get(key);
  const cacheHit=!!cached;
- if(!cached&&value.encoding==='parts-deflate-base64'){
-  const {conversionMs:converted,inspectMs:inspected,...result}=await snapshotWorker(value.ooxml,signal);
-  conversionMs=converted;inspectMs=inspected;cached=result;
- }else if(!cached){
-  let xml=value.ooxml;
-  if(value.encoding==='deflate-base64'){
-   const packed=Buffer.from(xml,'base64');
-   if(!packed.length||packed.length>MAX_COMPRESSED_CONTEXT||packed.toString('base64')!==xml)throw Error('Invalid compressed Word document context');
-   let expanded;
-   try{expanded=await inflateContext(packed,{maxOutputLength:MAX_FLAT_OPC_BYTES});xml=new TextDecoder('utf-8',{fatal:true}).decode(expanded);}
-   catch{throw Error('Invalid or oversized compressed Word document context');}
-   finally{packed.fill(0);expanded?.fill(0);}
+ if(!cached){
+  // A cancellable enrichment must never terminate another session's parse.
+  let pending=!signal&&pendingSnapshots.get(key);
+  if(!pending){
+   pending=buildSnapshot(value,signal);
+   if(!signal){
+    pendingSnapshots.set(key,pending);
+    pending.finally(()=>pendingSnapshots.delete(key)).catch(()=>{});
+   }
   }
-  const conversionStart=performance.now();
-  const bytes=value.encoding==='docx-base64'?await checkedWordSnapshotZip(value.ooxml):await fromFlatOpc(xml,{wordSnapshot:true});
-  conversionMs=performance.now()-conversionStart;
-  try{
-   const inspectStart=performance.now();
-   const {objects}=await inspectDocx(bytes,{nativeIndexOnly:true});
-   inspectMs=performance.now()-inspectStart;
-   cached={bytes,objects:objects.map(o=>({part:o.part,path:o.path,mainDocument:o.mainDocument===true,error:o.parseError,nativeSha256:o.nativeSha256})),count:objects.filter(o=>o.mainDocument===true).length};
-  }catch(error){bytes.fill(0);throw error;}
- }
- if(!cacheHit){
-  if(signal?.aborted){cached.bytes.fill(0);throw Error('Word document loading request is no longer current');}
-  const shared=documentSnapshots.get(key);
-  if(shared){cached.bytes.fill(0);cached=shared;}
-  else{
-   documentSnapshots.set(key,cached);snapshotBytes+=cached.bytes.length;
-   while(documentSnapshots.size>4||snapshotBytes>32*1024*1024){const oldest=documentSnapshots.keys().next().value,item=documentSnapshots.get(oldest);documentSnapshots.delete(oldest);snapshotBytes-=item.bytes.length;if(item!==cached)item.bytes.fill(0);}
+  cached=await pending;
+  if(signal?.aborted){wipeSnapshot(cached);throw Error('Word document loading request is no longer current');}
+  const size=cached.bytes.length+cached.projection.length;
+  if(!documentSnapshots.has(key)&&size<=32*1024*1024){
+   documentSnapshots.set(key,{...cached,size});snapshotBytes+=size;
+   while(documentSnapshots.size>4||snapshotBytes>32*1024*1024){
+    const oldest=documentSnapshots.keys().next().value,item=documentSnapshots.get(oldest);
+    documentSnapshots.delete(oldest);snapshotBytes-=item.size;wipeSnapshot(item);
+   }
   }
  }
- timing({phase:'snapshot',cacheHit,encoding:value.encoding??'xml',conversionMs,inspectMs,totalMs:performance.now()-started,objects:cached.count,bytes:cached.bytes.length});
- // Another session can evict and wipe this cache entry while the caller awaits.
- return {...cached,bytes:Buffer.from(cached.bytes)};
+ timing({phase:'snapshot',cacheHit,encoding:value.encoding??'xml',conversionMs:cacheHit?0:cached.conversionMs,inspectMs:cacheHit?0:cached.inspectMs,totalMs:performance.now()-started,objects:cached.count,bytes:cached.bytes.length});
+ // Each stage owns the two byte arrays it wipes. Index rows are immutable.
+ return {...cached,bytes:Buffer.from(cached.bytes),projection:Buffer.from(cached.projection)};
 }
 let sequence=Promise.resolve(),queued=0;
 const operations=new Set(['native-open','native-insert-open','native-insert-verify','native-poll','native-read','native-complete','native-cancel','native-ack','native-status','native-navigate','native-enrich','native-enrich-request','native-catalogue-part','native-rebind','native-rebind-request']);
 const ACK_CONFIRMATION_TIMEOUT=60_000;
 const INSERTION_TARGET_CHECK_TIMEOUT=5_000;
+const MAX_POLL_WAITERS=8;
 
 // Serialization also covers async staging/deletion. A cancel cannot overtake a
 // read and leave a newly-created file behind after the cancellation cleanup.
@@ -126,10 +178,13 @@ function request(operation,body){
  for(const key of ['document','target','layout','numbering'])if(body[key]&&typeof body[key]==='object'&&!Array.isArray(body[key]))body[key]={...body[key]};
  if(body.document?.insertionAfter&&typeof body.document.insertionAfter==='object')body.document.insertionAfter={...body.document.insertionAfter};
  if(body.numbering?.context&&typeof body.numbering.context==='object')body.numbering.context={...body.numbering.context};
- const allowed=operation==='native-open'?['session','native','acknowledgement','host','numberingSupport','numberingContextSupport','numberingExistingSupport','document','ownerAnchor']:operation==='native-insert-open'?['session','acknowledgement','host','numberingContextSupport','insertionTargetCheckSupport','document','layout']:operation==='native-complete'?['ticket','session','native','pdf','width','height','target','docx','numbering']:operation==='native-enrich'?['ticket','session','document','initialSnapshot','failed']:operation==='native-rebind'?['ticket','session','document','anchor','failed','reason','numberingSupport','numberingContextSupport','numberingExistingSupport']:operation==='native-rebind-request'?['ticket','session','start']:operation==='native-catalogue-part'?['ticket','session','initialSnapshot','snapshot','ordinal','ooxml','encoding']:operation==='native-enrich-request'?['ticket','session','catalogueCount']:operation==='native-status'?['ticket','session','waitForAck']:operation==='native-ack'?['ticket','session','ok','uncertain','numberingLocal','reason']:operation==='native-navigate'?['ticket','index']:operation==='native-poll'?['ticket','session','insertionReplay','insertionTargetCheck']:['ticket','session'];
+ const allowed=operation==='native-open'?['session','native','acknowledgement','host','numberingSupport','numberingContextSupport','numberingExistingSupport','document','ownerAnchor']:operation==='native-insert-open'?['session','acknowledgement','host','numberingContextSupport','insertionTargetCheckSupport','document','layout']:operation==='native-complete'?['ticket','session','native','pdf','width','height','target','docx','numbering','renderedDocumentScope','renderedDocumentSnapshot']:operation==='native-enrich'?['ticket','session','document','initialSnapshot','failed']:operation==='native-rebind'?['ticket','session','document','anchor','failed','reason','numberingSupport','numberingContextSupport','numberingExistingSupport']:operation==='native-rebind-request'?['ticket','session','start']:operation==='native-catalogue-part'?['ticket','session','initialSnapshot','snapshot','ordinal','ooxml','encoding']:operation==='native-enrich-request'?['ticket','session','catalogueCount']:operation==='native-status'?['ticket','session','waitForAck']:operation==='native-ack'?['ticket','session','ok','uncertain','numberingLocal','reason']:operation==='native-read'?['ticket','session','verifyOnly']:operation==='native-navigate'?['ticket','index']:operation==='native-poll'?['ticket','session','insertionReplay','insertionTargetCheck','waitMs']:['ticket','session'];
  if(Object.keys(body).some(key=>!allowed.includes(key)))throw Error('Invalid native session request fields');
+ if(body.renderedDocumentScope==='none'&&Object.hasOwn(body,'renderedDocumentSnapshot')&&body.renderedDocumentSnapshot!==null)throw Error('Invalid Word rendered document snapshot');
+ if(Object.hasOwn(body,'verifyOnly')&&body.verifyOnly!==true)throw Error('Invalid native session verification');
  if(Object.hasOwn(body,'start')&&body.start!==true)throw Error('Invalid Word document rebind request');
  if(Object.hasOwn(body,'waitForAck')&&body.waitForAck!==true)throw Error('Invalid native receipt wait');
+ if(Object.hasOwn(body,'waitMs')&&(!Number.isSafeInteger(body.waitMs)||body.waitMs<0||body.waitMs>5000))throw Error('Invalid native poll waitMs');
  if(body.host!==undefined&&!['word','powerpoint'].includes(body.host))throw Error('Invalid native session host');
  if(Object.hasOwn(body,'insertionReplay')&&(body.insertionReplay!==true||body.session===undefined))throw Error('Invalid Word insertion delivery request');
  if(Object.hasOwn(body,'insertionTargetCheck')){
@@ -160,7 +215,7 @@ function finalizeReceipt(receipt,state,now){
 }
 function reserveReceiptCapacity(now){
  // Reserve a slot for each open acknowledged edit before it completes.
- const reserved=[...sessions.values()].filter(entry=>entry.acknowledgement&&!receipts.has(entry.ticket)).length;
+ const reserved=[...opening.values()].filter(Boolean).length+[...sessions.values()].filter(entry=>entry.acknowledgement&&!receipts.has(entry.ticket)).length;
  if(receipts.size+reserved<MAX_RECEIPTS)return;
  // Keep pending results and protect final results during the App's status
  // window and the native host's retries, even under receipt pressure.
@@ -210,11 +265,12 @@ function stopCataloguePreview(entry){
 function wipe(entry){
  stopEnrichment(entry);
  finishInsertionTargetCheck(entry,false);
- entry.document?.bytes.fill(0);entry.document=null;
+ wipeSnapshot(entry.document);entry.document=null;
  entry.native?.fill(0);entry.result?.native?.fill(0);entry.result?.pdf?.fill(0);entry.result?.docx?.fill(0);
  entry.native=null;entry.result=null;
 }
 async function discard(entry){
+ wakePolls(entry);
  // Keep the entry until filesystem cleanup succeeds, so a subsequent request
  // can retry instead of abandoning an untracked private staging directory.
  await removeStage(entry);clearTimeout(entry.timer);wipe(entry);sessions.delete(entry.ticket);
@@ -256,6 +312,24 @@ function current(body){
  return entry;
 }
 function editing(entry){if(entry.state!=='editing')throw Error('Native session is no longer editing');}
+function waitForPoll(entry,waitMs,signal){
+ if(entry.pollWaiters?.size>=MAX_POLL_WAITERS)throw Error('Native session service is busy');
+ const waiters=entry.pollWaiters??=new Set();
+ return new Promise(resolve=>{
+  const timer=setTimeout(finish,Math.min(waitMs,Math.max(1,entry.expires-Date.now())));
+  function finish(){
+   clearTimeout(timer);
+   signal?.removeEventListener('abort',finish);
+   waiters.delete(finish);
+   resolve();
+  }
+  waiters.add(finish);
+  signal?.addEventListener('abort',finish,{once:true});
+ });
+}
+function wakePolls(entry){
+ if(entry.pollWaiters)for(const finish of entry.pollWaiters)finish();
+}
 function finishInsertionTargetCheck(entry,valid){
  const check=entry.insertionTargetCheck;
  if(!check)return;
@@ -271,6 +345,7 @@ function startInsertionTargetCheck(entry){
   const timer=setTimeout(()=>finishInsertionTargetCheck(entry,false),INSERTION_TARGET_CHECK_TIMEOUT);
   timer.unref?.();
   entry.insertionTargetCheck={nonce,deadline,timer,resolve};
+  wakePolls(entry);
  });
 }
 async function sessionSource(native){
@@ -283,7 +358,21 @@ async function sessionSource(native){
  zip.file('word/_rels/document.xml.rels',`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rNative" Type="${r}/oleObject" Target="embeddings/equation.bin"/><Relationship Id="rPreview" Type="${r}/image" Target="media/placeholder.png"/></Relationships>`);
  zip.file('word/embeddings/equation.bin',wrapNative(native));
  zip.file('word/media/placeholder.png',Buffer.from(wordSessionPlaceholder,'base64'));
+ fixSnapshotDates(zip);
  return zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
+}
+async function stageDocument(document,path){
+ const options={mode:0o600,flag:'wx'};
+ await writeFile(path,document.bytes,options);
+ await writeFile(path+'.snapshot',document.projection,options);
+ document.fileId=await fileIdentity(path);
+ document.path=path;
+ wipeSnapshot(document);
+ document.bytes=null;
+ document.projection=null;
+}
+async function verifyStage(document){
+ if(document?.path&&await fileIdentity(document.path)!==document.fileId)throw Error('Word save target equation changed');
 }
 async function stage(entry){
  const started=performance.now();
@@ -298,7 +387,8 @@ async function stage(entry){
   await chmod(entry.directory,0o700);
   entry.path=join(entry.directory,'equation.docx');
   await writeFile(entry.path,document,{mode:0o600,flag:'wx'});
-  if(entry.document){entry.document.path=join(entry.directory,'document.docx');await writeFile(entry.document.path,entry.document.bytes,{mode:0o600,flag:'wx'});entry.document.bytes.fill(0);}
+  entry.fileId=await fileIdentity(entry.path);
+  if(entry.document)await stageDocument(entry.document,join(entry.directory,'document.docx'));
   timing({phase:'stage',reused:false,totalMs:performance.now()-started});return entry.path;
  }catch{await removeStage(entry);throw Error('Native session staging failed');}
  finally{document.fill(0);}
@@ -370,9 +460,9 @@ async function documentContext(value,native,insertion=false,signal){
  if(insertion){if(value.index!==-1)throw Error('Invalid insertion document index');}
  else if(!selected||selected.mainDocument!==true||selected.error||selected.nativeSha256!==nativeDigest)throw Error('Word document context does not match the activated equation');
  const savedSha256=!insertion&&!partial&&value.identity&&value.snapshot&&cached.count>20&&value.encoding==='docx-base64'
-  ?createHash('sha256').update(cached.bytes).digest('hex'):null;
- return {bytes:cached.bytes,objects:cached.objects,index:partial&&!insertion?0:value.index,position:value.index,partial,scope:value.scope??null,loadState:partial?'pending':'available',name:value.name,count:partial?value.count:cached.count,identity:value.identity??null,snapshot:value.snapshot??null,insertionAfter:value.insertionAfter?{...value.insertionAfter}:null,path:null,numberingRevision:value.numberingRevision,mainStoryOnly:value.encoding==='parts-deflate-base64',savedSha256};
- }catch(error){cached.bytes.fill(0);throw error;}
+  ?cached.sourceSha256:null;
+ return {bytes:cached.bytes,projection:cached.projection,sourceSha256:cached.sourceSha256,projectionSha256:cached.projectionSha256,objects:cached.objects,index:partial&&!insertion?0:value.index,position:value.index,partial,scope:value.scope??null,loadState:partial?'pending':'available',name:value.name,count:partial?value.count:cached.count,identity:value.identity??null,snapshot:value.snapshot??null,insertionAfter:value.insertionAfter?{...value.insertionAfter}:null,path:null,numberingRevision:value.numberingRevision,mainStoryOnly:value.encoding==='parts-deflate-base64',savedSha256};
+ }catch(error){wipeSnapshot(cached);throw error;}
 }
 
 function insertionLayout(value){
@@ -394,6 +484,20 @@ function insertionLayout(value){
 function contextStatus(document){
  return document?{state:document.partial?'loading':'available',reason:document.partial?(document.scope==='insertion'?'insertion-captured':'selection-captured'):document.identity?'captured':'legacy-capture',identity:document.identity,snapshot:document.snapshot,count:document.count,index:document.position}:{state:'missing',reason:'not-captured',identity:null,snapshot:null,count:0,index:null};
 }
+function checkRenderedDocument(entry,{renderedDocumentScope:scope,renderedDocumentSnapshot:snapshot}){
+ if(scope===undefined&&snapshot===undefined)return; // Legacy clients and operations without a Word render.
+ const document=entry.document;
+ if(scope==='none'&&!document&&!entry.insertion)return;
+ const selectionUpgraded=scope==='selection'&&!document?.partial&&entry.selectionSnapshot!=null&&snapshot===entry.selectionSnapshot;
+ if(document?.path&&(scope==='none'||selectionUpgraded)){
+  // The HTTP service forwards only the message. Reserve this exact code for
+  // renders rejected before queueing after a rebind or selection upgrade.
+  throw Object.assign(Error('SNAPSHOT_UPGRADED'),{code:'SNAPSHOT_UPGRADED',statusCode:409,submissionState:'rejected'});
+ }
+ if(entry.insertion||!document?.path||scope!==(document.scope??'full')||snapshot!==(document.snapshot??document.path)){
+  throw Error('Word rendered document snapshot does not match the editing session');
+ }
+}
 function saveTarget(value,document,numbering){
  if(value===undefined)return null;
  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!['index','expectedNativeSha256','documentIdentity'].includes(k))||!Number.isInteger(value.index)||value.index<0||typeof value.expectedNativeSha256!=='string'||!/^[a-f0-9]{64}$/.test(value.expectedNativeSha256)||typeof value.documentIdentity!=='string')throw Error('Invalid Word save target');
@@ -413,24 +517,18 @@ function checkEditableNative(native){
 }
 
 async function checkEditableCompletion(entry,target,native){
- const selectedHash=target?.expectedNativeSha256;
- const ownerHash=createHash('sha256').update(entry.native).digest('hex');
- let source=entry.native,archive,ole;
- try{
-  if(selectedHash&&selectedHash!==ownerHash){
-   const document=entry.document;
-   archive=document.path?await readFile(document.path):null;
-   const zip=await JSZip.loadAsync(archive??document.bytes);
-   ole=await zip.file(document.objects[target.index].path)?.async('nodebuffer');
-   if(!ole)throw Error('Word save target equation is no longer available');
-   source=inspectOle(ole).native;
-   if(createHash('sha256').update(source).digest('hex')!==selectedHash)throw Error('Word save target equation changed');
-  }
-  checkEditableNative(source);
-  if(!native.equals(source))checkEditableNative(native);
- }finally{
-  archive?.fill(0);ole?.fill(0);
-  if(source!==entry.native)source.fill(0);
+ const document=entry.document;
+ await verifyStage(document);
+ // saveTarget already bound the requested index, main story and Native SHA.
+ // The immutable index records nativeLatex's editability verdict from the
+ // same OLE. A protected original cannot be replaced even by a valid Native.
+ if(target&&target.expectedNativeSha256!==createHash('sha256').update(entry.native).digest('hex')){
+  const original=document.objects[target.index];
+  if(original.previewError)throw Error(original.previewError);
+  checkEditableNative(native);
+ }else{
+  checkEditableNative(entry.native);
+  if(!native.equals(entry.native))checkEditableNative(native);
  }
 }
 
@@ -509,15 +607,15 @@ async function enrichDocument(body){
   if(full.count!==old.count)throw Error('Word document changed while loading the formula list');
   return await serial(async()=>{
    if(current(body)!==entry||entry.state!=='editing'||entry.document!==old||entry.enrichment!==controller)throw Error('Word document loading request is no longer current');
-   await stage(entry);full.path=join(entry.directory,'document-full.docx');
-   await writeFile(full.path,full.bytes,{mode:0o600,flag:'wx'});
+   await stage(entry);
+   await stageDocument(full,join(entry.directory,'document-full.docx'));
    stopCataloguePreview(entry);
    if(old.scope==='selection')entry.selectionSnapshot=old.snapshot;
-   old.bytes.fill(0);entry.document=full;entry.documentRequested=false;
+   wipeSnapshot(old);entry.document=full;entry.documentRequested=false;
    return {ok:true};
   });
  }finally{
-  full?.bytes.fill(0);
+  wipeSnapshot(full);
   if(entry.enrichment===controller)entry.enrichment=null;
  }
 }
@@ -589,9 +687,7 @@ async function rebindDocument(body){
   return await serial(async()=>{
    if(current(body)!==entry||entry.state!=='editing'||entry.document!==null||entry.rebind!==controller)throw Error('Word document rebind request is no longer current');
    await stage(entry);
-   bound.path=join(entry.directory,'document-rebound.docx');
-   await writeFile(bound.path,bound.bytes,{mode:0o600,flag:'wx'});
-   bound.bytes.fill(0);
+   await stageDocument(bound,join(entry.directory,'document-rebound.docx'));
    entry.document=bound;
    if(job.numberingSupport)entry.numberingSupport=true;
    if(job.numberingContextSupport&&entry.numberingSupport)entry.numberingContextSupport=true;
@@ -605,12 +701,63 @@ async function rebindDocument(body){
   }
   throw error;
  }finally{
-  bound?.bytes.fill(0);
+  wipeSnapshot(bound);
   if(entry.rebind===controller)entry.rebind=null;
  }
 }
 
-export async function nativeSessionOperation(path,body){
+// Reserve identifiers and limits in the mutation queue, then release it before
+// inflating and indexing. In particular a pending save can still be delivered.
+const opening=new Map();
+async function openSession(operation,body,receivedAt){
+ const insertion=operation==='native-insert-open',host=body.host??'word',powerpoint=host==='powerpoint';
+ if(insertion&&body.acknowledgement!==true)throw Error('Insertion sessions require native acknowledgement');
+ if(!insertion&&body.acknowledgement!==undefined&&body.acknowledgement!==true)throw Error('Invalid native acknowledgement capability');
+ if(powerpoint&&(body.layout!==undefined||body.ownerAnchor!==undefined||body.numberingSupport!==undefined||body.numberingContextSupport!==undefined||body.numberingExistingSupport!==undefined||body.insertionTargetCheckSupport!==undefined))throw Error('PowerPoint sessions do not accept Word document or numbering options');
+ const powerPointDocument=powerpoint?powerPointDocumentMetadata(body.document):null;
+ if(body.ownerAnchor!==undefined&&(insertion||body.document!==undefined))throw Error('Word owner anchor is only valid when opening without document context');
+ const ownerAnchor=body.ownerAnchor!==undefined?parseOwnerAnchor(body.ownerAnchor,'owner anchor'):null;
+ if(!insertion&&body.numberingSupport!==undefined&&body.numberingSupport!==true)throw Error('Invalid native numbering capability');
+ if(body.numberingContextSupport!==undefined&&(body.numberingContextSupport!==true||!insertion&&!body.numberingSupport))throw Error('Invalid native numbering context capability');
+ if(body.insertionTargetCheckSupport!==undefined&&body.insertionTargetCheckSupport!==true)throw Error('Invalid Word insertion target verification capability');
+ if(body.numberingExistingSupport!==undefined&&(body.numberingExistingSupport!==true||!body.numberingSupport))throw Error('Invalid native existing numbering capability');
+ await serial(async()=>{
+  timing({phase:'open-queue',operation,queueMs:performance.now()-receivedAt});
+  await expire();
+  if(sessions.size+opening.size>=MAX_SESSIONS)throw Error('Too many native editing sessions');
+  if(opening.has(body.session)||[...sessions.values()].some(entry=>entry.session===body.session))throw Error('Native session already exists');
+  if(body.acknowledgement)reserveReceiptCapacity(Date.now());
+  opening.set(body.session,body.acknowledgement===true);
+ });
+ let native,document=null,layout=null;
+ try{
+  if(insertion&&powerpoint){
+   const seed=makeNewOle('x');try{native=inspectOle(seed).native;}finally{seed.fill(0);}
+  }else if(insertion){
+   if(!body.document)throw Error('Insertion sessions require a Word document snapshot');
+   if(body.document.identity===undefined||body.document.snapshot===undefined)throw Error('Insertion sessions require a Word document identity and snapshot');
+   layout=insertionLayout(body.layout);
+   const seed=makeNewOle('x');try{native=inspectOle(seed).native;}finally{seed.fill(0);}
+   document=await documentContext(body.document,native,true);
+   if(!document)throw Error('Insertion sessions require a Word document snapshot');
+  }else if(powerpoint){
+   native=nativeBlob(body.native);
+  }else{
+   native=nativeBlob(body.native);
+   document=await documentContext(body.document,native);
+  }
+  // Publication is synchronous. The reservation covers both the session
+  // and its receipt until this new entry is visible.
+  let ticket;
+  do{ticket=randomBytes(32).toString('hex');}while(sessions.has(ticket));
+  const entry={ticket,session:body.session,host,document,ownerAnchor,presentationName:powerPointDocument?.name??null,presentationDocument:powerPointDocument,layout,insertion,numberingSupport:body.numberingSupport===true,numberingContextSupport:body.numberingContextSupport===true,numberingExistingSupport:body.numberingExistingSupport===true,insertionTargetCheckSupport:body.insertionTargetCheckSupport===true,acknowledgement:body.acknowledgement===true,native,result:null,state:'editing',expires:Date.now()+TTL,directory:null,path:null,timer:null};
+  sessions.set(ticket,entry);arm(entry);
+  return {ticket,editorUrl:'equationlab://word-edit/'+ticket,documentContext:contextStatus(document),...powerpoint?{host:'powerpoint'}:{},...insertion&&!powerpoint?{insertionReplay:true}:{}};
+ }catch(error){native?.fill(0);wipeSnapshot(document);throw error;}
+ finally{opening.delete(body.session);}
+}
+
+export async function nativeSessionOperation(path,body,{signal}={}){
  const operation=typeof path==='string'?path.replace(/^\/api\//,''):path;body=request(operation,body);
  if(operation==='native-enrich')return enrichDocument(body);
  if(operation==='native-rebind')return rebindDocument(body);
@@ -642,9 +789,59 @@ export async function nativeSessionOperation(path,body){
   const {result}=await serial(async()=>{await expire();return {result:startInsertionTargetCheck(current(body))};});
   return result;
  }
+ if(operation==='native-poll'){
+  signal?.throwIfAborted();
+  const reply=await serial(async()=>{
+   await expire();
+   signal?.throwIfAborted();
+   const entry=current(body);
+   if(body.insertionReplay&&(!entry.insertion||entry.host==='powerpoint'))throw Error('Only Word insertions can replay delivery');
+   if(entry.state==='editing'){
+    const check=body.session===entry.session?entry.insertionTargetCheck:null;
+    const finishCheck=check&&(check.nonce===body.insertionTargetCheck?.nonce||performance.now()>=check.deadline);
+    const verifyInsertionTarget=finishCheck?null:check?.nonce;
+    const rebindDocument=entry.rebindRequested===true&&!entry.document&&entry.host!=='powerpoint'&&!entry.insertion;
+    // Admit the waiter before changing the session, then pin replay before
+    // yielding the queue so a legacy poll cannot consume the fragment first.
+    const pending=body.waitMs>0&&!body.insertionTargetCheck&&!verifyInsertionTarget&&!rebindDocument&&!entry.documentRequested
+     ?waitForPoll(entry,body.waitMs,signal):null;
+    if(finishCheck)finishInsertionTargetCheck(entry,body.insertionTargetCheck?.valid===true);
+    if(body.insertionReplay)entry.insertionReplay=true;
+    if(pending)return {pending};
+    return {state:'editing',...verifyInsertionTarget?{verifyInsertionTarget}:{},...rebindDocument?{rebindDocument:true}:{},...entry.documentRequested?{loadDocument:true,...entry.catalogueRequested?{cataloguePreview:true,catalogueEncoding:'deflate-base64'}:{}}:{}};
+   }
+   const receipt=receipts.get(body.ticket);
+   if(entry.state==='complete'&&(entry.insertionReplay||body.insertionReplay)){
+    if(!body.insertionReplay)throw Error('Word insertion requires replay-capable polling');
+    if(receipt.state==='queued'){
+     entry.insertionReplay=true;
+     markReceiptDelivered(receipt,Date.now());
+     // Retain only the data needed to safely retry a lost response. A Word
+     // process that disappears cannot keep it past the receipt deadline.
+     wipeSnapshot(entry.document);entry.document=null;
+     entry.result.native.fill(0);entry.result.native=null;
+     entry.result.pdf.fill(0);entry.result.pdf=null;
+     entry.expires=receipt.deliveredAt+ACK_CONFIRMATION_TIMEOUT;
+     clearTimeout(entry.timer);arm(entry);
+    }
+    const {docx,insertionMode,insertionNumberFormat}=entry.result;
+    return {state:'complete',docx:docx.toString('base64'),insertionMode,insertionNumberFormat};
+   }
+   const result=entry.state==='complete'?{state:'complete',native:entry.result.native.toString('base64'),pdf:entry.result.pdf.toString('base64'),width:entry.result.width,height:entry.result.height,...entry.insertion&&entry.result.docx?{docx:entry.result.docx.toString('base64'),insertionMode:entry.result.insertionMode,insertionNumberFormat:entry.result.insertionNumberFormat}:{},...entry.result.target?{target:entry.result.target}:{},...entry.result.numbering?{numbering:entry.result.numbering}:{}}:entry.state==='navigate'?{state:'navigate',index:entry.navigateIndex}:{state:'cancelled'};
+   await discard(entry);
+   if(receipt?.state==='queued')markReceiptDelivered(receipt,Date.now());
+   return result;
+  });
+  if(!reply.pending)return reply;
+  // Never hold the mutation queue while waiting. Recheck ownership and
+  // consume any terminal result exactly once, even if several polls woke.
+  await reply.pending;
+  body.waitMs=0;
+  return nativeSessionOperation(operation,body,{signal});
+ }
  const receivedAt=performance.now();
+ if(operation==='native-open'||operation==='native-insert-open')return openSession(operation,body,receivedAt);
  return serial(async()=>{
-  if(operation==='native-open'||operation==='native-insert-open')timing({phase:'open-queue',operation,queueMs:performance.now()-receivedAt});
   await expire();
   if(operation==='native-status'||operation==='native-ack'){
    const receipt=receipts.get(body.ticket);
@@ -671,82 +868,8 @@ export async function nativeSessionOperation(path,body){
    }
    return {state:receipt.state,...operation==='native-status'&&receipt.state==='committed'&&receipt.change?{change:receipt.change}:{},...operation==='native-status'&&receipt.state==='failed'&&receipt.reason?{reason:receipt.reason}:{}};
   }
-  if(operation==='native-open'||operation==='native-insert-open'){
-   if(sessions.size>=MAX_SESSIONS)throw Error('Too many native editing sessions');
-   if([...sessions.values()].some(entry=>entry.session===body.session))throw Error('Native session already exists');
-   const insertion=operation==='native-insert-open',host=body.host??'word',powerpoint=host==='powerpoint';
-   if(insertion&&body.acknowledgement!==true)throw Error('Insertion sessions require native acknowledgement');
-   if(!insertion&&body.acknowledgement!==undefined&&body.acknowledgement!==true)throw Error('Invalid native acknowledgement capability');
-   if(powerpoint&&(body.layout!==undefined||body.ownerAnchor!==undefined||body.numberingSupport!==undefined||body.numberingContextSupport!==undefined||body.numberingExistingSupport!==undefined||body.insertionTargetCheckSupport!==undefined))throw Error('PowerPoint sessions do not accept Word document or numbering options');
-   const powerPointDocument=powerpoint?powerPointDocumentMetadata(body.document):null;
-   if(body.ownerAnchor!==undefined&&(insertion||body.document!==undefined))throw Error('Word owner anchor is only valid when opening without document context');
-   const ownerAnchor=body.ownerAnchor!==undefined?parseOwnerAnchor(body.ownerAnchor,'owner anchor'):null;
-   if(!insertion&&body.numberingSupport!==undefined&&body.numberingSupport!==true)throw Error('Invalid native numbering capability');
-   if(body.numberingContextSupport!==undefined&&(body.numberingContextSupport!==true||!insertion&&!body.numberingSupport))throw Error('Invalid native numbering context capability');
-   if(body.insertionTargetCheckSupport!==undefined&&body.insertionTargetCheckSupport!==true)throw Error('Invalid Word insertion target verification capability');
-   if(body.numberingExistingSupport!==undefined&&(body.numberingExistingSupport!==true||!body.numberingSupport))throw Error('Invalid native existing numbering capability');
-   if(body.acknowledgement)reserveReceiptCapacity(Date.now());
-   let native,document=null,layout=null;
-   try{
-    if(insertion&&powerpoint){
-     const seed=makeNewOle('x');try{native=inspectOle(seed).native;}finally{seed.fill(0);}
-    }else if(insertion){
-     if(!body.document)throw Error('Insertion sessions require a Word document snapshot');
-     if(body.document.identity===undefined||body.document.snapshot===undefined)throw Error('Insertion sessions require a Word document identity and snapshot');
-     layout=insertionLayout(body.layout);
-     const seed=makeNewOle('x');try{native=inspectOle(seed).native;}finally{seed.fill(0);}
-     document=await documentContext(body.document,native,true);
-     if(!document)throw Error('Insertion sessions require a Word document snapshot');
-    }else if(powerpoint){
-     native=nativeBlob(body.native);
-    }else{
-     native=nativeBlob(body.native);
-     document=await documentContext(body.document,native);
-    }
-   }catch(error){native?.fill(0);throw error;}
-   let ticket;
-   do{ticket=randomBytes(32).toString('hex');}while(sessions.has(ticket));
-   const entry={ticket,session:body.session,host,document,ownerAnchor,presentationName:powerPointDocument?.name??null,presentationDocument:powerPointDocument,layout,insertion,numberingSupport:body.numberingSupport===true,numberingContextSupport:body.numberingContextSupport===true,numberingExistingSupport:body.numberingExistingSupport===true,insertionTargetCheckSupport:body.insertionTargetCheckSupport===true,acknowledgement:body.acknowledgement===true,native,result:null,state:'editing',expires:Date.now()+TTL,directory:null,path:null,timer:null};
-   sessions.set(ticket,entry);arm(entry);
-   return {ticket,editorUrl:'equationlab://word-edit/'+ticket,documentContext:contextStatus(document),...powerpoint?{host:'powerpoint'}:{},...insertion&&!powerpoint?{insertionReplay:true}:{}};
-  }
   const entry=current(body);
   if(operation==='native-cancel'&&entry.insertion&&entry.state==='complete')throw Error('Cannot cancel a completed Word insertion before host acknowledgement');
-  if(operation==='native-poll'){
-   if(body.insertionReplay&&(!entry.insertion||entry.host==='powerpoint'))throw Error('Only Word insertions can replay delivery');
-   if(entry.state==='editing'){
-    if(body.session===entry.session){
-     const check=entry.insertionTargetCheck;
-     if(check&&(check.nonce===body.insertionTargetCheck?.nonce||performance.now()>=check.deadline)){
-      finishInsertionTargetCheck(entry,body.insertionTargetCheck?.valid===true);
-     }
-    }
-    const verifyInsertionTarget=body.session===entry.session?entry.insertionTargetCheck?.nonce:null;
-    const rebindDocument=entry.rebindRequested===true&&!entry.document&&entry.host!=='powerpoint'&&!entry.insertion;
-    return {state:'editing',...verifyInsertionTarget?{verifyInsertionTarget}:{},...rebindDocument?{rebindDocument:true}:{},...entry.documentRequested?{loadDocument:true,...entry.catalogueRequested?{cataloguePreview:true,catalogueEncoding:'deflate-base64'}:{}}:{}};
-   }
-   const receipt=receipts.get(body.ticket);
-   if(entry.state==='complete'&&body.insertionReplay){
-    if(!entry.insertionReplay){
-     entry.insertionReplay=true;
-     markReceiptDelivered(receipt,Date.now());
-     // Retain only the data needed to safely retry a lost response. A Word
-     // process that disappears cannot keep it past the receipt deadline.
-     entry.document?.bytes.fill(0);entry.document=null;
-     entry.result.native.fill(0);entry.result.native=null;
-     entry.result.pdf.fill(0);entry.result.pdf=null;
-     entry.expires=receipt.deliveredAt+ACK_CONFIRMATION_TIMEOUT;
-     clearTimeout(entry.timer);arm(entry);
-    }
-    const {docx,insertionMode,insertionNumberFormat}=entry.result;
-    return {state:'complete',docx:docx.toString('base64'),insertionMode,insertionNumberFormat};
-   }
-   if(entry.insertionReplay)throw Error('Word insertion requires replay-capable polling');
-   const result=entry.state==='complete'?{state:'complete',native:entry.result.native.toString('base64'),pdf:entry.result.pdf.toString('base64'),width:entry.result.width,height:entry.result.height,...entry.insertion&&entry.result.docx?{docx:entry.result.docx.toString('base64'),insertionMode:entry.result.insertionMode,insertionNumberFormat:entry.result.insertionNumberFormat}:{},...entry.result.target?{target:entry.result.target}:{},...entry.result.numbering?{numbering:entry.result.numbering}:{}}:entry.state==='navigate'?{state:'navigate',index:entry.navigateIndex}:{state:'cancelled'};
-   await discard(entry);
-   if(receipt?.state==='queued')markReceiptDelivered(receipt,Date.now());
-   return result;
-  }
   editing(entry);
   if(operation==='native-rebind-request'){
    if(entry.host==='powerpoint'||entry.insertion)throw Error('Word document rebind is only valid for an active Word equation edit');
@@ -756,12 +879,11 @@ export async function nativeSessionOperation(path,body){
     return {state:'failed',reason:'missing-anchor'};
    }
    const now=Date.now();
-   if(body.start===true){
+   if(body.start===true||!entry.rebindState){
     entry.rebindRequested=true;entry.rebindState='pending';entry.rebindReason=null;entry.rebindDeadline=now+12_000;
+    wakePolls(entry);
    }else if(entry.rebindState==='pending'&&entry.rebindDeadline&&now>=entry.rebindDeadline){
     entry.rebindRequested=false;entry.rebindState='failed';entry.rebindReason='timeout';
-   }else if(!entry.rebindState){
-    entry.rebindRequested=true;entry.rebindState='pending';entry.rebindReason=null;entry.rebindDeadline=now+12_000;
    }
    return {state:entry.rebindState,...entry.rebindReason?{reason:entry.rebindReason}:{}};
   }
@@ -776,25 +898,43 @@ export async function nativeSessionOperation(path,body){
      if(rows&&rows.length>body.catalogueCount)catalogue={start:body.catalogueCount,rows:rows.slice(body.catalogueCount)};
     }
    }
+   if(entry.documentRequested)wakePolls(entry);
    return {state:entry.document?.loadState??'missing',...catalogue?{catalogue}:{}};
   }
   if(operation==='native-read'){
+   if(body.verifyOnly){
+    // An already open ticket can be checked without staging a new DOCX or
+    // publishing paths, Native bytes, proofs or a new directory to the UI.
+    if(entry.path){
+     await stage(entry);
+     await verifyStage(entry);
+     await verifyStage(entry.document);
+    }
+    if(current(body)!==entry)throw Error('Unknown or expired native session');
+    return {ticket:entry.ticket,verified:true,documentContext:contextStatus(entry.document)};
+   }
    const path=await stage(entry);
    if(entry.expires<=Date.now()){await expireEntry(entry);throw Error('Unknown or expired native session');}
    const snapshot=entry.document;
    const catalogProof=snapshot?.scope==='selection'&&snapshot.count>1&&Number.isSafeInteger(snapshot.snapshot)&&snapshot.snapshot<=0x7fffffff
     ?wordCatalogProof(snapshot.identity,snapshot.snapshot,snapshot.count,entry.expires):null;
-   return {native:entry.native.toString('base64'),session:entry.session,ticket:entry.ticket,path,documentContext:contextStatus(snapshot),...entry.host==='powerpoint'?{host:'powerpoint'}:{},...catalogProof?{catalogProof,cataloguePreviewAvailable:true}:{},...snapshot?{document:{path:snapshot.path,index:snapshot.index,name:snapshot.name,identity:snapshot.identity,snapshot:snapshot.snapshot,...snapshot.savedSha256?{savedSha256:snapshot.savedSha256}:{},...snapshot.numberingRevision!==undefined?{numberingRevision:snapshot.numberingRevision}:{},...snapshot.mainStoryOnly?{mainStoryOnly:true}:{},...snapshot.partial?{scope:snapshot.scope,position:snapshot.position,count:snapshot.count}:{}}}:entry.presentationDocument?{document:{...entry.presentationDocument}}:{},...entry.insertion?{insertion:true,...entry.layout?{layout:{...entry.layout}}:{}}:{},...entry.numberingSupport?{numberingSupport:true}:{},...entry.numberingContextSupport?{numberingContextSupport:true}:{},...entry.numberingExistingSupport?{numberingExistingSupport:true}:{},...entry.insertionTargetCheckSupport?{insertionTargetCheckSupport:true}:{},...entry.acknowledgement?{acknowledgement:true}:{}};
+   return {native:entry.native.toString('base64'),session:entry.session,ticket:entry.ticket,path,documentContext:contextStatus(snapshot),...entry.host==='powerpoint'?{host:'powerpoint'}:{},...catalogProof?{catalogProof,cataloguePreviewAvailable:true}:{},...snapshot?{document:{path:snapshot.path,sourceSha256:snapshot.sourceSha256,projectionSha256:snapshot.projectionSha256,index:snapshot.index,name:snapshot.name,identity:snapshot.identity,snapshot:snapshot.snapshot,...snapshot.savedSha256?{savedSha256:snapshot.savedSha256}:{},...snapshot.numberingRevision!==undefined?{numberingRevision:snapshot.numberingRevision}:{},...snapshot.mainStoryOnly?{mainStoryOnly:true}:{},...snapshot.partial?{scope:snapshot.scope,position:snapshot.position,count:snapshot.count}:{}}}:entry.presentationDocument?{document:{...entry.presentationDocument}}:{},...entry.insertion?{insertion:true,...entry.layout?{layout:{...entry.layout}}:{}}:{},...entry.numberingSupport?{numberingSupport:true}:{},...entry.numberingContextSupport?{numberingContextSupport:true}:{},...entry.numberingExistingSupport?{numberingExistingSupport:true}:{},...entry.insertionTargetCheckSupport?{insertionTargetCheckSupport:true}:{},...entry.acknowledgement?{acknowledgement:true}:{}};
   }
   if(operation==='native-navigate'){
    if(entry.insertion||!entry.document||entry.document.partial||!Number.isInteger(body.index)||body.index<0||body.index>=entry.document.count||body.index===entry.document.index)throw Error('Invalid Word navigation target');
-   entry.navigateIndex=body.index;await removeStage(entry);wipe(entry);entry.state='navigate';return {ok:true};
+   entry.navigateIndex=body.index;await removeStage(entry);wipe(entry);entry.state='navigate';
+   wakePolls(entry);
+   return {ok:true};
   }
   if(operation==='native-cancel'){
    finishInsertionTargetCheck(entry,false);
-   await removeStage(entry);stopEnrichment(entry);entry.document?.bytes.fill(0);entry.document=null;entry.native.fill(0);entry.native=null;entry.state='cancelled';
+   await removeStage(entry);stopEnrichment(entry);wipeSnapshot(entry.document);entry.document=null;entry.native.fill(0);entry.native=null;entry.state='cancelled';
+   wakePolls(entry);
    return {ok:true,state:'cancelled'};
   }
+  // Enrichment and rebind install the document on this same serial queue. Check
+  // before touching the staged files, session state or acknowledgement.
+  checkRenderedDocument(entry,body);
   let native,pdf,docx,insertionMode,insertionNumberFormat=null;
   try{
    const width=extent(body.width),height=extent(body.height);
@@ -837,10 +977,11 @@ export async function nativeSessionOperation(path,body){
     ...document.partial&&!existingNumberOnly?{displayOnly:true}:{},
     ...entry.selectionSnapshot!=null&&!target?{selectionSnapshot:entry.selectionSnapshot}:{}
    }:null;
-   stopEnrichment(entry);entry.document?.bytes.fill(0);entry.document=null;entry.native.fill(0);entry.native=null;entry.result={native,pdf,width,height,target,numbering,docx,insertionMode,insertionNumberFormat};entry.state='complete';
+   stopEnrichment(entry);wipeSnapshot(entry.document);entry.document=null;entry.native.fill(0);entry.native=null;entry.result={native,pdf,width,height,target,numbering,docx,insertionMode,insertionNumberFormat};entry.state='complete';
    finishInsertionTargetCheck(entry,false);
    // Keep an unresolved acknowledgement until Word reports a terminal result.
    if(entry.acknowledgement)receipts.set(entry.ticket,{session:entry.session,state:'queued',deliveredAt:null,expires:null,change,localNumberingAllowed:!!change&&!!numbering&&!numbering.context});
+   wakePolls(entry);
    native=null;pdf=null;docx=null;return {ok:true,checked:true,state:'complete'};
   }finally{native?.fill(0);pdf?.fill(0);docx?.fill(0);}
  });

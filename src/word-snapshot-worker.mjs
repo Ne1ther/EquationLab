@@ -1,8 +1,9 @@
-import {parentPort,workerData} from 'node:worker_threads';
+import {parentPort} from 'node:worker_threads';
 import {inflateRaw} from 'node:zlib';
 import {promisify} from 'node:util';
 import {performance} from 'node:perf_hooks';
-import {inspectDocx,inspectFlatOpcWordCatalogue,MAX_FLAT_OPC_BYTES} from './document.mjs';
+import {inspectFlatOpcWordCatalogue,MAX_FLAT_OPC_BYTES,fromFlatOpc} from './document.mjs';
+import {inspectWordSnapshot} from './word-snapshot.mjs';
 import {combineWordSnapshotParts} from './word-snapshot-parts.mjs';
 import {MAX_COMPRESSED_CATALOGUE_PAGE_BYTES} from './word-catalogue-limits.mjs';
 import {formulaMessages} from './formula-diagnostics.mjs';
@@ -35,8 +36,8 @@ async function readParts(encoded){
  }finally{packed.fill(0);expanded?.fill(0);}
 }
 
-async function build(){
- if(typeof workerData==='object'){
+async function build(workerData){
+ if(workerData.cataloguePart!==undefined){
   const {objects}=await inspectFlatOpcWordCatalogue(await readCatalogueXml(workerData));
   parentPort.postMessage({rows:objects.map(({nativeSha256,latex,previewLatex,previewIssue,numberText})=>{
    const source=latex??previewLatex,copyable=source?.length<=4096;
@@ -46,17 +47,23 @@ async function build(){
   })});
   return;
  }
- const parts=await readParts(workerData);
  const started=performance.now();
- const bytes=await combineWordSnapshotParts(parts);
+ const bytes=workerData.bytes?Buffer.from(workerData.bytes.buffer,workerData.bytes.byteOffset,workerData.bytes.byteLength)
+  :workerData.xml!==undefined?await fromFlatOpc(workerData.xml,{wordSnapshot:true})
+  :await combineWordSnapshotParts(await readParts(workerData.parts));
  const inspectStarted=performance.now();
  try{
-  const {objects}=await inspectDocx(bytes,{nativeIndexOnly:true});
-  const index=objects.map(({part,path,mainDocument,parseError,nativeSha256})=>({part,path,mainDocument:mainDocument===true,error:parseError,nativeSha256}));
-  const buffer=Buffer.allocUnsafeSlow(bytes.length);
-  bytes.copy(buffer);
-  parentPort.postMessage({bytes:buffer,objects:index,count:index.filter(row=>row.mainDocument).length,conversionMs:inspectStarted-started,inspectMs:performance.now()-inspectStarted},[buffer.buffer]);
+  const result=await inspectWordSnapshot(bytes);
+  const transfer=[result.projection.buffer];
+  if(!workerData.bytes){
+   result.bytes=Buffer.allocUnsafeSlow(bytes.length);
+   bytes.copy(result.bytes);
+   transfer.push(result.bytes.buffer);
+  }
+  parentPort.postMessage({...result,conversionMs:inspectStarted-started,inspectMs:performance.now()-inspectStarted},transfer);
  }finally{bytes.fill(0);}
 }
 
-await build().catch(error=>parentPort.postMessage({error:error.message}));
+// The parent sends one request at a time. No page, document or session data
+// lives in module scope, and an aborted job terminates its own worker.
+parentPort.on('message',data=>build(data).catch(error=>parentPort.postMessage({error:error.message})));
