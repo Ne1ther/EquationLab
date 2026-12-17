@@ -1,24 +1,21 @@
-import http from 'node:http';
+import {createRequire} from 'node:module';
 import {appendFile,mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {homedir} from 'node:os';
 import {isMainModule} from './cli-entry.mjs';
 import {APP_VERSION} from './version.mjs';
-import {wordDocumentRequests} from './word-document-requests.mjs';
-import {pptWorkspace} from './ppt-workspace.mjs';
 import {MAX_CATALOGUE_REQUEST_BYTES} from './word-catalogue-limits.mjs';
 
 export async function operation(path,body,options) {
- if(path.startsWith('native-document-'))return wordDocumentRequests.handle(path,body);
- if(path.startsWith('ppt-'))return pptWorkspace.handle(path,body);
- const {createDocx,chapterDocx,numberDocx,flatOpc}=await import('./document.mjs');
- const {nativeSessionOperation}=await import('./word-native-session.mjs');
+ if(path.startsWith('native-document-'))return (await import('./word-document-requests.mjs')).wordDocumentRequests.handle(path,body);
+ if(path.startsWith('ppt-'))return (await import('./ppt-workspace.mjs')).pptWorkspace.handle(path,body);
  if(['ribbon-create','ribbon-number','ribbon-chapter'].includes(path)){
+  const {createDocx,chapterDocx,numberDocx,flatOpc}=await import('./document.mjs');
   const {mode,...numberOptions}=body.layout??{};
   const docx=path==='ribbon-number'?await numberDocx({...numberOptions,numberingFamily:'mathtype'}):path==='ribbon-chapter'?await chapterDocx({chapter:numberOptions.chapter,section:numberOptions.section,resetEquation:true,numberingFamily:'mathtype'}):await createDocx([{latex:'x',layout:body.layout}],{fragment:true,initializeContext:false,numberingFamily:'mathtype'});
   return {docx:docx.toString('base64'),ooxml:await flatOpc(docx)};
  }
- if(path.startsWith('native-'))return nativeSessionOperation(path,body,options);
+ if(path.startsWith('native-'))return (await import('./word-native-session.mjs')).nativeSessionOperation(path,body,options);
  throw Error('未知操作');
 }
 
@@ -53,6 +50,9 @@ export function localServer({port=37952}={}) {
     try{result=await operation(req.url.replace(/^\/api\//,''),body,{signal:controller?.signal});}
     catch(error){
      if(controller?.signal.aborted)return;
+     // Only a retryable insertion open may replay this POST. Keep validation
+     // failures distinct from temporary worker or session pressure.
+     if(req.url==='/api/native-insert-open'&&body?.host!=='powerpoint'&&error.code==='NATIVE_BUSY')error.statusCode=503;
      if(nativeRequest||pptRequest)trace({stage:pptRequest?'ppt':'native',operation:req.url,state:'rejected',status:error.statusCode||400});
      throw error;
     }
@@ -66,7 +66,10 @@ export function localServer({port=37952}={}) {
    res.writeHead(404);return res.end();
   }catch(e){if(res.destroyed)return;res.writeHead(e.statusCode||400,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:e.message}));}
  };
- server=http.createServer(handler);
+ // On Node 24 the HTTP ESM namespace also initializes Undici. A listener
+ // needs only createServer. Leave the client stack for outbound requests.
+ const {createServer}=createRequire(import.meta.url)('node:http');
+ server=createServer(handler);
  return server;
 }
 

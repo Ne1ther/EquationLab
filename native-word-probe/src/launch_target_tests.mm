@@ -756,6 +756,10 @@ void runEncodingCases(){
         NSDictionary* body=[NSJSONSerialization JSONObjectWithData:request.packet.HTTPBody options:0 error:nullptr];
         check([body[@"document"][@"snapshot"] isEqual:@6]&&!body[@"document"][@"captureToken"]&&[body[@"document"][@"ooxml"] isEqual:@"encoded"],"HTTP encoding leaked private fields or sent a mutable snapshot");
         if(request==requests.firstObject)check([body[@"native"] isEqual:@"YWJj"],"native base64 changed");
+        auto config=[ProbeHttpSession forURL:request.packet.URL].session.configuration;
+        if([request.packet.URL.path isEqual:@"/api/native-insert-open"])
+            check(config.timeoutIntervalForRequest==30&&config.timeoutIntervalForResource==35,"insertion lost its cold snapshot timeout");
+        else check(config.timeoutIntervalForRequest==10&&config.timeoutIntervalForResource==15,"insertion changed unrelated request timeouts");
     }
     auto client=[ProbeEditorTransport new];auto state=[ProbeEditState new];state.sessionId=44;
     state.ownerIdentity=fixtureLiveOwner;state.documentContext=[document copy];client.edits[@44]=state;

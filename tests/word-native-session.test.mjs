@@ -322,8 +322,9 @@ test('Concurrent read/cancel and complete/complete are serialized without orphan
  const snapshot=await pending;tickets.add(snapshot.ticket);assert.equal((await operation('native-read',{ticket:snapshot.ticket})).native,initial.toString('base64'),'caller mutation cannot change a queued, validated request');
 });
 
-test('At most sixteen outstanding sessions are retained and consumed terminal state frees a slot',async()=>{
- const opened=[];for(let i=0;i<16;i++)opened.push(await open());
+test('64 outstanding sessions are isolated and consuming a terminal state frees a slot',async()=>{
+ const opened=[];for(let i=0;i<64;i++)opened.push(await open());
+ assert.equal(new Set(opened.map(o=>o.ticket)).size,64);
  await assert.rejects(open(),/Too many/);await operation('native-cancel',{ticket:opened[0].ticket});await assert.rejects(open(),/Too many/,'an unconsumed terminal result still occupies its bounded slot');
  assert.equal((await operation('native-poll',{ticket:opened[0].ticket})).state,'cancelled');tickets.delete(opened[0].ticket);await open();
 });

@@ -1,5 +1,8 @@
-import {randomBytes, randomUUID} from 'node:crypto';
-import {DOMParser} from '@xmldom/xmldom';
+import {createRequire} from 'node:module';
+
+// Number-format previews and workspace polls need neither XML nor random IDs.
+const require=createRequire(import.meta.url);
+let DOMParser;
 
 const W='http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const FORMATS={1:'ARABIC',A:'ALPHABETIC',a:'alphabetic',I:'ROMAN',i:'roman'};
@@ -41,6 +44,7 @@ function validateRuns(xml){
  plainText(xml,'equation run XML',2_000_000);
  if(!xml.trim()||/<!DOCTYPE|<!ENTITY|<\?xml/i.test(xml))throw Error('Invalid equation run XML');
  const errors=[];
+ DOMParser??=require('@xmldom/xmldom').DOMParser;
  const doc=new DOMParser({onError:(_level,message)=>{errors.push(message);}}).parseFromString(`<root xmlns:w="${W}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">${xml}</root>`,'application/xml');
  if(errors.length)throw Error('Invalid equation run XML: '+errors.join('; '));
  const children=Array.from(doc.documentElement.childNodes);
@@ -92,6 +96,7 @@ function numberRuns(tokens,values,{resetEquation=false,numberingFamily='equation
  return {xml:runs.join(''),text:text.join('')};
 }
 function anchor(options,numberingFamily='equationlab'){
+ const {randomBytes,randomUUID}=require('node:crypto');
  const existing=registry(options.existingBookmarks,'existingBookmarks'),existingIds=registry(options.existingBookmarkIds,'existingBookmarkIds');
  const nameExists=name=>existing&&[...existing].some(value=>typeof value==='string'&&value.toLowerCase()===name.toLowerCase());
  const idExists=id=>existingIds&&[...existingIds].some(value=>String(value)===String(id));

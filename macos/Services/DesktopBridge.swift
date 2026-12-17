@@ -147,6 +147,7 @@ struct InspectorRenderSnapshot: Equatable {
     var canArrange = false
     var arrangeAll = false
     var compactInlineBox = true
+    var draftPromptsEnabled = false
     var wordDocumentLoading = false
     var wordDocumentLoadFailed = false
     var documentToolAvailability: DocumentToolAvailability = .noDocument
@@ -170,6 +171,7 @@ struct InspectorRenderSnapshot: Equatable {
         lhs.canArrange == rhs.canArrange &&
         lhs.arrangeAll == rhs.arrangeAll &&
         lhs.compactInlineBox == rhs.compactInlineBox &&
+        lhs.draftPromptsEnabled == rhs.draftPromptsEnabled &&
         lhs.wordDocumentLoading == rhs.wordDocumentLoading &&
         lhs.wordDocumentLoadFailed == rhs.wordDocumentLoadFailed &&
         lhs.documentToolAvailability == rhs.documentToolAvailability &&
@@ -193,6 +195,22 @@ final class InspectorRenderStore: ObservableObject {
         if snapshot != next {
             snapshot = next
         }
+    }
+}
+
+// Only the local style buttons observe selection changes. A collapsed caret
+// has no highlighted style, even if MathLive reports a style at its position.
+@MainActor
+final class SelectionStyleStore: ObservableObject {
+    struct Snapshot: Equatable {
+        var style: EquationSelectionStyle?
+        var canApply = false
+    }
+    @Published private(set) var snapshot = Snapshot()
+
+    func updateIfNeeded(_ state: WorkbenchState) {
+        let next = Snapshot(style: state.hasSelection ? state.selectionStyle : nil, canApply: state.canStyleSelection)
+        if snapshot != next { snapshot = next }
     }
 }
 
@@ -317,11 +335,30 @@ final class OfficePluginPresentationState: ObservableObject {
 
 @MainActor
 final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate {
-    weak var webView: WKWebView?
-    weak var editorWindow: NSWindow?
+    weak var webView: WKWebView? {
+        didSet {
+            guard let webView, oldValue !== webView else { return }
+            // Installed before loadFileURL, including on a fresh WebKit process.
+            webView.configuration.userContentController.addUserScript(WKUserScript(
+                source: "window.equationLabWorkbenchVersion = 2",
+                injectionTime: .atDocumentStart, forMainFrameOnly: true
+            ))
+        }
+    }
+    weak var editorWindow: NSWindow? {
+        didSet {
+            guard oldValue !== editorWindow else { return }
+            // AppKit's persistent UI snapshot is a window-sized Retina bitmap.
+            // A stale picture can expose the previous Office document on launch.
+            // Keep window state restoration and the editor's own draft recovery.
+            oldValue?.enableSnapshotRestoration()
+            editorWindow?.disableSnapshotRestoration()
+        }
+    }
     var updateInstallInputSuspended = false
     let sidebarStore = SidebarRenderStore()
     let inspectorStore = InspectorRenderStore()
+    let selectionStyleStore = SelectionStyleStore()
     let editorActionStore = EditorActionStore()
     let templateShelfStore = TemplateShelfRenderStore()
     let favoriteToggleStore = FavoriteToggleRenderStore()
@@ -354,7 +391,8 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     }
 
     func syncIsolatedStores() {
-        let hasLatex = state.latex.unicodeScalars.contains { !CharacterSet.equationEditorWhitespace.contains($0) }
+        // Read the @Published value once, sharing all array storage.
+        let state = self.state
         sidebarStore.updateIfNeeded(SidebarRenderSnapshot(
             activeHost: state.activeHost,
             documentName: state.documentName,
@@ -394,12 +432,18 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             wordPresentationRevision: wordPresentationRevision,
             wordDocumentRequestPending: wordDocumentRequestPending
         ))
+        func editorFields(_ fields: [EditorField]) -> [EditorField] {
+            guard state.editorFieldsBusy else { return fields }
+            var disabled = fields
+            for index in disabled.indices { disabled[index].disabled = true }
+            return disabled
+        }
         inspectorStore.updateIfNeeded(InspectorRenderSnapshot(
-            fonts: state.fonts,
-            sizes: state.sizes,
-            extraSizes: state.extraSizes,
-            spaces: state.spaces,
-            layout: state.layout,
+            fonts: editorFields(state.fonts),
+            sizes: editorFields(state.sizes),
+            extraSizes: editorFields(state.extraSizes),
+            spaces: editorFields(state.spaces),
+            layout: editorFields(state.layout),
             fontRole: fontRole,
             language: language,
             effectiveOfficeHost: effectiveOfficeHost,
@@ -414,6 +458,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             canArrange: state.canArrange,
             arrangeAll: state.arrangeAll,
             compactInlineBox: state.compactInlineBox,
+            draftPromptsEnabled: draftPromptsEnabled,
             wordDocumentLoading: state.wordDocumentLoading,
             wordDocumentLoadFailed: state.wordDocumentLoadFailed,
             documentToolAvailability: DocumentToolAvailability(state: state),
@@ -422,20 +467,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             nativeWordStatus: nativeWordStatus,
             installationRunning: installationRunning
         ))
-        editorActionStore.updateIfNeeded(EditorActionSnapshot(
-            hasLatex: hasLatex,
-            valid: state.valid,
-            canExport: state.canExport,
-            busy: state.busy,
-            canFactoryReset: state.canFactoryReset,
-            wordSessionActive: wordSessionActive,
-            language: language
-        ))
-        favoriteToggleStore.updateIfNeeded(FavoriteToggleRenderSnapshot(
-            currentEquationFavorited: state.currentEquationFavorited,
-            canToggleFavorite: state.canToggleFavorite && hasLatex && !state.busy && !state.statusError && !state.wordOutcomeUnknown,
-            favoriteSuccessCount: favoriteSuccessCount
-        ))
+        syncEditingStores(state)
         favoriteListStore.updateIfNeeded(state.favorites)
         templateShelfStore.updateIfNeeded(TemplateShelfRenderSnapshot(
             categories: state.categories,
@@ -460,20 +492,52 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         ))
     }
 
+    private func syncEditingStores(_ state: WorkbenchState) {
+        selectionStyleStore.updateIfNeeded(state)
+        let hasLatex = state.latex.unicodeScalars.contains { !CharacterSet.equationEditorWhitespace.contains($0) }
+        editorActionStore.updateIfNeeded(EditorActionSnapshot(
+            hasLatex: hasLatex,
+            valid: state.valid,
+            canExport: state.canExport,
+            busy: state.busy,
+            canFactoryReset: state.canFactoryReset,
+            wordSessionActive: wordSessionActive,
+            language: language
+        ))
+        favoriteToggleStore.updateIfNeeded(FavoriteToggleRenderSnapshot(
+            currentEquationFavorited: state.currentEquationFavorited,
+            canToggleFavorite: state.canToggleFavorite && hasLatex && !state.busy && !state.statusError && !state.wordOutcomeUnknown,
+            favoriteSuccessCount: favoriteSuccessCount
+        ))
+    }
+
+    // Only these keys are independent of the inspector, sidebar and shelf.
+    // Native edits and unknown fields always take the complete path.
+    private static let editingKeys: Set<String> = [
+        "latex", "hasSelection", "selectionStyle", "valid", "canExport", "statusTitle", "statusDetail", "statusWarning",
+        "statusError", "currentEquationFavorited", "canToggleFavorite", "matrix", "message"
+    ]
+    private var editingPatch = false
+
     func applyWorkbenchStatePayload(_ payload: [String: Any]) throws {
+        guard !payload.isEmpty else { return }
         var next = state
         try next.apply(payload)
+        editingPatch = payload.keys.allSatisfy(Self.editingKeys.contains)
         state = next
     }
 
     @Published var state = WorkbenchState() {
         didSet {
+            let editingOnly = editingPatch
+            editingPatch = false
             if oldValue.categories != state.categories { scheduleMenuLocalization() }
             if oldValue.valid != state.valid || oldValue.canExport != state.canExport {
                 EditorLifecycleLog.logger.info("validation valid=\(self.state.valid, privacy: .public) export_available=\(self.state.canExport, privacy: .public)")
             }
             updateFavoriteConfirmation(oldValue: oldValue, newValue: state)
-            syncIsolatedStores()
+            if editingOnly { syncEditingStores(state) }
+            else { syncIsolatedStores() }
         }
     }
     private let engine = EquationEngine()
@@ -486,18 +550,37 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     @Published var showLetterLibrary = false { didSet { syncIsolatedStores() } }
     @Published var showFeatureLibrary = false { didSet { syncIsolatedStores() } }
     @Published var showMatrixBuilder = false
+    @Published var showExportGraphic = false
+    let exportGraphicState = ExportGraphicState()
     var matrixInitialRows = 3
     var matrixInitialColumns = 3
     var matrixBuilderPending = false
+    var exportGraphicPending = false
+
+    func requestExportGraphicPreview(compactInline: Bool) {
+        let requestID = exportGraphicState.beginPreview()
+        action("exportGraphicPreview", ["compactInline": compactInline, "requestId": requestID])
+    }
     static let showRulerDefaultsKey = "showEquationRuler"
+    static let draftPromptsEnabledDefaultsKey = "draftPromptsEnabled"
 
     static func defaultShowRuler(from defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: showRulerDefaultsKey) as? Bool ?? false
     }
 
+    static func defaultDraftPromptsEnabled(from defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: draftPromptsEnabledDefaultsKey) as? Bool ?? false
+    }
+
     @Published var showRuler = DesktopBridge.defaultShowRuler() {
         didSet {
             UserDefaults.standard.set(showRuler, forKey: Self.showRulerDefaultsKey)
+            syncIsolatedStores()
+        }
+    }
+    @Published var draftPromptsEnabled = DesktopBridge.defaultDraftPromptsEnabled() {
+        didSet {
+            UserDefaults.standard.set(draftPromptsEnabled, forKey: Self.draftPromptsEnabledDefaultsKey)
             syncIsolatedStores()
         }
     }
@@ -685,6 +768,8 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
 
     override init() {
         super.init()
+        // Overlap worker imports with SwiftUI's initial scene and menu creation.
+        prewarmEngine()
         appearanceState.onChange = { [weak self] _ in
             self?.applyInterfaceAppearance()
         }
@@ -1462,6 +1547,11 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             deadline?.resolve(result)
         }
     }
+    func applySelectionStyle(_ style: EquationSelectionStyle) {
+        guard state.canStyleSelection, style != .mixed else { return }
+        action("applySelectionStyle", ["style": style.rawValue])
+    }
+
     func action(_ action: String, _ payload: [String: Any] = [:]) {
         guard !updateInstallInputSuspended else { return }
         if action == "category", let name = payload["name"] as? String, state.categories.contains(name) { state.activeCategory = name }
@@ -1576,6 +1666,9 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             }
         }
         if action == "confirmDraftDiscard" {
+            if !draftPromptsEnabled {
+                reply(id, ["ok": true, "data": ["discard": true]]); return
+            }
             let alert = NSAlert()
             alert.messageText = language.usesEnglish ? "Discard the recovery draft?" : "丢弃这份恢复草稿？"
             alert.informativeText = language.usesEnglish ? "This removes only the local recovery copy. Your Word document and current editor are unchanged." : "仅删除本机的这份恢复副本，不修改 Word 文档或当前编辑内容。"
@@ -1627,6 +1720,9 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             reply(id, ["ok": true, "data": ["confirmed": alert.runModal() == .alertSecondButtonReturn]]); return
         }
         if action == "confirmWordSessionSwitch" {
+            if !draftPromptsEnabled {
+                reply(id, ["ok": true, "data": ["discard": true]]); return
+            }
             showEditorWindow()
             let alert = NSAlert()
             let closing = payload["closing"] as? Bool == true
@@ -1696,10 +1792,29 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             return
         }
         if action == "preferencesExport" || action == "exportGraphic" {
-            let ext = action == "preferencesExport" ? "eqp" : payload["format"] as? String ?? "svg"
-            guard ["eqp", "svg", "png", "pdf"].contains(ext) else { reply(id, ["ok": false, "error": "未知格式"]); return }
-            let panel = NSSavePanel(); panel.allowedContentTypes = [UTType(filenameExtension: ext) ?? .data]; panel.nameFieldStringValue = "Equation Lab.\(ext)"
+            if action == "preferencesExport" {
+                let panel = NSSavePanel()
+                panel.allowedContentTypes = [UTType(filenameExtension: "eqp") ?? .data]
+                panel.nameFieldStringValue = "Equation Lab.eqp"
+                runAfterFileSelection(panel, id: id, action: action, payload: payload, pathKey: "output")
+                return
+            }
+            let rawFormat = payload["format"] as? String ?? "svg"
+            guard let normalizedExt = ExportGraphicFormat.normalizedExtension(for: rawFormat) else {
+                exportGraphicState.finishExport(result: ["ok": false, "error": "未知格式"])
+                reply(id, ["ok": false, "error": "未知格式"])
+                return
+            }
+            let requestedExt = (payload["fileExtension"] as? String).flatMap { ExportGraphicFormat.normalizedExtension(for: $0) }
+            let ext = requestedExt ?? (normalizedExt == "jpeg" ? "jpg" : normalizedExt)
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [ExportGraphicFormat.contentType(forFileExtension: ext)]
+            panel.nameFieldStringValue = "Equation Lab.\(ext)"
             runAfterFileSelection(panel, id: id, action: action, payload: payload, pathKey: "output")
+            return
+        }
+        if action == "exportGraphicPreview" {
+            run(id, action: action, payload: payload)
             return
         }
         if ["export", "edit", "save", "saveBatch", "arrange", "documentTypographyApply", "documentNumberingApply"].contains(action) {
@@ -1740,6 +1855,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
                 guard let self else { return }
                 self.filePanelPending = false
                 guard response == .OK, let url = panel.url else {
+                    self.exportGraphicState.finishExportCancelled()
                     self.reply(id, ["ok": false, "cancelled": true])
                     return
                 }
@@ -1763,12 +1879,34 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         guard let root = Bundle.main.resourceURL?.appendingPathComponent("engine"),
               let node = bundledNodeURL() else { reply(id, ["ok": false, "error": "找不到本地公式引擎"]); return }
         let operationStarted = CFAbsoluteTimeGetCurrent()
-        engine.request(id: id, action: action, payload: payload, node: node, root: root) { [weak self] result in
+        let needsNativeReply = copyPNG || ["wordSessionInsert", "wordSessionSave", "wordSessionStatus",
+                                           "wordSessionCancel", "exportGraphicPreview", "exportGraphic"].contains(action)
+        let forward: (String) -> Void = { [weak self] json in
+            DispatchQueue.main.async {
+                // Pass worker data as an argument, never as executable script.
+                // Avoid building a second object graph and re-encoding it on main.
+                self?.webView?.callAsyncJavaScript(
+                    "const result = JSON.parse(line); window.nativeReply({id: result.id, result});",
+                    arguments: ["line": json], in: nil, in: .page
+                ) { outcome in
+                    if case .failure(let error) = outcome {
+                        EditorLifecycleLog.logger.error("reply failed \(error.localizedDescription, privacy: .public)")
+                    }
+                }
+            }
+        }
+        engine.request(id: id, action: action, payload: payload, node: node, root: root,
+                       forwardJSON: needsNativeReply ? nil : forward) { [weak self] result in
             DispatchQueue.main.async {
                 if ["wordSessionInsert", "wordSessionSave", "wordSessionStatus", "wordSessionCancel"].contains(action), result["ok"] as? Bool == true {
                     let data = result["data"] as? [String: Any] ?? [:]
                     let receipt = data["state"] as? String ?? (action == "wordSessionCancel" ? "cancelled" : "queued")
                     self?.recordWordConnectionOperation(kind: action == "wordSessionInsert" ? "insert" : action == "wordSessionCancel" ? "cancel" : "save", stage: action == "wordSessionStatus" ? "word-confirmation" : "save-request", state: receipt, elapsedMs: (CFAbsoluteTimeGetCurrent() - operationStarted) * 1000, receiptObserved: action == "wordSessionStatus")
+                }
+                if action == "exportGraphicPreview" {
+                    self?.exportGraphicState.applyPreviewResult(requestID: payload["requestId"] as? String, result: result)
+                } else if action == "exportGraphic" {
+                    self?.exportGraphicState.finishExport(result: result)
                 }
                 if copyPNG, let data = result["data"] as? [String: Any], let png = data["png"] as? String, let bytes = Data(base64Encoded: png) {
                     NSPasteboard.general.clearContents(); NSPasteboard.general.setData(bytes, forType: .png)

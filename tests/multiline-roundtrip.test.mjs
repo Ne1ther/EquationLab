@@ -24,7 +24,7 @@ test('The video Laplace formula renders and survives reopening with its script L
  const ole=makeNewOle(String.raw`\mathcal{L}\{f(t)\}(s)=\int_0^{\infty}e^{-st}f(t)\,dt\quad\text{（拉普拉斯变换）}`),canonical=oleLatex(ole);
  assert.match(canonical,/\\mathcal\{L\}/);
  const definitions=inspectOle(ole).parsed.records.filter(r=>r.type===17);
- assert.ok(definitions.some(r=>r.name==='Cambria Math'));
+ assert.ok(definitions.some(r=>r.name==='Euclid Math One'));
  assert.ok(definitions.some(r=>r.name==='SimSun'));
  assert.ok(!definitions.some(r=>r.name==='Arial Unicode MS'));
  const p=await renderNative(ole,{raster:false});assert.ok(p.width>200);assert.doesNotMatch(p.svg,/<text\b/);

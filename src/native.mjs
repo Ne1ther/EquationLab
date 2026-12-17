@@ -1,9 +1,10 @@
 import CFB from 'cfb';
 import {createHash} from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import {integralMacroName,integralMacroVariation,integralGlyphs} from './integral-templates.mjs';
-import {legacyGlyph} from './legacy-glyphs.mjs';
+import {integralMacroName,integralMacroVariation,integralGlyphs,integralLoopPosition} from './integral-templates.mjs';
+import {legacyGlyph,mtExtraPosition} from './legacy-glyphs.mjs';
 import {writeCompoundStorage} from './compound-storage.mjs';
+import {patchTypography} from './typography-native.mjs';
 import {defaultTextEncoding,eastAsianRunFont,eastAsianTextFont,extendedTextFont,isLegacyTextFont,textFontFallbacks} from './native-text-fonts.mjs';
 
 export const template = JSON.parse(readFileSync(new URL('./resources/ole-template.json', import.meta.url)));
@@ -21,6 +22,7 @@ function nativeError(message, code='native-unsupported', details={}) {
 // MathType for Windows can put a local ANSI family name in FONT_DEF without
 // declaring the host code page. Recognize the observed GBK name for SimSun.
 const windowsSimSunName = Buffer.from('cbcecce5', 'hex');
+const windowsFanHeitiName = Buffer.from('41646f626520b7b1badaf377205374642042','hex');
 // The original Equation Lab round-trip QA generated these two known objects
 // with an automatic STIX fallback for fixed square brackets. DSMT headers
 // and FONT_DEF placement alone cannot identify this legacy exporter.
@@ -72,7 +74,17 @@ export class MtefReader {
     else if (type === 17) {
       n.encoding = this.uint();
       const name = this.zstrBytes();
-      n.name = this.platform === 1 && name.equals(windowsSimSunName) ? 'SimSun' : name.toString('utf8');
+      n.name=name.toString('utf8');
+      if(this.platform===1&&name.equals(windowsSimSunName)){
+        n.sourceName='宋体';
+        n.name='SimSun';
+      }
+      // 7.8 selects Adobe Fan Heiti for Han text on some Chinese systems.
+      // Retain the original name/bytes and use the portable Han fallback.
+      if(this.platform===1&&name.equals(windowsFanHeitiName)){
+        n.sourceName='Adobe 繁黑體 Std B';
+        n.name='SimSun';
+      }
     }
     else if (type === 18) {
       n.options = this.byte(); n.sizes = this.dimensions(); n.spaces = this.dimensions();
@@ -88,7 +100,13 @@ export class MtefReader {
     else if (type === 15) n.color = this.uint();
     else if (type === 16) { n.options = this.byte(); n.components=Array.from({length:n.options&1?4:3},()=>this.word()); if (n.options & 4) n.name=this.zstr(); }
     else if (type === 7) { const count=this.byte(); n.tabs=Array.from({length:count},()=>({type:this.byte(),position:this.word()})); }
-    else if (type >= 100) this.skip(this.uint());
+    else if (type >= 100) {
+      const length=this.uint(),offset=this.p;this.skip(length);
+      if(type===COMMENT_RECORD&&this.platform===1){
+        const label='TeX Input Language\0',comment=this.b.toString('latin1',offset,this.p);
+        if(comment.startsWith(label)&&comment.endsWith('\0'))n.texInput=comment.slice(label.length,-1);
+      }
+    }
     else if ([1,2,3,4,5,6].includes(type)) {
       n.options = this.byte();
       // Original CHAR writer 0x66d520 also emits 0x40 unparsed input and
@@ -176,10 +194,14 @@ Object.assign(glyphs,{lBrack:'⟦',rBrack:'⟧',llbracket:'⟦',rrbracket:'⟧',
 export const supportedGlyphs=Object.freeze({...glyphs});
 const nativeMathGlyphs=new Set(['∬','∭','∐','∮','∯','∰','∲','∳',...Object.values(glyphs).filter(c=>!originalNativeGlyphs.has(c)&&c.charCodeAt(0)>127)]);
 const nativeGreekGlyphs=new Set(['ϰ','ϱ','ϵ']);
-// BMP script letters fit MTEF's 16-bit character field. Persist their actual
-// outline font in the equation rather than substituting only in the preview.
-const scriptLetters={B:'ℬ',E:'ℰ',F:'ℱ',H:'ℋ',I:'ℐ',L:'ℒ',M:'ℳ',R:'ℛ',e:'ℯ',g:'ℊ',o:'ℴ'};
-for(let i=0;i<26;i++)scriptLetters[String.fromCharCode(65+i)]??=String.fromCharCode(0xf100+i);
+// MTCode is 16-bit. Use the Letterlike code where one exists, otherwise
+// the Euclid private code. Both forms share the same resolved outline.
+function capitalCode(base,i){
+ const code=base+i,{unicode}=legacyGlyph(code);
+ return String.fromCharCode(unicode<=0xffff?unicode:code);
+}
+const scriptLetters={e:'ℯ',g:'ℊ',o:'ℴ'};
+for(let i=0;i<26;i++)scriptLetters[String.fromCharCode(65+i)]=capitalCode(0xf100,i);
 for(const value of Object.values(scriptLetters))nativeMathGlyphs.add(value);
 // Actual CoreText checks against the shipping macOS Symbol face show these
 // existing commands have no glyph. Author their real native font explicitly;
@@ -202,8 +224,11 @@ const bigOperators = {
  sum:{selector:16,value:'∑',sum:true},prod:{selector:17,value:'∏',sum:true},coprod:{selector:18,value:'∐',sum:true},bigcup:{selector:19,value:'∪',sum:true},bigcap:{selector:20,value:'∩',sum:true},
  int:{selector:15,value:'∫',variant:1},iint:{selector:15,value:'∬',variant:2},iiint:{selector:15,value:'∭',variant:3},oint:{selector:15,value:'∮',variant:5},oiint:{selector:15,value:'∯',variant:6},oiiint:{selector:15,value:'∰',variant:7},varointclockwise:{selector:15,value:'∲',variant:9},ointctrclockwise:{selector:15,value:'∳',variant:13}
 };
-const spaces = {',':'\u2009',':':'\u2005',';':'\u2004',' ':' ',quad:'\u2003',qquad:'\u2003\u2003',enspace:'\u2002',space:' '};
 const reverseSpaces = {'\u2009':'\\,','\u2005':'\\:','\u2004':'\\;','\u2003':'\\quad ','\u2002':'\\enspace ',' ':'\\ '};
+// Space (24) is a control face. 7.8 translates \, to a fixed point and
+// escaped space to EF03. EF01 is zero width, not a negative TeX kern.
+const spaceCodes=new Map([['thinspace',0xef02],[':',0xef03],[';',0xef04],['quad',0xef05],['qquad',0xef06],[',',0xef08]]);
+const spaceLatex=new Map([...spaceCodes].map(([name,code])=>[code,'\\'+name+(name.length>1?' ':'')]));
 const fencePairs = [['⟨','⟩'],['(',')'],['{','}'],['[',']'],['|','|'],['‖','‖'],['⌊','⌋'],['⌈','⌉'],['⟦','⟧']];
 // MathType's expanding CHAR records use side-specific MTCode from the 7.8
 // template definitions. The LaTeX delimiters above describe their appearance.
@@ -312,6 +337,7 @@ export function latexAst(input) {
       if(command==='displaystyle')return {kind:'mathstyle',style:'display'};
       if(command==='mtmissing'){
         const code=textGroup(),position=Number(textGroup()),font=textGroup(),encoding=textGroup(),bits=Number(textGroup());
+        if(code==='fffd'&&position===0x6e&&font==='MT Extra'&&encoding==='MTExtra'&&bits===0)return {kind:'replacementGlyph'};
         if(code.toLowerCase()!=='f700'||!Number.isInteger(position)||position<0||position>255||!['Euclid Math One','Euclid Math Two','MT Extra','Symbol','Times New Roman'].includes(font)||!['EuclidMath1','EuclidMath2','MTExtra','Symbol','WinAllBasicCodePages','MTCode'].includes(encoding)||![0,1,2,3].includes(bits))throw Error('Invalid preserved missing glyph');
         return {kind:'missingGlyph',position,font,encoding,bits};
       }
@@ -400,7 +426,7 @@ export function latexAst(input) {
       if(command==='begin')return environment();
       if(command==='mathbb'){
         const letters=textGroup();if(!/^[A-Z]+$/.test(letters))throw Error('Blackboard letters must be capital Latin letters');
-        return seqNode([...letters].map(value=>({kind:'char',value:String.fromCharCode(0xf080+value.charCodeAt(0)-65)})));
+        return seqNode([...letters].map(value=>({kind:'char',value:capitalCode(0xf080,value.charCodeAt(0)-65)})));
       }
       if(command==='mathcal'||command==='mathscr'){
         const letters=textGroup();
@@ -425,7 +451,11 @@ export function latexAst(input) {
       if(accentCodes[command])return {kind:'accent',command,body:group()};
       if(command==='boxed')return {kind:'box',body:group()};
       if(command==='not'){const body=group();if(!onlyChar(body))throw Error('Negation is supported for one character only');return {kind:'accent',command:'not',embellishment:10,body};}
-      if(spaces[command]!==undefined)return seqNode([...spaces[command]].map(value=>({kind:'char',value})));
+      if(command==='!'||command==='negthinspace')throw Error('Negative TeX spacing has no equivalent native space');
+      if(command===' '||command==='space')return {kind:'space',code:0xef03};
+      // The width factors for EF04 and EF03 are 27% and 22% of an em.
+      if(command==='enspace')return seqNode([{kind:'space',code:0xef04},{kind:'space',code:0xef03}]);
+      if(spaceCodes.has(command))return {kind:'space',code:spaceCodes.get(command)};
       if(command==='doubleprime'||command==='tripleprime')return seqNode(Array.from({length:command==='doubleprime'?2:3},()=>({kind:'char',value:'′'})));
       if(glyphs[command])return {kind:'char',value:glyphs[command]};
       if(['{','}','%','$','#','&','_','|','\\'].includes(command))return {kind:'char',value:command==='|'?'‖':command};
@@ -433,6 +463,7 @@ export function latexAst(input) {
     }
     if('}^_&#$%'.includes(c))throw Error(`Unexpected ${c}`);
     if(c==="'")return {kind:'char',value:'′'};
+    if(c==='∬'||c==='∭')return {kind:'bigop',command:c==='∬'?'iint':'iiint'};
     const cp=c.codePointAt(0);
     if(cp>=0xd800&&cp<=0xdfff)throw Error('Non-BMP characters are unsupported');
     return {kind:'char',value:c};
@@ -478,7 +509,7 @@ export function latexAst(input) {
       }else if(n.kind==='bigop'){
         const body=[];let j=i+1;
         for(;j<items.length;j++){
-          const x=items[j],space=x.kind==='seq'&&x.items.length>0&&x.items.every(c=>c.kind==='char'&&/^\s$/u.test(c.value));
+          const x=items[j],space=x.kind==='space'||x.kind==='seq'&&x.items.length>0&&x.items.every(c=>c.kind==='space');
           if(space&&items[j+1]?.kind==='text')break;
           if(x.kind==='char'&&/[+\-=,;<>]/.test(x.value)||x.kind==='char'&&['≤','≥','≠','≈','∈'].includes(x.value))break;body.push(x);
         }
@@ -554,7 +585,6 @@ function tabbedPileRows(n){
   });
   return {rows,ruler:ruler??[]};
 }
-function caseRuler(ctx){return [{position:Math.min(32767,Math.max(1,Math.round((ctx.fullPointSize??12)*2*32))),type:0}];}
 function tmpl(selector,slots,variation=0,options=0){
   if(variation&0x80)throw Error('Unsupported template variation bit 0x80');
   const variationBytes=variation>127?[128|(variation&127),variation>>8]:[variation];
@@ -575,18 +605,19 @@ function hasLegacyOperatorSize(n,operatorType){
   return n.children.at(-3)?.type===1&&n.children.at(-2)?.type===13&&operator?.type===operatorType&&operator.fontPosition===undefined;
 }
 function sourceOperatorBindings(parsed,compareLegacySizes=false){
-  const bindings=new Map(),legacySizes=compareLegacySizes?new Map():null;
+  const bindings=new Map(),legacySizes=new Map();
   let logical=0;
-  function keepSourceSize(n,legacy){
-    if(nativeOperatorSize(logical)===13)return;
-    const scope=operatorScope(n.selector,n.variation&15,logical);
+  function keepSourceSize(n,legacy,parentSize=logical){
+    if(n.selector<=22&&nativeOperatorSize(parentSize)===13)return;
+    const scope=operatorScope(n.selector,n.variation&15,parentSize);
     let source=legacySizes.get(scope);
     if(!source){source={legacy:[],next:0};legacySizes.set(scope,source);}
     source.legacy.push(legacy);
   }
-  function visit(records){
+  function visit(records,owner){
+    const parentSize=logical;
     for(const n of records){
-      if(legacySizes&&isSizeRecord(n.type))logical=n.type===9?n.logicalSize:n.type-10;
+      if(isSizeRecord(n.type))logical=n.type===9?n.logicalSize:n.type-10;
       if(n.type===3&&n.selector>=15&&n.selector<=20&&!(n.variation&0x100)){
         const key=operatorKey(n.selector,n.variation&15);
         const glyphs=n.children.filter(c=>c.type===2).map(c=>({
@@ -596,29 +627,56 @@ function sourceOperatorBindings(parsed,compareLegacySizes=false){
         const previous=bindings.get(key);
         // Distinct source appearances of the same operator do not have a
         // distinguishing editable TeX token. Retain homogeneous bindings.
-        if(previous===undefined)bindings.set(key,glyphs);
-        else if(previous&&(previous.length!==glyphs.length||previous.some((c,i)=>c.code!==glyphs[i].code||c.typeface!==glyphs[i].typeface)))bindings.set(key,null);
+        if(previous===undefined)bindings.set(key,{glyphs,templateOptions:n.templateOptions});
+        else if(previous&&(previous.templateOptions!==n.templateOptions||previous.glyphs.length!==glyphs.length||
+          previous.glyphs.some((c,i)=>c.code!==glyphs[i].code||c.typeface!==glyphs[i].typeface)))bindings.set(key,null);
         // Older Equation Lab wrote an unconditional SYM directly before the
         // final glyph (or the custom operator LINE below). Recognize the
         // legacy spelling when validating the same formula. Full structural
         // rebuilds use contextual defaults and need no source occurrence map.
-        if(legacySizes)keepSourceSize(n,glyphs.length===1&&hasLegacyOperatorSize(n,2));
-      }else if(legacySizes&&n.type===3&&[21,22].includes(n.selector)){
+        if(compareLegacySizes)keepSourceSize(n,glyphs.length===1&&hasLegacyOperatorSize(n,2));
+      }else if(compareLegacySizes&&n.type===3&&[21,22].includes(n.selector)){
         keepSourceSize(n,hasLegacyOperatorSize(n,1));
+      }else if(n.type===2&&(owner?.selector===24||owner?.selector===25)){
+        // MathType restores the parent size for the expanding brace. Older
+        // Equation Lab output used the annotation size. Track the effective
+        // size at the glyph, since Windows can omit redundant SIZE records.
+        keepSourceSize(owner,logical!==parentSize,parentSize);
       }
-      if(n.children)visit(n.children);
+      if(n.children)visit(n.children,n);
     }
   }
   visit(parsed.records);
   return {bindings,legacySizes};
 }
-function sourceContext(parsed,implicitStixBindings,operators=sourceOperatorBindings(parsed)){
+// Windows' TeX importer marks unknown controls as literal Text CHARs.
+// Accept only complete ASCII control runs or an alignment marker, and keep
+// their original status on a structural save. Never execute the comment.
+function texErrorRuns(parsed){
+ const runs=new Map();
+ if(!parsed.records.some(n=>n.texInput))return runs;
+ const flagged=n=>n?.type===2&&n.typeface===1&&n.options===0x80&&n.code<128;
+ function visit(nodes){
+  for(let i=0;i<nodes.length;i++){
+   const n=nodes[i];
+   if(n.children)visit(n.children);
+   if(!flagged(n))continue;
+   let value=String.fromCharCode(n.code);
+   while(flagged(nodes[i+1]))value+=String.fromCharCode(nodes[++i].code);
+   if(/^(?:\\[A-Za-z]+|&)$/.test(value))runs.set(n.start,value);
+  }
+ }
+ visit(parsed.records);
+ return runs;
+}
+function sourceContext(parsed,implicitStixBindings,operators=sourceOperatorBindings(parsed),source=parsed){
   const fonts=[],styles=[],preferenceStyles=[];
   for(const n of parsed.records){if(n.type===17)fonts.push(n);if(n.type===8)styles.push(n);if(n.type===18)preferenceStyles.splice(0,preferenceStyles.length,...n.styles);}
-  const extras=[];
+  const extras=[],badText=new Map();
+  for(const value of texErrorRuns(source).values())badText.set(value,(badText.get(value)??0)+1);
   const fullPointSize=nativePointSize(parsed.records.find(n=>n.type===18)?.sizes?.[0])??12;
   const encodings=parsed.records.filter(n=>n.type===19).map(n=>n.name),colors=parsed.records.filter(n=>n.type===16).map(n=>n.components);
-  return {fonts,styles,preferenceStyles,extras,fullPointSize,implicitStixBindings,operatorGlyphs:operators.bindings,legacyOperatorSizes:operators.legacySizes,color(color){
+  return {fonts,styles,preferenceStyles,extras,fullPointSize,implicitStixBindings,badText,operatorGlyphs:operators.bindings,legacyOperatorSizes:operators.legacySizes,color(color){
     const components=[1,3,5].map(i=>Math.round(parseInt(color.slice(i,i+2),16)*1000/255));let index=colors.findIndex(c=>JSON.stringify(c)===JSON.stringify(components));
     if(index<0){index=colors.length;colors.push(components);extras.push(cat([16,0],...components.map(u16)));}return index+1;
   },textTypeface(value,eastAsianFont=eastAsianTextFont(value)){
@@ -673,15 +731,31 @@ function authoredTypeface(ctx,value,style){
 }
 // Original Symbol encoder (MathType 7.8 at 0x944a60): U+2217 and U+2032
 // use 0x2A and 0xA2. Fixed square brackets use their ASCII positions.
-const symbolOperatorPositions = {0x2217:0x2a,0x2032:0xa2,0x005b:0x5b,0x005d:0x5d};
+const symbolOperatorPositions = {0x2217:0x2a,0x2032:0xa2,0x005b:0x5b,0x005d:0x5d,0x222b:0xf2,0x2329:0xe1,0x232a:0xf1};
 export function symbolOperatorPosition(code){return symbolOperatorPositions[code];}
+function integralDecorations(variation,ctx,glyphSize){
+ // The Windows writer emits one size change for the entire decoration.
+ // Legacy single-CHAR compound operators must also upgrade on rebuild.
+ return cat([glyphSize],...integralGlyphs(variation).map(({code,typeface})=>{
+   const encoding=ctx.fonts[ctx.preferenceStyles[typeface-1]?.font-1]?.encoding;
+   const fontPosition=encoding===4?integralLoopPosition(code):encoding===3?symbolOperatorPosition(code):undefined;
+   return charRecord(String.fromCharCode(code),{typeface,fontPosition});
+ }));
+}
 function authoredCharRecord(value,ctx,style,embellishments){
  const original=ctx.implicitStixBindings?.get(value.codePointAt(0));
  if(original?.remaining&&(!style||style.family==='serif'&&style.bits===original.binding.bits)){
   original.remaining--;return stixCharRecord(value,ctx,original.binding,embellishments);
  }
  if(value==='*'&&!style)value='∗';
+ if(value==='⟨'||value==='⟩')value=value==='⟨'?'〈':'〉';
+ if(value==='‖'&&!style)return charRecord(value,{typeface:12,embellishments});
  const code=value.codePointAt(0),legacy=legacyGlyph(code);
+ const extra=mtExtraPosition(code);
+ if(extra!==undefined&&!style){
+  const typeface=ctx.fonts[ctx.preferenceStyles[10]?.font-1]?.encoding===4?11:ctx.explicit({font:'MT Extra',encoding:'MTExtra',bits:0},value);
+  return charRecord(value,{typeface,fontPosition:extra,embellishments});
+ }
  const typeface=legacy?ctx.explicit({font:legacy.font,encoding:legacy.encoding,bits:style?.bits??0},value):authoredTypeface(ctx,value,style);
  const symbolPosition=symbolOperatorPosition(code);
  let fontPosition=legacy?.position;
@@ -751,8 +825,15 @@ function emit(n,ctx,style){
     return cat(...parts);
   }
   if(n.kind==='char')return authoredCharRecord(n.value,ctx,style);
+  if(n.kind==='space')return charRecord(String.fromCharCode(n.code),{typeface:24});
+  if(n.kind==='replacementGlyph')return charRecord('\ufffd',{typeface:11,fontPosition:0x6e});
   if(n.kind==='missingGlyph')return charRecord('\uf700',{typeface:ctx.explicit({font:n.font,encoding:n.encoding,bits:n.bits},'\uf700'),fontPosition:n.position});
   if(n.kind==='text'){
+    const count=ctx.badText.get(n.value);
+    if(count){
+      ctx.badText.set(n.value,count-1);
+      return cat(...[...n.value].map(c=>charRecord(c,{typeface:1,options:0x80})));
+    }
     const runFont=eastAsianRunFont(n.value);
     return cat(...[...n.value].map(c=>charRecord(c,{typeface:ctx.textTypeface(c,eastAsianTextFont(c,runFont))})));
   }
@@ -786,13 +867,17 @@ function emit(n,ctx,style){
     // MathType-generated records use main, LOWER, UPPER, operator. The public
     // MTEF web page reverses the two limit slots in its prose.
     const slots=[slot(n.body,ctx,undefined,style),slot(sub,ctx,scriptSize(ctx),style),slot(n.sup,ctx,scriptSize(ctx),style)];
-    const glyphs=ctx.operatorGlyphs.get(operatorKey(op.selector,op.variant))??[{code:op.value.charCodeAt(0)}];
+    const source=ctx.operatorGlyphs.get(operatorKey(op.selector,op.variant));
+    if(op.selector===15&&(!source||op.variant!==1&&source.glyphs.length===1)){
+      return tmpl(15,[...slots,integralDecorations(variation,ctx,glyphSize)],variation,source?.templateOptions);
+    }
+    const glyphs=source?.glyphs??[{code:op.value.charCodeAt(0)}];
     const glyphRecords=glyphs.map(({code,typeface,fontPosition,widePosition})=>{
       const value=String.fromCharCode(code);
       const face=typeface??(nativeMathGlyphs.has(value)?ctx.explicit({family:'math',bits:0},value):6);
-      return cat([glyphSize],charRecord(value,{typeface:face,fontPosition,widePosition}));
+      return charRecord(value,{typeface:face,fontPosition,widePosition});
     });
-    return tmpl(op.selector,slots.concat(glyphRecords),variation);
+    return tmpl(op.selector,[...slots,[glyphSize],...glyphRecords],variation,source?.templateOptions);
   }
   if(n.kind==='limit'){
     if(n.limits===false)throw Error('Inline placement on named limit operators is unsupported');
@@ -805,12 +890,16 @@ function emit(n,ctx,style){
   }
   if(n.kind==='expandedintegral'){
     const glyphSize=nativeOperatorSize(ctx.logicalSize??0);
-    return tmpl(15,[slot(n.body,ctx,undefined,style),slot(n.sub,ctx,scriptSize(ctx),style),slot(n.sup,ctx,scriptSize(ctx),style),...integralGlyphs(n.variation).map(g=>cat([glyphSize],charRecord(String.fromCharCode(g.code),{typeface:g.typeface})))],n.variation,n.templateOptions);
+    return tmpl(15,[slot(n.body,ctx,undefined,style),slot(n.sub,ctx,scriptSize(ctx),style),slot(n.sup,ctx,scriptSize(ctx),style),integralDecorations(n.variation,ctx,glyphSize)],n.variation,n.templateOptions);
   }
   if(n.kind==='hbrace'){
     if(n.over&&n.sub||!n.over&&n.sup)throw Error('Horizontal brace annotation must be on the brace side');
     const glyph=n.bracket?(n.over?'\uec0d':'\uec0c'):(n.over?'\ufe37':'\ufe38');
-    return tmpl(n.bracket?25:24,[slot(n.body,ctx,undefined,style),slot(n.over?n.sup:n.sub,ctx,scriptSize(ctx),style),charRecord(glyph,{typeface:22})],n.over?1:0);
+    const selector=n.bracket?25:24,variation=n.over?1:0,annotation=n.over?n.sup:n.sub;
+    const slots=[slot(n.body,ctx,undefined,style),slot(annotation,ctx,scriptSize(ctx),style)];
+    const source=ctx.legacyOperatorSizes.get(operatorScope(selector,variation,ctx.logicalSize??0));
+    if(!source?.legacy[source.next++]&&!emptyNode(annotation))slots.push([inheritedSize(ctx)]);
+    return tmpl(selector,[...slots,charRecord(glyph,{typeface:22})],variation);
   }
   if(n.kind==='strike')return tmpl(36,[slot(n.body,ctx,undefined,style)],n.variation);
   if(n.kind==='braket')return tmpl(30,[slot(n.left,ctx,undefined,style),slot(n.right,ctx,undefined,style),...(n.left?[charRecord('〈',{typeface:22})]:[]),charRecord('\uec07',{typeface:22}),...(n.right?[charRecord('〉',{typeface:22})]:[])],(n.left?1:0)|(n.right?2:0));
@@ -843,7 +932,10 @@ function emit(n,ctx,style){
       return pileRecord(rows,ctx,style,{rowSpacing:n.rowSpacing,halign:4,valign:n.valign??1});
     }
     if(spacedCases){
-      const rows=n.rows.map(([left,right])=>seqNode([...left.items,{kind:'char',value:'\t'},...right.items])),pile=pileRecord(rows,ctx,style,{rowSpacing:n.rowSpacing,ruler:caseRuler(ctx)}),body=cat([inheritedSize(ctx),1,0],pile,[0]);
+      // MathType 7.8 rejects the nested 2-em PILE ruler (MAT-05). Use
+      // default tab stops. LINE spacing is independent of LP_RULER.
+      const rows=n.rows.map(([left,right])=>seqNode([...left.items,{kind:'char',value:'\t'},...right.items]));
+      const pile=pileRecord(rows,ctx,style,{rowSpacing:n.rowSpacing}),body=cat([inheritedSize(ctx),1,0],pile,[0]);
       return tmpl(2,[body,charRecord('{',{typeface:22})],1);
     }
     if(n.env==='gathered'){
@@ -931,7 +1023,7 @@ function rebuildNative(sourceNative,latex,provenLegacy){
   const legacyAutomaticStix=provenLegacy||parsed.legacyAutomaticStix;
   const {prefix,bytes}=rebuildPrefix(data,parsed.records,start,legacyAutomaticStix);
   const implicitStixBindings=!legacyAutomaticStix&&!latex.includes('\\mtstix')?sourceStixBindings(parsed):undefined;
-  const ctx=sourceContext({records:prefix},implicitStixBindings,sourceOperatorBindings(parsed)),body=slot(ast,ctx);
+  const ctx=sourceContext({records:prefix},implicitStixBindings,sourceOperatorBindings(parsed),parsed),body=slot(ast,ctx);
   // Whole-equation comments can appear before or after the root. Keep their
   // bytes and relative order. Comments nested inside the replaced expression
   // may describe its old contents, so only exact edits retain those comments.
@@ -942,7 +1034,7 @@ function rebuildNative(sourceNative,latex,provenLegacy){
   const rawComments=nodes=>nodes.map(n=>data.subarray(n.start,n.end));
   const sizeLength=isSizeRecord(body[0])?1:0;
   const mtef=cat(bytes,...ctx.extras,body.subarray(0,sizeLength),...rawComments(preceding),body.subarray(sizeLength),...rawComments(following),[0]);
-  const h=Buffer.from(header);h.writeUInt32LE(mtef.length,8);const native=cat(h,mtef);parseNative(native);return native;
+  const h=Buffer.from(header);h.writeUInt32LE(mtef.length,8);return cat(h,mtef);
 }
 /** RULER record7 uses count then (type:uint8,position:uint16) entries.
  * Positions retain original 1/32 pt wire coordinates, not view pixels. */
@@ -971,7 +1063,17 @@ export function patchRuler(ole,tabs){
  const edited=cat(next,ruler,data.subarray(end)),h=Buffer.from(header);h.writeUInt32LE(edited.length,8);
  const result=wrapNative(cat(h,edited),ole);parseNative(inspectOle(result).native);return result;
 }
-export function makeOle(latex,sourceNative=b64(template.streams['Equation Native'])){const result=wrapNative(rebuildNative(sourceNative,latex));oleLatex(result);return result;}
+function wrapRebuilt(native,sourceOle){
+ const result=wrapNative(native,sourceOle),{parsed}=parseNative(native);
+ // In the factory seed the East Asian slot is unused. Fixed double bars
+ // need the Windows Text FE style even when Symbol has been customized.
+ if(!parsed.records.find(r=>r.type===18)?.styles[11]?.font){
+  for(const c of characterRecords(parsed.records))if(c.typeface===12&&c.code===0x2016)
+   return patchTypography(result,{styles:{12:{font:'SimSun'}}});
+ }
+ return result;
+}
+export function makeOle(latex,sourceNative=b64(template.streams['Equation Native'])){const result=wrapRebuilt(rebuildNative(sourceNative,latex));oleLatex(result);return result;}
 /** Exact recovered template constructor, separate from a normalized LaTeX
  * expression. Only original table pairs and populated, documented slots may be
  * authored. New expanded integrals use the original-runtime-stable option 1. */
@@ -1021,7 +1123,7 @@ export function replaceOleLatex(sourceOle,latex,prepareSource){
     if(exact)return exact;
   }
   if(prepareSource)sourceOle=prepareSource(sourceOle,{inspected:original,rebuildFrom:formulaOffset(original.parsed)});
-  const {native}=prepareSource?inspectOle(sourceOle):original,result=wrapNative(rebuildNative(native,latex,original.parsed.legacyAutomaticStix),sourceOle);
+  const {native}=prepareSource?inspectOle(sourceOle):original,result=wrapRebuilt(rebuildNative(native,latex,original.parsed.legacyAutomaticStix),sourceOle);
   const ruler=nativeRuler(original.parsed),updated=ruler.length?patchRuler(result,ruler):result;oleLatex(updated);return updated;
 }
 
@@ -1137,6 +1239,7 @@ function characterPosition(n,code,ctx){
 function characterEditing(n,ctx){
  const editCategory=characterCategory(String.fromCharCode(n.code)),encoding=characterEncoding(n,ctx)??null;
  let editReason=editCategory?null:'This character is a structural symbol or has no supported letter/digit edit';
+ if(n.options&0xc0)editReason='Unparsed/bad input character styling is unsupported';
  if(!editReason&&editCategory==='greek'&&!supportedGreekCode(n.code,encoding))editReason='Greek editing requires a verified native font encoding';
  if(!editReason&&n.fontPosition!==undefined)try{characterPosition(n,n.code,ctx);}catch(error){editReason=error.message;}
  return {editable:!editReason,editCategory,encoding,editReason};
@@ -1153,6 +1256,22 @@ export function assertKnownNativeExtensions({records}){
   check(records);
 }
 
+// Some Windows TeX imports split a GBK Han character into two Latin-1
+// Text CHARs. Only join exact runs corroborated by the original text
+// argument and a GBK SimSun definition. Keep raw CHAR offsets untouched.
+function windowsTextRuns(parsed){
+ const runs=new Map(),tex=parsed.records.find(n=>n.texInput)?.texInput;
+ if(!tex||!parsed.records.some(n=>n.sourceName==='宋体'))return runs;
+ for(const [,value] of tex.matchAll(/\\text\{([^{}\\]*)\}/g)){
+  for(const [bytes] of value.matchAll(/[\x80-\xff]{4,}/g)){
+   const text=new TextDecoder('gbk').decode(Buffer.from(bytes,'latin1'));
+   if(text.length*2===bytes.length&&/^\p{Script=Han}+$/u.test(text))runs.set(bytes,text);
+  }
+ }
+ return runs;
+}
+const byteText=n=>n?.type===2&&n.typeface===1&&n.options===0&&n.code>=128&&n.code<256;
+
 // Keep the full parse tree for the byte-preserving edit paths. Project out
 // length-delimited comments (and, only for display/copy, unknown extensions)
 // before checking slot counts, grouping text or interpreting embellishments.
@@ -1160,9 +1279,26 @@ function displayRecords(parsed,mode,{allowUnknownExtensions=false}={}){
   if(mode==='edit'||mode==='render'&&!allowUnknownExtensions)assertKnownNativeExtensions(parsed);
   if(parsed.options&~1)throw nativeError('Unknown MTEF equation header options','native-record');
   let sawPreferences=false;
+  const errors=texErrorRuns(parsed),textRuns=windowsTextRuns(parsed);
   function visit(nodes,owner){
     const visible=[];
-    for(const n of nodes){
+    for(let i=0;i<nodes.length;i++){
+      const n=nodes[i],literal=errors.get(n.start);
+      if(literal){
+        visible.push(...nodes.slice(i,i+literal.length));
+        i+=literal.length-1;
+        continue;
+      }
+      if(textRuns.size&&byteText(n)){
+        let end=i,bytes='';
+        while(byteText(nodes[end]))bytes+=String.fromCharCode(nodes[end++].code);
+        const text=textRuns.get(bytes);
+        if(text){
+          for(let j=0;j<text.length;j++)visible.push({...nodes[i+j*2],typeface:12,code:text.charCodeAt(j)});
+        }else visible.push(...nodes.slice(i,end));
+        i=end-1;
+        continue;
+      }
       if(n.type>=100)continue;
       if(mode!=='copy'&&n.nudge?.some(Boolean))layoutError('Nudged positions cannot be faithfully represented',n.type);
       if(n.type===2){
@@ -1192,6 +1328,8 @@ function displayRecords(parsed,mode,{allowUnknownExtensions=false}={}){
   }
   return visit(parsed.records);
 }
+const scriptByGlyph=new Map(Object.entries(scriptLetters).map(([letter,glyph])=>[glyph,letter]));
+const bigOperatorGlyphs=new Set(Object.values(bigOperators).map(op=>op.value));
 function glyphLatex(n){
   if(n.code===undefined)previewError('Character has no MTCode mapping');const c=String.fromCharCode(n.code);
   const legacy=legacyGlyph(n.code);if(legacy)return legacy.latex;
@@ -1199,16 +1337,18 @@ function glyphLatex(n){
   // angle brackets, including fixed-size brackets outside fence templates.
   if(n.code===0x2329)return '\\langle ';
   if(n.code===0x232a)return '\\rangle ';
-  if(n.code===0x2119)return '\\mathbb{P}';
+  if(n.code===0x2016)return '\\Vert ';
+  if(n.code===0x210f)return '\\hbar ';
+  if(n.typeface===2&&n.code===0x2a)return '\\ast ';
   if(n.code===0x7e)return '\\sim ';
   if(n.code===0x27)return '\\prime ';
   if(c==='\t'&&n.typeface===23&&n.fontPosition===9)return '\\eltab ';
   if(reverseSpaces[c])return reverseSpaces[c];
   if(c==='−')return '-';
   if(reverseGlyphs[c])return reverseGlyphs[c];
-  const script=Object.entries(scriptLetters).find(([,value])=>value===c);
-  if(script)return `\\mathcal{${script[0]}}`;
-  if(Object.values(bigOperators).some(op=>op.value===c))return c;
+  const script=scriptByGlyph.get(c);
+  if(script)return `\\mathcal{${script}}`;
+  if(bigOperatorGlyphs.has(c))return c;
   if(greekLetters.has(c))return c;
   if(/[{}%$#&_]/.test(c))return '\\'+c;
   if(/^[A-Za-z0-9+*\-=().,\[\]\/|:;<>!?]$/.test(c))return c;
@@ -1271,6 +1411,7 @@ function sourceStixBindings(parsed){
 function editableColor(text,color,ctx){return !ctx.fontToken&&color&&color!==ctx.inheritedColor?`\\textcolor{${color}}{${text}}`:text;}
 function structureColorContext(n,ctx){return ctx.fontToken?ctx:{...ctx,inheritedColor:ctx.recordColors.get(n.start)??ctx.inheritedColor};}
 function characterStyle(n,ctx){
+  if(n.typeface===24&&spaceLatex.has(n.code))return null;
   if(n.typeface===23&&n.code===9&&n.fontPosition===9)return null;
   if(n.typeface===22)previewError('Expanding decoration appeared outside a supported template');
   let style,font,defaultBits=0;
@@ -1284,10 +1425,10 @@ function characterStyle(n,ctx){
   if(style&~3)previewError('Unknown character style bits');
   const family=font?ctx.fonts[font-1]?.name:undefined;
   if(font&&!family)previewError(`Missing font definition ${font}`);
-  if(legacyGlyph(n.code)&&style===0)return null;
+  if(legacyGlyph(n.code)&&style===0&&(n.code>=0xe000||/^(Euclid Math (One|Two)|MT Extra)$/i.test(family)))return null;
   const variantGreek=nativeGreekGlyphs.has(String.fromCharCode(n.code));
   if(family==='STIX Two Math'&&(style===0&&(n.code>=128||n.code===0x5b||n.code===0x5d)||style===2&&variantGreek))return null;
-  if(n.typeface===12)return nativeMathGlyphs.has(String.fromCharCode(n.code))?null:'text';
+  if(n.typeface===12)return n.code===0x2016||nativeMathGlyphs.has(String.fromCharCode(n.code))?null:'text';
   if(n.typeface<0&&family&&usesBundledMathOutline(n.code,family,characterEncoding(n,ctx))&&style===(variantGreek?2:0))return null;
   if(n.typeface<0&&style===0&&family&&textFontFallbacks(family))return 'text';
   // Editable LaTeX describes content and broad styles; exact family names stay
@@ -1297,6 +1438,9 @@ function characterStyle(n,ctx){
   if(n.typeface===1&&style===0)return 'text';
   if(n.typeface===7)return style===1?'mathbf':style===3?'boldsymbol':style===2?'mathit':'mathrm';
   if(n.typeface>0&&style===defaultBits)return null;
+  // Bare Latin letters inherit both family and style from Variable EQN_PREFS.
+  // A family or style command would pin them to a local FONT_STYLE_DEF on edit.
+  if(!ctx.copying&&n.typeface===3&&/^[A-Za-z]$/.test(String.fromCharCode(n.code)))return null;
   if(/courier new|arial/i.test(family||'')){const familyStyle=/arial/i.test(family)?'mathsf':'mathtt';return style?[style===1?'mathbf':style===2?'mathit':'boldsymbol',familyStyle]:familyStyle;}
   return style===0?'mathrm':style===1?'mathbf':style===2?'mathit':'boldsymbol';
 }
@@ -1309,7 +1453,16 @@ function renderChar(n,ctx){
     layoutError('An independently colored native embellishment cannot be faithfully represented',6);
   }
   if(n.typeface===23&&n.code===9&&n.fontPosition===9)return ctx.fontToken?'\\elTab{}':'\\eltab ';
+  if(n.typeface===24){
+    const space=spaceLatex.get(n.code);
+    if(!space||n.options)previewError('Unsupported native space');
+    return ctx.fontToken&&n.code===0xef08?ctx.fontToken(n,space):space;
+  }
   if(n.code===undefined)previewError('Character has no MTCode mapping');
+  // A saved replacement no longer identifies the lost symbol. Preserve
+  // the exact MT Extra CHAR as a visible, replaceable missing-glyph atom.
+  if(n.code===0xfffd&&n.typeface===11&&n.options===4&&n.fontPosition===0x6e&&characterEncoding(n,ctx)==='MTExtra'&&!ctx.fontToken)
+    return editableColor('\\mtmissing{fffd}{110}{MT Extra}{MTExtra}{0}',baseColor,ctx);
   if(n.code===0xf700&&!ctx.fontToken){
     const definition=n.typeface<0?ctx.styles[-n.typeface-1]:ctx.preferences[n.typeface-1],font=ctx.fonts[definition?.font-1]?.name,encoding=characterEncoding(n,ctx);
     if(!font||!encoding||n.fontPosition===undefined)previewError('Missing glyph has no recoverable font position');
@@ -1358,10 +1511,11 @@ function slotsFor(n,count,{chars=0,oldRoot=false}={}){
 function matchesExpandingGlyphs(decor,codes){
   return decor.every((glyph,index)=>glyph.typeface===22&&glyph.code===codes[index]&&!glyph.children?.length);
 }
-const operatorSymbolPositions={0x220f:0xd5,0x2211:0xe5,0x2229:0xc7,0x222a:0xc8,0x222b:0xf2};
+const operatorSymbolPositions={0x220f:0xd5,0x2211:0xe5,0x2229:0xc7,0x222a:0xc8,0x222b:symbolOperatorPosition(0x222b)};
 function standardOperatorPosition(glyph,ctx){
   if(glyph.fontPosition===undefined)return true;
   const encoding=characterEncoding(glyph,ctx);
+  if(encoding==='MTExtra'&&glyph.typeface===11)return glyph.fontPositionSize===1&&glyph.fontPosition===integralLoopPosition(glyph.code);
   if(encoding==='Symbol')return glyph.fontPosition===operatorSymbolPositions[glyph.code];
   return encoding==='MTCode'&&glyph.fontPosition===glyph.code;
 }
@@ -1430,10 +1584,14 @@ function renderTemplateContents(n,ctx){
     let command;if(selector===15){command={1:'int',2:'iint',3:'iiint',5:'oint',6:'oiint',7:'oiiint',9:'varointclockwise',13:'ointctrclockwise'}[variation&15];if(!command)previewError('Unsupported integral variation');}
     else {if(variation&15)previewError('Unknown big-operator variation');command={16:'sum',17:'prod',18:'coprod',19:'bigcup',20:'bigcap'}[selector];}
     const op=bigOperators[command],legacy=decor.length===1&&decor[0].code===op.value.charCodeAt(0)&&!decor[0].children?.length;
-    const low=variation&15,loopCodes={5:0xee11,6:0xee12,7:0xee13,9:0xee01,13:0xee00},expected=selector===15?[...(loopCodes[low]?[{code:loopCodes[low],typeface:11}]:[]),...Array.from({length:low&3},()=>({code:0x222b,typeface:variation&0x100?22:6}))]:[{code:op.value.charCodeAt(0),typeface:selector>=18?11:6}];
+    const low=variation&15,expected=selector===15?integralGlyphs(variation):[{code:op.value.charCodeAt(0),typeface:selector>=18?11:6}];
     const original=decor.length===expected.length&&decor.every((c,i)=>c.code===expected[i].code&&c.typeface===expected[i].typeface&&!c.children?.length);
-    if(!legacy&&!original)previewError('Custom large-operator glyph is unsupported');
-    if(!ctx.fontToken&&!ctx.copying&&(ctx.operatorGlyphs.get(operatorKey(selector,low))===null||!original&&!standardOperatorFace(decor[0],op,ctx)||decor.some(c=>c.options&2||!standardOperatorPosition(c,ctx)))){
+    // A 7.8 resave can replace the old single U+222C by the MT Extra
+    // replacement character. Only the intact tmINTEG variation identifies it.
+    const lostDouble=selector===15&&low===2&&!(variation&0x100)&&decor.length===1&&decor[0].options===4&&
+      decor[0].typeface===11&&decor[0].code===0xfffd&&decor[0].fontPosition===0x6e&&characterEncoding(decor[0],ctx)==='MTExtra';
+    if(!legacy&&!original&&!lostDouble)previewError('Custom large-operator glyph is unsupported');
+    if(!lostDouble&&!ctx.fontToken&&!ctx.copying&&(ctx.operatorGlyphs.get(operatorKey(selector,low))===null||!original&&!standardOperatorFace(decor[0],op,ctx)||decor.some(c=>c.options&2||!standardOperatorPosition(c,ctx)))){
       layoutError('A native large-operator glyph override cannot be faithfully represented',2);
     }
     const body=value(slots[0]),lower=scriptValue(slots[1]),upper=scriptValue(slots[2]);
@@ -1449,7 +1607,7 @@ function renderTemplateContents(n,ctx){
     // \elStretchIntegral above when rendering with font tokens. Legacy
     // single-char double/triple integrals (\iint/\iiint) carry their own
     // Unicode codepoint and can use the bundled STIX upright integral glyphs.
-    const compound=selector===15&&(!ctx.fontToken&&['iint','iiint'].includes(command)||original&&!legacy);
+    const compound=lostDouble||selector===15&&(!ctx.fontToken&&['iint','iiint'].includes(command)||original&&!legacy);
     const operator=ctx.fontToken&&!compound?`\\mathop{${renderChar(decor[0],ctx)}}${sum?'\\limits':'\\nolimits'}`:`\\${command}${placement}`;
     return `${operator}${variation&0x10?`_{${lower}}`:''}${variation&0x20?`^{${upper}}`:''}{${body}}`;
   }
@@ -1535,13 +1693,15 @@ function nativeRowBreak(lineRecords,index){return `\\\\${nativeRowGap(lineRecord
 function renderCasePile(slotNodes,ctx){
   const content=slotNodes.filter(n=>!isSizeRecord(n.type)&&!isDefinition(n.type)&&n.type!==7);
   const pile=content.length===1&&content[0].type===4?content[0]:null;
-  if(!pile||pile.halign!==2||pile.valign!==1||pile.ruler?.tabs.length!==1)return null;
-  const expected=Math.min(32767,Math.max(1,Math.round((ctx.fullPointSize??12)*2*32))),tab=pile.ruler.tabs[0];
-  if(tab.position!==expected||tab.type!==0)return null;
+  if(!pile||pile.halign!==2||pile.valign!==1)return null;
+  // Accept the old automatic 2-em stop as well as default stops. Do not
+  // silently discard an unrelated, explicitly authored ruler on editing.
+  if(pile.ruler){
+    const expected=Math.min(32767,Math.max(1,Math.round((ctx.fullPointSize??12)*2*32))),[tab]=pile.ruler.tabs;
+    if(pile.ruler.tabs.length!==1||tab.position!==expected||tab.type!==0)return null;
+  }
   const lines=pile.children.filter(child=>child.type===1);
-  // The cases encoder emits a native pile with this ruler only when explicit
-  // row spacing is present. Otherwise it emits a matrix.
-  if(!lines.slice(1).some(line=>line.lineSpacing))return null;
+  if(lines[0]?.lineSpacing||!lines.slice(1).some(line=>line.lineSpacing))return null;
   const rows=[];for(const line of lines){const local={...ctx,currentRuler:line.ruler||pile.ruler},latex=renderNodes(line.children,local),parts=rulerParts(latex,ctx);if(parts.length!==2)return null;rows.push(parts.join('&'));}
   return `\\begin{cases}${rows.map((row,index)=>row+(index<rows.length-1?nativeRowBreak(lines,index):'')).join('')}\\end{cases}`;
 }
@@ -1583,7 +1743,11 @@ function renderNodes(nodes,ctx,{top=false}={}){
     const n=nodes[i];
     if(n.type===1)out.push(renderLine(n,ctx));
     else if(n.type===2){
-      if(!ctx.fontToken&&textCharacter(n)){
+      if(!ctx.fontToken&&n.options===0x80){
+        let literal=escapedText(String.fromCharCode(n.code));
+        while(nodes[i+1]?.type===2&&nodes[i+1].options===0x80)literal+=escapedText(String.fromCharCode(nodes[++i].code));
+        out.push(editableColor('\\text{'+literal+'}',ctx.charColors.get(n.start),ctx));
+      }else if(!ctx.fontToken&&textCharacter(n)){
         const color=ctx.charColors.get(n.start);
         let typeface=eastAsianTypeface(n),end=i+1;
         while(textCharacter(nodes[end])&&ctx.charColors.get(nodes[end].start)===color){
@@ -1595,7 +1759,7 @@ function renderNodes(nodes,ctx,{top=false}={}){
           end++;
         }
         const run=nodes.slice(i,end);
-        if(typeface!==null){
+        if(typeface!==null||run.some(c=>c.code===0x20)){
           const text=run.map(c=>escapedText(String.fromCharCode(c.code))).join('');
           out.push(editableColor(`\\text{${text}}`,color,ctx));
         }else{
@@ -1749,7 +1913,10 @@ export function oleLatex(ole){return nativeLatex(inspectOle(ole).parsed);}
 /** Render-only glyph callback, separate from editable LaTeX. Font and size
  * metadata is consumed by the native-font renderer rather than discarded. */
 export function oleRenderLatex(ole,fontToken,options={}){
-  const {parsed}=inspectOle(ole),nodes=displayRecords(parsed,'render',options),ctx={...decoderContext(parsed),...options,fontToken};
+  return nativeRenderLatex(inspectOle(ole).parsed,fontToken,options);
+}
+export function nativeRenderLatex(parsed,fontToken,options={}){
+  const nodes=displayRecords(parsed,'render',options),ctx={...decoderContext(parsed),...options,fontToken};
   return renderNodes(nodes,ctx,{top:true});
 }
 
@@ -1761,6 +1928,7 @@ export function editCharacters(ole,replacements){
     const offset=Number(offsetText),old=allowed.get(offset);
     if(!old||typeof value!=='string'||[...value].length!==1||value.codePointAt(0)>65535)throw Error('Invalid character replacement');
     if(value.charCodeAt(0)===old.code)continue;
+    if(old.options&0xc0)previewError('Unparsed/bad input character styling is unsupported',{recordType:2});
     if(!changed)nativeLatex(parsed);
     const category=characterCategory(value);
     if(!category||category!==characterCategory(String.fromCharCode(old.code)))throw Error('Preserve font styles: replace a digit with a digit, a Latin letter with a Latin letter, or a Greek letter with a Greek letter');

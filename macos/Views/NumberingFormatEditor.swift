@@ -220,23 +220,17 @@ struct NumberingFormatEditor: View {
     }
 
     private func statusCard(_ model: DocumentNumberingPresentation) -> some View {
-        let cardShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 6) {
-                Label {
-                    Text(label("当前公式编号", "Current equation"))
-                } icon: {
-                    Image(systemName: "number.square")
-                        .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(.tint)
-                }
-                .font(.system(size: 12, weight: .semibold))
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .center, spacing: 7) {
+                WorkbenchSectionBadgeIcon(systemName: "number.square", tint: .accentColor, size: 20)
+                Text(label("当前公式编号", "Current equation"))
+                    .font(.system(size: 12, weight: .semibold))
                 Spacer(minLength: 4)
                 if !field.disabled { scopeTag }
             }
 
             if invalid {
-                Text(bridge.t("格式无效：包含一个 #E 序号，章、节和序号各用一次；数字需在 1–32767 之间。"))
+                Text(t("格式无效：包含一个 #E 序号，章、节和序号各用一次；数字需在 1–32767 之间。"))
                     .font(.caption)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
@@ -261,15 +255,22 @@ struct NumberingFormatEditor: View {
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .background(
+                                WorkbenchSurface.recessedFill(colorScheme),
+                                in: RoundedRectangle(cornerRadius: WorkbenchMetrics.compactCornerRadius, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: WorkbenchMetrics.compactCornerRadius, style: .continuous)
+                                    .strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
+                            }
                             .textSelection(.enabled)
-                            .help(bridge.t("原格式"))
+                            .help(t("原格式"))
                     }
                 }
             }
 
             if hasPendingNumberingChange {
-                Label(bridge.t("尚未写入 Word：请点击“更新公式”。"), systemImage: "exclamationmark.circle.fill")
+                Label(t("尚未写入 Word：请点击“更新公式”。"), systemImage: "exclamationmark.circle.fill")
                     .font(.caption2)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
@@ -278,7 +279,8 @@ struct NumberingFormatEditor: View {
             if let number = snapshot.numbering,
                snapshot.wordSessionActive && !snapshot.wordSessionIsInsertion && number.actualNumber == nil {
                 Button(t("为当前公式添加编号")) { bridge.invoke("nativeApplyNumberingFormat") }
-                    .controlSize(.small)
+                    .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 9))
+                    .font(.system(size: 11.5, weight: .medium))
                     .disabled(field.disabled)
             }
 
@@ -307,26 +309,15 @@ struct NumberingFormatEditor: View {
         }
         .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(colorScheme == .dark ? 0.36 : 0.42), in: cardShape)
-        .overlay {
-            cardShape
-                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
+        .workbenchCard(cornerRadius: WorkbenchMetrics.cardCornerRadius)
     }
 
     private func placementAndNumberingCard(_ model: DocumentNumberingPresentation) -> some View {
-        let cardShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 6) {
-                Label {
-                    Text(label("位置与编号", "Placement & numbering"))
-                } icon: {
-                    Image(systemName: "list.number")
-                        .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(.tint)
-                }
-                .font(.system(size: 12, weight: .semibold))
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 7) {
+                WorkbenchSectionBadgeIcon(systemName: "list.number", tint: .blue, size: 20)
+                Text(label("位置与编号", "Placement & numbering"))
+                    .font(.system(size: 12, weight: .semibold))
                 Spacer(minLength: 4)
                 NumberingHelpPopoverButton(
                     title: label("编号与格式说明", "Numbering & format guide"),
@@ -360,15 +351,15 @@ struct NumberingFormatEditor: View {
                     presets.contains(where: { $0.0 == draft }) ? draft : "custom"
                 }, set: { value in if value != "custom" { editFormat(value) } })) {
                     ForEach(presets, id: \.0) { Text($0.1).tag($0.0) }
-                    Text(bridge.t("自定义")).tag("custom")
+                    Text(t("自定义")).tag("custom")
                 }
                 .controlSize(.small)
                 .disabled(field.disabled)
 
-                TextField(bridge.t("自定义编号格式"), text: Binding(get: { draft }, set: editFormat), prompt: Text("(#C1.#E1)"))
+                TextField(t("自定义编号格式"), text: Binding(get: { draft }, set: editFormat), prompt: Text("(#C1.#E1)"))
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.callout, design: .monospaced))
-                    .accessibilityLabel(bridge.t("自定义编号格式"))
+                    .accessibilityLabel(t("自定义编号格式"))
                     .disabled(field.disabled)
 
                 if model.showsRestoreDefault, let defaultFormat = snapshot.documentNumberFormat {
@@ -388,25 +379,23 @@ struct NumberingFormatEditor: View {
             }
 
             if snapshot.canArrange {
-                Divider()
+                Rectangle()
+                    .fill(WorkbenchSurface.subtleSeparator(colorScheme))
+                    .frame(height: 0.5)
                 VStack(alignment: .leading, spacing: 6) {
                     Toggle(t("应用到文档全部独立公式"), isOn: Binding(get: { snapshot.arrangeAll }, set: { bridge.action("arrangeAll", ["value": $0]) }))
                         .font(.caption)
                         .toggleStyle(.checkbox)
                     Button(t("另存编排后的 Word 副本…")) { bridge.action("click", ["id": "arrange"]) }
-                        .controlSize(.small)
+                        .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 9))
+                        .font(.system(size: 11.5, weight: .medium))
                         .disabled(snapshot.busy)
                 }
             }
         }
         .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(colorScheme == .dark ? 0.30 : 0.34), in: cardShape)
-        .overlay {
-            cardShape
-                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
+        .workbenchCard(cornerRadius: WorkbenchMetrics.cardCornerRadius)
     }
 
     @ViewBuilder
@@ -419,7 +408,11 @@ struct NumberingFormatEditor: View {
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
-                    .background(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07), in: Capsule())
+                    .background(WorkbenchSurface.recessedFill(colorScheme), in: Capsule(style: .continuous))
+                    .overlay {
+                        Capsule(style: .continuous)
+                            .strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
+                    }
             }
             .font(.caption)
         } else if !modeField.options.isEmpty {
@@ -465,17 +458,17 @@ struct NumberingFormatEditor: View {
 
     private func counterField(_ counter: EditorField) -> some View {
         HStack(spacing: 6) {
-            Text(bridge.t(counter.label))
+            Text(t(counter.label))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize()
-            TextField(bridge.t(counter.label), text: bridge.fieldBinding(counter.id, fallback: counter.value))
+            TextField(t(counter.label), text: bridge.fieldBinding(counter.id, fallback: counter.value))
                 .textFieldStyle(.roundedBorder)
                 .font(.system(.callout, design: .rounded))
                 .monospacedDigit()
                 .multilineTextAlignment(.trailing)
                 .disabled(counter.disabled)
-                .accessibilityLabel(bridge.t(counter.label))
+                .accessibilityLabel(t(counter.label))
         }
         .frame(maxWidth: .infinity)
     }
@@ -485,7 +478,7 @@ struct NumberingFormatEditor: View {
         switch badge {
         case .current(let value):
             adaptiveNumberCapsule(value, emphasized: false)
-                .accessibilityLabel(bridge.t("文档中的编号"))
+                .accessibilityLabel(t("文档中的编号"))
                 .accessibilityValue(value)
         case .transition(let from, let to):
             HStack(spacing: 7) {
@@ -497,11 +490,11 @@ struct NumberingFormatEditor: View {
                 adaptiveNumberCapsule(to, emphasized: true)
             }
             .accessibilityElement(children: .combine)
-            .accessibilityLabel(bridge.t("格式预览"))
+            .accessibilityLabel(t("格式预览"))
             .accessibilityValue("\(from) → \(to)")
         case .preview(let value):
             adaptiveNumberCapsule(value, emphasized: true)
-                .accessibilityLabel(bridge.t("格式预览"))
+                .accessibilityLabel(t("格式预览"))
                 .accessibilityValue(value)
         case .status(let text):
             Text(text)
@@ -509,26 +502,30 @@ struct NumberingFormatEditor: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .background(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06), in: Capsule())
+                .background(WorkbenchSurface.recessedFill(colorScheme), in: Capsule(style: .continuous))
+                .overlay {
+                    Capsule(style: .continuous)
+                        .strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
+                }
         }
     }
 
     private func adaptiveNumberCapsule(_ value: String, emphasized: Bool, muted: Bool = false) -> some View {
         let style = NumberingBadgeStyle.resolve(colorScheme: colorScheme, emphasized: emphasized)
         let fill: Color = muted
-            ? Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06)
+            ? WorkbenchSurface.recessedFill(colorScheme)
             : Color.accentColor.opacity(style.fillOpacity)
         let border: Color = muted
-            ? Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10)
+            ? WorkbenchSurface.hairlineBorder(colorScheme)
             : Color.accentColor.opacity(style.borderOpacity)
         return Text(value)
             .font(.system(size: muted ? 16 : 19, weight: .semibold, design: .rounded).monospacedDigit())
             .foregroundStyle(muted ? .secondary : .primary)
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
-            .background(fill, in: Capsule())
+            .background(fill, in: Capsule(style: .continuous))
             .overlay {
-                Capsule()
+                Capsule(style: .continuous)
                     .strokeBorder(border, lineWidth: 0.75)
                     .allowsHitTesting(false)
             }
@@ -546,11 +543,11 @@ struct NumberingFormatEditor: View {
         ))
         result.append((
             label("章与节计数", "Chapter & section"),
-            bridge.t("章、节来自当前位置的编号字段；修改后从当前公式重新起号，无需先给 Word 标题分章。")
+            t("章、节来自当前位置的编号字段；修改后从当前公式重新起号，无需先给 Word 标题分章。")
         ))
         result.append((
             label("格式占位符", "Format tokens"),
-            bridge.t("#C 为章、#S 为节、#E 为公式；1 为数字，A/a 为字母，I/i 为罗马数字。")
+            t("#C 为章、#S 为节、#E 为公式；1 为数字，A/a 为字母，I/i 为罗马数字。")
         ))
         if let defaultFormat = snapshot.documentNumberFormat {
             result.append((
@@ -605,11 +602,11 @@ struct NumberingFormatEditor: View {
 
     private func statusPill(_ text: String, tint: Color) -> some View {
         Text(text)
-            .font(.caption2.weight(.medium))
+            .font(.system(size: 10, weight: .medium))
             .foregroundStyle(tint)
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 6.5)
             .padding(.vertical, 2)
-            .background(tint.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
+            .background(tint.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Capsule(style: .continuous))
     }
 
     private func refreshPreview() {

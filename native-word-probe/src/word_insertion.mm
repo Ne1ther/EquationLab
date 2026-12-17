@@ -4,6 +4,7 @@
 #include "word_document_requests.hpp"
 #include "word_temporary_files.hpp"
 #include "native_poll.hpp"
+#include "word_open_retry.hpp"
 #include "word_document_encoding.hpp"
 #include <cstring>
 #include <cerrno>
@@ -22,7 +23,6 @@ static constexpr auto ELWordInsertionOutcomeUnconfirmed=WordInsertionOutcome::Un
 // used by existing OLE edits. No network wait runs on Word's main thread.
 id EquationLabTransportRequest(NSString*,NSDictionary*,void(^)(NSDictionary*,NSError*));
 void EquationLabTransportLaunch(NSString*,void(^)(NSError*));
-bool EquationLabTransportConnectionRefused(NSError*);
 void EquationLabDiscardDocumentParts();
 
 @interface ELWordInsertion : NSObject
@@ -34,7 +34,9 @@ void EquationLabDiscardDocumentParts();
 @property(nonatomic,strong) NSDate* documentRequestCheckedAt;
 @property(nonatomic) NSUInteger documentRequestFailures;
 @property(nonatomic,strong) NSDate* deadline;
-@property(nonatomic,strong) NSDate* serviceWakeDeadline;
+@property(nonatomic) NSTimeInterval serviceWakeDeadline;
+@property(nonatomic) BOOL wakeAttempted;
+@property(nonatomic) BOOL openInFlight;
 @property(nonatomic,strong) NSData* fragment;
 @property(nonatomic,strong) NSURL* fragmentFile;
 @property(nonatomic) int fragmentDescriptor;
@@ -99,8 +101,7 @@ static constexpr NSUInteger MaximumAcknowledgementAttempts=5;
 static constexpr NSTimeInterval AcknowledgementDeadlineSeconds=50.0;
 static constexpr NSTimeInterval AcknowledgementRetryDelays[]={0.25,0.5,1.0,2.0};
 static constexpr NSUInteger MaximumRememberedAcknowledgements=64;
-static constexpr NSUInteger MaximumOpenRetries=8;
-static constexpr NSTimeInterval ServiceWakeSeconds=10.0;
+static constexpr NSTimeInterval ServiceWakeSeconds=20.0;
 static constexpr NSTimeInterval EditorLaunchSeconds=15.0;
 static constexpr NSTimeInterval DeliveryCleanupSeconds=20.0;
 static constexpr NSTimeInterval ClaimCleanupSeconds=30.0;
@@ -121,6 +122,12 @@ static void logInsertionFailure(const char* phase,NSInteger code,NSError* error=
     static os_log_t log=os_log_create("app.equationlab.mac","WordHostInsertion");
     os_log_error(log,"insertion phase=%{public}s result=%ld domain=%{public}@ detail=%ld",
                  phase,static_cast<long>(code),error.domain?:@"",static_cast<long>(error.code));
+}
+
+static void logInsertionOpen(const char* phase,NSUInteger retries,NSError* error=nil){
+    static os_log_t log=os_log_create("app.equationlab.mac","WordHostInsertion");
+    os_log_info(log,"insertion phase=%{public}s retries=%lu domain=%{public}@ detail=%ld",
+                phase,static_cast<unsigned long>(retries),error.domain?:@"",static_cast<long>(error.code));
 }
 
 static NSDictionary* insertionPollBody(NSString* ticket,NSString* session,BOOL replay) {
@@ -335,7 +342,12 @@ static void queueAcknowledgement(NSString* ticket,NSString* session,ELWordInsert
 
 @implementation ELWordInsertion
 - (void)checkServiceWakeDeadline {
-    if(isCurrentInsertion(self)&&!self.ticket&&self.serviceWakeDeadline.timeIntervalSinceNow<=0)endInsertion(self,1,false);
+    // Bound the wait for LaunchServices and the start of each retry. A request
+    // already parsing a large snapshot has its own NSURLSession deadline.
+    if(isCurrentInsertion(self)&&!self.ticket&&!self.openInFlight&&self.serviceWakeDeadline&&
+       NSProcessInfo.processInfo.systemUptime>=self.serviceWakeDeadline){
+        logInsertionFailure("open-retry-timeout",1);endInsertion(self,1,false);
+    }
 }
 - (void)checkEditorLaunchDeadline {
     if(isCurrentInsertion(self)&&self.editorLaunchDeadline&&self.editorLaunchDeadline.timeIntervalSinceNow<=0){
@@ -343,14 +355,17 @@ static void queueAcknowledgement(NSString* ticket,NSString* session,ELWordInsert
     }
 }
 - (void)retryOpenWithBody:(NSDictionary*)body {
+    [self checkServiceWakeDeadline];
     if(!isCurrentInsertion(self))return;
-    if(self.openRetries>=MaximumOpenRetries||self.serviceWakeDeadline.timeIntervalSinceNow<=0){endInsertion(self,1,false);return;}
+    const int delayMs=self.openRetries==0?250:self.openRetries==1?500:1000;
     self.openRetries++;
     __weak ELWordInsertion* weak=self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(),^{[weak openWithBody:body];});
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,delayMs*NSEC_PER_MSEC),dispatch_get_main_queue(),^{[weak openWithBody:body];});
 }
 - (void)openWithBody:(NSDictionary*)body {
+    [self checkServiceWakeDeadline];
     if(!isCurrentInsertion(self))return;
+    self.openInFlight=YES;
     __weak ELWordInsertion* opening=self;
     // Keep the callback alive after cancellation to retire any ticket the
     // service issued just before Word cancelled the open.
@@ -360,14 +375,40 @@ static void queueAcknowledgement(NSString* ticket,NSString* session,ELWordInsert
         BOOL valid=ticket.length==64&&[ticket rangeOfCharacterFromSet:invalid].location==NSNotFound;
         BOOL replay=[result[@"insertionReplay"] isEqual:@YES];
         if(!isCurrentInsertion(self)){if(valid)retireInsertionTicket(ticket,self.session,self.generation,replay);return;}
-        self.request=nil;
+        self.request=nil;self.openInFlight=NO;
         if(error||!valid){
-            if(!EquationLabTransportConnectionRefused(error)){
-                logInsertionFailure("open",1,error);endInsertion(self,1,false);return;
+            using namespace bridge_probe::word_open;
+            const auto action=recovery(error,Kind::Insertion);
+            if(action==Recovery::Fail){
+                logInsertionFailure(error?"open":"open-invalid-ticket",1,error);endInsertion(self,1,false);return;
             }
-            if(self.serviceWakeDeadline){[self retryOpenWithBody:body];return;}
-            self.serviceWakeDeadline=[NSDate dateWithTimeIntervalSinceNow:ServiceWakeSeconds];
             __weak ELWordInsertion* weak=self;
+            if(!self.serviceWakeDeadline){
+                self.serviceWakeDeadline=NSProcessInfo.processInfo.systemUptime+ServiceWakeSeconds;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,ServiceWakeSeconds*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+                    [weak checkServiceWakeDeadline];
+                });
+            }
+            [self checkServiceWakeDeadline];
+            if(!isCurrentInsertion(self))return;
+            if(action==Recovery::Retry||self.wakeAttempted){
+                logInsertionOpen("open-retry",self.openRetries,error);
+                [self retryOpenWithBody:body];return;
+            }
+            self.wakeAttempted=YES;
+            if(action==Recovery::Reconnect){
+                // A stale keep-alive socket can break while the service is
+                // healthy. Reconnect even if LaunchServices stalls or fails.
+                logInsertionOpen("open-reconnect",self.openRetries,error);
+                [self retryOpenWithBody:body];
+                launchInsertion(@"equationlab://wake",^(NSError* wakeError){
+                    ELWordInsertion* state=weak;
+                    if(wakeError&&isCurrentInsertion(state)&&!state.ticket)
+                        logInsertionOpen("wake-during-reconnect",state.openRetries,wakeError);
+                });
+                return;
+            }
+            logInsertionOpen("open-wake",self.openRetries,error);
             launchInsertion(@"equationlab://wake",^(NSError* wakeError){
                 ELWordInsertion* state=weak;if(!isCurrentInsertion(state))return;
                 [state checkServiceWakeDeadline];
@@ -375,12 +416,15 @@ static void queueAcknowledgement(NSString* ticket,NSString* session,ELWordInsert
                 if(wakeError){logInsertionFailure("wake-service",2,wakeError);endInsertion(state,2,false);return;}
                 [state retryOpenWithBody:body];
             });
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,ServiceWakeSeconds*NSEC_PER_SEC),dispatch_get_main_queue(),^{
-                [weak checkServiceWakeDeadline];
-            });
             return;
         }
+        if(self.openRetries)logInsertionOpen("open-recovered",self.openRetries);
         self.ticket=ticket;self.replayDelivery=replay;
+        // A long cold parse plus a retry may outlive an App-initiated request.
+        // Do not launch an editor after its cancellation watch has expired.
+        if(self.documentRequestId.length&&self.documentRequestWatchUntil.timeIntervalSinceNow<=0){
+            logInsertionOpen("open-request-expired",self.openRetries);endInsertion(self,0,true);return;
+        }
         NSString* url=[@"equationlab://word-edit/" stringByAppendingString:ticket];
         if(self.documentRequestId.length)url=[url stringByAppendingFormat:@"?request=%@",self.documentRequestId];
         self.editorLaunchDeadline=[NSDate dateWithTimeIntervalSinceNow:EditorLaunchSeconds];
@@ -415,8 +459,9 @@ static void queueAcknowledgement(NSString* ticket,NSString* session,ELWordInsert
     // An App request can be cancelled before its delayed URL is delivered.
     // Bound the watch to that request's TTL; ordinary long editing sessions
     // must outlive the short-lived request catalog record.
-    const BOOL watchingRequest=self.documentRequestId.length&&self.documentRequestWatchUntil.timeIntervalSinceNow>0;
-    if(watchingRequest&&(!self.documentRequestCheckedAt||self.documentRequestCheckedAt.timeIntervalSinceNow< -0.5)){
+    const BOOL watchingRequest=self.documentRequestId.length&&(!self.documentRequestCheckedAt||
+        self.documentRequestFailures||self.documentRequestWatchUntil.timeIntervalSinceNow>0);
+    if(watchingRequest&&(!self.documentRequestCheckedAt||self.documentRequestFailures||self.documentRequestCheckedAt.timeIntervalSinceNow< -0.5)){
         self.documentRequestCheckedAt=NSDate.date;__weak ELWordInsertion* weak=self;
         self.request=EquationLabTransportRequest(@"/api/native-document-status",@{@"requestId":self.documentRequestId},^(NSDictionary* status,NSError* error){
             ELWordInsertion* state=weak;if(!state||state.ended||state!=insertion)return;state.request=nil;

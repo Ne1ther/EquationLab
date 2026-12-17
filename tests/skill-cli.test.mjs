@@ -161,7 +161,7 @@ test('Skill create defaults to compact inline, accepts document and equation ove
     { index: 1, expectedNativeSha256: rows[1].nativeSha256, latex: 'x_i', compactInline: true },
   ] }));
   const edited = join(dir, 'edited.docx');
-  await execFileAsync('sh', [join(repoRoot, 'skills/equation-lab/scripts/run'), 'cli', 'edit-batch', input, spec, edited]);
+  await runSkill(['edit-batch', input, spec, edited]);
   const revised = await inspect(edited);
   assert.equal(revised[1].wordPreview.oldFrame.height, 9.75);
   assert.equal(revised[0].nativeSha256, rows[0].nativeSha256);

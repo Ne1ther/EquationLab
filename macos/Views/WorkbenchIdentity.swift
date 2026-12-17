@@ -381,7 +381,7 @@ struct InterfaceLanguageMenu: View {
             .fixedSize(horizontal: true, vertical: false)
         }
         .menuStyle(.borderlessButton)
-        .modifier(WorkbenchMenuSurface()).fixedSize()
+        .modifier(WorkbenchMenuSurface(horizontalPadding: 6, borderless: true)).fixedSize()
         .help(bridge.t("界面语言"))
         .accessibilityLabel(bridge.t("界面语言"))
     }
@@ -418,7 +418,7 @@ struct InterfaceAppearanceMenu: View {
                 .frame(width: 18, height: 18)
         }
         .menuStyle(.borderlessButton)
-        .modifier(WorkbenchMenuSurface())
+        .modifier(WorkbenchMenuSurface(horizontalPadding: 6, borderless: true))
         .fixedSize()
         .help(tooltipText)
         .accessibilityLabel(language.text("外观"))

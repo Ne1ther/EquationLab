@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {TeXFont} from 'mathjax-full/js/output/svg/fonts/tex.js';
 import sharp from 'sharp';
-import {inspectOle,oleLatex,replaceOleLatex} from '../src/native.mjs';
+import {inspectOle,oleLatex,replaceOleLatex,wrapNative} from '../src/native.mjs';
 import {hash} from '../src/document.mjs';
 import {makeNewOle} from '../src/new-formula.mjs';
 import {renderNative,nativePdf} from '../src/font-renderer.mjs';
@@ -46,15 +46,36 @@ test('All 52 regular math capitals share their TeX outlines across SVG, PNG and 
  const directory=await mkdtemp(join(tmpdir(),'equationlab-capitals-'));
  t.after(()=>rm(directory,{recursive:true,force:true}));
  const font=new TeXFont();
- // Native streams captured before the preview change (v0.8.6). The BMP
- // mathcal exceptions already use Cambria Math alongside Euclid Math One.
+ // Equation Lab 0.8.8 build 126 emits the original v0.8.6 streams below.
+ // Preserve those inputs independently of the current Windows-compatible
+ // writer, including the eight Cambria Math BMP exceptions in mathcal.
+ const historical={
+  mathbb:
+   'HAAAAAIAIsOCAQAAVADjAFDxVQAAAAAADADjAAUBAAYFRFNNVDYAABNXaW5BbGxCYXNpY0NvZGVQYWdlcwARBVRpbWVz'+
+   'IE5ldyBSb21hbgARA1N5bWJvbAARBUNvdXJpZXIgTmV3ABEETVQgRXh0cmEAEgAIIS9Fj0QvQVD0EA9HX0FQ8h8eQVD0'+
+   'FQ9BAPRF9CX0j0JfQQD0EA9DX0EA9I9F9CpfSPSPQQD0EA9A9I9Bf0j0EA9BKl9EX0X0X0X0X0EPDAEAAQABAgICAgAC'+
+   'AAEBAQADAAEABAAAE0V1Y2xpZE1hdGgyABEGRXVjbGlkIE1hdGggVHdvAAgFAAoBAAIEf4DwQQIEf4HwQgIEf4LwQwIE'+
+   'f4PwRAIEf4TwRQIEf4XwRgIEf4bwRwIEf4fwSAIEf4jwSQIEf4nwSgIEf4rwSwIEf4vwTAIEf4zwTQIEf43wTgIEf47w'+
+   'TwIEf4/wUAIEf5DwUQIEf5HwUgIEf5LwUwIEf5PwVAIEf5TwVQIEf5XwVgIEf5bwVwIEf5fwWAIEf5jwWQIEf5nwWgAA',
+  mathcal:
+   'HAAAAAIAIsOMAQAAVADjAFDxVQAAAAAADADjAAUBAAYFRFNNVDYAABNXaW5BbGxCYXNpY0NvZGVQYWdlcwARBVRpbWVz'+
+   'IE5ldyBSb21hbgARA1N5bWJvbAARBUNvdXJpZXIgTmV3ABEETVQgRXh0cmEAEgAIIS9Fj0QvQVD0EA9HX0FQ8h8eQVD0'+
+   'FQ9BAPRF9CX0j0JfQQD0EA9DX0EA9I9F9CpfSPSPQQD0EA9A9I9Bf0j0EA9BKl9EX0X0X0X0X0EPDAEAAQABAgICAgAC'+
+   'AAEBAQADAAEABAAAE0V1Y2xpZE1hdGgxABEGRXVjbGlkIE1hdGggT25lAAgFABEFQ2FtYnJpYSBNYXRoAAgGAAoBAAIE'+
+   'fwDxQQIAfiwhAgR/AvFDAgR/A/FEAgB+MCECAH4xIQIEfwbxRwIAfgshAgB+ECECBH8J8UoCBH8K8UsCAH4SIQIAfjMh'+
+   'AgR/DfFOAgR/DvFPAgR/D/FQAgR/EPFRAgB+GyECBH8S8VMCBH8T8VQCBH8U8VUCBH8V8VYCBH8W8VcCBH8X8VgCBH8Y'+
+   '8VkCBH8Z8VoAAA=='
+ };
  for(const [macro,family,sha] of [
   ['mathbb','MathJax AMS','20a72d0cd9990bf11f90d0c6f59b1a72a080e490858b107156a3e94dc254c6e1'],
   ['mathcal','MathJax Calligraphic','5253ddc7899afd0fe509a04633f4a453c6d81376c30fa6e21be27b54478e8d47']
  ]){
-  const ole=makeNewOle('\\'+macro+'{ABCDEFGHIJKLMNOPQRSTUVWXYZ}'),before=Buffer.from(ole);
+  const ole=wrapNative(Buffer.from(historical[macro],'base64')),before=Buffer.from(ole);
   assert.equal(hash(inspectOle(ole).native),sha);
   const preview=await renderNative(ole);
+  const current=makeNewOle('\\'+macro+'{ABCDEFGHIJKLMNOPQRSTUVWXYZ}');
+  assert.deepEqual(await renderNative(current),preview,macro+' old and new outlines, raster and geometry');
+  assert.deepEqual(replaceOleLatex(current,oleLatex(current)),current);
   assert.deepEqual(preview.faces.map(f=>f.font),[family]);
   assert.deepEqual(preview.warnings,[]);
   assert.doesNotMatch(preview.svg,/<text\b|data-mjx-error/);

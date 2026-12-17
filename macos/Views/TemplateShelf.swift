@@ -4,12 +4,27 @@ import AppKit
 private struct ShelfCategory: Identifiable { let id: String }
 
 private enum TemplateArtwork {
-    static let images: [String: NSImage] = {
-        guard let root = Bundle.main.resourceURL?.appendingPathComponent("template-previews"),
+    private static let root: URL? = Bundle.main.resourceURL?.appendingPathComponent("template-previews")
+    private static let manifest: [String: String] = {
+        guard let root,
               let data = try? Data(contentsOf: root.appendingPathComponent("index.json")),
               let names = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
-        return names.compactMapValues { NSImage(contentsOf: root.appendingPathComponent($0)) }
+        return names
     }()
+    private static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 96
+        return cache
+    }()
+
+    static func image(for id: String) -> NSImage? {
+        let key = id as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        guard let root, let filename = manifest[id],
+              let image = NSImage(contentsOf: root.appendingPathComponent(filename)) else { return nil }
+        cache.setObject(image, forKey: key)
+        return image
+    }
 }
 
 enum TemplateShelfOrder {
@@ -156,7 +171,42 @@ private struct FavoriteShelf: View {
 
     var body: some View {
         if store.favorites.isEmpty {
-            Text(t("收藏常用公式后，可在这里快速插入。")).font(.caption).foregroundStyle(.secondary).frame(height: 100)
+            let amberTint = WorkbenchIconPalette.color(for: .favorite, colorScheme: colorScheme)
+            let emptyShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(amberTint.opacity(colorScheme == .dark ? 0.18 : 0.11))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(amberTint.opacity(colorScheme == .dark ? 0.28 : 0.18), lineWidth: 0.6)
+                        }
+                    Image(systemName: "star")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(amberTint)
+                }
+                .frame(width: 32, height: 32)
+                .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(t("暂无收藏"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text(t("收藏常用公式后，可在这里快速插入。"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity)
+            .frame(height: 86)
+            .background(WorkbenchSurface.recessedFill(colorScheme), in: emptyShape)
+            .overlay {
+                emptyShape.strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
+            }
+            .frame(height: 100)
         } else {
             HorizontalToolStrip(title: t("收藏"), items: store.favorites, height: 100, itemWidth: 117,
                                 previousLabel: t("向左翻页"), nextLabel: t("向右翻页")) { item in
@@ -168,17 +218,33 @@ private struct FavoriteShelf: View {
                                     colorScheme: colorScheme,
                                     surfacePreference: SidebarThumbnailSurface(rawValue: thumbnailSurfaceRaw) ?? .soft,
                                     selected: false, reduceMotion: reduceMotion
-                                ).frame(width: 85, height: 46)
-                            } else { Image(systemName: "function").font(.title2).frame(width: 85, height: 46) }
+                                ).frame(width: 87, height: 46)
+                            } else {
+                                Image(systemName: "function")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 87, height: 46)
+                                    .background(
+                                        WorkbenchSurface.recessedFill(colorScheme),
+                                        in: RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
+                                    )
+                            }
                             Text(item.title ?? t("收藏 \(item.id + 1)"))
-                                .font(.caption2).foregroundStyle(.secondary).lineLimit(1).frame(width: 85)
-                        }.padding(10)
-                    }.buttonStyle(WorkbenchButtonStyle(surface: true))
-                        .disabled(disabled)
-                        .help(item.title ?? item.latex)
-                        .contextMenu {
-                            FavoriteManagementMenu(bridge: bridge, item: item, english: language.usesEnglish)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(width: 87)
                         }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 8)
+                    }
+                    .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 0, cornerRadius: WorkbenchMetrics.cardCornerRadius))
+                    .disabled(disabled)
+                    .help(item.title ?? item.latex)
+                    .contextMenu {
+                        FavoriteManagementMenu(bridge: bridge, item: item, english: language.usesEnglish)
+                    }
             }
         }
     }
@@ -290,7 +356,11 @@ struct TemplateShelf: View, Equatable {
             .help(catalogTitle)
             .accessibilityLabel(catalogTitle)
 
-            Divider().frame(height: 15).padding(.horizontal, density == .tight ? 0 : (density == .compactActions ? 1 : 2))
+            Rectangle()
+                .fill(WorkbenchSurface.subtleSeparator(colorScheme))
+                .frame(width: 1, height: 15)
+                .padding(.horizontal, density == .tight ? 1 : (density == .compactActions ? 2 : 3))
+                .accessibilityHidden(true)
 
             HStack(spacing: density == .tight ? 1 : 2) {
                 Button { bridge.showRuler.toggle() } label: {
@@ -310,7 +380,9 @@ struct TemplateShelf: View, Equatable {
                 .accessibilityLabel(t("公式菜单"))
 
                 Button { bridge.action("editorCommand", ["command": "undo"]) } label: {
-                    Image(systemName: "arrow.uturn.backward").frame(width: iconWidth)
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: iconWidth)
                 }
                 .buttonStyle(WorkbenchButtonStyle(horizontalPadding: iconPadding))
                 .help(t("撤销"))
@@ -318,7 +390,9 @@ struct TemplateShelf: View, Equatable {
                 .disabled(snapshot.busy || !snapshot.canUndo)
 
                 Button { bridge.action("editorCommand", ["command": "redo"]) } label: {
-                    Image(systemName: "arrow.uturn.forward").frame(width: iconWidth)
+                    Image(systemName: "arrow.uturn.forward")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: iconWidth)
                 }
                 .buttonStyle(WorkbenchButtonStyle(horizontalPadding: iconPadding))
                 .help(t("重做"))
@@ -343,7 +417,7 @@ struct TemplateShelf: View, Equatable {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 9) {
             ViewThatFits(in: .horizontal) {
                 shelfTopBar(.full)
                 shelfTopBar(.compactActions)
@@ -363,20 +437,21 @@ struct TemplateShelf: View, Equatable {
                 FavoriteShelf(bridge: bridge, store: bridge.favoriteListStore, language: snapshot.language,
                               disabled: snapshot.favoritesDisabled)
             } else {
-                HorizontalToolStrip(title: t("工具分类"), items: visibleCategories.map { ShelfCategory(id: $0) }, height: 30, itemWidth: 90, spacing: 4, revealID: snapshot.activeCategory,
+                HorizontalToolStrip(title: t("工具分类"), items: visibleCategories.map { ShelfCategory(id: $0) }, height: 30, itemWidth: 92, spacing: 4, revealID: snapshot.activeCategory,
                                     previousLabel: t("向左翻页"), nextLabel: t("向右翻页")) { item in
                             let category = item.id
                             let isSelected = snapshot.activeCategory == category
                             let tapCount = categoryTapCounts[category] ?? 0
                             let iconKind = WorkbenchIconKind.forCategory(category)
                             let categoryTint = WorkbenchIconPalette.color(for: iconKind, colorScheme: colorScheme)
+                            let categoryTitle = t(category)
                             Button {
                                 if !isSelected {
                                     categoryTapCounts[category, default: 0] += 1
                                 }
                                 bridge.action("category", ["name": category])
                             } label: {
-                                HStack(spacing: 5) {
+                                HStack(spacing: 5.5) {
                                     WorkbenchIcon(
                                         kind: iconKind,
                                         tint: categoryTint,
@@ -384,12 +459,28 @@ struct TemplateShelf: View, Equatable {
                                         inverted: isSelected
                                     )
                                     .workbenchIconBounce(trigger: tapCount)
-                                    Text(t(category)).lineLimit(1)
-                                }.font(.system(size: 11, weight: .medium)).padding(.horizontal, 4).fixedSize()
+                                    // Reserve semibold width so selecting a category never shifts adjacent pills.
+                                    Text(categoryTitle)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .lineLimit(1)
+                                        .hidden()
+                                        .overlay {
+                                            Text(categoryTitle)
+                                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                                                .lineLimit(1)
+                                        }
+                                }
+                                .padding(.horizontal, 5)
+                                .fixedSize()
                             }
-                            .buttonStyle(WorkbenchButtonStyle(tint: isSelected ? .accentColor : categoryTint, selected: isSelected, filledSelection: true, cornerRadius: WorkbenchMetrics.cornerRadius))
+                            .buttonStyle(WorkbenchButtonStyle(
+                                tint: isSelected ? .accentColor : categoryTint,
+                                selected: isSelected,
+                                filledSelection: true,
+                                cornerRadius: WorkbenchMetrics.cornerRadius
+                            ))
                             .workbenchOneShotSheen(trigger: reduceMotion ? 0 : tapCount, tint: .white, cornerRadius: WorkbenchMetrics.cornerRadius)
-                            .foregroundStyle(isSelected ? .white : .primary)
+                            .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.88))
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
                 if snapshot.activeCategory == "希腊字母" {
@@ -404,34 +495,40 @@ struct TemplateShelf: View, Equatable {
                     HorizontalToolStrip(title: t("模板"), items: currentTemplates, height: 82, itemWidth: 72,
                                         previousLabel: t("向左翻页"), nextLabel: t("向右翻页")) { item in
                             let prioritizedInlineFraction = isWordInlineInsertion && TemplateShelfOrder.isSmallFraction(item)
-                            let tileShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
                             Button {
                                 if item.id == "matrix:custom" { bridge.openMatrixBuilder() }
                                 else { bridge.action("template", ["id": item.id]) }
                             } label: {
-                                VStack(spacing: 5) {
-                                    if item.id == "matrix:custom" {
-                                        CustomMatrixTileGlyph()
-                                    } else {
-                                        TemplateGlyph(item: item).frame(height: 37)
+                                VStack(spacing: 0) {
+                                    Group {
+                                        if item.id == "matrix:custom" {
+                                            CustomMatrixTileGlyph()
+                                        } else {
+                                            TemplateGlyph(item: item)
+                                        }
                                     }
+                                    .frame(width: 64, height: 44, alignment: .center)
+                                    .padding(.top, 5)
+
                                     Text(t(item.hint.isEmpty ? item.label : item.hint))
-                                        .font(.system(size: 11, weight: prioritizedInlineFraction ? .semibold : .regular))
-                                        .foregroundStyle(prioritizedInlineFraction ? Color.accentColor : Color.primary.opacity(0.74))
+                                        .font(.system(size: 10.8, weight: prioritizedInlineFraction ? .semibold : .regular))
+                                        .foregroundStyle(prioritizedInlineFraction ? Color.accentColor : Color.primary.opacity(colorScheme == .dark ? 0.78 : 0.72))
                                         .lineLimit(1)
                                         .minimumScaleFactor(0.85)
                                         .allowsTightening(true)
                                         .padding(.horizontal, 4)
+                                        .frame(width: 68, height: 18, alignment: .center)
+                                        .padding(.bottom, 5)
                                 }
                                 .frame(width: 72, height: 76)
-                                .background(prioritizedInlineFraction ? Color.accentColor.opacity(0.06) : .clear, in: tileShape)
-                                .overlay {
-                                    if prioritizedInlineFraction {
-                                        tileShape.strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.75)
-                                    }
-                                }
                             }
-                            .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 0, cornerRadius: WorkbenchMetrics.cardCornerRadius))
+                            .buttonStyle(WorkbenchButtonStyle(
+                                tint: .accentColor,
+                                selected: prioritizedInlineFraction,
+                                surface: true,
+                                horizontalPadding: 0,
+                                cornerRadius: WorkbenchMetrics.cardCornerRadius
+                            ))
                             .disabled(snapshot.readOnly)
                             .help(templateHelp(item))
                             .accessibilityHint(templateAccessibilityHint(item))
@@ -439,9 +536,15 @@ struct TemplateShelf: View, Equatable {
                 }
             }
         }
-        .padding(.horizontal, 18).padding(.top, 10).padding(.bottom, 10)
+        .padding(.horizontal, 18)
+        .padding(.top, 10)
+        .padding(.bottom, 10)
         .background(.regularMaterial)
-        .overlay(alignment: .bottom) { Divider() }
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(WorkbenchSurface.subtleSeparator(colorScheme))
+                .frame(height: 0.5)
+        }
     }
 }
 
@@ -449,7 +552,7 @@ struct TemplateGlyph: View {
     let item: FormulaTemplate
     var body: some View {
         Group {
-            if let image = TemplateArtwork.images[item.id] {
+            if let image = TemplateArtwork.image(for: item.id) {
                 // Keep the same point scale for single-letter accents. Fitting
                 // each image to the same height makes a vector's x much smaller
                 // than a dotted x and exaggerates the accents.

@@ -1,6 +1,8 @@
 # Live Word & PowerPoint operations
 
-Use a live host workflow when inserting at a cursor or slide, working with unsaved edits, setting a chapter or section at a position, inserting a REF in existing prose, or recalculating Word fields. The integration needs a running Equation Lab installation with the Word or PowerPoint add-in enabled. Choose the intended document or presentation by its actual title and location.
+Use a live host for cursor or slide insertion, unsaved changes, chapter boundaries, references within existing prose or field recalculation. Start Equation Lab and enable the relevant Office add-in. Identify the document or presentation by its title, location and active selection.
+
+`equationlab doctor` and `equationlab_doctor` report a lightweight Word connection check. A false `wordLiveBridge.connected` leaves [saved-file operations](saved-docx.md) available. A true value still requires checking the intended host and document. The headless CLI and MCP tools operate on saved copies and cannot confirm a live edit.
 
 ## Word
 
@@ -26,6 +28,9 @@ For an exact insertion inside existing prose, find the anchor in the intended Wo
 
 ## Coordination rules
 
-Use the localized labels available on the current App and Office host. Work from one verified active equation at a time. On a large document, continue with the current editable equation while the rest of the list loads; wait for complete matching number metadata before changing numbering or addressing another row.
+Use the localized labels in Equation Lab and Office. Work on one verified active equation at a time. On a large document you can edit the current equation while the list loads. Wait for complete number metadata before changing numbering or selecting another row.
 
-If the App indicates that a save is pending or unconfirmed, inspect Word or PowerPoint before reissuing the command. An OLE object update and saving the whole `.docx`/`.pptx` to disk are different events. When the user wants a deliverable on disk, save the host file and inspect or reopen that saved copy. For changes to several existing DOCX equations, prefer one saved-file `edit-batch`, `typography`, or `numbering` run whenever a copy is acceptable, then open the result in Word once for visual checks and field updates. [Saved DOCX & PPTX commands](saved-docx.md)
+1. Wait for Word or PowerPoint to confirm each write. If the save is pending or uncertain, inspect the host before retrying to prevent duplicates.
+2. For delivery on disk, save the host document after updating its OLE object. Run `equationlab inspect "/path/to/saved.docx"` or `equationlab inspect "/path/to/saved.pptx" --slide 3` to check the saved content.
+3. For a batch on an existing DOCX, use `edit --stdin`, `format` or `number` when a saved copy is acceptable. Reopen the result in Word to check pagination, run **Update Numbers**, verify the reference text and save. Use `audit` to check the saved targets.
+4. Report the document path, the affected equations or slides, host confirmation and any remaining checks.

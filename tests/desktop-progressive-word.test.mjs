@@ -82,6 +82,23 @@ test('A 112-row Word list fills offscreen thumbnails on its own from one cached 
  assert.ok(e.source.objects.every(row=>row.image));
 });
 
+test('Large Word documents only fetch the selection window and newly visible rows',async()=>{
+ const e=cachedThumbnailEditor({count:2000});
+ await e.context.loadWordThumbnails(e.ticket,e.source);
+ assert.equal(e.requests.length,8);
+ assert.deepEqual(e.requests[0],{kind:'visible',indices:[2]});
+ assert.equal(e.source.objects[1999].image,undefined);
+ e.source.visibleThumbnailIndices=new Set([1999]);
+ await e.context.loadWordThumbnails(e.ticket,e.source,[1999]);
+ assert.deepEqual(e.requests[8],{kind:'visible',indices:[1999]});
+ assert.equal(e.requests.length,9);
+ assert.ok(e.source.objects[1999].image);
+ e.context.selected=e.source.objects[1400];
+ await e.context.loadWordThumbnails(e.ticket,e.source);
+ assert.deepEqual(e.requests[9],{kind:'visible',indices:[1400]});
+ assert.equal(e.requests.length,17);
+});
+
 test('A deferred original remains eligible for idle loading when its equation has no native digest',async()=>{
  const editor=cachedThumbnailEditor({backgroundReply:payload=>{
   if(payload.index===4)assert.equal(payload.nativeSha256,null);

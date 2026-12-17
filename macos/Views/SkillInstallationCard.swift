@@ -80,6 +80,10 @@ struct AIClientBadgeIcon: View {
                     .scaledToFit()
                     .frame(width: spec.artworkSize, height: spec.artworkSize)
                     .foregroundStyle(.primary)
+            } else {
+                Image(systemName: "app.dashed")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.secondary)
             }
         }
         .frame(width: spec.badgeSize, height: spec.badgeSize)
@@ -95,26 +99,63 @@ struct SkillInstallationCard: View {
     let english: Bool
     @Environment(\.colorScheme) private var colorScheme
 
-    private enum LoadState {
-        case loading
-        case unavailable
-        case ready(EquationLabSkillInstallation, EquationLabSkillInstallation.StatusSnapshot)
+    typealias Installer = EquationLabSkillInstallation
+
+    struct Setup: Sendable {
+        let installer: Installer
+        let skill: Installer.StatusSnapshot
+        let cli: Installer.CLIConfiguration
+        let path: String
+
+        init(_ installer: Installer, path: String, verify: Bool = false) {
+            self.installer = installer
+            self.path = path
+            skill = installer.statusSnapshot(verifySymlinkTarget: verify)
+            cli = installer.cliConfiguration(path: path, shared: skill.shared)
+        }
     }
 
-    @State private var loadState: LoadState = .loading
+    private enum Action: Sendable {
+        case refresh, skill(Client?), export(URL), installCLI, removeCLI
+
+        var isCLI: Bool {
+            switch self {
+            case .installCLI, .removeCLI: true
+            default: false
+            }
+        }
+
+        func run(_ installer: Installer) throws -> URL? {
+            switch self {
+            case .refresh: break
+            case .skill(let client):
+                if let link = client?.link { try installer.link(link) }
+                else { try installer.install(in: installer.sharedDirectory) }
+            case .export(let directory): return try installer.install(in: directory)
+            case .installCLI: try installer.installCLI()
+            case .removeCLI: try installer.uninstallCLI()
+            }
+            return nil
+        }
+    }
+
+    @State private var setup: Setup?
+    @State private var unavailable = false
     @State private var feedback: String?
     @State private var feedbackIsError = false
+    @State private var cliError: String?
     @State private var showingOtherClients = false
-    @State private var copied = false
     @State private var guidedClient: Client?
-    @State private var copiedInvocation = false
-    @State private var checking = false
     @State private var operationInFlight = false
-    @State private var stateGeneration = 0
     @State private var activeOperation: Task<Void, Never>?
     @StateObject private var exportHandoff = PopoverActionHandoff()
 
-    private enum Client: CaseIterable {
+    init(english: Bool, initialSetup: Setup? = nil) {
+        self.english = english
+        _setup = State(initialValue: initialSetup)
+    }
+
+    private enum Client: CaseIterable, Sendable {
         case codex, antigravity, claude, dsh, workbuddy
 
         var name: String {
@@ -158,40 +199,40 @@ struct SkillInstallationCard: View {
     }
 
     private enum ClientStatus: Equatable {
-        case checking, ready, notInstalled, notLinked, unverified, needsUpdate, conflict
+        case ready, notInstalled, notLinked, unverified, needsUpdate, conflict
     }
 
     var body: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                switch loadState {
-                case .loading:
-                    header(nil, shared: nil)
-                    clientGrid(installer: nil, snapshot: nil)
-                case .ready(let installer, let snapshot):
-                    header(installer, shared: snapshot.shared)
-                    clientGrid(installer: installer, snapshot: snapshot)
-                    if let feedback {
-                        Text(feedback)
-                            .font(.callout)
-                            .foregroundStyle(feedbackIsError ? Color.orange : Color.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                    }
-                    if let guidedClient {
-                        clientGuide(guidedClient)
-                    }
-                case .unavailable:
-                    Text("Equation Lab Skill").font(.headline)
-                    Text(label("这个构建没有随附 Skill 运行环境。", "The Skill runtime is unavailable in this build."))
-                        .font(.callout).foregroundStyle(.secondary)
-                }
+        VStack(alignment: .leading, spacing: 10) {
+            Text(label("通过 Skill、无头 CLI 或 MCP，让 AI 和 Agent 直接读写文档中的可编辑 MathType 公式。",
+                       "Let AI agents read and write editable MathType equations via a Skill, headless CLI or MCP."))
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let setup {
+                overview(setup)
+                skillSection(setup)
+                CLISetupCard(english: english, cli: setup.cli, busy: operationInFlight, error: cliError,
+                             install: { perform(.installCLI, using: setup.installer) },
+                             remove: { perform(.removeCLI, using: setup.installer) })
+            } else if unavailable {
+                Label(label("这个构建未随附 Skill 和 CLI 运行环境。", "This build does not include the Skill and CLI runtime."),
+                      systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.secondary)
+            } else {
+                ProgressView(label("正在检测本机配置…", "Checking local setup…")).controlSize(.small)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10)
+            AgentPrompts(english: english)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .task {
-            await loadInitialStatus()
+            guard setup == nil else { return }
+            let loaded = await Task.detached(priority: .userInitiated) {
+                Installer.bundled.map { Setup($0, path: $0.shellSearchPath()) }
+            }.value
+            guard !Task.isCancelled else { return }
+            setup = loaded
+            unavailable = loaded == nil
+            if let loaded { showStatus(loaded.skill) }
         }
         .onDisappear {
             exportHandoff.cancel()
@@ -200,64 +241,70 @@ struct SkillInstallationCard: View {
         }
     }
 
-    private func header(
-        _ installer: EquationLabSkillInstallation?,
-        shared: EquationLabSkillInstallation.Existing?
-    ) -> some View {
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                Label("Equation Lab Skill", systemImage: "sparkles").font(.headline)
-                Text(verbatim: "~/.agents/skills/equation-lab")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
+    private func overview(_ setup: Setup) -> some View {
+        HStack(spacing: 8) {
+            switch setup.skill.shared {
+            case .current, .linked:
+                SetupBadge(title: label("Skill 就绪", "Skill ready"), color: .green)
+            case .available:
+                SetupBadge(title: label("Skill 未安装", "No Skill installed"))
+            case .upgrade, .relink:
+                SetupBadge(title: label("Skill 待更新", "Skill update"), color: .orange)
+            case .unverifiedLink:
+                SetupBadge(title: label("Skill 待核验", "Verify Skill"), color: .orange)
+            case .conflict:
+                SetupBadge(title: label("Skill 冲突", "Skill conflict"), color: .orange)
             }
-            Spacer(minLength: 8)
+            cliBadge(setup.cli.status, english: english, overview: true)
+            Spacer()
+            if operationInFlight { ProgressView().controlSize(.small) }
             Button {
-                if let installer { checkStatus(installer) }
+                perform(.refresh, using: setup.installer)
             } label: {
-                HStack(spacing: 5) {
-                    if checking {
-                        ProgressView().controlSize(.small)
-                    }
-                    Text(checking ? label("检测中…", "Checking…") : label("检测 Skill", "Check Skill"))
-                }
-                .fixedSize()
+                Label(label("刷新", "Refresh"), systemImage: "arrow.clockwise")
             }
-            .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(installer == nil || operationInFlight)
-            .help(label("重新检查本机共享 Skill 与客户端链接", "Recheck the shared Skill and client links on this Mac"))
-
-            if shared == .current || shared == .linked {
-                Label(label("已安装", "Installed"), systemImage: "checkmark.circle.fill")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.green)
-                    .fixedSize()
-            } else {
-                Button(
-                    shared == .upgrade || shared == .relink
-                        ? label("更新共享 Skill", "Update Shared Skill")
-                        : label("安装共享 Skill", "Install Shared Skill")
-                ) {
-                    if let installer { prepare(installer) }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .fixedSize()
-                .disabled(installer == nil || operationInFlight || shared == .conflict)
-            }
+            .disabled(operationInFlight)
+            .help(label("重新核验共享 Skill、客户端链接、CLI 和登录 Shell 的 PATH",
+                        "Recheck the Skill, client links, CLI and login shell PATH"))
         }
     }
 
-    private func clientGrid(
-        installer: EquationLabSkillInstallation?,
-        snapshot: EquationLabSkillInstallation.StatusSnapshot?
-    ) -> some View {
-        LazyVGrid(
-            columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
-            spacing: 8
-        ) {
+    private func skillSection(_ setup: Setup) -> some View {
+        let shared = setup.skill.shared
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Label(label("AI 客户端 Skill", "AI client Skill"), systemImage: "sparkles")
+                    .font(.headline)
+                Text(verbatim: "~/.agents/skills/equation-lab")
+                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                Spacer(minLength: 0)
+                if shared == .available || shared == .upgrade || shared == .relink {
+                    Button(shared == .available ? label("安装共享 Skill", "Install shared Skill")
+                                                : label("更新共享 Skill", "Update shared Skill")) {
+                        perform(.skill(nil), using: setup.installer)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(operationInFlight)
+                }
+            }
+            clientGrid(installer: setup.installer, snapshot: setup.skill)
+            if let feedback {
+                Text(feedback)
+                    .font(.caption)
+                    .foregroundStyle(feedbackIsError ? Color.orange : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            if let guidedClient { clientGuide(guidedClient) }
+        }
+        .setupSurface()
+    }
+
+    private func clientGrid(installer: Installer, snapshot: Installer.StatusSnapshot) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
             ForEach(Client.allCases, id: \.self) { client in
                 clientButton(client, installer: installer, snapshot: snapshot)
             }
@@ -265,23 +312,17 @@ struct SkillInstallationCard: View {
         }
     }
 
-    private func clientButton(
-        _ client: Client,
-        installer: EquationLabSkillInstallation?,
-        snapshot: EquationLabSkillInstallation.StatusSnapshot?
-    ) -> some View {
+    private func clientButton(_ client: Client, installer: Installer, snapshot: Installer.StatusSnapshot) -> some View {
         let status = clientStatus(client, snapshot: snapshot)
         let action: String = switch status {
-        case .checking: label("正在检测…", "Checking…")
-        case .ready: client.link == nil ? label("共享 Skill 已安装", "Shared Skill installed") : label("共享 Skill 已链接", "Shared Skill linked")
-        case .notInstalled: label("安装共享 Skill", "Install shared Skill")
-        case .notLinked: label("链接共享 Skill", "Link shared Skill")
-        case .unverified: label("已有链接 · 待核验", "Link unverified")
-        case .needsUpdate: label("共享 Skill 待更新", "Shared Skill needs update")
+        case .ready: label("就绪 · 查看用法", "Ready · Usage")
+        case .notInstalled: client.link == nil ? label("安装 Skill", "Install Skill") : label("安装并链接", "Install & link")
+        case .notLinked: label("链接 Skill", "Link Skill")
+        case .unverified: label("核验链接", "Verify link")
+        case .needsUpdate: label("更新 Skill", "Update Skill")
         case .conflict: label("已有同名项", "Name conflict")
         }
         let symbol: String = switch status {
-        case .checking: "ellipsis"
         case .ready: "checkmark.circle.fill"
         case .notInstalled: "arrow.down"
         case .notLinked: "link"
@@ -297,8 +338,12 @@ struct SkillInstallationCard: View {
         return Button {
             if status == .ready {
                 showClientGuide(client)
-            } else if let installer {
-                prepare(installer, for: client)
+            } else if status == .conflict {
+                guidedClient = nil
+                show(label("已有同名项，已保留原内容。请先检查共享目录和客户端的 Skill 目录。",
+                           "An existing item was preserved. Check the shared and client Skill folders."), error: true)
+            } else {
+                perform(.skill(client), using: installer)
             }
         } label: {
             HStack(spacing: 8) {
@@ -309,29 +354,25 @@ struct SkillInstallationCard: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(client.name)
                         .font(.callout.weight(.semibold))
-                        .lineLimit(1)
-                    Text(action)
-                        .font(.caption)
-                        .foregroundStyle(status == .conflict ? Color.orange : Color.secondary)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 4) {
+                        Image(systemName: symbol).foregroundStyle(symbolColor).accessibilityHidden(true)
+                        Text(action).foregroundStyle(status == .conflict ? Color.orange : Color.secondary)
+                    }
+                    .font(.caption)
                 }
-                Spacer(minLength: 4)
-                Image(systemName: symbol)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(symbolColor)
-                    .accessibilityHidden(true)
             }
-            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             .padding(.vertical, 5)
         }
-        .buttonStyle(WorkbenchButtonStyle(tint: .accentColor, surface: true, horizontalPadding: 9, cornerRadius: WorkbenchMetrics.cardCornerRadius))
-        .disabled(installer == nil || operationInFlight)
+        .buttonStyle(WorkbenchButtonStyle(tint: .accentColor, selected: guidedClient == client,
+                                          surface: true, horizontalPadding: 8, cornerRadius: WorkbenchMetrics.cardCornerRadius))
+        .disabled(operationInFlight)
         .accessibilityLabel(client.name + ", " + action)
         .accessibilityHint(status == .ready ? label("显示用法并提供可复制的指令", "Show usage and a command to copy") : action)
     }
 
-    private func clientStatus(_ client: Client, snapshot: EquationLabSkillInstallation.StatusSnapshot?) -> ClientStatus {
-        guard let snapshot else { return .checking }
+    private func clientStatus(_ client: Client, snapshot: Installer.StatusSnapshot) -> ClientStatus {
         if snapshot.shared == .conflict { return .conflict }
         if let target = client.link {
             switch snapshot.linkStatus(for: target) {
@@ -364,24 +405,25 @@ struct SkillInstallationCard: View {
         case .claude, .workbuddy: "/equation-lab"
         case .antigravity, .dsh: label("请使用 equation-lab Skill，先说明你能做哪些 Word 公式操作。", "Use the equation-lab Skill and list the Word equation actions you can perform.")
         }
-        return HStack(alignment: .top, spacing: 8) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(client.name).font(.callout.weight(.semibold))
+        let guideShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
+        return HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2.5) {
+                Text(client.name).font(.system(size: 12.5, weight: .semibold))
                 Text(instruction).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 4)
-            Button(copiedInvocation ? label("已复制", "Copied") : label("复制指令", "Copy command")) {
-                NSPasteboard.general.clearContents()
-                copiedInvocation = NSPasteboard.general.setString(invocation, forType: .string)
-            }
-            .controlSize(.small)
-            .fixedSize()
+            Spacer(minLength: 6)
+            SetupCopyButton(english: english, title: label("复制指令", "Copy command"), value: invocation)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(WorkbenchSurface.recessedFill(colorScheme), in: guideShape)
+        .overlay {
+            guideShape.strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
         }
     }
 
-    private func otherClientsButton(_ installer: EquationLabSkillInstallation?) -> some View {
+    private func otherClientsButton(_ installer: Installer) -> some View {
         Button {
-            copied = false
             if !showingOtherClients { exportHandoff.cancel() }
             showingOtherClients.toggle()
         } label: {
@@ -389,7 +431,7 @@ struct SkillInstallationCard: View {
                 let badgeShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
                 ZStack {
                     badgeShape.fill(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.055))
-                    Image(systemName: "terminal")
+                    Image(systemName: "ellipsis")
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
@@ -402,7 +444,7 @@ struct SkillInstallationCard: View {
                     Text(label("其他客户端", "Other clients"))
                         .font(.callout.weight(.semibold))
                         .lineLimit(1)
-                    Text(label("连接说明", "Setup instructions"))
+                    Text(label("连接或导出", "Setup or export"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -413,15 +455,13 @@ struct SkillInstallationCard: View {
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
             }
-            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             .padding(.vertical, 5)
         }
-        .buttonStyle(WorkbenchButtonStyle(tint: .pink, surface: true, horizontalPadding: 9, cornerRadius: WorkbenchMetrics.cardCornerRadius))
-        .disabled(installer == nil || operationInFlight)
+        .buttonStyle(WorkbenchButtonStyle(tint: .pink, surface: true, horizontalPadding: 8, cornerRadius: WorkbenchMetrics.cardCornerRadius))
+        .disabled(operationInFlight)
         .popover(isPresented: $showingOtherClients, arrowEdge: .bottom) {
-            if let installer {
-                otherClientsGuide(installer)
-            }
+            otherClientsGuide(installer)
         }
     }
 
@@ -450,10 +490,7 @@ struct SkillInstallationCard: View {
                 }
                 .disabled(operationInFlight)
                 Spacer(minLength: 8)
-                Button(copied ? label("已复制", "Copied") : label("复制给智能体", "Copy for Agent")) {
-                    NSPasteboard.general.clearContents()
-                    copied = NSPasteboard.general.setString(connectionPrompt, forType: .string)
-                }
+                SetupCopyButton(english: english, title: label("复制给智能体", "Copy for Agent"), value: connectionPrompt)
                 .buttonStyle(.borderedProminent)
             }
         }
@@ -463,57 +500,13 @@ struct SkillInstallationCard: View {
         .onDisappear { exportHandoff.popoverDidDisappear() }
     }
 
-    @MainActor
-    private func loadInitialStatus() async {
-        let generation = stateGeneration
-        let loaded: (EquationLabSkillInstallation, EquationLabSkillInstallation.StatusSnapshot)? =
-            await Task.detached(priority: .userInitiated) {
-                guard let installer = EquationLabSkillInstallation.bundled else { return nil }
-                return (installer, installer.statusSnapshot())
-            }.value
-        guard !Task.isCancelled, generation == stateGeneration else { return }
-        guard let (installer, snapshot) = loaded else {
-            loadState = .unavailable
-            return
-        }
-        loadState = .ready(installer, snapshot)
-        guard feedback == nil else { return }
-        showStatus(snapshot, checked: false)
-    }
-
-    @MainActor
-    private func checkStatus(_ installer: EquationLabSkillInstallation) {
-        guard !operationInFlight else { return }
-        operationInFlight = true
-        checking = true
-        stateGeneration += 1
-        let generation = stateGeneration
-        activeOperation = Task { @MainActor in
-            let snapshot = await Task.detached(priority: .userInitiated) {
-                installer.statusSnapshot(verifySymlinkTarget: true)
-            }.value
-            operationInFlight = false
-            checking = false
-            activeOperation = nil
-            guard !Task.isCancelled, generation == stateGeneration else { return }
-            loadState = .ready(installer, snapshot)
-            if let guidedClient, clientStatus(guidedClient, snapshot: snapshot) != .ready {
-                self.guidedClient = nil
-            }
-            showStatus(snapshot, checked: true)
-        }
-    }
-
-    private func showStatus(_ snapshot: EquationLabSkillInstallation.StatusSnapshot, checked: Bool) {
+    private func showStatus(_ snapshot: Installer.StatusSnapshot) {
+        feedback = nil
         switch snapshot.shared {
         case .current, .linked:
-            if checked {
-                show(label("绿勾表示本机 Skill 已安装或已链接。选择客户端查看用法。",
-                           "A green check confirms a local Skill or link. Select a client to see how to use it."))
-            }
+            break
         case .unverifiedLink:
-            show(label("共享目录使用手工链接。点击「检测 Skill」即可核验目标内容。",
-                       "The shared folder uses a manual link. Click Check Skill to verify its target."))
+            show(label("共享目录使用手工链接。点击「刷新」核验目标。", "Click Refresh to verify the shared Skill’s manual link."))
         case .relink:
             show(label("App 位置已变化。更新共享 Skill 即可恢复连接。", "The app moved. Update the shared Skill to restore its connection."))
         case .upgrade:
@@ -522,67 +515,72 @@ struct SkillInstallationCard: View {
             show(label("共享目录已有同名 Skill。可从「其他客户端」导出此版本。",
                        "The shared folder already contains a Skill with this name. Export this version from Other clients."), error: true)
         case .available:
-            if checked {
-                show(label("本机还没有安装共享 Skill。", "The shared Skill is not installed on this Mac."))
-            }
+            break
         }
     }
 
     private func showClientGuide(_ client: Client) {
         feedback = nil
         guidedClient = client
-        copiedInvocation = false
     }
 
     @MainActor
-    private func prepare(_ installer: EquationLabSkillInstallation, for client: Client? = nil) {
+    private func perform(_ action: Action, using installer: Installer) {
         guard !operationInFlight else { return }
         operationInFlight = true
-        guidedClient = nil
-        stateGeneration += 1
-        let generation = stateGeneration
-        let linkTarget = client?.link
+        cliError = nil
+        if !action.isCLI { guidedClient = nil }
+        let lastPath = setup?.path
         activeOperation = Task { @MainActor in
-            let outcome: (Result<Void, Error>, EquationLabSkillInstallation.StatusSnapshot) =
-                await Task.detached(priority: .userInitiated) {
-                    let result: Result<Void, Error>
-                    do {
-                        if let linkTarget {
-                            try installer.link(linkTarget)
-                        } else {
-                            try installer.install(in: installer.sharedDirectory)
-                        }
-                        result = .success(())
-                    } catch {
-                        result = .failure(error)
-                    }
-                    return (result, installer.statusSnapshot(verifySymlinkTarget: true))
-                }.value
+            let (result, next) = await Task.detached(priority: .userInitiated) {
+                let result = Result { try action.run(installer) }
+                let verify: Bool
+                var path = lastPath
+                switch action {
+                case .refresh:
+                    path = installer.shellSearchPath()
+                    verify = true
+                case .skill, .installCLI: verify = true
+                case .export, .removeCLI: verify = false
+                }
+                return (result, Setup(installer, path: path ?? "", verify: verify))
+            }.value
+            guard !Task.isCancelled else { return }
             operationInFlight = false
             activeOperation = nil
-            guard !Task.isCancelled, generation == stateGeneration else { return }
-            loadState = .ready(installer, outcome.1)
-            switch outcome.0 {
-            case .success:
-                if let client {
-                    showClientGuide(client)
-                } else if outcome.1.shared != .unverifiedLink {
-                    show(label("共享 Skill 已安装。选择客户端查看用法。", "Shared Skill installed. Select a client to see how to use it."))
+            setup = next
+            if let guidedClient, clientStatus(guidedClient, snapshot: next.skill) != .ready {
+                self.guidedClient = nil
+            }
+            showStatus(next.skill)
+            switch result {
+            case .success(let destination):
+                if let destination {
+                    show(label("Skill 文件夹已准备好。", "The Skill folder is ready."))
+                    NSWorkspace.shared.activateFileViewerSelecting([destination])
+                } else if case .skill(let client) = action {
+                    if let client { showClientGuide(client) }
+                    else { show(label("选择客户端以链接或查看用法。", "Select a client to link it or see how to use it.")) }
                 }
-                if outcome.1.shared == .unverifiedLink {
-                    showStatus(outcome.1, checked: false)
+            case .failure(let error):
+                if action.isCLI {
+                    cliError = error is Installer.Conflict
+                        ? label("无法确认链接归属，未更改同名项。", "Could not verify ownership. The existing item was preserved.")
+                        : label("请检查启动器的执行权限和 ~/.local/bin 的写入权限。",
+                                "Check that the launcher is executable and ~/.local/bin is writable.")
+                } else if let conflict = error as? Installer.Conflict {
+                    show(label("已保留同名项。\n\(conflict.destination.path)",
+                               "The existing item was preserved.\n\(conflict.destination.path)"), error: true)
+                } else {
+                    show(label("无法设置 Skill，请检查目标目录的写入权限。",
+                               "Could not set up the Skill. Check write access to the destination."), error: true)
                 }
-            case .failure(let conflict as EquationLabSkillInstallation.Conflict):
-                show(label("这个位置已有同名 Skill。\n\(conflict.destination.path)",
-                           "A Skill with this name already exists at:\n\(conflict.destination.path)"), error: true)
-            case .failure:
-                show(label("无法设置 Skill。请检查目标目录的写入权限。", "Could not set up the Skill. Check write access to the destination."), error: true)
             }
         }
     }
 
     @MainActor
-    private func exportSkill(_ installer: EquationLabSkillInstallation) {
+    private func exportSkill(_ installer: Installer) {
         guard !operationInFlight else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -593,37 +591,7 @@ struct SkillInstallationCard: View {
         panel.message = label("选择存放 equation-lab Skill 文件夹的位置。", "Choose a destination for the equation-lab Skill folder.")
         panel.begin { result in
             guard result == .OK, let directory = panel.url else { return }
-            Task { @MainActor in
-                guard !operationInFlight else { return }
-                operationInFlight = true
-                stateGeneration += 1
-                let generation = stateGeneration
-                activeOperation = Task { @MainActor in
-                    let outcome: (Result<URL, Error>, EquationLabSkillInstallation.StatusSnapshot) =
-                        await Task.detached(priority: .userInitiated) {
-                            let result: Result<URL, Error>
-                            do {
-                                result = .success(try installer.install(in: directory))
-                            } catch {
-                                result = .failure(error)
-                            }
-                            return (result, installer.statusSnapshot())
-                        }.value
-                    operationInFlight = false
-                    activeOperation = nil
-                    guard !Task.isCancelled, generation == stateGeneration else { return }
-                    loadState = .ready(installer, outcome.1)
-                    switch outcome.0 {
-                    case .success(let destination):
-                        show(label("Skill 文件夹已准备好。", "The Skill folder is ready."))
-                        NSWorkspace.shared.activateFileViewerSelecting([destination])
-                    case .failure(is EquationLabSkillInstallation.Conflict):
-                        show(label("这个位置已有同名 Skill。请选择其他导出位置。", "This location already contains a Skill with this name. Choose another export location."), error: true)
-                    case .failure:
-                        show(label("无法导出 Skill。请检查目标目录的写入权限。", "Could not export the Skill. Check write access to the destination."), error: true)
-                    }
-                }
-            }
+            perform(.export(directory), using: installer)
         }
     }
 
@@ -633,4 +601,222 @@ struct SkillInstallationCard: View {
     }
 
     private func label(_ zh: String, _ en: String) -> String { english ? en : zh }
+}
+
+private extension View {
+    func setupSurface() -> some View {
+        self.padding(.horizontal, 12)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .workbenchCard(cornerRadius: WorkbenchMetrics.cardCornerRadius)
+    }
+}
+
+private struct SetupBadge: View {
+    let title: String
+    var color: Color = .secondary
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(title).font(.caption.weight(.medium))
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(color.opacity(0.11), in: Capsule())
+    }
+}
+
+private func cliBadge(_ status: EquationLabSkillInstallation.CliStatus, english: Bool, overview: Bool) -> SetupBadge {
+    let prefix = overview ? "CLI " : ""
+    switch status {
+    case .installed:
+        let title = overview ? (english ? "CLI ready" : "CLI 就绪") : (english ? "Connected" : "已接入")
+        return SetupBadge(title: title, color: .green)
+    case .upgrade:
+        return SetupBadge(title: prefix + (english ? "Update needed" : "需更新"), color: .orange)
+    case .conflict:
+        return SetupBadge(title: prefix + (english ? "Conflict" : "冲突保护"), color: .orange)
+    case .missing:
+        return SetupBadge(title: prefix + (english ? "Not installed" : "未安装"))
+    }
+}
+
+private struct CLISetupCard: View {
+    let english: Bool
+    let cli: EquationLabSkillInstallation.CLIConfiguration
+    let busy: Bool
+    let error: String?
+    let install: () -> Void
+    let remove: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var format = EquationLabSkillInstallation.MCPFormat.json
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                Label(english ? "Headless CLI & MCP" : "无头 CLI 与 MCP", systemImage: "terminal")
+                    .font(.headline)
+                cliBadge(cli.status, english: english, overview: false)
+                Spacer(minLength: 0)
+                cliActions
+            }
+            HStack {
+                Text(verbatim: "~/.local/bin/equationlab")
+                    .font(.callout.monospaced()).foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                Spacer()
+                SetupCopyButton(english: english, title: english ? "Copy doctor command" : "复制自检命令",
+                                value: cli.doctorCommand)
+                    .help(cli.doctorCommand)
+            }
+            if case .conflict = cli.status {
+                Text(english ? "The shortcut is protected. These commands use the launcher directly."
+                             : "无法确认快捷命令归属，已保留原内容。下方配置直接使用启动器。")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !cli.inPath {
+                pathHint
+            }
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Rectangle()
+                .fill(WorkbenchSurface.subtleSeparator(colorScheme))
+                .frame(height: 0.5)
+            mcpConfiguration
+        }
+        .controlSize(.small)
+        .disabled(busy)
+        .setupSurface()
+    }
+
+    @ViewBuilder
+    private var cliActions: some View {
+        switch cli.status {
+        case .installed, .upgrade:
+            Button(english ? "Remove CLI" : "移除 CLI", action: remove)
+                .help(english ? "Remove only the shortcut. Keep the Skill." : "仅移除快捷命令，保留共享 Skill。")
+            if case .upgrade = cli.status {
+                Button(english ? "Update CLI" : "更新 CLI", action: install)
+                    .buttonStyle(.borderedProminent)
+            }
+        case .missing:
+            Button(english ? "Install CLI" : "安装 CLI", action: install)
+                .buttonStyle(.borderedProminent)
+        case .conflict:
+            EmptyView()
+        }
+    }
+
+    private var pathHint: some View {
+        HStack(spacing: 8) {
+            Text(english ? "Add to PATH" : "加入 PATH")
+                .font(.caption.weight(.medium))
+            Text(verbatim: EquationLabSkillInstallation.pathExport)
+                .font(.caption.monospaced()).textSelection(.enabled)
+            Spacer(minLength: 0)
+            SetupCopyButton(english: english, title: english ? "Copy" : "复制", value: EquationLabSkillInstallation.pathExport)
+        }
+        .padding(.horizontal, 9).padding(.vertical, 6)
+        .background(WorkbenchSurface.bannerFill(tint: .orange, colorScheme), in: RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
+                .strokeBorder(WorkbenchSurface.bannerBorder(tint: .orange, colorScheme), lineWidth: 0.55)
+        }
+        .help(english ? "Run in your terminal or add this line to your shell profile."
+                      : "在终端执行，或把这一行加入 Shell 配置文件。")
+    }
+
+    private var mcpConfiguration: some View {
+        let snippet = EquationLabSkillInstallation.mcpSnippet(format, command: cli.command)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text("MCP").font(.callout.weight(.semibold))
+                Picker(english ? "MCP configuration" : "MCP 配置", selection: $format) {
+                    Text(english ? "JSON" : "JSON 配置").tag(EquationLabSkillInstallation.MCPFormat.json)
+                    Text("Claude Code").tag(EquationLabSkillInstallation.MCPFormat.claude)
+                    Text("Codex CLI").tag(EquationLabSkillInstallation.MCPFormat.codex)
+                }
+                .labelsHidden().pickerStyle(.segmented)
+                .frame(maxWidth: 286)
+                Spacer(minLength: 0)
+                SetupCopyButton(english: english, title: english ? "Copy MCP" : "复制配置", value: snippet)
+            }
+            Text(verbatim: snippet)
+                .font(.system(size: 11, design: .monospaced))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
+                .padding(9)
+                .background(WorkbenchSurface.recessedFill(colorScheme), in: RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
+                        .strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
+                }
+        }
+    }
+}
+
+private struct SetupCopyButton: View {
+    let english: Bool
+    let title: String
+    let value: String
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            copied = NSPasteboard.general.setString(value, forType: .string)
+        } label: {
+            Label(copied ? (english ? "Copied" : "已复制") : title,
+                  systemImage: copied ? "checkmark" : "doc.on.doc")
+        }
+        .fixedSize()
+        .controlSize(.small)
+        .onChange(of: value) { copied = false }
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled { copied = false }
+        }
+    }
+}
+
+private struct AgentPrompts: View {
+    let english: Bool
+
+    var body: some View {
+        DisclosureGroup {
+            VStack(spacing: 8) {
+                prompt(english ? "Set equation size and keep lines compact" : "批改论文公式字号并防撑行",
+                       english ? "Use Equation Lab to set the equations in this Word paper to the cjk-5 preset and compact inline equations to preserve line spacing. Save a new copy and report the changes."
+                               : "请用 Equation Lab 把这份 Word 论文中的公式统一为五号字（cjk-5），压紧行内公式以避免撑高行距，另存为新文档并汇总改动。")
+                Divider()
+                prompt(english ? "Check all equation numbers and cross-references" : "核对论文所有公式编号与交叉引用",
+                       english ? "Use Equation Lab to check all equation numbers and cross-references in this paper. List gaps, duplicates and broken references with their locations. Leave the original unchanged."
+                               : "请用 Equation Lab 核对这篇论文的所有公式编号与交叉引用，列出跳号、重复编号和失效引用的位置，不修改原文。")
+                Divider()
+                prompt(english ? "Convert LaTeX to editable Word equations" : "从 LaTeX 批量生成可编辑 Word 公式文档",
+                       english ? "Use Equation Lab to convert these LaTeX expressions in order into editable MathType equations in a new Word document. Flag any expressions that could not be converted."
+                               : "请用 Equation Lab 按原有顺序把这批 LaTeX 公式转换成可编辑的 MathType 公式，生成新的 Word 文档，并标出未能转换的公式。")
+            }
+            .padding(.top, 8)
+        } label: {
+            Label(english ? "AI prompts" : "常用 AI 提示词", systemImage: "text.bubble")
+                .font(.headline)
+        }
+        .setupSurface()
+    }
+
+    private func prompt(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title).font(.callout).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 6)
+            SetupCopyButton(english: english, title: english ? "Copy" : "复制", value: value)
+                .accessibilityLabel((english ? "Copy " : "复制") + title)
+                .help(value)
+        }
+    }
 }

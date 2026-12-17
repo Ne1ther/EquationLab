@@ -1,10 +1,11 @@
-import {createHash} from 'node:crypto';
+import {createRequire} from 'node:module';
 import {constants} from 'node:fs';
 import {lstat,readFile,stat} from 'node:fs/promises';
 import {serialize,deserialize} from 'node:v8';
 
 const OBJECT_FIELDS=['index','path','part','mainDocument','progId','ole','latex','previewLatex','previewIssue','previewError','parseError','layout','directoryLayout','directoryReferenceCount','typography','typographyError','ruler','nativeSha256','characters','application','imagePath','wordPreview'];
-const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
+const require=createRequire(import.meta.url);
+export const digest=bytes=>require('node:crypto').createHash('sha256').update(bytes).digest('hex');
 const identity=info=>[info.dev,info.ino,info.size,info.mtimeNs,info.ctimeNs].join(':');
 const privateRead={flag:constants.O_RDONLY|constants.O_NOFOLLOW};
 async function privateFileInfo(path,label){

@@ -9,10 +9,13 @@
  window.createEquationViewport=(field,{getZoom,onScaleChange})=>{
   const wrap=field.closest('.math-wrap'),rail=wrap.parentElement.querySelector('.equation-scrollbar');let effectiveZoom=maximum,frame=null,content=null,lastRailHidden=null,lastRailWidth='';
   const emptyHint=wrap.parentElement.querySelector('.editor-empty-hint');
-  const padding=(element,axis)=>{const style=getComputedStyle(element);return axis==='x'?parseFloat(style.paddingLeft)+parseFloat(style.paddingRight):parseFloat(style.paddingTop)+parseFloat(style.paddingBottom);};
+  const verticalPadding=style=>parseFloat(style.paddingTop)+parseFloat(style.paddingBottom);
   function apply(zoom){
    if(zoom===effectiveZoom)return;
    effectiveZoom=zoom;field.style.setProperty('--formula-size',zoom*pixelsPerPercent+'px');onScaleChange();
+  }
+  function mirrorScroll(){
+   if(content&&!rail.hidden&&Math.abs(rail.scrollLeft-content.scrollLeft)>.5)rail.scrollLeft=content.scrollLeft;
   }
   function syncRail(){
    if(!content)return;
@@ -22,7 +25,7 @@
    if(!hide){
     const width=(rail.clientWidth+overflow)+'px';
     if(width!==lastRailWidth){rail.firstElementChild.style.width=width;lastRailWidth=width;}
-    rail.scrollLeft=content.scrollLeft;
+    mirrorScroll();
    }
   }
   rail.addEventListener('scroll',()=>{if(content&&Math.abs(content.scrollLeft-rail.scrollLeft)>.5)content.scrollLeft=rail.scrollLeft;},{passive:true});
@@ -33,9 +36,12 @@
   },{passive:false});
   function measure(){
     const hasFormula=!!field.value.trim();
-    if(emptyHint)emptyHint.hidden=field.readOnly||hasFormula;
+    if(emptyHint&&emptyHint.hidden!==(field.readOnly||hasFormula))emptyHint.hidden=field.readOnly||hasFormula;
     const nextContent=field.shadowRoot?.querySelector('[part=content]');
-    if(nextContent!==content){content=nextContent;content?.addEventListener('scroll',syncRail,{passive:true});}
+    if(nextContent!==content){
+     content?.removeEventListener?.('scroll',mirrorScroll);
+     content=nextContent;content?.addEventListener('scroll',mirrorScroll,{passive:true});
+    }
     const selected=getZoom();if(selected){apply(selected);syncRail();return;}
     const base=content?.querySelector('.ML__base');
     if(!content||!base||!hasFormula){apply(maximum);syncRail();return;}
@@ -48,8 +54,9 @@
     try{
      const box=base.getBoundingClientRect();
      const width=Math.max(1,content.clientWidth-12);
-     const height=Math.max(1,wrap.clientHeight-padding(wrap,'y')-padding(field,'y')-12);
-     zoom=fittedZoom(width,height,box.width+padding(content,'x'),box.height+padding(content,'y'),maximum);
+     const height=Math.max(1,wrap.clientHeight-verticalPadding(getComputedStyle(wrap))-verticalPadding(getComputedStyle(field))-12);
+     const style=getComputedStyle(content);
+     zoom=fittedZoom(width,height,box.width+parseFloat(style.paddingLeft)+parseFloat(style.paddingRight),box.height+verticalPadding(style),maximum);
      measured=true;
     }finally{
      // Restore before the frame is drawn if measurement failed or zoom is unchanged.

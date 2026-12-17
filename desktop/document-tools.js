@@ -22,10 +22,17 @@
  }
  function checkCopyTargets(context,result,indices,hashKey){
   if(!context.ticket)return;
-  const objects=new Map(copyObjects(context.source).map(item=>[item.index,item.nativeSha256??null]));
+  const rows=copyObjects(context.source);
   const expected=new Set(indices);
+  let sparse;
   for(const target of result.targets){
-   if(!expected.has(target.index)||!objects.has(target.index)||target[hashKey]!==objects.get(target.index)||(!target[hashKey]&&target.status!=='skipped'))break;
+   if(!expected.has(target.index))break;
+   let row=rows[target.index];
+   if(row?.index!==target.index){
+    sparse??=new Map(rows.map(item=>[item.index,item]));
+    row=sparse.get(target.index);
+   }
+   if(!row||target[hashKey]!==(row.nativeSha256??null)||(!target[hashKey]&&target.status!=='skipped'))break;
    expected.delete(target.index);
   }
   if(expected.size||indices.length!==result.targets.length)throw Error('所选文件与当前 Word 文档中的公式不一致。请先在 Word 保存，再选择对应的 .docx 文件。');

@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct HorizontalStripEdgeFade: Equatable {
     let leadingWidth: CGFloat
@@ -23,8 +24,176 @@ struct HorizontalStripEdgeFade: Equatable {
     }
 }
 
-/// Native scrolling remains available. Overflow also exposes ordinary buttons,
-/// so a horizontal wheel or trackpad gesture is never required.
+enum HorizontalWheelDecision: Equatable {
+    case ignore
+    case passThroughToNative
+    case scrollBy(CGFloat)
+
+    static func resolve(
+        scrollingDeltaX: CGFloat,
+        scrollingDeltaY: CGFloat,
+        deltaX: CGFloat,
+        deltaY: CGFloat,
+        hasPreciseDeltas: Bool,
+        hasTrackpadPhase: Bool
+    ) -> HorizontalWheelDecision {
+        let dx = abs(scrollingDeltaX) > 0.001 ? scrollingDeltaX : deltaX
+        let dy = abs(scrollingDeltaY) > 0.001 ? scrollingDeltaY : deltaY
+        let useHorizontal = abs(dx) >= abs(dy)
+        let primary = useHorizontal ? dx : dy
+        guard abs(primary) > 0.001 else { return .ignore }
+        // Only true macOS trackpad continuous horizontal gestures pass directly
+        // to NSScrollView for native 120Hz rubber-band momentum. Mouse thumb/tilt
+        // wheels (both discrete and driver-smoothed) and vertical wheel events
+        // scroll the clip view directly so every mouse works reliably.
+        if useHorizontal && hasPreciseDeltas && hasTrackpadPhase {
+            return .passThroughToNative
+        }
+        let step = hasPreciseDeltas ? primary : primary * 20
+        return .scrollBy(-step)
+    }
+}
+
+/// Bridges the enclosing `NSScrollView` of a horizontal SwiftUI `ScrollView` so
+/// mouse horizontal/vertical wheel events scroll smoothly and `<` / `>` page
+/// buttons animate without `.scrollPosition` fighting native momentum.
+@MainActor
+private final class HorizontalScrollHandle {
+    weak var scrollView: NSScrollView?
+
+    func scrollBy(deltaX: CGFloat, animated: Bool) {
+        guard let scrollView, let documentView = scrollView.documentView else { return }
+        let clipView = scrollView.contentView
+        let maxX = max(0, documentView.bounds.width - clipView.bounds.width)
+        guard maxX > 0.5 else { return }
+        let targetX = min(maxX, max(0, clipView.bounds.origin.x + deltaX))
+        let targetPoint = NSPoint(x: targetX, y: clipView.bounds.origin.y)
+        if animated {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.18
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                clipView.animator().setBoundsOrigin(targetPoint)
+            } completionHandler: { [weak scrollView] in
+                Task { @MainActor in
+                    guard let scrollView else { return }
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                }
+            }
+        } else {
+            clipView.scroll(to: targetPoint)
+            scrollView.reflectScrolledClipView(clipView)
+        }
+    }
+
+    func resetToLeading() {
+        guard let scrollView else { return }
+        let clipView = scrollView.contentView
+        let origin = NSPoint(x: 0, y: clipView.bounds.origin.y)
+        clipView.scroll(to: origin)
+        scrollView.reflectScrolledClipView(clipView)
+    }
+}
+
+private struct HorizontalWheelBridge: NSViewRepresentable {
+    let handle: HorizontalScrollHandle
+
+    final class BridgeView: NSView {
+        weak var handle: HorizontalScrollHandle?
+        private var wheelMonitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            attachEnclosingScrollView()
+            if window != nil {
+                installMonitorIfNeeded()
+            } else {
+                removeMonitor()
+            }
+        }
+
+        override func layout() {
+            super.layout()
+            attachEnclosingScrollView()
+        }
+
+        deinit {
+            if let monitor = wheelMonitor {
+                NSEvent.removeMonitor(monitor)
+            }
+        }
+
+        private func attachEnclosingScrollView() {
+            guard let scrollView = enclosingScrollView else { return }
+            scrollView.horizontalScrollElasticity = .allowed
+            scrollView.verticalScrollElasticity = .none
+            handle?.scrollView = scrollView
+        }
+
+        private func installMonitorIfNeeded() {
+            guard wheelMonitor == nil else { return }
+            wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self,
+                      let scrollView = self.enclosingScrollView,
+                      let window = scrollView.window,
+                      event.window === window,
+                      !scrollView.isHiddenOrHasHiddenAncestor else {
+                    return event
+                }
+                let localPoint = scrollView.convert(event.locationInWindow, from: nil)
+                guard scrollView.bounds.contains(localPoint) else { return event }
+                guard let documentView = scrollView.documentView else { return event }
+                let clipView = scrollView.contentView
+                let maxX = max(0, documentView.bounds.width - clipView.bounds.width)
+                guard maxX > 0.5 else { return event }
+
+                let hasTrackpadPhase = !event.phase.isEmpty || !event.momentumPhase.isEmpty
+                switch HorizontalWheelDecision.resolve(
+                    scrollingDeltaX: event.scrollingDeltaX,
+                    scrollingDeltaY: event.scrollingDeltaY,
+                    deltaX: event.deltaX,
+                    deltaY: event.deltaY,
+                    hasPreciseDeltas: event.hasPreciseScrollingDeltas,
+                    hasTrackpadPhase: hasTrackpadPhase
+                ) {
+                case .ignore, .passThroughToNative:
+                    return event
+                case .scrollBy(let deltaX):
+                    let currentX = clipView.bounds.origin.x
+                    let nextX = min(maxX, max(0, currentX + deltaX))
+                    if abs(nextX - currentX) > 0.05 {
+                        clipView.scroll(to: NSPoint(x: nextX, y: clipView.bounds.origin.y))
+                        scrollView.reflectScrolledClipView(clipView)
+                    }
+                    return nil
+                }
+            }
+        }
+
+        func removeMonitor() {
+            if let monitor = wheelMonitor {
+                NSEvent.removeMonitor(monitor)
+                wheelMonitor = nil
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> BridgeView {
+        let view = BridgeView()
+        view.handle = handle
+        return view
+    }
+
+    func updateNSView(_ nsView: BridgeView, context: Context) {
+        nsView.handle = handle
+    }
+
+    static func dismantleNSView(_ nsView: BridgeView, coordinator: ()) {
+        nsView.removeMonitor()
+    }
+}
+
+/// Native trackpad and mouse-wheel horizontal scrolling remain available.
+/// Overflow also exposes ordinary buttons so a wheel or gesture is never required.
 struct HorizontalToolStrip<Item: Identifiable, Content: View>: View {
     let title: String
     let items: [Item]
@@ -36,7 +205,7 @@ struct HorizontalToolStrip<Item: Identifiable, Content: View>: View {
     let nextLabel: String
     @ViewBuilder let content: (Item) -> Content
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var firstVisible: Item.ID?
+    @State private var scrollHandle = HorizontalScrollHandle()
     @State private var bounds = CGRect.zero
     @State private var space = UUID()
 
@@ -52,7 +221,7 @@ struct HorizontalToolStrip<Item: Identifiable, Content: View>: View {
             ScrollViewReader { proxy in
                 HStack(spacing: 5) {
                     if overflow {
-                        pageButton(-1, proxy: proxy, viewport: viewport)
+                        pageButton(-1, viewport: viewport)
                             .disabled(bounds.minX >= -1)
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -60,17 +229,18 @@ struct HorizontalToolStrip<Item: Identifiable, Content: View>: View {
                             ForEach(items) { item in content(item).id(item.id) }
                         }
                         .fixedSize(horizontal: true, vertical: false)
-                        .scrollTargetLayout()
                         .background {
-                            GeometryReader { contentGeometry in
-                                let rect = contentGeometry.frame(in: .named(space))
-                                Color.clear.onAppear { bounds = rect }
-                                    .onChange(of: rect) { _, value in bounds = value }
+                            ZStack {
+                                HorizontalWheelBridge(handle: scrollHandle)
+                                GeometryReader { contentGeometry in
+                                    let rect = contentGeometry.frame(in: .named(space))
+                                    Color.clear.onAppear { updateBounds(rect) }
+                                        .onChange(of: rect) { _, value in updateBounds(value) }
+                                }
                             }
                         }
                     }
                     .coordinateSpace(name: space)
-                    .scrollPosition(id: $firstVisible, anchor: .leading)
                     .mask {
                         if (edgeFade.leadingWidth > 0 || edgeFade.trailingWidth > 0), viewport > 1 {
                             let leftStop = min(0.25, Double(edgeFade.leadingWidth / viewport))
@@ -90,12 +260,12 @@ struct HorizontalToolStrip<Item: Identifiable, Content: View>: View {
                         }
                     }
                     if overflow {
-                        pageButton(1, proxy: proxy, viewport: viewport)
+                        pageButton(1, viewport: viewport)
                             .disabled(bounds.maxX <= viewport + 1)
                     }
                 }
                 .onChange(of: items.map(\.id)) { _, ids in
-                    firstVisible = ids.first
+                    scrollHandle.resetToLeading()
                     if let first = ids.first { proxy.scrollTo(first, anchor: .leading) }
                 }
                 .onChange(of: revealID) { _, id in
@@ -104,28 +274,32 @@ struct HorizontalToolStrip<Item: Identifiable, Content: View>: View {
                     if let id { proxy.scrollTo(id) }
                 }
                 .onChange(of: geometry.size.width) { _, _ in
-                    if !overflow, let first = items.first?.id { proxy.scrollTo(first, anchor: .leading) }
+                    if !overflow, let first = items.first?.id {
+                        scrollHandle.resetToLeading()
+                        proxy.scrollTo(first, anchor: .leading)
+                    }
                 }
             }
         }.frame(height: height)
     }
 
-    private func pageButton(_ direction: Int, proxy: ScrollViewProxy, viewport: CGFloat) -> some View {
+    private func updateBounds(_ next: CGRect) {
+        if abs(bounds.minX - next.minX) > 0.5 || abs(bounds.width - next.width) > 0.5 {
+            bounds = next
+        }
+    }
+
+    private func pageButton(_ direction: Int, viewport: CGFloat) -> some View {
         Button {
-            let ids = items.map(\.id)
-            guard !ids.isEmpty else { return }
-            let current = firstVisible.flatMap { ids.firstIndex(of: $0) } ?? 0
-            let step = max(1, Int(viewport / (itemWidth + spacing)) - 1)
-            let target = min(ids.count - 1, max(0, current + direction * step))
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                proxy.scrollTo(ids[target], anchor: target == ids.count - 1 ? .trailing : .leading)
-            }
+            let step = max(itemWidth + spacing, viewport * 0.72)
+            scrollHandle.scrollBy(deltaX: CGFloat(direction) * step, animated: !reduceMotion)
         } label: {
             Image(systemName: direction < 0 ? "chevron.left" : "chevron.right")
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.tint).frame(width: 24)
+                .foregroundStyle(.secondary)
+                .frame(width: 24)
         }
-        .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 0, cornerRadius: 6))
+        .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 0, cornerRadius: WorkbenchMetrics.cornerRadius))
         .accessibilityLabel(title + " · " + (direction < 0 ? previousLabel : nextLabel))
         .help(direction < 0 ? previousLabel : nextLabel)
     }

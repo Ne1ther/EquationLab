@@ -68,7 +68,7 @@ struct FeatureLibrary: View {
                                 Text(bridge.t("特殊伸缩积分"))
                                 Text("· \(pending.count) " + bridge.t("项待验证")).foregroundStyle(.secondary)
                             }.font(.caption)
-                        }.padding(10).background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
+                        }.padding(10).background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous))
                     }
                 }.padding(2)
               }.frame(height: gridHeight)
@@ -120,6 +120,7 @@ struct FeatureLibrary: View {
 struct MatrixBuilder: View {
     @ObservedObject var bridge: DesktopBridge
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var rows = 3
     @State private var columns = 3
     @State private var environment = "bmatrix"
@@ -156,7 +157,12 @@ struct MatrixBuilder: View {
                 Text(previewBorder(left: false)).font(.system(size: 56, weight: .ultraLight))
                 Spacer()
                 Text("\(rows) × \(columns)").font(.title3.monospacedDigit()).foregroundStyle(.secondary)
-            }.frame(height: 100).padding(12).background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
+            }.frame(height: 100).padding(12)
+            .background(WorkbenchSurface.recessedFill(colorScheme), in: RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
+                    .strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.6)
+            }
             HStack {
                 Text(bridge.t("可逐格输入；用矩阵菜单增删行列。")).font(.caption).foregroundStyle(.secondary)
                 Spacer()

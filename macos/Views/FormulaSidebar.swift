@@ -34,6 +34,106 @@ enum SidebarFormulaPresentation {
     }
 }
 
+/// Local hover surface for the Word/PowerPoint document switcher so pointer
+/// hover never invalidates the 150-row formula List below it.
+private struct SidebarDocumentSwitcherLabel: View {
+    let product: OfficeHostProduct
+    let title: String
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    var body: some View {
+        let capsuleShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
+        HStack(alignment: .center, spacing: 8) {
+            OfficeProductIcon(product: product)
+                .equatable()
+                .frame(width: 22, height: 22)
+                .fixedSize()
+            Text(title)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            ZStack {
+                Circle()
+                    .fill(Color.primary.opacity(hovering ? (colorScheme == .dark ? 0.14 : 0.09) : (colorScheme == .dark ? 0.07 : 0.045)))
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(hovering ? .primary : .secondary)
+            }
+            .frame(width: 18, height: 18)
+            .fixedSize()
+            .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+        .background(
+            hovering
+                ? (colorScheme == .dark ? Color.white.opacity(0.065) : Color.primary.opacity(0.045))
+                : Color.clear,
+            in: capsuleShape
+        )
+        .overlay {
+            if hovering {
+                capsuleShape.strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
+            }
+        }
+        .contentShape(capsuleShape)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.11), value: hovering)
+        .onHover { hovering = $0 }
+    }
+}
+
+/// Tactile 24×24 refresh button with local hover/press state isolated from the sidebar list.
+private struct SidebarRefreshButton: View {
+    let emphasizeWarning: Bool
+    let disabled: Bool
+    let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let activeHover = !disabled && hovering
+        let fill: Color = {
+            if emphasizeWarning {
+                return Color.orange.opacity(activeHover ? (colorScheme == .dark ? 0.24 : 0.17) : (colorScheme == .dark ? 0.16 : 0.10))
+            }
+            if activeHover {
+                return colorScheme == .dark ? Color.white.opacity(0.09) : Color.primary.opacity(0.06)
+            }
+            return colorScheme == .dark ? Color.white.opacity(0.04) : Color.primary.opacity(0.028)
+        }()
+        let border: Color = {
+            if emphasizeWarning {
+                return Color.orange.opacity(colorScheme == .dark ? 0.36 : 0.26)
+            }
+            return activeHover ? WorkbenchSurface.strongBorder(colorScheme) : WorkbenchSurface.hairlineBorder(colorScheme)
+        }()
+
+        Button(action: action) {
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(emphasizeWarning ? Color.orange : (activeHover ? Color.primary : Color.secondary))
+                .frame(width: 24, height: 22)
+                .background(fill, in: shape)
+                .overlay {
+                    shape.strokeBorder(border, lineWidth: 0.55)
+                }
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.42 : 1)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.11), value: hovering)
+        .onHover { hovering = $0 }
+    }
+}
+
 struct FormulaSidebar: View {
     private enum SelectionDocumentKey: Hashable {
         case word(String)
@@ -55,23 +155,30 @@ struct FormulaSidebar: View {
     private struct ActiveSelectionRowBackground: View {
         let pulseToken: Int
         @Binding var consumedPulseToken: Int
+        let colorScheme: ColorScheme
         @State private var trigger = 0
 
         var body: some View {
+            let rowShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
+            let baseOpacity = colorScheme == .dark ? 0.16 : 0.11
+            let borderOpacity = colorScheme == .dark ? 0.28 : 0.18
             Color.clear
                 .keyframeAnimator(initialValue: SelectionMarkFrame(), trigger: trigger) { _, frame in
                     ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
-                            .fill(Color.accentColor.opacity(0.15 + frame.fillBoost))
+                        rowShape
+                            .fill(Color.accentColor.opacity(baseOpacity + frame.fillBoost))
+                            .overlay {
+                                rowShape.strokeBorder(Color.accentColor.opacity(borderOpacity), lineWidth: 0.6)
+                            }
                         Capsule(style: .continuous)
                             .fill(Color.accentColor)
-                            .frame(width: 3, height: 18)
+                            .frame(width: 3, height: 22)
                             .padding(.leading, 4)
                             .scaleEffect(y: frame.scaleY, anchor: .center)
                             .opacity(frame.opacity)
                     }
                     .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
+                    .padding(.vertical, 1.5)
                 } keyframes: { _ in
                     KeyframeTrack(\.scaleY) {
                         MoveKeyframe(0.38)
@@ -210,117 +317,118 @@ struct FormulaSidebar: View {
             Picker(t("公式来源"), selection: $showingFavorites) {
                 Text(t("文档")).tag(false)
                 Text(t("收藏夹")).tag(true)
-            }.pickerStyle(.segmented).labelsHidden().padding(14)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
+
             if !showingFavorites {
                 VStack(alignment: .leading, spacing: 5) {
-                        Menu {
-                            Section("Word") {
-                                wordDocumentMenuItems
-                            }
-                            Section("PowerPoint") {
-                                powerPointPresentationMenuItems
-                            }
-                            Divider()
-                            Button(t("刷新文档列表")) {
-                                bridge.invoke("nativeRefreshWordDocumentList")
-                            }
+                    Menu {
+                        Section("Word") {
+                            wordDocumentMenuItems
+                        }
+                        Section("PowerPoint") {
+                            powerPointPresentationMenuItems
+                        }
+                        Divider()
+                        Button(t("刷新文档列表")) {
+                            bridge.invoke("nativeRefreshWordDocumentList")
+                        }
+                    } label: {
+                        SidebarDocumentSwitcherLabel(
+                            product: isPowerPointDocument ? .powerpoint : .word,
+                            title: sidebarDocumentTitle
+                        )
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .help(sidebarDocumentTitle)
+                    .accessibilityLabel(t(isPowerPointDocument ? "切换文档" : "切换 Word 文档"))
+                    .accessibilityValue(sidebarDocumentTitle)
+
+                    if snapshot.fileCopyGeneration != nil {
+                        fileCopyConnection
+                            .padding(.horizontal, 6)
+                            .padding(.bottom, 2)
+                    }
+                    if isPowerPointDocument && snapshot.powerPointRefreshFailed {
+                        Button {
+                            bridge.invoke("nativeRefreshPowerPointPresentation")
                         } label: {
-                            HStack(alignment: .center, spacing: 8) {
-                                OfficeProductIcon(product: isPowerPointDocument ? .powerpoint : .word)
-                                    .equatable()
-                                    .frame(width: 24, height: 24)
-                                    .fixedSize()
-                                Text(sidebarDocumentTitle)
-                                    .font(.headline.weight(.semibold))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 12)
-                                    .fixedSize()
-                                    .accessibilityHidden(true)
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .menuStyle(.button)
-                        .buttonStyle(.plain)
-                        .menuIndicator(.hidden)
-                        .help(sidebarDocumentTitle)
-                        .accessibilityLabel(t(isPowerPointDocument ? "切换文档" : "切换 Word 文档"))
-                        .accessibilityValue(sidebarDocumentTitle)
-                        if snapshot.fileCopyGeneration != nil {
-                            fileCopyConnection
-                        }
-                        if isPowerPointDocument && snapshot.powerPointRefreshFailed {
-                            Button {
-                                bridge.invoke("nativeRefreshPowerPointPresentation")
-                            } label: {
-                                Label(label("目录更新失败，仍显示上次的列表。点击重试", "Refresh failed. Showing the previous list. Retry"), systemImage: "arrow.clockwise")
-                                    .font(.caption)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .buttonStyle(.link)
-                            .disabled(!canRefreshWorkspace)
-                        } else if isPowerPointDocument && snapshot.powerPointSnapshotSource == "disk-fallback" {
-                            Label(label("当前显示上次保存版本", "Showing the last saved version"), systemImage: "clock.arrow.circlepath")
+                            Label(label("目录更新失败，仍显示上次的列表。点击重试", "Refresh failed. Showing the previous list. Retry"), systemImage: "arrow.clockwise")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        if !isPowerPointDocument && snapshot.wordDocumentUnavailable {
-                            Label(t("文档连接已结束，草稿已保留。"), systemImage: "exclamationmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .labelStyle(.titleAndIcon)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .accessibilityLabel(t("文档连接已结束，草稿已保留。"))
-                        }
+                        .buttonStyle(.link)
+                        .disabled(!canRefreshWorkspace)
+                        .padding(.horizontal, 6)
+                        .padding(.bottom, 2)
+                    } else if isPowerPointDocument && snapshot.powerPointSnapshotSource == "disk-fallback" {
+                        Label(label("当前显示上次保存版本", "Showing the last saved version"), systemImage: "clock.arrow.circlepath")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 6)
+                            .padding(.bottom, 2)
+                    }
+                    if !isPowerPointDocument && snapshot.wordDocumentUnavailable {
+                        Label(t("文档连接已结束，草稿已保留。"), systemImage: "exclamationmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .labelStyle(.titleAndIcon)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 6)
+                            .padding(.bottom, 2)
+                            .accessibilityLabel(t("文档连接已结束，草稿已保留。"))
+                    }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
+                .padding(5)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.quaternary.opacity(0.42), in: RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
-                        .strokeBorder(.primary.opacity(0.05), lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
+                .workbenchCard(cornerRadius: WorkbenchMetrics.cardCornerRadius)
                 .padding(.horizontal, 14)
-                .padding(.bottom, 5)
+                .padding(.bottom, 6)
             }
+
             HStack(spacing: 6) {
                 Text(t(showingFavorites ? "模板收藏" : "当前文档的公式"))
-                    .font(.subheadline.weight(.semibold))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary.opacity(0.88))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
                 Spacer(minLength: 4)
                 Text(countLabel)
-                    .font(.caption)
+                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(WorkbenchSurface.recessedFill(colorScheme), in: Capsule(style: .continuous))
+                    .overlay {
+                        Capsule(style: .continuous)
+                            .strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
+                    }
                     .fixedSize()
                     .accessibilityLabel(isFiltering
                         ? label("\(items.count) 项匹配，共 \(totalCount) 项", "\(items.count) \(items.count == 1 ? "match" : "matches") out of \(totalCount)")
                         : countLabel)
+
                 if !showingFavorites && snapshot.fileCopyGeneration == nil && (!isPowerPointDocument || snapshot.powerPointDocumentIdentity != nil) {
-                    Button {
+                    let staleWarning = !isPowerPointDocument && hasStaleNumbers && !snapshot.wordDocumentLoading
+                    SidebarRefreshButton(
+                        emphasizeWarning: staleWarning,
+                        disabled: !canRefreshWorkspace
+                    ) {
                         if isPowerPointDocument {
                             bridge.invoke("nativeRefreshPowerPointPresentation")
                         } else {
                             bridge.invoke("nativeRefreshWordWorkspace")
                         }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .foregroundStyle(!isPowerPointDocument && hasStaleNumbers && !snapshot.wordDocumentLoading ? .orange : .secondary)
-                            .frame(width: 20, height: 20)
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
                     .fixedSize()
-                    .disabled(!canRefreshWorkspace)
                     .accessibilityLabel(t(isPowerPointDocument ? "刷新当前 PowerPoint 演示文稿" : "刷新当前 Word 文档"))
                     .help(isPowerPointDocument
                         ? t("刷新当前 PowerPoint 演示文稿")
@@ -328,7 +436,10 @@ struct FormulaSidebar: View {
                         ? label("Word 中的编号已更新；点击重新读取文档快照。", "Numbers changed in Word. Click to reload the document snapshot.")
                         : t(allItems.isEmpty ? "刷新当前 Word 文档" : "编号来自文档快照；在 Word 更新后请刷新。"))
                 }
-            }.padding(.horizontal, 14).padding(.vertical, 8)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+
             if !isPowerPointDocument && (wordListLoading || listComplete) {
                 wordListProgress(availableCount: availableCount, totalCount: totalCount, complete: listComplete)
                     .id(currentSelectionDocumentKey)
@@ -339,53 +450,7 @@ struct FormulaSidebar: View {
                 searchField(isFiltering: isFiltering)
             }
             if items.isEmpty {
-                if allItems.isEmpty && wordListLoading {
-                    Spacer(minLength: 0)
-                } else if !showingFavorites && allItems.isEmpty && !snapshot.wordDocumentUnavailable &&
-                            (snapshot.wordDocumentReadState == .failed || snapshot.wordDocumentLoadFailed) {
-                    ContentUnavailableView {
-                        Label(label("未能读取当前文档", "Couldn't Read This Document"), systemImage: "exclamationmark.triangle")
-                    } actions: {
-                        Button(label("重试载入", "Retry")) {
-                            bridge.invoke("nativeRetryWordDocumentRead")
-                        }
-                        .disabled(!canRefreshWorkspace)
-                    }
-                    .font(.callout)
-                } else if !showingFavorites && allItems.isEmpty && snapshot.wordDocumentReadState == .empty {
-                    ContentUnavailableView(label("当前文档暂无公式", "No Equations in This Document"), systemImage: "function")
-                        .font(.callout)
-                } else if isFiltering {
-                    ContentUnavailableView {
-                        Label(wordListLoading
-                            ? label("已读取内容中没有匹配", "No matches in loaded content")
-                            : t("没有匹配的公式"), systemImage: "magnifyingglass")
-                    } description: {
-                        Text(showingFavorites
-                            ? label("试试公式中的 LaTeX，可用空格组合搜索。", "Search within the LaTeX. Use spaces to combine terms.")
-                            : t("试试正文编号、LaTeX 或位置序号；空格可组合搜索。"))
-                    } actions: {
-                        Button(t("清除搜索"), action: clearSearch)
-                    }
-                    .font(.callout)
-                    Spacer(minLength: 0)
-                } else if !showingFavorites && isPowerPointDocument && snapshot.wordSessionIsInsertion {
-                    ContentUnavailableView {
-                        Label(label("新建 PowerPoint 公式", "New PowerPoint Equation"), systemImage: "function")
-                    } description: {
-                        Text(label("输入公式后点击“完成并插入”，即可插入到当前幻灯片。", "Type an equation and click Finish and Insert to add it to the current slide."))
-                    }
-                    .font(.callout)
-                    Spacer(minLength: 0)
-                } else {
-                    ContentUnavailableView {
-                        Label(t(showingFavorites ? "暂无收藏" : "打开 Word 或 PowerPoint 公式"), systemImage: showingFavorites ? "star" : "doc.text")
-                    } description: {
-                        Text(t(showingFavorites ? "将常用公式加入收藏。" : "文档或幻灯片中的 MathType 公式会显示在这里。"))
-                    }
-                    .font(.callout)
-                    Spacer(minLength: 0)
-                }
+                emptyStateArea(allItems: allItems, isFiltering: isFiltering)
             } else {
                 ScrollViewReader { scroll in
                 List {
@@ -450,7 +515,7 @@ struct FormulaSidebar: View {
                                     Button(bridge.t("定位原文位置")) {
                                         bridge.revealWordFormula(item.id, documentIdentity: documentIdentity, revealToken: item.revealToken)
                                     }
-                                        .disabled(!snapshot.canRevealWordFormula)
+                                    .disabled(!snapshot.canRevealWordFormula)
                                 }
                                 Button(t("查看原生设置")) { bridge.invoke("nativeSelectObject", argument: item.id); bridge.inspectorTab = .style; bridge.showInspector = true }.disabled(selectionUnavailable)
                             }
@@ -505,8 +570,9 @@ struct FormulaSidebar: View {
                     .menuStyle(.borderlessButton)
                     .modifier(WorkbenchMenuSurface())
             }
-            .font(.system(size: 11))
-            .disabled(snapshot.busy || snapshot.wordOutcomeUnknown).padding(.horizontal, 12)
+            .font(.system(size: 11.5, weight: .medium))
+            .disabled(snapshot.busy || snapshot.wordOutcomeUnknown)
+            .padding(.horizontal, 12)
             .modifier(WorkbenchFooter())
         }
         .onChange(of: showingFavorites) { _, _ in
@@ -530,12 +596,112 @@ struct FormulaSidebar: View {
         }
     }
 
+    @ViewBuilder
+    private func emptyStateArea(allItems: [SidebarFormula], isFiltering: Bool) -> some View {
+        if allItems.isEmpty && wordListLoading {
+            Spacer(minLength: 0)
+        } else {
+            VStack(spacing: 0) {
+                Spacer(minLength: 12)
+                if !showingFavorites && allItems.isEmpty && !snapshot.wordDocumentUnavailable &&
+                    (snapshot.wordDocumentReadState == .failed || snapshot.wordDocumentLoadFailed) {
+                    WorkbenchEmptyStateCard(
+                        icon: "exclamationmark.triangle",
+                        tint: .orange,
+                        title: label("未能读取当前文档", "Couldn't Read This Document"),
+                        subtitle: label("文档公式列表暂未载入，当前草稿不受影响。", "The equation list could not load. Your current draft is safe.")
+                    ) {
+                        Button {
+                            bridge.invoke("nativeRetryWordDocumentRead")
+                        } label: {
+                            Label(label("重试载入", "Retry"), systemImage: "arrow.clockwise")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .buttonStyle(WorkbenchButtonStyle(tint: .orange, surface: true, horizontalPadding: 12))
+                        .disabled(!canRefreshWorkspace)
+                    }
+                } else if !showingFavorites && allItems.isEmpty && snapshot.wordDocumentReadState == .empty {
+                    WorkbenchEmptyStateCard(
+                        icon: "function",
+                        tint: .secondary,
+                        title: label("当前文档暂无公式", "No Equations in This Document"),
+                        subtitle: label("可从底部「插入到 Word」或 Word 顶栏插入第一条公式。", "Use Insert into Word below or the Word ribbon to add your first equation.")
+                    )
+                } else if isFiltering {
+                    WorkbenchEmptyStateCard(
+                        icon: "magnifyingglass",
+                        tint: .accentColor,
+                        title: wordListLoading
+                            ? label("已读取内容中没有匹配", "No matches in loaded content")
+                            : t("没有匹配的公式"),
+                        subtitle: showingFavorites
+                            ? label("试试公式中的 LaTeX，可用空格组合搜索。", "Search within the LaTeX. Use spaces to combine terms.")
+                            : t("试试正文编号、LaTeX 或位置序号；空格可组合搜索。")
+                    ) {
+                        Button(action: clearSearch) {
+                            Text(t("清除搜索"))
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 12))
+                    }
+                } else if !showingFavorites && isPowerPointDocument && snapshot.wordSessionIsInsertion {
+                    WorkbenchEmptyStateCard(
+                        icon: "play.rectangle",
+                        tint: WorkbenchIconPalette.color(for: .presetSlide, colorScheme: colorScheme),
+                        title: label("新建 PowerPoint 公式", "New PowerPoint Equation"),
+                        subtitle: label("输入公式后点击“完成并插入”，即可插入到当前幻灯片。", "Type an equation and click Finish and Insert to add it to the current slide.")
+                    )
+                } else if showingFavorites {
+                    WorkbenchEmptyStateCard(
+                        icon: "star",
+                        tint: WorkbenchIconPalette.color(for: .favorite, colorScheme: colorScheme),
+                        title: t("暂无收藏"),
+                        subtitle: label("点击上方模板栏的星标，将常用公式收入收藏夹。", "Click the star in the template bar to save frequent equations here.")
+                    )
+                } else {
+                    WorkbenchEmptyStateCard(
+                        icon: "doc.text",
+                        tint: .accentColor,
+                        title: t("打开 Word 或 PowerPoint 公式"),
+                        subtitle: t("文档或幻灯片中的 MathType 公式会显示在这里。")
+                    ) {
+                        if !snapshot.wordSessionActive {
+                            VStack(spacing: 8) {
+                                Button {
+                                    bridge.invoke("nativeOpen")
+                                } label: {
+                                    Label(label("打开 Word 副本…", "Open Word Copy…"), systemImage: "folder")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                }
+                                .buttonStyle(WorkbenchButtonStyle(tint: .accentColor, surface: true, horizontalPadding: 12))
+                                .disabled(snapshot.busy || snapshot.wordOutcomeUnknown)
+
+                                if !snapshot.wordWorkspaceConnected && !snapshot.powerPointWorkspaceConnected {
+                                    Button {
+                                        bridge.officePluginPresentation.present(showsSkillFirst: false, preferredHost: nil)
+                                    } label: {
+                                        Text(label("配置 Office 插件…", "Set Up Office Add-ins…"))
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(minLength: 24)
+            }
+        }
+    }
+
     private func searchField(isFiltering: Bool) -> some View {
-        HStack(spacing: 6) {
+        let fieldShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
+        return HStack(spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(searchFocused ? Color.accentColor : Color.secondary)
                     .accessibilityHidden(true)
                 TextField(showingFavorites ? label("搜索收藏", "Find favorites") : label("搜索公式", "Find equations"), text: searchQuery)
                     .textFieldStyle(.plain)
@@ -556,12 +722,19 @@ struct FormulaSidebar: View {
             .font(.callout)
             .frame(height: 28)
             .padding(.horizontal, 8)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous))
+            .background(WorkbenchSurface.recessedFill(colorScheme), in: fieldShape)
             .overlay {
-                RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
-                    .strokeBorder(searchFocused ? Color.accentColor : Color.primary.opacity(0.08))
+                fieldShape
+                    .strokeBorder(
+                        searchFocused ? Color.accentColor.opacity(0.75) : WorkbenchSurface.hairlineBorder(colorScheme),
+                        lineWidth: searchFocused ? 1.0 : 0.6
+                    )
                     .allowsHitTesting(false)
             }
+            .shadow(
+                color: searchFocused ? Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.12) : .clear,
+                radius: 3
+            )
 
             if colorScheme == .dark {
                 let isSoft = thumbnailSurface == .soft
@@ -727,6 +900,7 @@ struct FormulaSidebar: View {
     @ViewBuilder
     private func freshnessBanner(allItems: [SidebarFormula], hasStaleNumbers: Bool) -> some View {
         let pendingCount = allItems.lazy.filter { $0.numberStatus == "pending" }.count
+        let bannerShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
         if snapshot.wordDocumentContextMissing {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .top, spacing: 6) {
@@ -752,11 +926,11 @@ struct FormulaSidebar: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(WorkbenchSurface.bannerFill(tint: .orange, colorScheme), in: bannerShape)
             .overlay {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(Color.orange.opacity(0.22), lineWidth: 0.5)
+                bannerShape
+                    .strokeBorder(WorkbenchSurface.bannerBorder(tint: .orange, colorScheme), lineWidth: 0.6)
                     .allowsHitTesting(false)
             }
             .padding(.horizontal, 14).padding(.bottom, 8)
@@ -781,11 +955,11 @@ struct FormulaSidebar: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(WorkbenchSurface.bannerFill(tint: .orange, colorScheme), in: bannerShape)
             .overlay {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(Color.orange.opacity(0.22), lineWidth: 0.5)
+                bannerShape
+                    .strokeBorder(WorkbenchSurface.bannerBorder(tint: .orange, colorScheme), lineWidth: 0.6)
                     .allowsHitTesting(false)
             }
             .padding(.horizontal, 14).padding(.bottom, 8)
@@ -812,11 +986,11 @@ struct FormulaSidebar: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(WorkbenchSurface.bannerFill(tint: .orange, colorScheme), in: bannerShape)
             .overlay {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(Color.orange.opacity(0.22), lineWidth: 0.5)
+                bannerShape
+                    .strokeBorder(WorkbenchSurface.bannerBorder(tint: .orange, colorScheme), lineWidth: 0.6)
                     .allowsHitTesting(false)
             }
             .padding(.horizontal, 14).padding(.bottom, 8)
@@ -829,16 +1003,20 @@ struct FormulaSidebar: View {
     }
 
     private var staticSelectionBackground: some View {
-        ZStack(alignment: .leading) {
-            RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
-                .fill(Color.accentColor.opacity(0.15))
+        let rowShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
+        return ZStack(alignment: .leading) {
+            rowShape
+                .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.11))
+                .overlay {
+                    rowShape.strokeBorder(Color.accentColor.opacity(colorScheme == .dark ? 0.28 : 0.18), lineWidth: 0.6)
+                }
             Capsule(style: .continuous)
                 .fill(Color.accentColor)
-                .frame(width: 3, height: 18)
+                .frame(width: 3, height: 22)
                 .padding(.leading, 4)
         }
         .padding(.horizontal, 4)
-        .padding(.vertical, 1)
+        .padding(.vertical, 1.5)
     }
 
     @ViewBuilder
@@ -849,7 +1027,8 @@ struct FormulaSidebar: View {
             } else {
                 ActiveSelectionRowBackground(
                     pulseToken: activeSelectionPulseID == itemID ? activeSelectionPulseCount : 0,
-                    consumedPulseToken: $consumedSelectionPulseCount
+                    consumedPulseToken: $consumedSelectionPulseCount,
+                    colorScheme: colorScheme
                 )
             }
         } else {
@@ -896,13 +1075,22 @@ private struct SidebarFormulaRowView: View, Equatable {
     private func label(_ zh: String, _ en: String) -> String { english ? en : zh }
     private func t(_ source: String) -> String { language.text(source) }
 
+    private var hasStructuredBadge: Bool {
+        if isPowerPointDocument {
+            if let slideIndex = item.slideIndex, slideIndex > 0 { return true }
+            if let number = item.numberText?.trimmingCharacters(in: .whitespacesAndNewlines), !number.isEmpty { return true }
+            return false
+        }
+        return item.numberText != nil
+    }
+
     var body: some View {
         HStack(spacing: 8) {
             if !showingFavorites {
                 Text("\(item.position ?? item.id + 1)")
-                    .font(.caption.weight(selected ? .semibold : .regular))
+                    .font(.system(size: 11, weight: selected ? .semibold : .regular, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(selected ? .primary : .secondary)
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
                     .fixedSize()
                     .frame(minWidth: 22, alignment: .trailing)
                     .help(t("文档位置序号"))
@@ -919,26 +1107,57 @@ private struct SidebarFormulaRowView: View, Equatable {
             } else {
                 VStack(alignment: .leading, spacing: 4) {
                     if showingFavorites, let title = item.title {
-                        Text(title).font(.caption.weight(.medium)).lineLimit(1)
+                        Text(title)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                     if !showingFavorites {
                         HStack(spacing: 5) {
                             let isStale = !isPowerPointDocument && item.numberStatus == "stale"
-                            Text(SidebarFormulaPresentation.rowBadgeText(for: item, isPowerPoint: isPowerPointDocument, localize: t, english: english))
-                                .font(.caption.weight(item.numberText == nil ? .regular : .semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(item.numberText == nil || isStale ? .secondary : .primary)
-                                .lineLimit(1)
+                            let badgeText = SidebarFormulaPresentation.rowBadgeText(for: item, isPowerPoint: isPowerPointDocument, localize: t, english: english)
+                            if hasStructuredBadge {
+                                Text(badgeText)
+                                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(isStale ? Color.secondary : (selected ? Color.accentColor : Color.primary.opacity(0.88)))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(
+                                        selected
+                                            ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.13)
+                                            : WorkbenchSurface.recessedFill(colorScheme),
+                                        in: Capsule(style: .continuous)
+                                    )
+                                    .overlay {
+                                        Capsule(style: .continuous)
+                                            .strokeBorder(
+                                                selected
+                                                    ? Color.accentColor.opacity(colorScheme == .dark ? 0.34 : 0.22)
+                                                    : WorkbenchSurface.hairlineBorder(colorScheme),
+                                                lineWidth: 0.5
+                                            )
+                                    }
+                            } else {
+                                Text(badgeText)
+                                    .font(.system(size: 10.5, weight: .regular))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                             if isStale {
                                 Text(t("待刷新"))
-                                    .font(.caption2.weight(.medium))
+                                    .font(.system(size: 10, weight: .medium))
                                     .foregroundStyle(.orange)
                                     .lineLimit(1)
+                                    .padding(.horizontal, 5.5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.orange.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Capsule(style: .continuous))
                             }
                             Spacer(minLength: 0)
                             if item.readOnly {
-                                Image(systemName: "lock")
-                                    .font(.caption2)
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 9.5))
                                     .foregroundStyle(.secondary)
                                     .accessibilityHidden(true)
                             } else if item.numberStatus == "catalogue" && !selectionUnavailable {
@@ -964,29 +1183,40 @@ private struct SidebarFormulaRowView: View, Equatable {
                                 reduceMotion: reduceMotion
                             )
                         } else {
+                            let fallbackShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
                             HStack(spacing: 6) {
-                                Image(systemName: "function").font(.callout)
+                                Image(systemName: "function")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(.tertiary)
                                 if item.latex.isEmpty {
                                     Text(item.numberStatus == "catalogue"
                                         ? label("打开公式", "Open equation")
                                         : t(item.readOnly || !wordSessionActive ? "未能预览" : "正在生成预览"))
                                         .font(.caption)
+                                        .lineLimit(1)
                                 } else {
                                     Text(item.latex)
-                                        .font(.system(.caption, design: .monospaced))
+                                        .font(.system(size: 11, design: .monospaced))
                                         .lineLimit(2)
+                                        .truncationMode(.tail)
                                 }
                             }
+                            .padding(.horizontal, 8)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .frame(height: 45)
                             .foregroundStyle(.secondary)
+                            .background(WorkbenchSurface.recessedFill(colorScheme), in: fallbackShape)
+                            .overlay {
+                                fallbackShape.strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
+                            }
                         }
                     }
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: item.image != nil)
                 }
             }
         }
-        .frame(maxWidth: .infinity, minHeight: showingFavorites ? 50 : 66, alignment: .leading)
+        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, minHeight: showingFavorites ? 52 : 68, alignment: .leading)
         .contentShape(Rectangle())
     }
 }
@@ -1029,18 +1259,20 @@ private struct SidebarLoadProgressBanner: View {
     let complete: Bool
     let reduceMotion: Bool
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var displayedProgress: Double = 0
     @State private var shimmerPhase: CGFloat = -0.4
 
     private var countText: String { "\(availableCount) / \(totalCount)" }
 
     var body: some View {
+        let bannerShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
         VStack(spacing: 0) {
             HStack(spacing: 7) {
                 ZStack {
                     if complete {
                         Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 15, weight: .medium))
+                            .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(.green)
                             .transition(.scale(scale: 0.72).combined(with: .opacity))
                     } else {
@@ -1099,10 +1331,13 @@ private struct SidebarLoadProgressBanner: View {
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: complete)
             }
             .frame(height: 2.5)
-            .padding(.horizontal, 6)
-            .padding(.bottom, 3)
+            .padding(.horizontal, 7)
+            .padding(.bottom, 4)
         }
-        .background(.quaternary.opacity(0.42), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .background(WorkbenchSurface.cardFill(colorScheme), in: bannerShape)
+        .overlay {
+            bannerShape.strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
+        }
         .padding(.horizontal, 14)
         .padding(.bottom, 8)
         .onAppear {
@@ -1265,19 +1500,30 @@ struct FormulaThumbnailAsyncView: View {
                 .transition(.opacity)
                 .accessibilityHidden(true)
             } else {
+                let fallbackShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
                 HStack(spacing: 6) {
-                    Image(systemName: "function").font(.callout)
+                    Image(systemName: "function")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.tertiary)
                     if latex.isEmpty {
-                        Text(placeholderText).font(.caption)
+                        Text(placeholderText)
+                            .font(.caption)
+                            .lineLimit(1)
                     } else {
                         Text(latex)
-                            .font(.system(.caption, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                             .lineLimit(2)
+                            .truncationMode(.tail)
                     }
                 }
+                .padding(.horizontal, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: 45)
                 .foregroundStyle(.secondary)
+                .background(WorkbenchSurface.recessedFill(colorScheme), in: fallbackShape)
+                .overlay {
+                    fallbackShape.strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
+                }
             }
         }
         .task(id: cacheKey) {

@@ -1,5 +1,5 @@
-// The adapter reads the pinned MathLive 0.111.1 tree. Content changes use the
-// public selection/insert API so display state stays out of LaTeX and Native.
+// The adapter reads the pinned MathLive 0.111.1 tree. Character styles live
+// on the leaves, independent of the equation's Native font preferences.
 (function (host) {
  'use strict';
  const operators = new Map([['\\sum',['求和','Sum']],['\\prod',['乘积','Product']],['\\coprod',['余积','Coproduct']],['\\bigcup',['大并集','Union']],['\\bigcap',['大交集','Intersection']],['\\int',['积分','Integral']],['\\iint',['二重积分','Double integral']],['\\iiint',['三重积分','Triple integral']],['\\oint',['围道积分','Contour integral']],['\\oiint',['曲面积分','Surface integral']],['\\oiiint',['体积分','Volume integral']],['\\varointclockwise',['顺时针围道积分','Clockwise contour integral']],['\\ointctrclockwise',['逆时针围道积分','Counterclockwise contour integral']]]);
@@ -8,6 +8,103 @@
  const isComposing = mathfield=>!!host.editorIsComposing?.()||composing.has(mathfield);
  const structures = {surd:['根号','Root'],genfrac:['分式','Fraction'],array:['矩阵','Matrix'],leftright:['括号','Fence']};
  const placements = {'above-below':'\\limits',adjacent:'\\nolimits'};
+ const selectionStyles={
+  mathrm:['正体','Regular'],mathbf:['粗体','Bold'],mathit:['斜体','Italic'],
+  boldsymbol:['粗斜体','Bold italic'],default:['恢复','Reset']
+ };
+ const noSelection={hasSelection:false,selectionStyle:'default'};
+ const characterTypes=new Set(['mord','mpunct','mbin','mrel','mopen','mclose','text']);
+ function styleCharacter(atom){
+  if(!characterTypes.has(atom.type)||!atom.value||atom.body||atom.inCaptureSelection)return false;
+  // Keep literal text spaces and escaped TeX syntax in text mode.
+  return atom.mode==='math'||atom.mode==='text'&&/^[\p{L}\p{N},.:;!?+-]$/u.test(atom.value);
+ }
+ function characterStyle(atom){
+  const {variant,variantStyle,fontSeries,fontShape}=atom.style;
+  if(fontSeries==='b')return fontShape==='it'?'boldsymbol':'mathbf';
+  if(variantStyle==='bolditalic')return 'boldsymbol';
+  if(variantStyle==='bold')return variant==='normal'?'mathbf':'boldsymbol';
+  if(variantStyle==='italic'||fontShape==='it')return 'mathit';
+  if(variantStyle==='up'||atom.mode==='text')return 'mathrm';
+  return 'default';
+ }
+ function selectedCharacters(mathfield){
+  const model=mathfield?._mathfield?.model;
+  if(!model?.getAtoms||model.selectionIsCollapsed||model.selectionIsPlaceholder)return [];
+  const active=mathfield.ownerDocument?.activeElement;
+  if(active!==mathfield&&active?.matches('textarea,input,[contenteditable="true"]'))return [];
+  // getValue(range, 'latex') conflates \boldsymbol{w} with \mathbf{w}
+  // and emits \bm for either Greek style. Read the original atoms instead.
+  return model.getAtoms(mathfield.selection,{includeChildren:true}).filter(styleCharacter);
+ }
+ host.equationSelectionState=function(mathfield){
+  const chars=selectedCharacters(mathfield);
+  if(!chars.length)return noSelection;
+  const first=characterStyle(chars[0]);
+  return {hasSelection:true,selectionStyle:chars.every(a=>characterStyle(a)===first)?first:'mixed'};
+ };
+ function clearCharacterStyle(atom){
+  const next={...atom.style};
+  for(const key of ['variant','variantStyle','fontFamily','fontSeries','fontShape'])delete next[key];
+  atom.style=next;
+ }
+ // MathLive can serialize plain ASCII \mathbf runs directly. For bold
+ // punctuation, Greek and bold italic it would emit \bm or drop italics.
+ // Use MathLive's roman font metrics and a verbatim command on those leaves.
+ function preserveBold(atom,style){
+  Object.assign(atom.style,{fontFamily:'roman',fontSeries:'b',fontShape:style==='boldsymbol'?'it':'n'});
+  atom.verbatimLatex='\\'+style+'{'+(atom.command||atom.value)+'}';
+ }
+ const simpleBold=atom=>/^[a-zA-Z0-9]$/.test(atom.value);
+ // Reapply the same encoding after parsing LaTeX, pasting, or undoing.
+ host.syncEquationSelectionStyles=function(mathfield){
+  const model=mathfield._mathfield?.model;
+  if(!model)return;
+  for(const atom of model.atoms){
+   const {variantStyle,fontSeries}=atom.style;
+   if(atom.mode!=='math'||(variantStyle!=='bold'&&variantStyle!=='bolditalic'&&fontSeries!=='b'))continue;
+   if(!variantStyle&&atom.verbatimLatex)continue;
+   if(['genfrac','surd','subsup','leftright'].includes(atom.type)){
+    // Its children already carry the style. Prevent the container from
+    // adding an extra \bm wrapper when editing elsewhere in the formula.
+    clearCharacterStyle(atom);
+    atom.verbatimLatex=undefined;
+    continue;
+   }
+   if(!styleCharacter(atom))continue;
+   const style=characterStyle(atom);
+   if(style==='mathbf'&&simpleBold(atom)&&variantStyle==='bold')continue;
+   clearCharacterStyle(atom);
+   preserveBold(atom,style);
+  }
+ };
+ host.applyEquationSelectionStyle=function(mathfield,style){
+  if(typeof style!=='string'||!Object.hasOwn(selectionStyles,style)||mathfield.readOnly||isComposing(mathfield))return false;
+  const chars=selectedCharacters(mathfield);
+  if(!chars.length)return false;
+  const selection=mathfield.selection;
+  for(const atom of chars){
+   // Styles parsed around an entire script or fraction are also on its
+   // children. Let each child serialize its own style when splitting a run.
+   for(let parent=atom.parent;parent;parent=parent.parent){
+    if(parent.style.variantStyle)clearCharacterStyle(parent);
+   }
+   atom.isDirty=true;
+   clearCharacterStyle(atom);
+   if(atom.mode==='text'){
+    atom.mode='math';
+    atom.type=/^[,;]$/.test(atom.value)?'mpunct':'mord';
+   }
+   if(style==='mathrm')Object.assign(atom.style,{variant:'normal',variantStyle:'up'});
+   if(style==='mathit')Object.assign(atom.style,{variant:'main',variantStyle:'italic'});
+   if(style==='mathbf'&&simpleBold(atom))Object.assign(atom.style,{variant:'normal',variantStyle:'bold'});
+   else if(style==='mathbf'||style==='boldsymbol')preserveBold(atom,style);
+  }
+  // A public selection assignment schedules a render without replacing a
+  // script, changing its offsets or inheriting styles from adjacent glyphs.
+  mathfield.selection=selection;
+  return true;
+ };
  function atomRange(model,atom) {
   const start=model.offsetOf(atom.leftSibling),end=model.offsetOf(atom);
   return start>=0&&end>start?[start,end]:null;
@@ -58,8 +155,8 @@
  };
  function inspect(mathfield,english=false) {
   const model=mathfield?._mathfield?.model;
-  if(!model||typeof model.at!=='function'||typeof model.offsetOf!=='function')return {context:{path:[],canExit:false,canSelect:false,operator:null},model:null};
-  const atom=model.at(model.position);if(!atom)return {context:{path:[],canExit:false,canSelect:false,operator:null},model};
+  if(!model||typeof model.at!=='function'||typeof model.offsetOf!=='function')return {context:{...noSelection,path:[],canExit:false,canSelect:false,operator:null},model:null};
+  const atom=model.at(model.position);if(!atom)return {context:{...noSelection,path:[],canExit:false,canSelect:false,operator:null},model};
   const path=[],ancestors=[];let cursor=atom,region=null,operator=null,insideRoot=false;
   while(cursor?.parent){
    const parent=cursor.parent,label=branchLabel(parent,cursor.parentBranch,english);
@@ -85,7 +182,7 @@
   // Native-preserving integral macros encode placement in hidden template
   // fields. Editing only their rendered operator would be lost on save.
   const preservedIntegral=ancestors.some(candidate=>candidate.type==='macro'&&/^\\mt(?:int[A-Z]|bigop)$/.test(candidate.command));
-  const context={path:[english?'Equation':'整条公式',...path],rootScope:model.atoms.some(a=>a.type==='surd')?(insideRoot?'inside':'outside'):null,
+  const context={...host.equationSelectionState(mathfield),path:[english?'Equation':'整条公式',...path],rootScope:model.atoms.some(a=>a.type==='surd')?(insideRoot?'inside':'outside'):null,
    placeholder:!!model.selectionIsPlaceholder||atom.type==='placeholder',selectedStructure:!!selectedStructure,structureType:target?.type||null,structureLabel:target?(structures[target.type]||operators.get(target.command)||['上下标结构','Scripted expression'])[english?1:0]:null,
    canExit:!!target,canSelect:!!target&&!!atomRange(model,target),scopeRange,matrixScope,preservedIntegral,
    operator:operatorRange?{command:operator.command,label:operators.get(operator.command)[english?1:0],canSetPlacement:!preservedIntegral,placement:operator.explicitSubsupPlacement?(operator.subsupPlacement==='over-under'?'above-below':operator.subsupPlacement==='adjacent'?'adjacent':null):null}:null};
@@ -121,26 +218,82 @@
   else throw Error('Unknown equation structure action');
   mathfield.focus();return true;
  };
- host.installEquationStructureControls=function(mathfield,{onChange=()=>{},onSelection=()=>{}}={}) {
+ host.installEquationStructureControls=function(mathfield,{onChange=()=>{},onSelection=()=>{},applySelectionStyle}={}) {
   const panel=document.getElementById('editor-structure');if(!panel)return null;
   const path=panel.querySelector('.editor-structure-path'),hint=panel.querySelector('.editor-structure-hint'),exit=panel.querySelector('[data-structure="exit"]'),select=panel.querySelector('[data-structure="select"]'),picker=panel.querySelector('select'),label=panel.querySelector('.editor-structure-placement-label');
   const viewport=mathfield.closest('.math-viewport'),boundary=document.createElement('div');boundary.className='editor-structure-boundary';boundary.hidden=true;viewport?.append(boundary);
-  let frame=null,retries=0,content=null;
+  const bar=document.createElement('div'),caption=document.createElement('span');
+  bar.className='editor-selection-style';bar.hidden=true;bar.setAttribute('role','group');
+  bar.append(caption);
+  const styleButtons=Object.keys(selectionStyles).map(style=>{
+   const button=document.createElement('button');
+   button.type='button';button.dataset.selectionStyle=style;
+   button.addEventListener('mousedown',event=>event.preventDefault());
+   button.addEventListener('click',()=>{
+    if(applySelectionStyle)applySelectionStyle(style);
+    else if(host.applyEquationSelectionStyle(mathfield,style)){mathfield.focus();onChange();}
+    refresh();onSelection();
+   });
+   bar.append(button);return button;
+  });
+  panel.prepend(bar);
+  let frame=null,retries=0,content=null,lastControls,dragPointer=null;
+  // A new row at narrow widths would move the centered equation under the
+  // pointer and extend a one-letter drag into a neighbouring script. Keep
+  // the panel's layout stable until release. The bridge stays live.
+  mathfield.addEventListener('pointerdown',event=>{
+   if(event.isPrimary&&event.button===0)dragPointer=event.pointerId;
+  },true);
+  function finishDrag(event){
+   if(dragPointer===null||event.pointerId!==undefined&&event.pointerId!==dragPointer)return;
+   dragPointer=null;refresh();
+  }
+  for(const event of ['pointerup','pointercancel','lostpointercapture'])host.addEventListener(event,finishDrag,true);
+  host.addEventListener('blur',finishDrag);
   function paint(){
    frame=null;const {context,model,region}=inspect(mathfield,!!host.workbenchEnglish);
-   boundary.hidden=true;if(!viewport||!region||mathfield.readOnly)return;
+   if(!viewport||!region||mathfield.readOnly){if(!boundary.hidden)boundary.hidden=true;return;}
+   // Measure the rendered branch before changing the outline's display/style.
+   const branch=region.branch?region.atom.branch(region.branch):[region.atom];
+   let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity;
+   for(const atom of branch||[]){
+    if(atom.type==='first')continue;
+    const rect=mathfield.getElementInfo(model.offsetOf(atom))?.bounds;
+    if(!rect||rect.width<=0||rect.height<=0)continue;
+    left=Math.min(left,rect.left);top=Math.min(top,rect.top);
+    right=Math.max(right,rect.right);bottom=Math.max(bottom,rect.bottom);
+   }
+   if(left===Infinity){boundary.hidden=true;if(retries++<3)frame=setTimeout(paint,32);return;}retries=0;
+   const outer=viewport.getBoundingClientRect(),x=left-3-outer.left-viewport.clientLeft,y=top-3-outer.top-viewport.clientTop;
    boundary.classList.toggle('editor-matrix-cell',region.atom.type==='array'&&Array.isArray(region.branch));
-   const branch=region.branch?region.atom.branch(region.branch):[region.atom],rects=[];
-   for(const atom of branch||[]){if(atom.type==='first')continue;const rect=mathfield.getElementInfo(model.offsetOf(atom))?.bounds;if(rect&&rect.width>0&&rect.height>0)rects.push(rect);}
-   if(!rects.length){if(retries++<3)frame=setTimeout(paint,32);return;}retries=0;
-   const outer=viewport.getBoundingClientRect(),left=Math.min(...rects.map(r=>r.left))-3,top=Math.min(...rects.map(r=>r.top))-3,right=Math.max(...rects.map(r=>r.right))+3,bottom=Math.max(...rects.map(r=>r.bottom))+3;
-   Object.assign(boundary.style,{left:(left-outer.left-viewport.clientLeft)+'px',top:(top-outer.top-viewport.clientTop)+'px',width:(right-left)+'px',height:(bottom-top)+'px'});boundary.hidden=false;
+   Object.assign(boundary.style,{left:x+'px',top:y+'px',width:(right-left+6)+'px',height:(bottom-top+6)+'px'});boundary.hidden=false;
    boundary.setAttribute('aria-label',context.path.join(' › '));
   }
   function refresh(){
+   if(dragPointer!==null)return;
    const nextContent=mathfield.shadowRoot?.querySelector('[part=content]');
-   if(nextContent!==content){content=nextContent;content?.addEventListener('scroll',refresh,{passive:true});}
+   if(nextContent!==content){content?.removeEventListener('scroll',refresh);content=nextContent;content?.addEventListener('scroll',refresh,{passive:true});}
    const english=!!host.workbenchEnglish,text=(zh,en)=>english?en:zh,{context}=inspect(mathfield,english);
+   // Geometry can change without the path, buttons or operator options changing.
+   if(frame===null)frame=setTimeout(paint,32);
+   const controls=[english,mathfield.readOnly,isComposing(mathfield),context.hasSelection,context.selectionStyle,context.placeholder,context.selectedStructure,
+    context.structureType,context.structureLabel,context.matrixScope,context.rootScope,!!context.scopeRange,
+    context.canExit,context.canSelect,context.preservedIntegral,context.operator?.label,
+    context.operator?.canSetPlacement,context.operator?.placement,...context.path];
+   if(lastControls?.length===controls.length&&controls.every((value,i)=>value===lastControls[i])&&
+      picker.value===(context.operator?.placement||''))return context;
+   lastControls=controls;
+   bar.hidden=!context.hasSelection;
+   if(context.hasSelection){
+    bar.setAttribute('aria-label',text('选中字符样式','Selected Character Style'));
+    caption.textContent=text('选中：','Selection');
+    for(const button of styleButtons){
+     const style=button.dataset.selectionStyle;
+     button.textContent=selectionStyles[style][english?1:0];
+     button.setAttribute('aria-pressed',String(context.selectionStyle===style));
+     button.disabled=mathfield.readOnly||isComposing(mathfield);
+    }
+   }
    path.textContent=context.path.join(' › ')||text('编辑范围','Editing scope');
    hint.textContent=context.placeholder?text('占位框是当前输入范围，输入会替换它。','Typing replaces the selected placeholder.'):
     context.selectedStructure?text('已选中'+context.structureLabel+'；输入会替换整个结构。',context.structureLabel+' selected. Typing replaces the whole structure.'):
@@ -158,9 +311,7 @@
    if(context.preservedIntegral)hint.textContent=picker.title;
    else if(context.operator)hint.textContent=text('当前运算符：'+context.operator.label+'；Tab 切换输入组，方向键移动，也可用“移出结构”。','Current operator: '+context.operator.label+'. Tab changes groups; arrow keys move. You can also use Exit structure.');
    hint.hidden=!hint.textContent;
-   // MathLive renders on its next frame. Paint the independent scope outline
-   // afterwards, including when WebKit suspends rAF in a background window.
-   if(frame===null)frame=setTimeout(paint,32);return context;
+   return context;
   }
   for(const button of [exit,select]){button.addEventListener('mousedown',event=>event.preventDefault());button.addEventListener('click',()=>{host.navigateEquationStructure(mathfield,button.dataset.structure);refresh();onSelection();});}
   picker.addEventListener('change',()=>{if(host.setEquationOperatorLimits(mathfield,picker.value)){mathfield.focus();onChange();}refresh();onSelection();});

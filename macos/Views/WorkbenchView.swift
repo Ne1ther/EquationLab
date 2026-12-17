@@ -6,8 +6,8 @@ struct DraftRecoveryBannerPresentation: Equatable {
     let errorMessage: String?
     let actionsDisabled: Bool
 
-    init(recovery: DraftRecoveryState, busy: Bool, wordOutcomeUnknown: Bool) {
-        self.showsRecoveryPill = recovery.available && recovery.restored != true
+    init(recovery: DraftRecoveryState, busy: Bool, wordOutcomeUnknown: Bool, promptsEnabled: Bool = true) {
+        self.showsRecoveryPill = recovery.available && recovery.restored != true && (promptsEnabled || recovery.outcomeUnknown == true)
         let trimmed = recovery.error?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.errorMessage = (trimmed?.isEmpty == false) ? trimmed : nil
         self.actionsDisabled = busy || wordOutcomeUnknown
@@ -25,12 +25,14 @@ struct WorkbenchView: View {
     var body: some View {
         NavigationSplitView(columnVisibility: $columns) {
             FormulaSidebar(bridge: bridge)
-                .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 290)
+                .navigationSplitViewColumnWidth(min: 196, ideal: 226, max: 292)
         } detail: {
             HStack(spacing: 0) {
                 editorPane
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                Rectangle().fill(.separator).frame(width: bridge.showInspector ? 1 : 0)
+                Rectangle()
+                    .fill(WorkbenchSurface.subtleSeparator(colorScheme))
+                    .frame(width: bridge.showInspector ? 1 : 0)
                 // Keep both panes mounted. Only the inspector's clipping width
                 // changes, so WebKit gets one final layout, not a presentation
                 // animation or a replacement editor view.
@@ -51,22 +53,33 @@ struct WorkbenchView: View {
             ToolbarItemGroup(placement: .primaryAction) {
                 if updater.hasUpdate {
                     Button { updater.showPanel = true } label: {
-                        Label(bridge.t("有可用更新"), systemImage: "arrow.down.circle.fill").foregroundStyle(.blue)
-                    }.help(bridge.t("查看更新与下载进度"))
-                        .disabled(updater.phase == .installing)
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(bridge.t("有可用更新"))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.blue)
+                    }
+                    .buttonStyle(WorkbenchButtonStyle(tint: .blue, selected: true, surface: true, horizontalPadding: 8))
+                    .fixedSize()
+                    .help(bridge.t("查看更新与下载进度"))
+                    .disabled(updater.phase == .installing)
                 }
                 Button { bridge.showCommands = true } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "magnifyingglass").font(.system(size: 14, weight: .medium)).foregroundStyle(.purple)
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.purple)
                         Text("⌘K")
-                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
                             .foregroundStyle(.secondary)
                     }
-                    .padding(.horizontal, 3)
                     .frame(height: 26)
                     .fixedSize()
                 }
-                .buttonStyle(WorkbenchButtonStyle(tint: .purple, horizontalPadding: 4))
+                .buttonStyle(WorkbenchButtonStyle(tint: .purple, horizontalPadding: 6))
                 .fixedSize()
                 .help(bridge.t("搜索现有命令、符号与模板 (⌘K)"))
                 .accessibilityLabel(bridge.t("搜索命令"))
@@ -80,19 +93,35 @@ struct WorkbenchView: View {
                 InterfaceLanguageMenu(bridge: bridge)
                 InterfaceAppearanceMenu(appearanceState: bridge.appearanceState, language: bridge.language)
                 if !bridge.wordSessionActive {
+                    let exportReady = bridge.state.canExport && !bridge.state.busy
                     Button {
                         if bridge.state.canSaveEdit { bridge.action("click", ["id": "save-edit"]) }
                         else { bridge.invoke("nativeExport") }
                     } label: {
-                        Label(bridge.t(bridge.state.canSaveEdit ? "另存副本" : "导出 Word"), systemImage: "square.and.arrow.up")
-                    }.labelStyle(.titleAndIcon)
-                        .buttonStyle(.borderedProminent).tint(.blue).fixedSize()
-                        .disabled(!bridge.state.canExport || bridge.state.busy)
+                        HStack(spacing: 5) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 12, weight: .medium))
+                            Text(bridge.t(bridge.state.canSaveEdit ? "另存副本" : "导出 Word"))
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(exportReady ? Color.white : Color.secondary)
+                    }
+                    .buttonStyle(WorkbenchButtonStyle(
+                        tint: .blue,
+                        selected: exportReady,
+                        filledSelection: exportReady,
+                        horizontalPadding: 9
+                    ))
+                    .fixedSize()
+                    .disabled(!exportReady)
                 }
                 Button { bridge.showInspector.toggle() } label: {
                     Image(systemName: "sidebar.right")
-                        .symbolRenderingMode(.hierarchical).font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(.blue).frame(width: 30, height: 28)
+                        .symbolRenderingMode(.hierarchical)
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(bridge.showInspector ? Color.accentColor : Color.secondary)
+                        .frame(width: 28, height: 28)
                         .symbolEffect(.bounce, options: .speed(1.5), value: reduceMotion ? false : bridge.showInspector)
                         .symbolEffectsRemoved(reduceMotion)
                 }
@@ -104,6 +133,7 @@ struct WorkbenchView: View {
         }
         .sheet(isPresented: $bridge.showCommands, onDismiss: {
             if bridge.matrixBuilderPending { bridge.matrixBuilderPending = false; bridge.showMatrixBuilder = true }
+            else if bridge.exportGraphicPending { bridge.exportGraphicPending = false; bridge.showExportGraphic = true }
         }) { CommandSearch(bridge: bridge) }
         .sheet(isPresented: $bridge.showCompatibility) { CompatibilitySheet(bridge: bridge) }
         .sheet(isPresented: $updater.showPanel) { AppUpdateSheet(updater: updater, bridge: bridge) }
@@ -121,20 +151,18 @@ struct WorkbenchView: View {
         }
         .sheet(isPresented: $bridge.showDocumentTools) { DocumentToolsSheet(bridge: bridge) }
         .sheet(isPresented: $bridge.showMatrixBuilder) { MatrixBuilder(bridge: bridge) }
+        .sheet(isPresented: $bridge.showExportGraphic) { ExportGraphicSheet(bridge: bridge) }
         .alert(bridge.t("Office 插件"), isPresented: Binding(get: { !bridge.showOfficePlugins && !bridge.installationMessage.isEmpty }, set: { if !$0 { bridge.installationMessage = "" } })) {
             Button(bridge.t("好"), role: .cancel) { bridge.installationMessage = "" }
         } message: { Text(bridge.t(bridge.installationMessage)) }
-    }
-
-    private var pluginSetupLabel: String {
-        bridge.language.usesEnglish ? "Manage Word, PowerPoint Add-ins and Skill" : "管理 Word / PowerPoint 插件与 Skill"
     }
 
     private var editorPane: some View {
         let recovery = DraftRecoveryBannerPresentation(
             recovery: bridge.state.draftRecovery,
             busy: bridge.state.busy,
-            wordOutcomeUnknown: bridge.state.wordOutcomeUnknown
+            wordOutcomeUnknown: bridge.state.wordOutcomeUnknown,
+            promptsEnabled: bridge.draftPromptsEnabled
         )
         return VStack(spacing: 0) {
             TemplateShelf(bridge: bridge)
@@ -143,7 +171,7 @@ struct WorkbenchView: View {
                 EquationRuler(bridge: bridge)
                     .frame(height: 39)
                     .padding(.horizontal, 18)
-                    .padding(.top, 8)
+                    .padding(.top, 9)
             }
             EquationWebView(bridge: bridge)
                 .frame(minHeight: 280)
@@ -252,7 +280,6 @@ struct WorkbenchView: View {
         }
         .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.08), radius: 6, y: 2)
     }
-
 }
 
 private struct OfficePluginSheetPresenter: ViewModifier {
@@ -290,61 +317,80 @@ struct WorkbenchStatusBar: View {
     }
 
     @ObservedObject var bridge: DesktopBridge
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pendingCopy: PendingCopy?
     @State private var latexCopySuccess = 0
     @State private var pngCopySuccess = 0
 
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: bridge.state.statusError || bridge.state.statusWarning || bridge.state.messageError ? "exclamationmark.triangle" : bridge.state.valid ? "checkmark.circle" : "clock")
-                .foregroundStyle(bridge.state.statusError || bridge.state.statusWarning || bridge.state.messageError ? .orange : bridge.state.valid ? .green : .secondary)
-                Text(bridge.t(bridge.state.statusError || bridge.state.statusWarning && !bridge.state.messageError ? bridge.state.statusDetail : bridge.state.message.isEmpty ? bridge.state.statusTitle : bridge.state.message))
-                .font(.caption).lineLimit(1)
-                .foregroundStyle(bridge.state.messageError || bridge.state.statusError || bridge.state.statusWarning ? .orange : .secondary)
-                .help(bridge.t(bridge.state.statusDetail))
-            Spacer(minLength: 8)
-            Button {
-                if !bridge.state.busy,
-                   !bridge.state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    pendingCopy = PendingCopy(kind: .latex, pasteboardChangeCount: NSPasteboard.general.changeCount)
-                }
-                bridge.action("click", ["id": "copy-latex"])
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "doc.on.doc")
-                        .symbolEffect(.bounce, options: .speed(1.5), value: reduceMotion ? 0 : latexCopySuccess)
-                        .symbolEffectsRemoved(reduceMotion)
-                    Text("LaTeX")
-                }
-                .font(.system(size: 11))
-            }
-            .buttonStyle(WorkbenchButtonStyle())
-            .workbenchConfirmationFlash(trigger: latexCopySuccess, tint: .green)
-            .fixedSize().disabled(bridge.state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || bridge.state.busy)
-            .help(bridge.t("复制 LaTeX")).accessibilityLabel(bridge.t("复制 LaTeX"))
-            Button {
-                if !bridge.state.busy && bridge.state.canExport {
-                    pendingCopy = PendingCopy(kind: .png, pasteboardChangeCount: NSPasteboard.general.changeCount)
-                }
-                bridge.action("click", ["id": "copy-png"])
-            } label: {
-                Image(systemName: "photo")
-                    .frame(width: 18)
-                    .symbolEffect(.bounce, options: .speed(1.5), value: reduceMotion ? 0 : pngCopySuccess)
-                    .symbolEffectsRemoved(reduceMotion)
-            }
-                .buttonStyle(WorkbenchButtonStyle())
-                .workbenchConfirmationFlash(trigger: pngCopySuccess, tint: .green)
-                .disabled(bridge.state.busy || !bridge.state.canExport)
-                .help(bridge.t("复制公式图片")).accessibilityLabel(bridge.t("复制公式图片"))
-            Button { bridge.action("click", ["id": "keyboard"]) } label: { Image(systemName: "keyboard").frame(width: 18) }
-                .buttonStyle(WorkbenchButtonStyle(selected: bridge.state.keyboardVisible))
-                .disabled(bridge.state.busy)
-                .help(bridge.t("数学键盘")).accessibilityLabel(bridge.t("数学键盘"))
-                .accessibilityValue(bridge.t(bridge.state.keyboardVisible ? "已展开" : "已收起"))
+    private var hasAlert: Bool {
+        bridge.state.statusError || bridge.state.statusWarning || bridge.state.messageError
+    }
+
+    private var isReady: Bool {
+        !hasAlert && bridge.state.valid
+    }
+
+    private var statusSymbol: String {
+        if hasAlert { return "exclamationmark.triangle.fill" }
+        if isReady { return "checkmark.circle.fill" }
+        return "clock"
+    }
+
+    private var statusTint: Color {
+        if hasAlert { return .orange }
+        if isReady { return .green }
+        return .secondary
+    }
+
+    private var displayedStatusText: String {
+        let raw: String
+        if bridge.state.statusError || (bridge.state.statusWarning && !bridge.state.messageError) {
+            raw = bridge.state.statusDetail
+        } else if bridge.state.message.isEmpty {
+            raw = bridge.state.statusTitle
+        } else {
+            raw = bridge.state.message
         }
-        .padding(.horizontal, 16)
+        return bridge.t(raw)
+    }
+
+    var body: some View {
+        let latexEmpty = bridge.state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let english = bridge.language.usesEnglish
+
+        HStack(spacing: 10) {
+            HStack(spacing: 7) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(statusTint.opacity(colorScheme == .dark ? 0.16 : 0.11))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(statusTint.opacity(colorScheme == .dark ? 0.28 : 0.18), lineWidth: 0.5)
+                        }
+                    Image(systemName: statusSymbol)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(statusTint)
+                }
+                .frame(width: 22, height: 22)
+                .accessibilityHidden(true)
+
+                Text(displayedStatusText)
+                    .font(.system(size: 11.5))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .foregroundStyle(hasAlert ? Color.orange : Color.secondary)
+            }
+            .help(bridge.t(bridge.state.statusDetail))
+
+            Spacer(minLength: 10)
+
+            ViewThatFits(in: .horizontal) {
+                quickActionsBar(showSecondaryLabels: true, latexEmpty: latexEmpty, english: english)
+                quickActionsBar(showSecondaryLabels: false, latexEmpty: latexEmpty, english: english)
+            }
+        }
+        .padding(.horizontal, 18)
         .modifier(WorkbenchFooter())
         .onChange(of: bridge.state.selected) { _, _ in
             pendingCopy = nil
@@ -384,5 +430,101 @@ struct WorkbenchStatusBar: View {
                 pendingCopy = nil
             }
         }
+    }
+
+    @ViewBuilder
+    private func quickActionsBar(showSecondaryLabels: Bool, latexEmpty: Bool, english: Bool) -> some View {
+        HStack(spacing: 5) {
+            HStack(spacing: 4) {
+                Button {
+                    if !bridge.state.busy && !latexEmpty {
+                        pendingCopy = PendingCopy(kind: .latex, pasteboardChangeCount: NSPasteboard.general.changeCount)
+                    }
+                    bridge.action("click", ["id": "copy-latex"])
+                } label: {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
+                            .symbolEffect(.bounce, options: .speed(1.5), value: reduceMotion ? 0 : latexCopySuccess)
+                            .symbolEffectsRemoved(reduceMotion)
+                        Text("LaTeX")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                }
+                .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 8))
+                .workbenchConfirmationFlash(trigger: latexCopySuccess, tint: .green)
+                .fixedSize()
+                .disabled(latexEmpty || bridge.state.busy)
+                .help(bridge.t("复制 LaTeX"))
+                .accessibilityLabel(bridge.t("复制 LaTeX"))
+
+                Button {
+                    if !bridge.state.busy && bridge.state.canExport {
+                        pendingCopy = PendingCopy(kind: .png, pasteboardChangeCount: NSPasteboard.general.changeCount)
+                    }
+                    bridge.action("click", ["id": "copy-png"])
+                } label: {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: "photo")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .frame(width: showSecondaryLabels ? nil : 18)
+                            .symbolEffect(.bounce, options: .speed(1.5), value: reduceMotion ? 0 : pngCopySuccess)
+                            .symbolEffectsRemoved(reduceMotion)
+                        if showSecondaryLabels {
+                            Text(english ? "Copy Image" : "复制图片")
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: showSecondaryLabels ? 8 : 5))
+                .workbenchConfirmationFlash(trigger: pngCopySuccess, tint: .green)
+                .fixedSize()
+                .disabled(bridge.state.busy || !bridge.state.canExport)
+                .help(bridge.t("复制公式图片"))
+                .accessibilityLabel(bridge.t("复制公式图片"))
+
+                Button {
+                    bridge.showExportGraphic = true
+                } label: {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .frame(width: showSecondaryLabels ? nil : 18)
+                        if showSecondaryLabels {
+                            Text(english ? "Export…" : "导出图像…")
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: showSecondaryLabels ? 8 : 5))
+                .fixedSize()
+                .disabled(bridge.state.busy || !bridge.state.canExport)
+                .help(bridge.t("导出公式图像…") + " (⌥⌘E)")
+                .accessibilityLabel(bridge.t("导出公式图像…"))
+            }
+
+            Rectangle()
+                .fill(WorkbenchSurface.subtleSeparator(colorScheme))
+                .frame(width: 1, height: 16)
+                .padding(.horizontal, 3)
+                .accessibilityHidden(true)
+
+            Button {
+                bridge.action("click", ["id": "keyboard"])
+            } label: {
+                Image(systemName: "keyboard")
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(width: 20)
+            }
+            .buttonStyle(WorkbenchButtonStyle(selected: bridge.state.keyboardVisible, surface: true, horizontalPadding: 5))
+            .fixedSize()
+            .disabled(bridge.state.busy)
+            .help(bridge.t("数学键盘"))
+            .accessibilityLabel(bridge.t("数学键盘"))
+            .accessibilityValue(bridge.t(bridge.state.keyboardVisible ? "已展开" : "已收起"))
+        }
+        .fixedSize()
     }
 }

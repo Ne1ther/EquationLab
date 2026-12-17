@@ -1,10 +1,9 @@
-import {randomBytes} from 'node:crypto';
+import {createRequire} from 'node:module';
 import {lstat,readFile} from 'node:fs/promises';
 import {isAbsolute} from 'node:path';
-import {inspectPptx} from './ppt-document.mjs';
-import {renderNative} from './font-renderer.mjs';
-import {previewDataUrl} from './preview-images.mjs';
+import {ByteCache,previewDataUrl} from './preview-images.mjs';
 
+const require=createRequire(import.meta.url);
 const idPattern=/^[0-9a-f]{64}$/;
 const DEFAULT_HEARTBEAT_MS=45_000;
 const DEFAULT_COMMAND_TTL_MS=25_000;
@@ -158,12 +157,12 @@ async function defaultReadLocalFile(localPath){
 
 export function createPptWorkspace({
  now=Date.now,
- makeId=()=>randomBytes(32).toString('hex'),
+ makeId=()=>require('node:crypto').randomBytes(32).toString('hex'),
  heartbeatMs=DEFAULT_HEARTBEAT_MS,
  commandTtlMs=DEFAULT_COMMAND_TTL_MS,
  maxCacheEntries=DEFAULT_MAX_CACHE_ENTRIES,
- inspect=inspectPptx,
- render=renderNative,
+ inspect=async(...args)=>(await import('./ppt-document.mjs')).inspectPptx(...args),
+ render=async(...args)=>(await import('./font-renderer.mjs')).renderNative(...args),
  readLocalFile=defaultReadLocalFile,
 }={}){
  let hostId=null;
@@ -177,21 +176,11 @@ export function createPptWorkspace({
  let activeCommand=null;
 
  const deckCache=new Map(); // identity -> { identity, name, readOnly, slideCount, snapshotRevision, objects, capturedAt }
- const thumbnailCache=new Map(); // nativeSha256 -> data URL
- let thumbnailBytes=0;
+ const thumbnailCache=new ByteCache(MAX_THUMBNAIL_CACHE,MAX_THUMBNAIL_BYTES);
 
  function cacheThumbnail(sha,dataUrl){
   if(!sha||!dataUrl)return dataUrl;
-  const old=thumbnailCache.get(sha);
-  if(old)thumbnailBytes-=old.length;
-  thumbnailCache.delete(sha);
-  thumbnailCache.set(sha,dataUrl);
-  thumbnailBytes+=dataUrl.length;
-  while(thumbnailCache.size>MAX_THUMBNAIL_CACHE||thumbnailBytes>MAX_THUMBNAIL_BYTES){
-   const first=thumbnailCache.keys().next().value;
-   thumbnailBytes-=thumbnailCache.get(first).length;
-   thumbnailCache.delete(first);
-  }
+  thumbnailCache.set(sha,dataUrl,2*dataUrl.length);
   return dataUrl;
  }
 

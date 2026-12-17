@@ -1,34 +1,43 @@
 ---
 name: equation-lab
-description: Use Equation Lab to create, inspect, edit, number, cross-reference, or format editable MathType equations in Word DOCX and PowerPoint PPTX files, including long documents. Applies to Equation Lab or MathType formula work in Word/PowerPoint and to saved DOCX/PPTX copy automation.
+description: Validate, render or convert LaTeX, create and edit native MathType OLE equations in Word DOCX, batch-format or renumber equations, audit cross-references and inspect PowerPoint PPTX. Use for Equation Lab CLI, MCP and live Office workflows.
 ---
 
-# Equation Lab for Word and PowerPoint formulas
+# Equation Lab
 
-Choose the route from the user's destination.
+Prefer the local MCP tools when available. Otherwise run `equationlab` or this Skill's `scripts/run`. Use absolute paths and pass JSON via `--stdin` to avoid temporary specs. Office can stay closed for saved files.
 
-- **A new file or a saved DOCX copy.** Use the local Node tools for compact inspection, editable formula generation, targeted batch edits, single-process typography/numbering updates, and verification. Read [Saved DOCX & PPTX commands](references/saved-docx.md).
-- **A saved PPTX copy.** Use `inspect-pptx` to inventory embedded MathType equations by slide, extract LaTeX, and read Native SHA-256 hashes (saved-file `.pptx` inspection is read-only; edit slides through live PowerPoint). Read [Saved DOCX & PPTX commands](references/saved-docx.md).
-- **Live Word or PowerPoint.** Use the Word/PowerPoint ribbon and Equation Lab editor for inserting at an active cursor or slide, editing unsaved documents, double-clicking embedded equations, or live SEQ/REF evaluation. Read [Live Word & PowerPoint operations](references/live-word.md).
+| Task | MCP tool | CLI |
+| --- | --- | --- |
+| Check engine and Word connection | `equationlab_doctor` | `doctor` |
+| Verify a formula round trip | `equationlab_validate_formula` | `validate` |
+| Export PDF, SVG, EPS, PNG, TIFF or JPEG | `equationlab_render_formula` | `render` |
+| Inventory a DOCX or read-only PPTX | `equationlab_inspect_document` | `inspect` or `inspect-pptx` |
+| Create editable formulas | `equationlab_create_docx` | `create` |
+| Replace selected formulas | `equationlab_edit_docx` | `edit` |
+| Change fonts, sizes or inline padding | `equationlab_format_docx` | `format` |
+| Reformat existing numbers | `equationlab_number_docx` | `number` |
+| Check bookmarks and fields | `equationlab_audit_docx` | `audit`, `references` |
 
-When several existing DOCX formulas need changes and the user accepts a saved copy, prefer one file batch even if the document is open in Word. When the user specifies an insertion point inside existing Word prose, use that exact Word body range and the Ribbon's inline insertion command.
+For an unsaved document, insertion at a specific cursor, editing a slide or recalculating fields, follow [live Word and PowerPoint](references/live-word.md). For engine discovery or `equationlab mcp`, see [setup](references/installing.md).
 
-Run `scripts/run` from this Skill with the user's explicit document paths. When installed or exported from the Mac App, the launcher uses the App's bundled runtime and tools; a developer can also run it from the Equation Lab checkout with its Node 24 dependencies installed. Quote document paths and use absolute paths when executing in another directory.
+## Quick recipes
 
-For a first inventory, pass the file path to `inspect` (DOCX) or `inspect-pptx` (PPTX): `sh "$skillDir/scripts/run" inspect "$input" --summary` on long files, or omit `--summary` for small documents. Saved-file commands run locally with the App closed. If another AI client cannot discover this Skill, follow [the shared Skill setup](references/installing.md).
+```sh
+equationlab validate --latex '\frac{a}{b}'
+equationlab render --latex 'x_i' --compact-inline --out formula.svg
+printf '%s\n' '{"formulas":["x_i","y_i"]}' | equationlab create --stdin --preset gb-thesis --out draft.docx
+equationlab inspect draft.docx --query 'x_{i}'
+equationlab format draft.docx --preset cjk-5 --compact-inline --dry-run
+```
 
-## Work from a stable document version
+Run `presets` for font details. Choose `gb-thesis` (12 pt), `cjk-5` (10.5 pt), `ieee` (10 pt) or `ppt` (20 pt). New inline equations default to compact boxes.
 
-A single inspection gives each formula's zero-based index, location (`part` or `slideNumber`), editable LaTeX, exact Native SHA-256, and the package `sourceSha256`. Equal LaTeX can appear in multiple places and displayed numbers can repeat after chapter changes. Bind each replacement to its `index` and `nativeSha256`, and bind every batch or transaction to the `sourceSha256` from the same inventory.
+## Edit and verify a saved copy
 
-Combine multiple edits to existing DOCX equations into one `edit-batch` call. Prefer the single-process `typography` and `numbering` transactions over two-step `plan-*` / `apply-*` so preview renders stay cached in one process; by default they refuse to write when any target is `skipped` unless `"allowSkipped": true` is set explicitly. Reuse the first inventory for operations on that version, and inspect the new copy after any structural change. Use single-index detail queries only for the chosen equation's characters, ruler, or typography.
+1. Inspect once. On long documents start with `--summary`, then filter or page. Check the location and LaTeX, since numbers and formulas can repeat.
+2. Use the same inventory's `sourceSha256` and each zero-based `index` plus `nativeSha256`. Send all replacements in one `edit --stdin` or `edit-batch` request. On conflict, inspect again and reselect the targets.
+3. For formatting or numbering use `dryRun` or `--dry-run`. Review skipped targets before allowing a partial result. Always choose a fresh output path.
+4. Inspect the new copy. Check changed formulas and untouched Native hashes, then audit relevant bookmarks and references. Report the output path, changes, skips and verification limits. Word must recalculate cached fields.
 
-`create` uses compact inline boxes by default. Set `"compactInline": false` to keep classic padding. To tighten existing inline equations without changing Native data, run `typography` with `{"sourceSha256":"<hash from inspect>","compactInline":true}`.
-
-Each write operation creates a new `.docx` filename and never overwrites the source. Use live Word to resolve actual SEQ/REF field values, pagination, locking, or tracked changes.
-
-## Verify and return the result
-
-Read back the resulting `.docx` with `inspect` or `cli audit` to verify edited equations, bookmarks, and references in scope, and compare untouched Native hashes when exact preservation is requested. Displayed field results in packages are cached; open in Word and run **Update Numbers** when live field values or pagination matter.
-
-For a live Word or PowerPoint write, wait for Equation Lab's host confirmation before retrying, and inspect the host if confirmation is uncertain. Report the output path or live document, operations completed, skipped items, and the exact level of verification performed.
+See [saved-file recipes](references/saved-docx.md) for request bodies, `convert`, native character edits, `typography`, `numbering` and layout changes.

@@ -1,4 +1,6 @@
+import AppKit
 import Darwin
+import SwiftUI
 import XCTest
 @testable import EquationLab
 
@@ -664,6 +666,357 @@ final class EquationLabSkillInstallationTests: XCTestCase {
         await monitor.refreshNow()
         XCTAssertEqual(monitor.sharedStatus, .unverifiedLink)
         XCTAssertEqual(monitor.badgeState, .none)
+    }
+
+    func testCLIInstallsIdempotentlyAndRemovesOnlyItsShortcut() throws {
+        try withCLIFixture { installer in
+            let files = FileManager.default
+            let run = installer.source.appendingPathComponent("scripts/run")
+            let link = installer.cliDestination
+            let bin = link.deletingLastPathComponent()
+            XCTAssertEqual(link.path, installer.userHome.path + "/.local/bin/equationlab")
+            XCTAssertEqual(installer.cliStatus(path: ""), .missing)
+            XCTAssertEqual(installer.cliConfiguration(path: "").command, run)
+            XCTAssertFalse(files.fileExists(atPath: bin.path))
+
+            XCTAssertEqual(try installer.installCLI(), link)
+            XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: link.path), run.path)
+            XCTAssertEqual(installer.cliStatus(path: ""), .installed(target: run, inPath: false))
+            XCTAssertEqual(installer.cliConfiguration(path: "").command, link)
+            XCTAssertEqual(installer.cliConfiguration(path: "").doctorCommand, "'\(link.path)' doctor")
+            XCTAssertEqual(try installer.installCLI(), link)
+            XCTAssertEqual(installer.cliStatus(path: bin.path), .installed(target: run, inPath: true))
+            XCTAssertEqual(installer.cliConfiguration(path: bin.path).doctorCommand, "equationlab doctor")
+            XCTAssertFalse(files.fileExists(atPath: installer.sharedDestination.path))
+
+            let neighbor = bin.appendingPathComponent("other-tool")
+            try Data("keep".utf8).write(to: neighbor)
+            try installer.uninstallCLI()
+            try installer.uninstallCLI()
+            XCTAssertEqual(installer.cliStatus(path: ""), .missing)
+            XCTAssertEqual(try Data(contentsOf: neighbor), Data("keep".utf8))
+            XCTAssertTrue(files.isExecutableFile(atPath: run.path))
+        }
+    }
+
+    func testCLIRepairsAnOwnedDanglingLinkAfterAppMoves() throws {
+        try withCLIFixture { installer in
+            let link = try installer.installCLI()
+            let oldRun = installer.source.appendingPathComponent("scripts/run")
+            let app = installer.resources.deletingLastPathComponent().deletingLastPathComponent()
+            let moved = app.deletingLastPathComponent().appendingPathComponent("Moved App.app", isDirectory: true)
+            try FileManager.default.moveItem(at: app, to: moved)
+            let receiver = EquationLabSkillInstallation(
+                resources: moved.appendingPathComponent("Contents/Resources", isDirectory: true),
+                userHome: installer.userHome
+            )
+            let newRun = receiver.source.appendingPathComponent("scripts/run")
+            XCTAssertEqual(receiver.cliStatus(path: ""), .upgrade(currentTarget: oldRun))
+            XCTAssertEqual(try receiver.installCLI(), link)
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), newRun.path)
+            XCTAssertEqual(receiver.cliStatus(path: ""), .installed(target: newRun, inPath: false))
+        }
+    }
+
+    func testCLIRequiresAnExecutableFileAndCanRemoveItsBrokenLink() throws {
+        try withCLIFixture { installer in
+            let files = FileManager.default
+            let link = try installer.installCLI()
+            let run = installer.source.appendingPathComponent("scripts/run")
+            try files.setAttributes([.posixPermissions: 0o644], ofItemAtPath: run.path)
+            XCTAssertEqual(installer.cliStatus(path: ""), .upgrade(currentTarget: run))
+            XCTAssertThrowsError(try installer.installCLI())
+            try files.removeItem(at: run)
+            try installer.uninstallCLI()
+            XCTAssertThrowsError(try files.destinationOfSymbolicLink(atPath: link.path))
+            try files.createDirectory(at: run, withIntermediateDirectories: false)
+            XCTAssertThrowsError(try installer.installCLI())
+            XCTAssertEqual(installer.cliStatus(path: ""), .missing)
+        }
+    }
+
+    func testSharedSkillRetargetsExistingCLIAndSuppliesMCPFallback() throws {
+        try withCLIFixture { installer in
+            let run = installer.sharedDestination.appendingPathComponent("scripts/run")
+            let link = try installer.installCLI()
+            try installer.install(in: installer.sharedDirectory)
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), run.path)
+            XCTAssertEqual(installer.cliStatus(path: ""), .installed(target: run, inPath: false))
+            XCTAssertEqual(installer.cliConfiguration(path: "").command, link)
+            try installer.uninstallCLI()
+            XCTAssertTrue(FileManager.default.isExecutableFile(atPath: run.path))
+            XCTAssertEqual(installer.cliConfiguration(path: "").command, run)
+
+            try Data((fixtureSkill + "\nNew version\n").utf8).write(to: installer.source.appendingPathComponent("SKILL.md"))
+            try installer.link(.claude)
+            XCTAssertEqual(installer.cliStatus(path: ""), .missing)
+            try installer.installCLI()
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), run.path)
+        }
+    }
+
+    func testCLIUsesBundledMCPUntilSharedSkillIsUpgraded() throws {
+        try withCLIFixture { installer in
+            let files = FileManager.default
+            let appRun = installer.source.appendingPathComponent("scripts/run")
+            let sharedRun = installer.sharedDestination.appendingPathComponent("scripts/run")
+            func runMCP(_ command: URL) throws -> Int32 {
+                let process = Process()
+                process.executableURL = command
+                process.arguments = ["mcp"]
+                try process.run()
+                process.waitUntilExit()
+                return process.terminationStatus
+            }
+
+            try Data("#!/bin/sh\nexit 1\n".utf8).write(to: appRun)
+            try installer.install(in: installer.sharedDirectory)
+            let link = try installer.installCLI()
+            XCTAssertEqual(try runMCP(link), 1)
+
+            try Data("#!/bin/sh\n[ \"$1\" = mcp ]\n".utf8).write(to: appRun)
+            XCTAssertEqual(installer.statusSnapshot().shared, .upgrade)
+            XCTAssertEqual(installer.cliStatus(path: ""), .upgrade(currentTarget: sharedRun))
+            XCTAssertEqual(installer.cliConfiguration(path: "").command, appRun)
+            try installer.uninstallCLI()
+            XCTAssertEqual(installer.cliConfiguration(path: "").command, appRun)
+
+            try installer.installCLI()
+            XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: link.path), appRun.path)
+            XCTAssertEqual(installer.cliStatus(path: ""), .installed(target: appRun, inPath: false))
+            XCTAssertEqual(try runMCP(link), 0)
+            XCTAssertEqual(try runMCP(sharedRun), 1)
+
+            try installer.install(in: installer.sharedDirectory)
+            XCTAssertEqual(installer.statusSnapshot().shared, .current)
+            XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: link.path), sharedRun.path)
+            XCTAssertEqual(installer.cliStatus(path: ""), .installed(target: sharedRun, inPath: false))
+            XCTAssertEqual(try runMCP(link), 0)
+        }
+    }
+
+    func testCLIBypassesSharedSkillUntilAppPointerIsRepaired() throws {
+        try withCLIFixture { installer in
+            let shared = try installer.install(in: installer.sharedDirectory)
+            let pointer = shared.appendingPathComponent(".equation-lab-resources")
+            try "/old/Resources\n".write(to: pointer, atomically: true, encoding: .utf8)
+            XCTAssertEqual(installer.statusSnapshot().shared, .relink)
+            let appRun = installer.source.appendingPathComponent("scripts/run")
+            let link = try installer.installCLI()
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), appRun.path)
+            XCTAssertEqual(installer.cliStatus(path: ""), .installed(target: appRun, inPath: false))
+            try installer.install(in: installer.sharedDirectory)
+            XCTAssertEqual(installer.cliStatus(path: ""), .installed(target: shared.appendingPathComponent("scripts/run"), inPath: false))
+        }
+    }
+
+    func testCLIRejectsOutdatedLinkedPayloadEvenWhenLauncherMatches() throws {
+        try withCLIFixture { installer in
+            let files = FileManager.default
+            let manual = try installer.install(in: installer.userHome.appendingPathComponent("Manual"))
+            try files.createDirectory(at: installer.sharedDirectory, withIntermediateDirectories: true)
+            try files.createSymbolicLink(at: installer.sharedDestination, withDestinationURL: manual)
+            let link = try installer.installCLI()
+            let sharedRun = installer.sharedDestination.appendingPathComponent("scripts/run")
+            XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: link.path), sharedRun.path)
+
+            // The resources pointer is deliberately excluded from the payload checksum.
+            let pointer = manual.appendingPathComponent(".equation-lab-resources")
+            try "/old/Resources\n".write(to: pointer, atomically: true, encoding: .utf8)
+            XCTAssertEqual(installer.cliStatus(path: ""), .upgrade(currentTarget: sharedRun))
+            try installer.install(in: manual.deletingLastPathComponent())
+            XCTAssertEqual(installer.cliStatus(path: ""), .installed(target: sharedRun, inPath: false))
+
+            try Data("new MCP support".utf8).write(to: installer.source.appendingPathComponent("scripts/equation-lab.mjs"))
+            XCTAssertEqual(installer.statusSnapshot().shared, .linked)
+            XCTAssertEqual(installer.cliStatus(path: ""), .upgrade(currentTarget: sharedRun))
+            try installer.installCLI()
+            let appRun = installer.source.appendingPathComponent("scripts/run")
+            XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: link.path), appRun.path)
+            XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: installer.sharedDestination.path), manual.path)
+        }
+    }
+
+    func testCLIPreservesUserFilesDirectoriesAndUnrelatedLinks() throws {
+        try withCLIFixture { installer in
+            let files = FileManager.default
+            let link = try installer.installCLI()
+            try files.removeItem(at: link)
+            func assertProtected() {
+                XCTAssertEqual(installer.cliStatus(path: ""), .conflict(link))
+                XCTAssertNotEqual(installer.cliConfiguration(path: "").command, link)
+                XCTAssertThrowsError(try installer.installCLI()) {
+                    XCTAssertEqual(($0 as? EquationLabSkillInstallation.Conflict)?.destination, link)
+                }
+                XCTAssertThrowsError(try installer.uninstallCLI()) {
+                    XCTAssertEqual(($0 as? EquationLabSkillInstallation.Conflict)?.destination, link)
+                }
+            }
+            let original = Data("my own command".utf8)
+            try original.write(to: link)
+            assertProtected()
+            try installer.install(in: installer.sharedDirectory)
+            XCTAssertEqual(try Data(contentsOf: link), original)
+            try files.removeItem(at: link)
+
+            try files.createDirectory(at: link, withIntermediateDirectories: false)
+            let note = link.appendingPathComponent("note")
+            try original.write(to: note)
+            assertProtected()
+            XCTAssertEqual(try Data(contentsOf: note), original)
+            try files.removeItem(at: link)
+
+            let external = installer.userHome.appendingPathComponent("other-run")
+            try original.write(to: external)
+            let dangling = installer.userHome.appendingPathComponent("Other.app/Contents/Resources/skills/equation-lab/scripts/run")
+            for target in [external, dangling, installer.sharedDestination.appendingPathComponent("scripts/run")] {
+                try files.createSymbolicLink(at: link, withDestinationURL: target)
+                assertProtected()
+                XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: link.path), target.path)
+                try files.removeItem(at: link)
+            }
+            XCTAssertEqual(try Data(contentsOf: external), original)
+        }
+    }
+
+    func testCLIWillNotWriteThroughRedirectedParentDirectories() throws {
+        try withCLIFixture { installer in
+            let files = FileManager.default
+            let outside = installer.userHome.deletingLastPathComponent().appendingPathComponent("outside")
+            try files.createDirectory(at: outside, withIntermediateDirectories: false)
+            for name in [".local", ".local/bin"] {
+                let parent = installer.userHome.appendingPathComponent(name)
+                try files.createDirectory(at: parent.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try files.createSymbolicLink(at: parent, withDestinationURL: outside)
+                XCTAssertThrowsError(try installer.installCLI())
+                XCTAssertEqual(try files.contentsOfDirectory(atPath: outside.path), [])
+                try files.removeItem(at: parent)
+            }
+        }
+    }
+
+    func testCLIPathMatchesWholeDirectoryEntries() throws {
+        XCTAssertEqual(EquationLabSkillInstallation.pathExport, #"export PATH="$HOME/.local/bin:$PATH""#)
+        try withCLIFixture { installer in
+            let bin = installer.cliDestination.deletingLastPathComponent().path
+            for path in [bin, "\(bin):/bin", "/bin:\(bin)/:/usr/bin", "/bin::\(bin)"] {
+                XCTAssertTrue(installer.cliConfiguration(path: path).inPath, path)
+            }
+            for path in ["", ":/bin::", "\(bin)-other", "\(bin)/tools", "/other\(bin)", " \(bin)"] {
+                XCTAssertFalse(installer.cliConfiguration(path: path).inPath, path)
+            }
+        }
+    }
+
+    func testCLIPathUsesFirstExecutableAndRecognizesAliases() throws {
+        try withCLIFixture { installer in
+            let files = FileManager.default
+            let link = try installer.installCLI()
+            let bin = link.deletingLastPathComponent().path
+            let other = installer.userHome.appendingPathComponent("Other Bin", isDirectory: true)
+            try files.createDirectory(at: other, withIntermediateDirectories: false)
+            let candidate = other.appendingPathComponent("equationlab")
+            let search = "\(other.path):\(bin)"
+            try Data("#!/bin/sh\nexit 1\n".utf8).write(to: candidate)
+            try files.setAttributes([.posixPermissions: 0o644], ofItemAtPath: candidate.path)
+            XCTAssertTrue(installer.cliConfiguration(path: search).inPath)
+
+            try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: candidate.path)
+            let shadowed = installer.cliConfiguration(path: search)
+            XCTAssertFalse(shadowed.inPath)
+            XCTAssertEqual(shadowed.status, .installed(target: installer.source.appendingPathComponent("scripts/run"), inPath: false))
+            XCTAssertEqual(shadowed.doctorCommand, "'\(link.path)' doctor")
+            XCTAssertEqual(installer.cliConfiguration(path: "\(bin):\(other.path)").doctorCommand, "equationlab doctor")
+
+            try files.removeItem(at: candidate)
+            try files.createDirectory(at: candidate, withIntermediateDirectories: false)
+            XCTAssertTrue(installer.cliConfiguration(path: search).inPath)
+            try files.removeItem(at: candidate)
+            try files.createSymbolicLink(at: candidate, withDestinationURL: link)
+            XCTAssertEqual(installer.cliConfiguration(path: search).doctorCommand, "equationlab doctor")
+        }
+    }
+
+    func testCLIRecoversFromMissingSkillAndSkipsUnverifiedLaunchers() throws {
+        try withCLIFixture { installer in
+            let files = FileManager.default
+            let shared = try installer.install(in: installer.sharedDirectory)
+            let sharedRun = shared.appendingPathComponent("scripts/run")
+            let appRun = installer.source.appendingPathComponent("scripts/run")
+            let link = try installer.installCLI()
+            try files.removeItem(at: shared)
+            XCTAssertEqual(installer.cliStatus(path: ""), .upgrade(currentTarget: sharedRun))
+            XCTAssertEqual(installer.cliConfiguration(path: "").command, appRun)
+            try installer.installCLI()
+            XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: link.path), appRun.path)
+            let documents = installer.userHome.appendingPathComponent("Documents")
+            try files.createDirectory(at: documents, withIntermediateDirectories: true)
+            let manual = try installer.install(in: documents)
+            try files.createSymbolicLink(at: shared, withDestinationURL: manual)
+            XCTAssertEqual(installer.statusSnapshot().shared, .unverifiedLink)
+            XCTAssertEqual(installer.cliStatus(path: ""), .installed(target: appRun, inPath: false))
+            try installer.uninstallCLI()
+            XCTAssertEqual(installer.cliConfiguration(path: "").command, appRun)
+            let verified = installer.statusSnapshot(verifySymlinkTarget: true)
+            XCTAssertEqual(installer.cliConfiguration(path: "", shared: verified.shared).command, sharedRun)
+        }
+    }
+
+    @MainActor
+    func testIntegrationCardFitsSheetWidthInBothLanguages() throws {
+        try withCLIFixture { installer in
+            for english in [false, true] {
+                if english {
+                    try installer.link(.claude)
+                    try installer.installCLI()
+                }
+                let card = SkillInstallationCard(english: english, initialSetup: .init(installer, path: ""))
+                    .environment(\.colorScheme, english ? .dark : .light)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                let host = NSHostingController(rootView: card)
+                let width: CGFloat = 620 - 2 * 26 - 6
+                let size = host.sizeThatFits(in: NSSize(width: width, height: 2_000))
+                XCTAssertLessThanOrEqual(size.width, width)
+                XCTAssertGreaterThan(size.height, 300)
+                // Long temporary app paths can wrap onto an extra line in the scroll view.
+                XCTAssertLessThan(size.height, 620)
+            }
+        }
+    }
+
+    func testMCPSnippetsPreserveLiteralPathInJSONAndShellArguments() throws {
+        typealias Installer = EquationLabSkillInstallation
+        let command = URL(fileURLWithPath: #"/Users/O'Brien/Equation Lab "$HOME".app/scripts/run"#)
+        let json = Installer.mcpSnippet(.json, command: command)
+        let object = try JSONSerialization.jsonObject(with: Data(json.utf8))
+        let server = try XCTUnwrap((object as? [String: [String: [String: Any]]])?["mcpServers"]?["equation-lab"])
+        XCTAssertEqual(server["command"] as? String, command.path)
+        XCTAssertEqual(server["args"] as? [String], ["mcp"])
+
+        // Capture the arguments after real shell parsing, without launching either client.
+        for (format, client) in [(Installer.MCPFormat.claude, "claude"), (.codex, "codex")] {
+            let snippet = Installer.mcpSnippet(format, command: command)
+            let shell = Process()
+            let output = Pipe()
+            shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+            shell.environment = ["PATH": "", "HOME": "/expanded"]
+            shell.arguments = ["-c", "\(client)() { printf '%s\\n' \"$@\"; }\n\(snippet)"]
+            shell.standardOutput = output
+            try shell.run()
+            shell.waitUntilExit()
+            XCTAssertEqual(shell.terminationStatus, 0)
+            let arguments = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            XCTAssertEqual(arguments, "mcp\nadd\nequation-lab\n--\n\(command.path)\nmcp\n")
+        }
+    }
+
+    private func withCLIFixture(_ work: (EquationLabSkillInstallation) throws -> Void) throws {
+        try withFixture { installer in
+            try FileManager.default.createDirectory(at: installer.userHome, withIntermediateDirectories: true)
+            let run = installer.source.appendingPathComponent("scripts/run")
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: run.path)
+            try work(installer)
+        }
     }
 
     private func withFixture(_ work: (EquationLabSkillInstallation) throws -> Void) throws {

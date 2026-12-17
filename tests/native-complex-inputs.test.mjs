@@ -31,17 +31,42 @@ test('generic dots remain native and the complex Schrodinger input reaches previ
  const preview=await renderNative(ole,{raster:false});assert.ok(preview.width>100);assertPdf(await nativePdf(ole));
 });
 
-test('cases row spacing is encoded in PILE MTEF, keeps its ruler on roundtrip, and affects native preview',async()=>{
+test('cases row spacing uses a PILE with default tab stops through MathLive, structural edits and preview',async()=>{
  const latex=String.raw`f(x) = \begin{cases}\dfrac{\sin x}{x}, & x \neq 0 \\[6pt]1, & x = 0\end{cases}`,withoutGap=latex.replace('\\\\[6pt]','\\\\'),ole=makeNewOle(latex),pile=records(ole).find(n=>n.type===4&&n.children?.some(c=>c.type===1&&c.lineSpacing===191));
- assert.ok(pile,'a PILE uses the MTEF explicit LINE spacing field');assert.equal(pile.ruler?.tabs?.[0]?.position,768);assert.equal(pile.children.find(c=>c.type===1&&c.lineSpacing===191).lineSpacing,191);
+ const checkPile=pile=>{
+  assert.ok(pile,'a PILE uses the MTEF explicit LINE spacing field');
+  assert.equal(pile.options&2,0);assert.equal(pile.ruler,undefined);
+  const lines=pile.children.filter(c=>c.type===1);
+  assert.deepEqual(lines.map(c=>c.lineSpacing),[undefined,191]);
+  for(const line of lines)assert.equal(line.children.filter(c=>c.type===2&&c.typeface===23&&c.code===9&&c.fontPosition===9).length,1);
+ };
+ checkPile(pile);
  const decoded=oleLatex(ole);assert.match(decoded,/\\begin\{cases\}/);assert.match(decoded,/\\\\\[5\.96875bp\]/);assert.doesNotMatch(decoded,/\\el(?:rows|ruler)/);
  const mathliveValue=mathlive.equationTestParse(decoded).bodyToLatex({expandMacro:false});assert.match(mathliveValue,/\\begin\{cases\}/);assert.doesNotMatch(mathliveValue,/\\el(?:rows|ruler)/,'desktop MathLive receives ordinary LaTeX only');
- const rebuilt=makeNewOle(decoded),rebuiltPile=records(rebuilt).find(n=>n.type===4&&n.children?.some(c=>c.type===1&&c.lineSpacing===191));assert.equal(rebuiltPile?.children.find(c=>c.type===1&&c.lineSpacing===191).lineSpacing,191);assert.deepEqual(rebuiltPile?.ruler?.tabs,pile.ruler.tabs);
- const mathliveSaved=makeNewOle(mathliveValue),mathlivePile=records(mathliveSaved).find(n=>n.type===4&&n.children?.some(c=>c.type===1&&c.lineSpacing===191));assert.equal(mathlivePile?.children.find(c=>c.type===1&&c.lineSpacing===191).lineSpacing,191);assert.deepEqual(mathlivePile?.ruler?.tabs,pile.ruler.tabs);
- const edited=replaceOleLatex(ole,decoded.replace('f(x)','g(x)')),editedPile=records(edited).find(n=>n.type===4&&n.children?.some(c=>c.type===1&&c.lineSpacing===191));assert.match(oleLatex(edited),/^g\(x\)/);assert.equal(editedPile?.children.find(c=>c.type===1&&c.lineSpacing===191).lineSpacing,191);assert.deepEqual(editedPile?.ruler?.tabs,pile.ruler.tabs);
- const rendererLatex=oleRenderLatex(ole,n=>String.fromCharCode(n.code));assert.match(rendererLatex,/\\elrows\{191\}/);assert.match(rendererLatex,/\\elruler\{768\}\{0\}\{2\}/,'native preview retains its internal layout macros');
+ const edited=replaceOleLatex(ole,decoded.replace('f(x)','g(x)'));assert.match(oleLatex(edited),/^g\(x\)/);
+ for(const object of [makeNewOle(decoded),makeNewOle(mathliveValue),edited])checkPile(records(object).find(n=>n.type===4));
+ const rendererLatex=oleRenderLatex(ole,n=>String.fromCharCode(n.code));assert.match(rendererLatex,/\\elrows\{191\}/);assert.match(rendererLatex,/\\elruler\{\}\{\}\{2\}/,'native preview uses default tab stops');
  const preview=await renderNative(ole,{raster:false}),plain=await renderNative(makeNewOle(withoutGap),{raster:false});assert.ok(preview.height>plain.height+4,'the requested six-point gap remains visible');assertPdf(await nativePdf(ole));
  const docx=await createDocx([{ole,label:'Cases'}],{fragment:true}),readback=await inspectDocx(docx);assert.equal(readback.objects.length,1);assert.equal(readback.objects[0].parseError,undefined);assert.equal(readback.objects[0].previewError,undefined);assert.equal(readback.objects[0].latex,decoded);
+});
+
+test('MAT-05 writes the 7.8-compatible PILE and still reads the previous local ruler',()=>{
+ const ole=makeNewOle(String.raw`f(x)=\begin{cases}x^2&x\ge 0\\[6pt]-x&x<0\end{cases}`),{data,header}=inspectOle(ole),pile=records(ole).find(n=>n.type===4);
+ assert.equal(data.subarray(pile.start,pile.start+7).toString('hex'),'040002010a0100');
+ const second=pile.children.filter(n=>n.type===1)[1];
+ assert.equal(data.subarray(second.start,second.start+4).toString('hex'),'0104bf00');
+ function oldRuler(type){
+  const legacy=Buffer.concat([header,data.subarray(0,pile.start),Buffer.from([4,2,2,1,7,1,type,0,3]),data.subarray(pile.start+4)]);
+  legacy.writeUInt32LE(legacy.length-28,8);
+  return wrapNative(legacy,ole);
+ }
+ const legacy=oldRuler(0),decoded=oleLatex(legacy);
+ assert.equal(decoded,oleLatex(ole));
+ assert.match(oleRenderLatex(legacy,n=>String.fromCharCode(n.code)),/\\elruler\{768\}\{0\}\{2\}/);
+ const edited=replaceOleLatex(legacy,decoded+'+1');
+ assert.equal(oleLatex(edited),decoded+'+1');
+ assert.equal(records(edited).find(n=>n.type===4).ruler,undefined);
+ assert.throws(()=>oleLatex(oldRuler(1)),{code:'native-layout'},'custom rulers remain protected');
 });
 
 test('gathered gaps use standard LaTeX and survive MathLive and native reopen',()=>{

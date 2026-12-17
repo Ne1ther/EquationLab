@@ -1,26 +1,38 @@
 import JSZip from 'jszip';
+import CompressedObject from 'jszip/lib/compressedObject.js';
+import {DEFLATE} from 'jszip/lib/compressions.js';
+import zlib from 'node:zlib';
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { posix } from 'node:path';
-import { mathjax } from 'mathjax-full/js/mathjax.js';
-import { TeX } from 'mathjax-full/js/input/tex.js';
-import { SVG } from 'mathjax-full/js/output/svg.js';
-import { liteAdaptor } from 'mathjax-full/js/adaptors/liteAdaptor.js';
-import { RegisterHTMLHandler } from 'mathjax-full/js/handlers/html.js';
-import { AllPackages } from 'mathjax-full/js/input/tex/AllPackages.js';
-import { inspectOle, nativeLatex, nativePreviewLatex, oleLatex, characters,patchRuler,nativeRuler } from './native.mjs';
+import { inspectOle, nativeLatex, nativePreviewLatex, characters,patchRuler,nativeRuler } from './native.mjs';
 import {assertEditableFormula,formulaIssue} from './formula-diagnostics.mjs';
 import {makeNewOle} from './new-formula.mjs';
 import {equationLayout, equationReference, chapterBreak, standaloneNumber,previewNumberFormat} from './layout.mjs';
 import {readTypography,patchTypography,editFormulaOle} from './typography-native.mjs';
-import {alignWordPreviewBaseline,renderNative,rasterizeNativeSvg} from './font-renderer.mjs';
 import {asciiLower,docxPartLookup,docxPartName,docxRelationshipsPart,docxStories,resolveDocxPart,scanWordNumberingPart} from './document-audit.mjs';
 import {documentGeometry} from './document-geometry.mjs';
 import {documentPageTwips,fitStoredWordObjectPreview,updateWordObjectPreview,wordObjectPreviewLimits,wordPreviewBox} from './word-preview.mjs';
-import {isStoredPreviewCandidate,storedPreviewType} from './preview-images.mjs';
+import {ByteCache,isStoredPreviewCandidate,storedPreviewType} from './preview-images.mjs';
 
-let genericPreviewContext;
-function previewContext(){if(!genericPreviewContext){const adaptor=liteAdaptor();RegisterHTMLHandler(adaptor);genericPreviewContext={adaptor,math:mathjax.document('',{InputJax:new TeX({packages:AllPackages}),OutputJax:new SVG({fontCache:'local'})})};}return genericPreviewContext;}
+let renderer,genericPreviewContext;
+const loadRenderer=()=>renderer??=import('./font-renderer.mjs');
+function previewContext(){
+  if(genericPreviewContext)return genericPreviewContext;
+  // Only free-form TeX previews need the full extension set.
+  const require=createRequire(import.meta.url);
+  const {mathjax}=require('mathjax-full/js/mathjax.js');
+  const {TeX}=require('mathjax-full/js/input/tex.js');
+  const {SVG}=require('mathjax-full/js/output/svg.js');
+  const {liteAdaptor}=require('mathjax-full/js/adaptors/liteAdaptor.js');
+  const {RegisterHTMLHandler}=require('mathjax-full/js/handlers/html.js');
+  const {AllPackages}=require('mathjax-full/js/input/tex/AllPackages.js');
+  const adaptor=liteAdaptor();
+  RegisterHTMLHandler(adaptor);
+  genericPreviewContext={adaptor,math:mathjax.document('',{InputJax:new TeX({packages:AllPackages}),OutputJax:new SVG({fontCache:'local'})})};
+  return genericPreviewContext;
+}
 export const NS = {w:'http://schemas.openxmlformats.org/wordprocessingml/2006/main',r:'http://schemas.openxmlformats.org/officeDocument/2006/relationships',v:'urn:schemas-microsoft-com:vml',o:'urn:schemas-microsoft-com:office:office',pkg:'http://schemas.microsoft.com/office/2006/xmlPackage',rels:'http://schemas.openxmlformats.org/package/2006/relationships'};
 const esc = t => String(t).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
 export const hash = b => createHash('sha256').update(b).digest('hex');
@@ -35,6 +47,7 @@ export async function preview(latex, {fontSize = 12} = {}) {
   const [x,y,w,h] = /viewBox="([^"]+)"/.exec(svg)[1].split(/\s+/).map(Number);
   const width = Math.max(2,w * fontSize / 1000), height = Math.max(2,h * fontSize / 1000), depth = Math.max(0,(y+h)*fontSize/1000);
   svg = svg.replace(/width="[^"]+"/,`width="${width}pt"`).replace(/height="[^"]+"/,`height="${height}pt"`);
+  const {rasterizeNativeSvg}=await loadRenderer();
   const png = await rasterizeNativeSvg(svg,width,height);
   return {svg,png,width,height,depth};
 }
@@ -52,18 +65,80 @@ function objectRun(n,p) {
   return `<w:r><w:rPr><w:position w:val="${-Math.round(p.depth*2)}"/></w:rPr><w:object w:dxaOrig="${Math.round(p.width*20)}" w:dyaOrig="${Math.round(p.height*20)}">${equationPictureShapeType(typeId)}<v:shape id="_x0000_i${1024+n}" type="#${typeId}" style="width:${p.width.toFixed(3)}pt;height:${p.height.toFixed(3)}pt" o:ole=""><v:imagedata r:id="rImg${n}" o:title=""/></v:shape><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" ShapeID="_x0000_i${1024+n}" DrawAspect="Content" ObjectID="_${1700000000+n}" r:id="rOle${n}"/></w:object></w:r>`;
 }
 
+// JSZip 3.10.1 passes a CompressedObject straight through to the output
+// stream. Avoid constructing a JS deflater and its buffers per small part.
+// Leave large payloads and older Node versions on the streaming path.
+const smallPartLimit=256*1024;
+function packedBinary(bytes){
+  if(!zlib.crc32||!bytes.length||bytes.length>smallPartLimit)return bytes;
+  const data=Buffer.from(zlib.deflateRawSync(bytes));
+  return new CompressedObject(data.length,bytes.length,zlib.crc32(bytes),DEFLATE,data);
+}
+
+function partCost(part){
+  const bytes=part instanceof CompressedObject?part.compressedContent:part;
+  return 256+bytes.buffer.byteLength;
+}
+
+function writeXml(zip,name,xml){
+  zip.file(name,xml.length>smallPartLimit?xml:packedBinary(Buffer.from(xml,'utf8')));
+}
+
+function readDocxPart(file,type){
+  const data=file._data;
+  if(data instanceof CompressedObject&&data.compression===DEFLATE&&data.compressedContent instanceof Uint8Array&&
+     data.uncompressedSize>0&&data.uncompressedSize<=smallPartLimit&&data.compressedSize<=smallPartLimit){
+    const size=data.uncompressedSize;
+    const bytes=zlib.inflateRawSync(data.compressedContent,{maxOutputLength:size,chunkSize:Math.max(size,64)});
+    if(bytes.length!==size)throw Error('Uncompressed DOCX part size mismatch');
+    return type==='string'?bytes.toString('utf8'):bytes;
+  }
+  return file.async(type);
+}
+
+// Share only immutable, unscaled parts within a single operation. Each
+// occurrence still gets a separate relationship, shape, box and ZIP entry.
+async function equationParts(cache,ole,compactInline,alreadyValidated=false){
+  const key=Number(compactInline)+':'+hash(ole);
+  const hit=cache.get(key);
+  if(hit)return hit;
+  let nativeSha256;
+  if(!alreadyValidated){
+    const inspected=inspectOle(ole);
+    nativeLatex(inspected.parsed);
+    nativeSha256=hash(inspected.native);
+  }
+  const {renderNative}=await loadRenderer();
+  const {width,height,depth,png}=await renderNative(ole,{compactInline});
+  const parts={width,height,depth,png:packedBinary(png),ole:packedBinary(ole),nativeSha256};
+  cache.set(key,parts,256+partCost(parts.ole)+partCost(parts.png));
+  return parts;
+}
+
 export async function createDocx(equations,{fragment=false,references=[],initializeContext=true,numberingFamily='equationlab',insertionBody=false,compactInline=false}={}) {
   if(!['equationlab','mathtype'].includes(numberingFamily))throw Error('Invalid numbering family');
   if(!Array.isArray(equations)||equations.length>500)throw Error('需要最多 500 条公式');
   const zip = new JSZip(), paragraphs = [], relationships = [], anchors=[];
+  const unstyled=new ByteCache(500,2*1024*1024),parts=new ByteCache(500,8*1024*1024);
   let count=0,context=null;
   for(let i=0;i<equations.length;i++) {
-    const n=i+1,e=equations[i],originalOle=e.ole?(e.typography?patchTypography(e.ole,e.typography):e.ole):makeNewOle(e.latex,e.typography),ole=e.ruler===undefined?originalOle:patchRuler(originalOle,e.ruler),latex=oleLatex(ole);
+    const n=i+1,e=equations[i];
+    let ole;
+    if(e.ole)ole=e.typography?patchTypography(e.ole,e.typography):e.ole;
+    else if(!e.typography&&typeof e.latex==='string'){
+      ole=unstyled.get(e.latex);
+      if(!ole){
+        ole=makeNewOle(e.latex);
+        unstyled.set(e.latex,ole,ole.buffer.byteLength);
+      }
+    }else ole=makeNewOle(e.latex,e.typography);
+    if(e.ruler!==undefined)ole=patchRuler(ole,e.ruler);
     const layout={mode:'inline',numberingFamily,...e.layout};
     if(layout.numberingFamily!==numberingFamily)throw Error('A Word document must use one numbering family');
     const useCompactInline=layout.mode==='inline'&&(e.compactInline??compactInline)===true;
-    const p=await renderNative(ole,{compactInline:useCompactInline});
-    zip.file(`word/embeddings/oleObject${n}.bin`,ole); zip.file(`word/media/image${n}.png`,p.png);
+    // makeNewOle already round-trips through oleLatex before returning.
+    const p=await equationParts(parts,ole,useCompactInline,!e.ole&&e.ruler===undefined);
+    zip.file(`word/embeddings/oleObject${n}.bin`,p.ole); zip.file(`word/media/image${n}.png`,p.png);
     relationships.push(`<Relationship Id="rOle${n}" Type="${NS.r}/oleObject" Target="embeddings/oleObject${n}.bin"/>`,`<Relationship Id="rImg${n}" Type="${NS.r}/image" Target="media/image${n}.png"/>`);
     if(!fragment || e.label) paragraphs.push(`<w:p><w:r><w:t>${esc(e.label || `Formula ${n}`)}</w:t></w:r></w:p>`);
     if(layout.mode.startsWith('numbered-')) {
@@ -96,10 +171,9 @@ function packageDocument(zip,paragraphs,relationships,{fragment=true,numberingFo
   // Word can prompt about updating fields on open even in an equation-only file.
   const updateFields=paragraphs.some(xml=>/<w:(?:fldChar|fldSimple)\b/.test(xml))?'<w:updateFields w:val="true"/>':'';
   zip.file('word/settings.xml',`<w:settings xmlns:w="${NS.w}">${updateFields}${generatedCompatibility}${variables}</w:settings>`);
-  zip.file('word/_rels/document.xml.rels',`<Relationships xmlns="${NS.rels}"><Relationship Id="rStyles" Type="${NS.r}/styles" Target="styles.xml"/><Relationship Id="rSettings" Type="${NS.r}/settings" Target="settings.xml"/>${relationships.join('')}</Relationships>`);
+  writeXml(zip,'word/_rels/document.xml.rels',`<Relationships xmlns="${NS.rels}"><Relationship Id="rStyles" Type="${NS.r}/styles" Target="styles.xml"/><Relationship Id="rSettings" Type="${NS.r}/settings" Target="settings.xml"/>${relationships.join('')}</Relationships>`);
   const {width,height,margin}=documentPageTwips;
   const mainXml=`<w:document xmlns:w="${NS.w}" xmlns:r="${NS.r}" xmlns:v="${NS.v}" xmlns:o="${NS.o}"><w:body>${fragment?'':'<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Mac native MathType compatibility prototype</w:t></w:r></w:p>'}${paragraphs.join('')}<w:sectPr><w:pgSz w:w="${width}" w:h="${height}"/><w:pgMar w:top="${margin}" w:right="${margin}" w:bottom="${margin}" w:left="${margin}"/></w:sectPr></w:body></w:document>`;
-  zip.file('word/document.xml',mainXml);
   if(insertionBody){
     // Insert only the bookmarked body. Word attaches a document's section
     // settings to its final paragraph mark, which must remain outside it.
@@ -112,8 +186,8 @@ function packageDocument(zip,paragraphs,relationships,{fragment=true,numberingFo
     const final=doc.createElementNS(NS.w,'w:p'),end=doc.createElementNS(NS.w,'w:bookmarkEnd');
     end.setAttributeNS(NS.w,'w:id','32760');final.appendChild(end);
     body.insertBefore(final,doc.getElementsByTagNameNS(NS.w,'sectPr')[0]);
-    zip.file('word/document.xml',new XMLSerializer().serializeToString(doc));
-  }
+    writeXml(zip,'word/document.xml',new XMLSerializer().serializeToString(doc));
+  }else writeXml(zip,'word/document.xml',mainXml);
   if(numberingFamily==='mathtype'&&numberingFormat!==null){
     zip.file('_rels/.rels',`<Relationships xmlns="${NS.rels}"><Relationship Id="rDoc" Type="${NS.r}/officeDocument" Target="word/document.xml"/><Relationship Id="rCustom" Type="${NS.r}/custom-properties" Target="docProps/custom.xml"/></Relationships>`);
     zip.file('docProps/custom.xml',`<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="MTEquationNumber2"><vt:lpwstr>${esc(numberingFormat)}</vt:lpwstr></property><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="MTWinEqns"><vt:bool>true</vt:bool></property><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="4" name="MTEquationSection"><vt:lpwstr>1</vt:lpwstr></property></Properties>`);
@@ -421,6 +495,7 @@ export async function compactInlineForEdit(object,compactInline){
  if(compactInline===true)return true;
  if(!object.wordPreview?.oldFrame)return false;
  const {widthTwips,heightTwips,retainedPosition}=object.wordPreview;
+ const {renderNative,alignWordPreviewBaseline}=await loadRenderer();
  const original=await renderNative(object.ole,{compactInline:true,raster:false});
  // Word can retain an older run position even after replacing the frame.
  if(frameMatchesStored(object,wordPreviewBox(original,{widthTwips,heightTwips})))return true;
@@ -507,7 +582,42 @@ function retainedPreviewLimits(object,geometry,styles,owner){
  return limits;
 }
 
-async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCatalogueOnly=false,wordDirectoryActiveIndex,wordPreviewLimits=false,editIndices,numberingScans}={}) {
+// Hash all streams, not only Equation Native. A different OLE container
+// must go through its own parsing and size checks. Public rows own their
+// nested metadata, even when several objects point to the same part.
+function inspectDocumentOle(ole,mode,cache){
+  const key=mode+':'+hash(ole);
+  const hit=cache.get(key);
+  if(hit)return structuredClone(hit);
+  let inspected,parseError,previewIssue;
+  try{inspected=inspectOle(ole);}catch(error){parseError=error.message;previewIssue=formulaIssue(error,'native-parse');}
+  const result={nativeSha256:inspected?hash(inspected.native):null,parseError};
+  if(mode!=='index'){
+    let latex,previewLatex,previewError=parseError;
+    if(inspected){
+      try{latex=nativeLatex(inspected.parsed);}
+      catch(error){
+        previewError=error.message;previewIssue=formulaIssue(error,'native-unsupported');
+        try{previewLatex=nativePreviewLatex(inspected.parsed);}catch{/* The stored preview may still be usable. */}
+      }
+    }
+    Object.assign(result,{latex,previewLatex,previewError,previewIssue});
+    if(mode==='full'){
+      let typography,typographyError=parseError;
+      if(inspected)try{typography=readTypography(ole,inspected);}catch(error){typographyError=error.message;}
+      Object.assign(result,{typography,typographyError,ruler:inspected?nativeRuler(inspected.parsed):[],
+        characters:inspected?characters(inspected.parsed):[],application:inspected?.parsed.application});
+    }
+  }
+  // Reference the metadata already held by the inventory. No CFB tree or
+  // inflated stream survives here, including for the native-only check.
+  const cost=mode==='index'?512:2048+2*((result.latex?.length??0)+(result.previewLatex?.length??0))
+    +(mode==='full'?32768+512*result.characters.length+32*(inspected?.native.length??0):0);
+  cache.set(key,result,cost);
+  return result;
+}
+
+async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCatalogueOnly=false,wordDirectoryActiveIndex,wordPreviewLimits=false,editIndices,numberingScans,typographyPatch=false}={}) {
   const wordDirectory=wordDirectoryActiveIndex!==undefined;
   // A pending editor preview can run before parsing the main document XML.
   if(checkpoint)await checkpoint();
@@ -521,16 +631,17 @@ async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCata
   if(!mainTarget||/^[a-z][a-z\d+.-]*:/i.test(mainTarget)||mainTarget.startsWith('//'))throw Error('Word document main part must be an internal package path');
   const mainPart=lookup(resolveDocxPart(mainTarget,'_root.xml'));
   if(!zip.file(mainPart))throw Error('Word document main part is missing');
-  const doc=parseXml(await zip.file(mainPart).async('string'));
+  const doc=parseXml(await readDocxPart(zip.file(mainPart),'string'));
   if(checkpoint)await checkpoint();
   const objects = [];
   let styles=null,layoutFor=()=>({alignment:null,tabStops:[]});
   const paragraphPreviews=new WeakMap(),references=new Map();
+  const oleDescriptions=new ByteCache(500,2*1024*1024);
   let hasLegacyNumbering=false;
   const stories=await docxStories(zip,mainPart,lookup,wordCatalogueOnly||wordDirectory);
   const {mainRelationships}=stories;
   for (const part of stories.parts) {
-  const partDoc=part===mainPart?doc:parseXml(await zip.file(part).async('string'));
+  const partDoc=part===mainPart?doc:parseXml(await readDocxPart(zip.file(part),'string'));
   // Bookmarks and REF fields do not need a relationships part. Scan each
   // story once, even when there is no OLE object to enumerate there.
   const numberingScan=nativeIndexOnly||editIndices?null:scanWordNumberingPart(partDoc,part);
@@ -562,29 +673,21 @@ async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCata
     const path=lookup(resolveDocxPart(rel.getAttribute('Target'),part)); if(!zip.file(path)) throw Error('Missing embedded object part');
     // Inflate every embedded equation so a damaged ZIP entry still fails a copy.
     // Only addressed objects need native records, layout bounds and a preview.
-    const index=objects.length,ole=await zip.file(path).async('nodebuffer');
+    const index=objects.length,ole=await readDocxPart(zip.file(path),'nodebuffer');
     if(editIndices&&!editIndices.has(index)){objects.push({index});continue;}
-    let inspected,parseError,parseIssue;
-    try {inspected=inspectOle(ole);}catch(error){parseError=error.message;parseIssue=formulaIssue(error,'native-parse');}
-    const nativeSha256=inspected?hash(inspected.native):null;
+    const catalogue=wordCatalogueOnly||wordDirectory&&index!==wordDirectoryActiveIndex;
+    const mode=nativeIndexOnly?'index':editIndices||catalogue||typographyPatch?'text':'full';
+    const description=inspectDocumentOle(ole,mode,oleDescriptions);
+    const {nativeSha256,parseError,latex,previewLatex,previewError,previewIssue}=description;
     if(nativeIndexOnly){
       objects.push({part,path,mainDocument:part===mainPart,parseError,nativeSha256});
       if(checkpoint)await checkpoint();
       continue;
     }
-    let latex,previewLatex,previewError,previewIssue;
-    if(inspected){
-      try{latex=nativeLatex(inspected.parsed);}
-      catch(error){
-        previewError=error.message;previewIssue=formulaIssue(error,'native-unsupported');
-        try{previewLatex=nativePreviewLatex(inspected.parsed);}catch{/* The stored preview may still be usable. */}
-      }
-    }else{previewError=parseError;previewIssue=parseIssue;}
     const shape=wordCatalogueOnly?null:e.parentNode.getElementsByTagNameNS(NS.v,'shape')[0];
     const image=shape?.getElementsByTagNameNS(NS.v,'imagedata')[0];
     const imagePath=storedImagePath(image&&byId.get(image.getAttributeNS(NS.r,'id')),part,lookup);
     let paragraph=e;while(paragraph&&!(paragraph.namespaceURI===NS.w&&paragraph.localName==='p'))paragraph=paragraph.parentNode;
-    const catalogue=wordCatalogueOnly||wordDirectory&&objects.length!==wordDirectoryActiveIndex;
     let details=paragraphPreviews.get(paragraph);
     if(paragraph&&(!details||!catalogue&&details.inline===undefined)){
       details=inspectParagraph(paragraph,catalogue?null:layoutFor);
@@ -625,8 +728,7 @@ async function inspectWordPackage(zip,{checkpoint,nativeIndexOnly=false,wordCata
     }
     const mathTypeLayout=contexts&&mathTypeNumberLayout(numberingScan,e,contexts);
     if(mathTypeLayout)Object.assign(layout,mathTypeLayout);
-    let typography,typographyError;try{typography=readTypography(ole,inspected);}catch(error){typographyError=error.message;}
-    objects.push({index:objects.length,path,part,mainDocument:part===mainPart,progId,ole,latex,previewLatex,previewError,previewIssue,parseError,layout,wordPreview,typography,typographyError,ruler:inspected?nativeRuler(inspected.parsed):[],nativeSha256,characters:inspected?characters(inspected.parsed):[],application:inspected?.parsed.application,element:e,shape,image,imagePath,partDoc,rels,relPart});
+    objects.push({index,path,part,mainDocument:part===mainPart,progId,ole,...description,layout,wordPreview,element:e,shape,image,imagePath,partDoc,rels,relPart});
     if(directoryLayout){
       const row=objects.at(-1);
       row.directoryLayout=directoryLayout;
@@ -726,6 +828,7 @@ export async function editDocxBatch(buffer,edits,{compactInline}={}) {
   const document=await inspectWordPackage(await JSZip.loadAsync(buffer),{wordPreviewLimits:true,editIndices});
   await assertDocxCopyWritable(document.zip,document.mainPart);
   const seen=new Set();
+  const replacementsBySource=new ByteCache(500,4*1024*1024);
   const allowed=new Set(['index','expectedNativeSha256','latex','replacements','typography','ruler','compactInline']);
   const updates=edits.map(edit=>{
     if(!edit||typeof edit!=='object'||Array.isArray(edit)||Object.keys(edit).some(key=>!allowed.has(key)))throw Error('Invalid equation edit');
@@ -739,7 +842,18 @@ export async function editDocxBatch(buffer,edits,{compactInline}={}) {
     if(replacements!==undefined&&(!replacements||typeof replacements!=='object'||Array.isArray(replacements)||Object.keys(replacements).length===0))throw Error('Expected nonempty character replacements');
     if(latex===undefined&&replacements===undefined&&typography===undefined&&ruler===undefined)throw Error('Equation edit has no operation');
     if(typography!==undefined&&(!typography||typeof typography!=='object'||Array.isArray(typography)))throw Error('Invalid typography patch');
-    const transform=ole=>editFormulaOle(ole,{latex,replacements,typography});
+    const transform=ole=>{
+      // Only a plain text replacement has a complete primitive cache key.
+      // Structured edits always pass through their own option validation.
+      if(latex===undefined||typography!==undefined)return editFormulaOle(ole,{latex,replacements,typography});
+      const key=hash(ole)+':'+latex;
+      let result=replacementsBySource.get(key);
+      if(!result){
+        result=editFormulaOle(ole,{latex});
+        replacementsBySource.set(key,result,result.buffer.byteLength);
+      }
+      return result;
+    };
     return {object,transform,ruler,compactInline:edit.compactInline??compactInline};
   });
   return updateDocxObjects(buffer,document.zip,updates,{skipUnchanged:true});
@@ -937,6 +1051,13 @@ export function docxPartWriter(zip,types){
   types.documentElement.appendChild(node);overrides.set(key,type);typesChanged=true;
  }
  const hasPart=path=>occupied.has(asciiLower(path));
+ const packed=new ByteCache(500,8*1024*1024);
+ function writeBinary(path,bytes){
+  const key=hash(bytes);
+  let data=packed.get(key);
+  if(!data){data=packedBinary(bytes);packed.set(key,data,partCost(data));}
+  zip.file(path,data);
+ }
  let slot=1;
  function nextEquationParts(prefix){
   for(;;){
@@ -944,13 +1065,14 @@ export function docxPartWriter(zip,types){
    if(!hasPart(imagePart)&&!hasPart(olePart))return {imagePart,olePart};
   }
  }
- return {nextEquationParts,contentType,hasPart,get typesChanged(){return typesChanged;}};
+ return {nextEquationParts,contentType,hasPart,writeBinary,writeXml:(name,xml)=>writeXml(zip,name,xml),get typesChanged(){return typesChanged;}};
 }
 
 async function updateDocxObjects(original,zip,updates,{skipUnchanged=false}={}) {
   const contentTypes=parseXml(await zip.file('[Content_Types].xml').async('string'));
   const serializer=new XMLSerializer(),changedParts=new Map(),relStates=new Map(),results=[];
   const writer=docxPartWriter(zip,contentTypes);
+  const parts=new ByteCache(500,8*1024*1024);
   for(const {object:obj,transform,ruler,compactInline} of updates){
     if(obj.parseError)assertEditableFormula(obj);
     let ole;
@@ -968,11 +1090,10 @@ async function updateDocxObjects(original,zip,updates,{skipUnchanged=false}={}) 
     }
     assertEditableFormula(obj);
     if(!obj.shape||!obj.image||obj.wordPreview?.unresolvedWidth)throw Error('This object preview layout is not supported; source unchanged');
-    oleLatex(ole);
-    const preview=await renderNative(ole,{compactInline:await compactInlineForEdit(obj,compactInline)});
+    const preview=await equationParts(parts,ole,await compactInlineForEdit(obj,compactInline));
     // Existing OLE and preview parts can be shared by untouched rows.
     const {imagePart:imagePath,olePart:olePath}=writer.nextEquationParts('nativeBridge');
-    zip.file(olePath,ole);
+    zip.file(olePath,preview.ole);
     zip.file(imagePath,preview.png);
     let relState=relStates.get(obj.relPart);
     if(!relState){
@@ -998,11 +1119,11 @@ async function updateDocxObjects(original,zip,updates,{skipUnchanged=false}={}) 
     updateWordObjectPreview(obj.shape,container,wordPreviewBox(preview,{widthTwips,heightTwips}));
     changedParts.set(obj.part,obj.partDoc);
     changedParts.set(obj.relPart,obj.rels);
-    results.push({index:obj.index,status:'updated',beforeNativeSha256,afterNativeSha256:hash(inspectOle(ole).native)});
+    results.push({index:obj.index,status:'updated',beforeNativeSha256,afterNativeSha256:preview.nativeSha256});
   }
   if(!changedParts.size)return {bytes:Buffer.from(original),results};
-  for(const [path,doc] of changedParts)zip.file(path,serializer.serializeToString(doc));
-  zip.file('[Content_Types].xml',serializer.serializeToString(contentTypes));
+  for(const [path,doc] of changedParts)writeXml(zip,path,serializer.serializeToString(doc));
+  if(writer.typesChanged)writeXml(zip,'[Content_Types].xml',serializer.serializeToString(contentTypes));
   return {bytes:await zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'}),results};
 }
 

@@ -1,25 +1,70 @@
-# Install the shared Skill
+# Install the CLI, MCP server or shared Skill
 
-Install Equation Lab on the Mac that will run the Skill. Open **AI → Install or Export Skill… → Install Shared Skill**. The app copies the Skill to `~/.agents/skills/equation-lab` under that Mac account and attaches its local bundled runtime. Equation Lab 0.7.0 uses the label **Install for Codex** for the same location.
+## Set up on macOS
 
-| Client | Default user Skill path | Setup |
+In Equation Lab, click **AI** in the toolbar, then **Set Up Integrations…** (打开接入中心…). In **AI & Agent Integrations** (AI 与 Agent 接入中心), choose the features you need.
+
+1. **CLI** — In **Headless CLI & MCP** (无头 CLI 与 MCP), click **Install CLI** (安装 CLI). The app creates `~/.local/bin/equationlab`. Click **Copy doctor command** (复制自检命令) and run it in Terminal. If **Add to PATH** appears, copy the suggested line into your shell profile and open a new terminal.
+2. **MCP** — On the same card, choose **JSON**, **Claude Code** or **Codex CLI**, then click **Copy MCP** (复制配置). Merge the JSON into your client's MCP settings or run the copied `mcp add` command in Terminal. Reconnect the client and call `equationlab_doctor`.
+3. **Skill** — Under **AI client Skill** (AI 客户端 Skill), choose your client's card. Click **Install Skill** (安装 Skill) or **Install & link** (安装并链接). If the shared Skill already exists, choose **Link Skill** (链接 Skill) when offered. Select **Ready · Usage** to copy the instructions for a new session. **Install shared Skill** (安装共享 Skill) installs just the shared copy at `~/.agents/skills/equation-lab`.
+
+Let the app manage the CLI shortcut. It records ownership in an extended attribute on the symlink. A manually created link lacks that marker and is protected as a conflict, even if it points to the correct launcher. Leave existing files and links intact. In a conflict, the copied doctor command and MCP configuration use the launcher directly.
+
+After moving the app, click **Refresh** and use **Update shared Skill** or **Update CLI** if offered. The app can stay closed for saved-file work.
+
+## Choose a launcher
+
+| Installation | Command path | Runtime |
 | --- | --- | --- |
-| Codex | `~/.agents/skills/equation-lab` | Reads the shared copy directly. Start a new session and mention `$equation-lab`. |
-| Claude Code | `~/.claude/skills/equation-lab` | Choose the **Claude Code** card to link the shared copy. Use `/equation-lab` in a new session. |
-| Antigravity / agy | `~/.gemini/config/skills/equation-lab` | Choose the **Antigravity** card to link the shared copy for the app and CLI. Start a new session or run `/skills reload` in agy. |
-| DeepSeek Harness | `~/.agents/skills/equation-lab` | Reads the shared copy with the default profile. Use `/equation-lab` or ask to use the Skill by name. |
-| WorkBuddy | `~/.workbuddy/skills/equation-lab` | Choose the **WorkBuddy** card to link the shared copy. Use `/equation-lab` or mention the `equation-lab` Skill in a new session. |
+| Equation Lab for Mac | `/Applications/Equation Lab.app/Contents/Resources/skills/equation-lab/scripts/run` | App's bundled Node |
+| Shared Mac Skill | `~/.agents/skills/equation-lab/scripts/run` | Attached App's bundled Node |
+| Standalone headless archive | `bin/equationlab` under the extracted directory | System Node 20+ |
+| Source checkout | `bin/equationlab` or `skills/equation-lab/scripts/run` | Project Node, `npm ci` dependencies and a built EquationFontMetrics helper |
 
-For a Claude Code profile launched with `CLAUDE_CONFIG_DIR`, use that profile's `skills` directory. For a DeepSeek Harness profile with different roots, add the absolute path of the shared `~/.agents/skills` directory to `customSkillDirs`. If Antigravity does not list the link, use an explicit entry for the Skill in the personal [discovery manifest](https://antigravity.google/docs/customization-discovery?tab=cli#share-customizations-across-projects) or export a physical copy to its Skills directory.
+For a standalone archive, keep the extracted directory intact. Check `platform-support.json` for the renderer. The macOS helper uses installed fonts. The portable package uses MathJax outlines and a WebAssembly rasterizer, with approximate spacing and limited support for system glyphs and MathType extensions. Build from source with `./scripts/package_headless.sh` or `node packaging/build-headless.mjs --portable` using Node 20+, npm and tar.
 
-For another client, open **🧠 Other clients** and copy the setup instructions into its chat. If it scans a separate directory, link only the `equation-lab` folder there. For example, to link it to Claude Code manually:
+For the standalone archive on a POSIX shell, add the extracted `bin` directory to PATH. Check the selected launcher before working on a document.
 
 ```sh
-mkdir -p "$HOME/.claude/skills"
-destination="$HOME/.claude/skills/equation-lab"
-if [ ! -e "$destination" ] && [ ! -L "$destination" ]; then
-    ln -s "$HOME/.agents/skills/equation-lab" "$destination"
-fi
+equationlab doctor
+equationlab validate --latex 'x^2'
 ```
 
-If the destination already exists, inspect it and keep any separately managed copy. **Export Folder…** under **🧠 Other clients** creates a physical copy for clients that require one. On a new Mac, prefer installing from that Mac's Equation Lab so it can create any client links and bind its runtime there. An exported Skill can also find Equation Lab in `/Applications` or `~/Applications` on the receiving Mac.
+On Windows invoke Node directly, e.g. `node "C:\Tools\EquationLab\bin\equationlab" doctor`. Check `cliPath`, `version`, `runtime`, `engineReady` and `renderer`. A fallback renderer can use different glyphs and metrics. `skillInstalled` checks the shared user location. `wordLiveBridge.connected` can be false during normal headless work.
+
+## Connect a stdio MCP client
+
+Launch `equationlab mcp` as a child process. Give the client an absolute executable path, since GUI apps may have a different PATH. Replace the sample path with the launcher above. Use the format your client accepts.
+
+```json
+{
+  "mcpServers": {
+    "equation-lab": {
+      "command": "/Users/yourname/.local/bin/equationlab",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+```toml
+[mcp_servers.equation-lab]
+command = "/Users/yourname/.local/bin/equationlab"
+args = ["mcp"]
+```
+
+For a standalone install you can set `command` to the absolute Node executable and `args` to `["/absolute/path/to/bin/equationlab", "mcp"]`. Pass paths with spaces as one argument. Keep stdout exclusively for JSON-RPC. The server waits for the client to initialize it. It accepts newline JSON and Content-Length frames with protocol versions `2024-11-05`, `2025-03-26` and `2025-06-18`.
+
+Reconnect, list tools and call `equationlab_doctor` with `{}`. Try `equationlab_validate_formula` with `{"latex":"x^2"}`. If connection fails, run the configured executable with `doctor` in place of `mcp` and inspect stderr. No network listener or Word session is required for these tools.
+
+## Make the Skill discoverable
+
+| Client | Skill location | Setup |
+| --- | --- | --- |
+| Codex | `~/.agents/skills/equation-lab` | Start a new session and mention `$equation-lab`. |
+| Claude Code | `~/.claude/skills/equation-lab` | Link from the Claude Code card. For a custom `CLAUDE_CONFIG_DIR`, use that profile's skills directory. |
+| Antigravity / agy | `~/.gemini/config/skills/equation-lab` | Use the Antigravity card and reload skills or start a new session. |
+| DeepSeek Harness | `~/.agents/skills/equation-lab` | For custom roots, add the shared skills directory to `customSkillDirs`. |
+| WorkBuddy | `~/.workbuddy/skills/equation-lab` | Use the WorkBuddy card and start a new session. |
+
+For another client, link only the `equation-lab` directory into that client's skills directory. A standalone installation can link its entire `skills/equation-lab` directory so the launcher still finds its engine. Use **Other clients → Export Folder…** in the Mac App if a physical copy is required. Keep separately managed copies intact.

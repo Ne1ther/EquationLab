@@ -274,14 +274,24 @@ test('Word owner and sidebar saves use the bound paragraph and compact frame, pr
  }
 });
 
-test('a later Word edit recognizes a compact live PDF with retained baseline padding',async()=>{
- const original=await createDocx([{latex:'x_i'}],{fragment:true});
+for(const depth of [6,7])test('a later Word edit recognizes a compact live PDF with retained '+depth+' pt baseline depth',async()=>{
+ let original=await createDocx([{latex:'x_i'}],{fragment:true});
+ // The 7.8 picture is 12×18 pt with a 12 pt ascent. Also exercise
+ // already saved Word runs retaining the former 7 pt descent.
+ const initial=await inspectDocx(original,{wordPreviewLimits:true});
+ assert.equal(initial.objects[0].wordPreview.retainedPosition,-6);
+ if(depth===7){
+  const xml=await initial.zip.file('word/document.xml').async('string');
+  initial.zip.file('word/document.xml',xml.replace('<w:position w:val="-12"','<w:position w:val="-14"'));
+  original=await initial.zip.generateAsync({type:'nodebuffer'});
+ }
  const first=await openDocument(original,0);
  await save(first,{mode:'rebuild',latex:'x_j',compactInline:true});
  const delivered=await sessionOperation('native-poll',{ticket:first.ticket});
  live.delete(first.ticket);
  const {zip,objects:[owner]}=await inspectDocx(original,{wordPreviewLimits:true});
- assert.equal(delivered.height,Math.round(13*2540/72));
+ assert.equal(owner.wordPreview.retainedPosition,-depth);
+ assert.equal(delivered.height,Math.round((6+depth)*2540/72));
  // Emulate the next Word snapshot. The host replaced the OLE and VML
  // extents in hundredths of a millimetre and retained the old run position.
  zip.file(owner.path,wrapNative(Buffer.from(delivered.native,'base64')));
@@ -294,7 +304,7 @@ test('a later Word edit recognizes a compact live PDF with retained baseline pad
  live.delete(nextSnapshot.ticket);
  const compact=await renderNative(owner.ole,{compactInline:true,raster:false});
  const retainedHeight=compact.height-compact.depth-owner.wordPreview.retainedPosition;
- assert.equal(retainedHeight,13);
+ assert.equal(retainedHeight,6+depth);
  assert.equal(result.height,Math.round(retainedHeight*2540/72));
 });
 

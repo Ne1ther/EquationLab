@@ -7,6 +7,7 @@ struct EquationRuler: View {
     @State private var dragging: Int?
     @State private var dragX: CGFloat = 0
     @State private var showingHelp = false
+    @Environment(\.colorScheme) private var colorScheme
     private let names = ["左对齐", "居中", "右对齐", "关系对齐", "小数点对齐"]
     private let marks = ["└", "┴", "┘", "=", "·"]
     private static let unitsPerPoint = 32
@@ -78,7 +79,19 @@ struct EquationRuler: View {
                     bridge.action("restoreRuler", [:])
                 }.disabled(!bridge.state.rulerChanged)
                 Button(bridge.t("清除制表位")) { save([]) }.disabled(bridge.state.ruler.isEmpty)
-            } label: { Text(marks[tabType]).font(.system(size: 17, weight: .semibold)).frame(width: 24, height: 28) }
+            } label: {
+                Text(marks[tabType])
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .frame(width: 24, height: 24)
+                    .background(
+                        WorkbenchSurface.cardFill(colorScheme),
+                        in: RoundedRectangle(cornerRadius: WorkbenchMetrics.compactCornerRadius, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: WorkbenchMetrics.compactCornerRadius, style: .continuous)
+                            .strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
+                    }
+            }
                 .menuStyle(.borderlessButton).fixedSize()
                 .accessibilityLabel(bridge.language.usesEnglish ? "Tab stop alignment" : "制表位对齐方式")
                 .accessibilityValue(bridge.t(names[tabType]))
@@ -138,7 +151,16 @@ struct EquationRuler: View {
                     Text(helpText).font(.callout).frame(width: 240, alignment: .leading).padding(12)
                 }
         }.disabled(bridge.state.readOnly || bridge.state.busy)
-            .padding(.horizontal, 7).background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 6))
+            .padding(.horizontal, 8)
+            .background(
+                WorkbenchSurface.recessedFill(colorScheme),
+                in: RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
+                    .strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.6)
+                    .allowsHitTesting(false)
+            }
             .onExitCommand { dragging = nil }
     }
 }

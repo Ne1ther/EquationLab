@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
+import {deflateRawSync} from 'node:zlib';
 import {nativeSessionOperation as op} from '../src/word-native-session.mjs';
+import {desktopRequest} from '../src/desktop-rpc.mjs';
 import {createDocx,flatOpc,inspectDocx} from '../src/document.mjs';
 import {inspectOle,makeOle} from '../src/native.mjs';
 
@@ -36,10 +38,26 @@ test('Large insertion opens with only an exact anchor or empty cursor and enrich
  }
 });
 
-test('Partial insertion requires the exact after-target bytes and never accepts a full list as a fragment',async()=>{
- for(const change of [{insertionAfter:{...after,nativeSha256:objects[0].nativeSha256}},{insertionAfter:{...after,index:30}},{ooxml:full},{ooxml:empty},{index:0},{count:undefined},{scope:'selection'}])await assert.rejects(open({...context(),...change}));
- await assert.rejects(open({...context(false),ooxml:anchor}),/count/);
+test('Anchored partial insertion requires exactly one matching equation',async()=>{
+ for(const change of [{insertionAfter:{...after,nativeSha256:objects[0].nativeSha256}},{insertionAfter:{...after,index:30}},{insertionAfter:null},{insertionAfter:false},{ooxml:full},{ooxml:empty},{index:0},{count:undefined},{scope:'selection'}])await assert.rejects(open({...context(),...change}));
+ await assert.rejects(open({...context(),ooxml:full,insertionAfter:{index:0,nativeSha256:objects[0].nativeSha256}}),/count/);
  await assert.rejects(op('native-open',{session:String(sequence++),native:inspectOle(objects[index].ole).native.toString('base64'),document:context()}),/context/);
+});
+
+test('ELINS1 may include a neighbouring inline equation without selecting it or changing the live count',async t=>{
+ t.mock.method(globalThis,'fetch',async(url,options)=>({ok:true,json:()=>op(new URL(url).pathname,JSON.parse(options.body))}));
+ const xml=await flatOpc(await createDocx([{ole:objects[index].ole,layout:{mode:'inline'}}],{fragment:true}));
+ for(const fragment of [{ooxml:xml},{encoding:'deflate-base64',ooxml:deflateRawSync(xml).toString('base64')}]){
+  const {ticket,session}=await open({...context(false),...fragment});
+  const read=await desktopRequest({action:'wordSessionRead',payload:{ticket}});
+  assert.equal(read.insertion,true);assert.equal(read.activeIndex,null);assert.deepEqual(read.objects,[]);
+  assert.equal(read.documentTotal,30);assert.equal(read.documentContext.index,-1);
+  await assert.rejects(op('native-navigate',{ticket,index:0}),/navigation/);
+  await op('native-enrich',{ticket,session,initialSnapshot:100,document:completeContext(false)});
+  const loaded=await op('native-read',{ticket});
+  assert.equal(loaded.documentContext.state,'available');assert.equal(loaded.documentContext.count,30);
+  await close(ticket);
+ }
 });
 
 test('Enrichment rejects changed identity/count/anchor and a cancelled insertion cannot be resurrected',async()=>{

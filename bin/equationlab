@@ -1,0 +1,2 @@
+#!/usr/bin/env node
+import('../src/headless-cli.mjs').then(({ main }) => main(process.argv.slice(2)));

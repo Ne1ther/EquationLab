@@ -1,6 +1,6 @@
 const issueCodes=new Set(['native-parse','native-preview','native-unsupported','native-record','native-extension','native-layout','native-edit-check','native-typography','native-response-limit','document-typography-preflight','document-typography-apply','document-typography-preset','document-audit']);
 const requestIssueCodes=new Map([
- ['validate','native-edit-check'],['editPreview','native-edit-check'],['preview','native-edit-check'],['exportGraphic','native-edit-check'],
+ ['validate','native-edit-check'],['editPreview','native-edit-check'],['preview','native-edit-check'],['exportGraphic','native-edit-check'],['exportGraphicPreview','native-edit-check'],
  ['documentTypographyPreflight','document-typography-preflight'],['documentTypographyApply','document-typography-apply'],['documentTypographyPreset','document-typography-preset'],
  ['documentAudit','document-audit'],['documentReferenceTargets','document-audit'],
 ]);

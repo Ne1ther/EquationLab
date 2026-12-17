@@ -205,6 +205,7 @@ struct AICoordinationControl: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var showingPanel = false
     @State private var copied = false
+    @State private var copyFlash = 0
     @State private var sweep = 0
     @StateObject private var handoff = PopoverActionHandoff()
 
@@ -217,7 +218,7 @@ struct AICoordinationControl: View {
         case .conflict:
             label("共享 Skill 存在自定义修改", "Shared Skill has custom changes")
         case .none:
-            label("使用 Equation Lab Skill", "Use Equation Lab Skill")
+            label("AI 与 Agent 接入中心 · Skill、CLI 与 MCP", "AI & Agent Integrations · Skill, CLI and MCP")
         }
     }
 
@@ -228,7 +229,7 @@ struct AICoordinationControl: View {
         case .conflict:
             label("AI 技能，共享 Skill 存在自定义修改", "AI Skills, shared Skill has custom changes")
         case .none:
-            label("AI 技能", "AI Skills")
+            label("AI 与 Agent 接入中心", "AI & Agent Integrations")
         }
     }
 
@@ -245,7 +246,7 @@ struct AICoordinationControl: View {
         } label: {
             HStack(spacing: 4.5) {
                 Image(systemName: "sparkles")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(LinearGradient(colors: spectrum, startPoint: .bottomLeading, endPoint: .topTrailing))
                 aiTitle
             }
@@ -303,11 +304,31 @@ struct AICoordinationControl: View {
     }
 
     private var panel: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Equation Lab Skill").font(.headline)
-            Text(label("让 AI 检查 Word / PowerPoint 公式、编号和交叉引用，或把批量修改另存为副本。",
-                       "Ask your AI to check Word and PowerPoint equations, numbering, and references, or save batch edits to a copy."))
-                .font(.callout).foregroundStyle(.secondary)
+        let badgeShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 9) {
+                ZStack {
+                    badgeShape
+                        .fill(Color.purple.opacity(colorScheme == .dark ? 0.22 : 0.12))
+                        .overlay {
+                            badgeShape.strokeBorder(Color.purple.opacity(colorScheme == .dark ? 0.32 : 0.20), lineWidth: 0.5)
+                        }
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(LinearGradient(colors: spectrum, startPoint: .bottomLeading, endPoint: .topTrailing))
+                }
+                .frame(width: 28, height: 28)
+                .accessibilityHidden(true)
+
+                Text(label("AI 与 Agent 接入中心", "AI & Agent Integrations"))
+                    .font(.system(size: 14, weight: .semibold))
+            }
+
+            Text(label("通过 Skill、无头 CLI 或 MCP，让 AI 核对公式编号和交叉引用，或批量修改可编辑的 MathType 公式。",
+                       "Use a Skill, the headless CLI or MCP to check numbering and references or batch-edit MathType equations."))
+                .font(.system(size: 12))
+                .lineSpacing(1.5)
+                .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             if skillStatus.badgeState == .updateAvailable {
@@ -320,30 +341,47 @@ struct AICoordinationControl: View {
                 feedbackRow
             }
 
-            HStack {
+            Rectangle()
+                .fill(WorkbenchSurface.subtleSeparator(colorScheme))
+                .frame(height: 0.5)
+
+            HStack(spacing: 8) {
                 Button {
                     NSPasteboard.general.clearContents()
                     copied = NSPasteboard.general.setString(label(
                         "请用 equation-lab 技能检查这份 Word 文档的公式、编号和交叉引用。",
                         "Use the equation-lab skill to check this Word document’s equations, numbering, and cross-references."), forType: .string)
+                    if copied { copyFlash += 1 }
                 } label: {
-                    Label(copied ? label("已复制", "Copied") : label("复制示例", "Copy example"), systemImage: copied ? "checkmark" : "doc.on.doc")
+                    HStack(spacing: 5) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(copied ? .green : .secondary)
+                        Text(copied ? label("已复制", "Copied") : label("复制示例", "Copy example"))
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
                 }
+                .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 10))
+                .workbenchConfirmationFlash(trigger: copyFlash, tint: .green)
+
                 Spacer(minLength: 4)
-                Button(label("设置与检测 Skill…", "Set Up and Check Skill…")) {
+
+                Button(label("打开接入中心…", "Set Up Integrations…")) {
                     handoff.trigger(dismissPopover: { showingPanel = false }) {
                         openSkillSetup()
                     }
                 }
+                .buttonStyle(.borderedProminent)
             }
         }
         .padding(16)
-        .frame(width: 340, alignment: .leading)
+        .frame(width: 348, alignment: .leading)
         .onAppear { handoff.popoverDidAppear() }
         .onDisappear { handoff.popoverDidDisappear() }
     }
 
     private var updateBanner: some View {
+        let shape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
         let message = skillStatus.sharedStatus == .relink
             ? label("App 位置已变化，更新后即可恢复所有已链接客户端。",
                     "The app moved. Update to reconnect linked AI clients.")
@@ -382,38 +420,31 @@ struct AICoordinationControl: View {
             }
         }
         .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
-                .fill(Color.blue.opacity(colorScheme == .dark ? 0.14 : 0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
-                .strokeBorder(Color.blue.opacity(colorScheme == .dark ? 0.28 : 0.18), lineWidth: 0.75)
-        )
+        .background(WorkbenchSurface.bannerFill(tint: .blue, colorScheme), in: shape)
+        .overlay {
+            shape.strokeBorder(WorkbenchSurface.bannerBorder(tint: .blue, colorScheme), lineWidth: 0.7)
+        }
     }
 
     private var conflictBanner: some View {
-        HStack(alignment: .top, spacing: 6) {
+        let shape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
+        return HStack(alignment: .top, spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
                 .font(.system(size: 13))
                 .padding(.top, 1)
                 .accessibilityHidden(true)
-            Text(label("共享 Skill 存在自定义修改，未自动覆盖。请打开「设置与检测 Skill…」导出新版本对比。",
-                       "Shared Skill has custom changes and was preserved. Open Set Up and Check Skill… to export and compare."))
+            Text(label("已保留共享 Skill 中的自定义修改。可在接入中心的「其他客户端」中导出新版本对比。",
+                       "Your custom Skill was preserved. Open Other clients in Integrations to export the new version for comparison."))
                 .font(.caption)
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
-                .fill(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.09))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
-                .strokeBorder(Color.orange.opacity(colorScheme == .dark ? 0.30 : 0.20), lineWidth: 0.75)
-        )
+        .background(WorkbenchSurface.bannerFill(tint: .orange, colorScheme), in: shape)
+        .overlay {
+            shape.strokeBorder(WorkbenchSurface.bannerBorder(tint: .orange, colorScheme), lineWidth: 0.7)
+        }
     }
 
     @ViewBuilder

@@ -3,59 +3,21 @@ import {resolve,posix} from 'node:path';
 import {createHash} from 'node:crypto';
 import {XMLSerializer} from '@xmldom/xmldom';
 import {assertDocxCopyWritable,docxPartWriter,inspectDocx,isInlineEquationObject,previewBoxMatchesStored,NS} from './document.mjs';
-import {inspectOle} from './native.mjs';
-import {readTypography,patchTypography} from './typography-native.mjs';
-import {renderNative} from './font-renderer.mjs';
+import {patchTypography,patchTypographyForPlan} from './typography-native.mjs';
+import {ByteCache} from './preview-images.mjs';
 import {makeNewOle} from './new-formula.mjs';
 import {docxPartName,docxRelationshipsPart,openDocxPackage,parseDocxXml,readDocxInput,resolveDocxPart} from './document-audit.mjs';
 import {updateWordObjectPreview,wordPreviewBox} from './word-preview.mjs';
 import {assertEditableFormula,formulaIssue,formulaMessages} from './formula-diagnostics.mjs';
+import {normalizeTypographyPatch,canonicalTypography as canonical,requireTypographyObject as plain,requireTypographyKeys as keys} from './eqp.mjs';
 
-export {isInlineEquationObject};
+export {isInlineEquationObject,normalizeTypographyPatch};
 
 const PRESET='EquationLabTypographyPreset';
 const PRESET_SCHEMA='equationlab.document-typography-preset.v1';
 const PLAN_SCHEMA='equationlab.document-typography-plan.v1';
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const stable=value=>JSON.stringify(canonical(value));
-function canonical(value){return Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])])):value;}
-function plain(value,label){if(!value||typeof value!=='object'||Array.isArray(value)||![Object.prototype,null].includes(Object.getPrototypeOf(value)))throw Error('Invalid '+label);return value;}
-function keys(value,allowed,label){plain(value,label);for(const key of Object.keys(value))if(!allowed.includes(key))throw Error(`Unknown ${label} property: ${key}`);}
-function dimensions(value,kind){
- plain(value,kind);const result={},limit={sizes:5,spaces:30,extraSizes:3}[kind];
- for(const [id,edit]of Object.entries(value)){
-  if(!/^(0|[1-9]\d*)$/.test(id)||Number(id)>=limit)throw Error('Invalid '+kind+' index');
-  keys(edit,['unit','value'],kind+' edit');
-  const units=kind==='sizes'?['pt','%']:['in','cm','pt','pc','%'];
-  if(!units.includes(edit.unit)||kind==='sizes'&&id==='0'&&edit.unit!=='pt'||kind==='spaces'&&[16,17,22].includes(Number(id))&&edit.unit!=='%')throw Error('Invalid '+kind+' unit');
-  const raw=typeof edit.value==='number'?String(edit.value):edit.value;
-  if(typeof raw!=='string'||raw.length>24||!/^\-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw)||!Number.isFinite(Number(raw)))throw Error('Invalid '+kind+' decimal');
-  const number=Number(raw);
-  if(kind==='sizes'&&(number<(edit.unit==='%'?1:2)||number>(edit.unit==='%'?1000:127)))throw Error('Invalid size range');
-  if(kind==='extraSizes'&&(number<=0||Number(id)<2&&edit.unit!=='%'&&(number*({in:72,cm:72/2.54,pt:1,pc:12}[edit.unit])<2||number*({in:72,cm:72/2.54,pt:1,pc:12}[edit.unit])>127)))throw Error('Invalid extra size range');
-  result[id]={unit:edit.unit,value:edit.value};
- }
- return result;
-}
-
-/** A declared, inspectable patch; omitted keys retain each equation's settings. */
-export function normalizeTypographyPatch(value){
- keys(value,['styles','sizes','spaces','extraSizes','fullSize'],'typography patch');const result={};
- if(value.styles!==undefined){
-  plain(value.styles,'styles');const styles={};
-  for(const [id,edit]of Object.entries(value.styles)){
-   if(!/^(?:[1-9]|1[0-2])$/.test(id))throw Error('Invalid typography style index');
-   keys(edit,['font','style'],'style');if(!Object.keys(edit).length)throw Error('Empty style edit');
-   if(edit.font!==undefined&&(typeof edit.font!=='string'||edit.font.length<1||edit.font.length>128||/[\x00-\x1f]/.test(edit.font)))throw Error('Invalid typography font');
-   if(edit.style!==undefined&&(!Number.isInteger(edit.style)||edit.style<0||edit.style>3))throw Error('Invalid typography style');
-   styles[id]={...edit};
-  }if(Object.keys(styles).length)result.styles=styles;
- }
- for(const kind of ['sizes','spaces','extraSizes'])if(value[kind]!==undefined){const edits=dimensions(value[kind],kind);if(Object.keys(edits).length)result[kind]=edits;}
- if(value.fullSize!==undefined){if(typeof value.fullSize!=='number'||result.sizes?.[0])throw Error('Invalid or duplicate Full size');result.sizes={...result.sizes,...dimensions({0:{unit:'pt',value:value.fullSize}},'sizes')};}
- if(!Object.keys(result).length)throw Error('Typography patch is empty');
- return canonical(result);
-}
 export function normalizeTypographyPreset(value){
  keys(value,['schema','name','scope','typography'],'typography preset');
  if(value.schema!==undefined&&value.schema!==PRESET_SCHEMA)throw Error('Unknown typography preset schema');
@@ -114,22 +76,25 @@ function targetReason(error,object,rendering){
  return zh?{zh,en:error.message}:formulaMessages({code:rendering?'native-preview':'native-typography'});
 }
 function projection(plan){const {planSha256,...body}=plan;return body;}
-// Only raw PNGs survive preflight. FIFO eviction bounds retained binary data,
-// including when a single image is larger than the entire budget.
+// Only raw PNGs survive preflight. Keep the FIFO payload limit independent
+// of the bounded metadata (at most 500 keys of <200 characters each).
 const maxPreviewPlanBytes=8*1024*1024;
-let recentPreviews;
+let recentPreviews,renderer;
 class PreviewCache {
- entries=new Map();
+ entries=new ByteCache(500,maxPreviewPlanBytes+500*2048);
+ order=[];
  bytes=0;
  add(key,raw){
-  if(raw.png.length>maxPreviewPlanBytes)return;
-  while(this.bytes+raw.png.length>maxPreviewPlanBytes){
-   const oldest=this.entries.keys().next().value;
-   this.bytes-=this.entries.get(oldest).png.length;
+  const size=raw.png.buffer.byteLength;
+  if(size>maxPreviewPlanBytes)return;
+  while(this.bytes+size>maxPreviewPlanBytes){
+   const oldest=this.order.shift();
+   this.bytes-=this.entries.peek(oldest).png.buffer.byteLength;
    this.entries.delete(oldest);
   }
-  this.entries.set(key,raw);
-  this.bytes+=raw.png.length;
+  this.entries.set(key,raw,size+768);
+  this.order.push(key);
+  this.bytes+=size;
  }
 }
 
@@ -139,10 +104,11 @@ async function rawPreview(ole,nativeSha256,compactInline,cache,previous){
  // cap) with no width/height override. Keep all renderer options in the key.
  const options={compactInline,raster:true};
  const key=JSON.stringify({nativeSha256,...options,scale:8});
- const hit=cache.entries.get(key);
+ const hit=cache.entries.peek(key);
  if(hit)return hit;
- const prior=previous?.entries.get(key);
+ const prior=previous?.entries.peek(key);
  if(prior){cache.add(key,prior);return prior;}
+ const {renderNative}=await (renderer??=import('./font-renderer.mjs'));
  const {png,width,height,depth,warnings}=await renderNative(ole,options);
  if(warnings?.length)throw Error('Preview has unresolved glyphs');
  if(!png?.length||![width,height,depth].every(Number.isFinite)||width<=0||height<=0)throw Error('Invalid regenerated equation preview');
@@ -156,15 +122,15 @@ function unchanged(target,reason){
  target.reasonMessages={en:reason,zh:safeTargetReasons.get(reason)};
 }
 
-async function makePlan(bytes,options,{checkpoint}={},{prepared,previousPreviews}={}){
+async function makePlan(bytes,options,{checkpoint}={},{prepared,previousPreviews,sourceSha256=hash(bytes)}={}){
  keys(options,['indices','typography','preset','compactInline'],'batch typography options');
  if(options.compactInline!==undefined&&typeof options.compactInline!=='boolean')throw Error('Invalid compactInline option');
  const compactInline=options.compactInline===true;
- const patch=options.typography===undefined?(options.preset?normalizeTypographyPreset(options.preset).typography:null):normalizeTypographyPatch(options.typography);
  const preset=options.preset===undefined?undefined:options.preset===null?null:normalizeTypographyPreset(options.preset);
+ const patch=options.typography===undefined?(preset?.typography??null):normalizeTypographyPatch(options.typography);
  if(preset)patchTypography(makeNewOle('x'),preset.typography);
  if(!patch&&preset===undefined&&!compactInline)throw Error('A typography patch or document preset is required');
- const document=await inspectDocx(bytes,{checkpoint,wordPreviewLimits:true}),indices=options.indices??(patch||compactInline?document.objects.map(o=>o.index):[]);
+ const document=await inspectDocx(bytes,{checkpoint,wordPreviewLimits:true,typographyPatch:!!patch}),indices=options.indices??(patch||compactInline?document.objects.map(o=>o.index):[]);
  await assertDocxCopyWritable(document.zip,document.mainPart);
  const settings=await settingsInfo(document.zip,document.mainPart);
  if(!Array.isArray(indices)||indices.length>500||new Set(indices).size!==indices.length||indices.some(i=>!Number.isSafeInteger(i)||i<0||i>=document.objects.length))throw Error('Invalid or duplicate equation indices');
@@ -172,13 +138,12 @@ async function makePlan(bytes,options,{checkpoint}={},{prepared,previousPreviews
  let presetChanged=false;
  if(preset!==undefined){const existing=decodePreset(settings.node);presetChanged=stable(existing)!==stable(preset);}
  const normalizedOptions={indices:[...indices].sort((a,b)=>a-b),...(patch?{typography:patch}:{}),...(preset!==undefined?{preset}:{}),...(compactInline?{compactInline:true}:{})};
- const sourceSha256=hash(bytes);
  // Repeating the same preflight still validates every object and fits
  // every box. Apply requires the exact plan hash, not just the request.
  const requestKey=prepared?null:hash(sourceSha256+stable(normalizedOptions));
  if(!prepared&&recentPreviews?.requestKey===requestKey)previousPreviews=recentPreviews.cache;
  // Never evict a prior entry before a later target gets to use it.
- const targets=[],cache=new PreviewCache();
+ const targets=[],cache=new PreviewCache(),patches=new ByteCache(500,4*1024*1024);
  if(checkpoint)await checkpoint();
  for(const index of normalizedOptions.indices){
   const object=document.objects[index],target={index,part:object.part,olePart:object.path,beforeNativeSha256:object.nativeSha256??null,afterNativeSha256:null,status:'skipped',reason:null};
@@ -187,14 +152,24 @@ async function makePlan(bytes,options,{checkpoint}={},{prepared,previousPreviews
    const reason=safetyReason(object);if(reason)throw Error(reason);
    const inline=compactInline&&isInlineEquationObject(object);
    let ole=object.ole,oleSame=true;
+   target.afterNativeSha256=object.nativeSha256;
    if(patch){
-    const before=object.typography??readTypography(ole);
-    ole=patchTypography(ole,patch);
-    oleSame=ole.equals(object.ole);
+    // Reuse only byte-identical containers. A private stream belongs to
+    // its own occurrence even when the rendered equation is identical.
+    const key=hash(ole);
+    let result=patches.get(key);
+    if(!result){
+     const {ole:updated,native,before}=patchTypographyForPlan(ole,patch);
+     const same=updated.equals(ole);
+     result={ole:updated,same,before,identity:same?object.nativeSha256:hash(native)};
+     patches.set(key,result,updated.buffer.byteLength+2048);
+    }
+    ole=result.ole;oleSame=result.same;
+    target.afterNativeSha256=result.identity;
+    const {before}=result;
     target.preservedLocalFormatting={explicitStyles:before.explicitStyleCount,localSizes:before.localSizeCount};
-    target.warnings=before.warnings??[];
+    target.warnings=[...before.warnings];
    }
-   target.afterNativeSha256=oleSame?object.nativeSha256:hash(inspectOle(ole).native);
    if(oleSame&&!inline){
     unchanged(target,patch?'Requested preferences already match':'Equation is not inline');
    }else{
@@ -225,7 +200,7 @@ async function makePlan(bytes,options,{checkpoint}={},{prepared,previousPreviews
  const plan={schema:PLAN_SCHEMA,sourceSha256,options:normalizedOptions,targets,presetChanged,
   summary:{selected:targets.length,ready:targets.filter(t=>t.status==='ready').length,unchanged:targets.filter(t=>t.status==='unchanged').length,skipped:targets.filter(t=>t.status==='skipped').length},
   scope:{existingEquations:'explicit-indices',preset:'future-equations-only',preserveLocalStyles:true,writeMode:'new-copy-only',hostVerified:false}};
- plan.planSha256=hash(stable(plan));return {plan,document,cache,requestKey};
+ plan.planSha256=hash(stable(plan));return {plan,document,cache,requestKey,settings};
 }
 
 /** Validates every selected object and its regenerated preview without writing. */
@@ -245,8 +220,7 @@ function relationshipWriter(rels){
   rels.documentElement.appendChild(node);return id;
  };
 }
-async function writePreset(document,preset,writer,serializer){
- const info=await settingsInfo(document.zip,document.mainPart);
+function writePreset(document,preset,writer,serializer,info,changedRels){
  if(!info.related&&writer.hasPart(info.path))throw Error('Unrelated settings part exists without a main-document relationship');
  const settings=info.doc??parseDocxXml(`<w:settings xmlns:w="${NS.w}"/>`);
  if(info.node)info.node.parentNode.removeChild(info.node);
@@ -259,9 +233,12 @@ async function writePreset(document,preset,writer,serializer){
   }
   const node=settings.createElementNS(NS.w,'w:docVar');node.setAttributeNS(NS.w,'w:name',PRESET);node.setAttributeNS(NS.w,'w:val',stable(preset));vars.appendChild(node);
  }
- document.zip.file(info.path,serializer.serializeToString(settings));
+ writer.writeXml(info.path,serializer.serializeToString(settings));
  writer.contentType(info.path,'application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml');
- if(!info.related){relationshipWriter(info.rels)('settings',posix.relative(posix.dirname(document.mainPart),info.path));document.zip.file(info.relPart,serializer.serializeToString(info.rels));}
+ if(!info.related){
+  if(!changedRels.has(info.relPart))changedRels.set(info.relPart,{rels:info.rels,relation:relationshipWriter(info.rels)});
+  changedRels.get(info.relPart).relation('settings',posix.relative(posix.dirname(document.mainPart),info.path));
+ }
 }
 
 /** Applies a previously inspected plan to exactly those input bytes. A new file
@@ -270,9 +247,9 @@ async function writePreset(document,preset,writer,serializer){
  */
 export async function applyTypography(input,plan,{output}={}){
  plain(plan,'typography plan');if(plan.schema!==PLAN_SCHEMA||typeof plan.planSha256!=='string'||hash(stable(projection(plan)))!==plan.planSha256)throw Error('Typography plan has been modified');
- const bytes=await readDocxInput(input);if(hash(bytes)!==plan.sourceSha256)throw Error('DOCX changed since typography preflight; inspect it again');
+ const bytes=await readDocxInput(input),sourceSha256=hash(bytes);if(sourceSha256!==plan.sourceSha256)throw Error('DOCX changed since typography preflight; inspect it again');
  const cached=recentPreviews?.key===plan.planSha256?recentPreviews.cache:null,prepared=new Map();
- const fresh=await makePlan(bytes,plan.options,{},{prepared,previousPreviews:cached});if(fresh.plan.planSha256!==plan.planSha256)throw Error('Typography preflight no longer matches; no output was written');
+ const fresh=await makePlan(bytes,plan.options,{},{prepared,previousPreviews:cached,sourceSha256});if(fresh.plan.planSha256!==plan.planSha256)throw Error('Typography preflight no longer matches; no output was written');
  const {document}=fresh,serializer=new XMLSerializer(),changedParts=new Map(),changedRels=new Map();
  let buffer=bytes;
  if(plan.summary.ready||plan.presetChanged){
@@ -281,22 +258,22 @@ export async function applyTypography(input,plan,{output}={}){
   for(const target of plan.targets.filter(t=>t.status==='ready')){
    const object=document.objects[target.index],{ole,preview,oleUnchanged}=prepared.get(target.index);
    const {imagePart,olePart}=writer.nextEquationParts('elTypography');
-   document.zip.file(imagePart,preview.png);
+   writer.writeBinary(imagePart,preview.png);
    if(!changedRels.has(object.relPart))changedRels.set(object.relPart,{rels:object.rels,relation:relationshipWriter(object.rels)});
    const {relation}=changedRels.get(object.relPart),dir=posix.dirname(object.part);
    object.image.setAttributeNS(NS.r,'r:id',relation('image',posix.relative(dir,imagePart)));
    if(!oleUnchanged){
-    document.zip.file(olePart,ole);
+    writer.writeBinary(olePart,ole);
     object.element.setAttributeNS(NS.r,'r:id',relation('oleObject',posix.relative(dir,olePart)));
     writer.contentType(olePart,'application/vnd.openxmlformats-officedocument.oleObject');
    }
    updateWordObjectPreview(object.shape,object.element.parentNode,preview);
    writer.contentType(imagePart,'image/png');changedParts.set(object.part,object.partDoc);
   }
-  for(const [part,doc]of changedParts)document.zip.file(part,serializer.serializeToString(doc));
-  for(const [part,{rels}]of changedRels)document.zip.file(part,serializer.serializeToString(rels));
-  if(plan.presetChanged)await writePreset(document,plan.options.preset,writer,serializer);
-  if(writer.typesChanged)document.zip.file('[Content_Types].xml',serializer.serializeToString(types));
+  for(const [part,doc]of changedParts)writer.writeXml(part,serializer.serializeToString(doc));
+  if(plan.presetChanged)writePreset(document,plan.options.preset,writer,serializer,fresh.settings,changedRels);
+  for(const [part,{rels}]of changedRels)writer.writeXml(part,serializer.serializeToString(rels));
+  if(writer.typesChanged)writer.writeXml('[Content_Types].xml',serializer.serializeToString(types));
   buffer=await document.zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
   const checked=await inspectDocx(buffer,{nativeIndexOnly:true});if(checked.objects.length!==document.objects.length)throw Error('Typography output changed the equation count');
   const targets=new Map(plan.targets.map(target=>[target.index,target]));

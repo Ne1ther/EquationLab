@@ -176,7 +176,7 @@ extension DesktopBridge {
                 return
             }
             guard self.powerPointHostProbeGeneration == verifyGeneration else { return }
-            self.refreshPowerPointApplicationAsync { [weak self] found in
+            self.refreshPowerPointApplicationAsync(expectedGeneration: verifyGeneration) { [weak self] found in
                 guard let self else { return }
                 if self.installationRunning || self.powerPointPluginChecking {
                     if self.powerPointHostProbeGeneration == verifyGeneration {
@@ -203,11 +203,15 @@ extension DesktopBridge {
         }
     }
 
-    func completePowerPointPluginVerification(capturedGeneration: UInt64, readOnlyVerify: Bool = true, apply: () -> Void) {
+    func completePowerPointPluginVerification(capturedGeneration: UInt64, readOnlyVerify: Bool = true, showResult: Bool = false, apply: () -> Void) {
         if readOnlyVerify {
             powerPointPluginChecking = false
-            if !installationRunning && powerPointHostProbeGeneration == capturedGeneration {
-                apply()
+            if powerPointHostProbeGeneration == capturedGeneration {
+                if installationRunning {
+                    recordPendingPowerPointVerify(showResult: showResult)
+                } else {
+                    apply()
+                }
             }
         } else {
             installationRunning = false
@@ -345,7 +349,7 @@ extension DesktopBridge {
             let completed = result
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.completePowerPointPluginVerification(capturedGeneration: capturedGeneration, readOnlyVerify: readOnlyVerify) {
+                self.completePowerPointPluginVerification(capturedGeneration: capturedGeneration, readOnlyVerify: readOnlyVerify, showResult: showResult) {
                     let errorCode = (completed["error"] as? [String: Any])?["code"] as? String
                     if ["PPT_STARTUP_ACCESS_DENIED", "EACCES", "EPERM"].contains(errorCode ?? ""), !self.wordOfficeAccessRequired {
                         self.wordOfficeAccessRequired = true

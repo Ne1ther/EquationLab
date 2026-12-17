@@ -1,5 +1,44 @@
 import {crc32} from 'node:zlib';
 
+// Process-local preview data. Charge the key, a map entry and the caller's
+// upper estimate of the retained value (including any backing storage).
+export class ByteCache {
+ #entries=new Map();
+ #bytes=0;
+ constructor(maxEntries,maxBytes){
+  if(![maxEntries,maxBytes].every(n=>Number.isSafeInteger(n)&&n>=0))throw Error('Invalid cache limit');
+  this.maxEntries=maxEntries;
+  this.maxBytes=maxBytes;
+ }
+ get bytes(){return this.#bytes;}
+ get size(){return this.#entries.size;}
+ has(key){return this.#entries.has(key);}
+ peek(key){return this.#entries.get(key)?.value;}
+ get(key){
+  const entry=this.#entries.get(key);
+  if(!entry)return;
+  this.#entries.delete(key);
+  this.#entries.set(entry.key,entry);
+  return entry.value;
+ }
+ delete(key){
+  const entry=this.#entries.get(key);
+  if(!entry)return false;
+  this.#bytes-=entry.bytes;
+  return this.#entries.delete(key);
+ }
+ set(key,value,valueBytes){
+  if(!Number.isSafeInteger(valueBytes)||valueBytes<0)throw Error('Invalid cache cost');
+  const bytes=192+(typeof key==='string'?2*key.length:0)+valueBytes;
+  this.delete(key);
+  if(!this.maxEntries||bytes>this.maxBytes)return false;
+  while(this.size>=this.maxEntries||this.#bytes+bytes>this.maxBytes)this.delete(this.#entries.keys().next().value);
+  this.#entries.set(key,{key,value,bytes});
+  this.#bytes+=bytes;
+  return true;
+ }
+}
+
 // These pixels fill an OOXML relationship in the private edit source.
 // Older staged sources used opaque black, while new ones use zero alpha.
 const legacyPlaceholder='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';

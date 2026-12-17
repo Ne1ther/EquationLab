@@ -1,5 +1,6 @@
 #include "editor_transport.hpp"
 #include "native_poll.hpp"
+#include "word_open_retry.hpp"
 #include "word_document_encoding.hpp"
 #include "word_document_requests.hpp"
 #include "word_host_pump.hpp"
@@ -103,18 +104,12 @@ bool retainedOwnerEditingAllowed(bool wordHost,std::uint64_t owner,std::uint64_t
     // Selector/navigation requests still require their document/SHA binding.
     return wordHost&&owner!=0&&owner==liveOwner&&documentRequestId.length==0;
 }
-bool connectionRefused(NSError* error,unsigned depth=0){
-    if(!error||depth>4)return false;
-    if([error.domain isEqualToString:NSPOSIXErrorDomain]&&error.code==ECONNREFUSED)return true;
-    NSNumber* code=error.userInfo[@"_kCFStreamErrorCodeKey"],*domain=error.userInfo[@"_kCFStreamErrorDomainKey"];
-    if([code isKindOfClass:NSNumber.class]&&[domain isKindOfClass:NSNumber.class]&&code.intValue==ECONNREFUSED&&domain.intValue==1)return true;
-    id underlying=error.userInfo[NSUnderlyingErrorKey];return [underlying isKindOfClass:NSError.class]&&connectionRefused(underlying,depth+1);
-}
 }
 
 typedef void(^ProbeReply)(NSDictionary*,NSError*);
+@class ProbeHttpSession;
 @interface ProbeJsonRequest : NSObject <NSURLSessionDataDelegate,ELWordQueuedRequest>
-@property(nonatomic,strong) NSURLSession* session;
+@property(nonatomic,strong) ProbeHttpSession* client;
 @property(nonatomic,strong) NSURLSessionDataTask* task;
 @property(nonatomic,strong) NSMutableData* response;
 @property(nonatomic,copy) ProbeReply completion;
@@ -132,20 +127,30 @@ typedef void(^ProbeReply)(NSDictionary*,NSError*);
 @interface ProbeHttpSession : NSObject <NSURLSessionDataDelegate>
 @property(nonatomic,strong) NSURLSession* session;
 @property(nonatomic,strong) NSMutableDictionary<NSNumber*,ProbeJsonRequest*>* requests;
-+ (instancetype)shared;
++ (instancetype)forURL:(NSURL*)url;
 @end
 @implementation ProbeHttpSession
-+ (instancetype)shared {static ProbeHttpSession* client;static dispatch_once_t once;dispatch_once(&once,^{client=[ProbeHttpSession new];});return client;}
-- (instancetype)init {if((self=[super init])){
+- (instancetype)initForInsertionOpen:(BOOL)insertion {if((self=[super init])){
     _requests=[NSMutableDictionary dictionary];
     NSURLSessionConfiguration* config=NSURLSessionConfiguration.ephemeralSessionConfiguration;
     config.URLCache=nil;config.HTTPCookieStorage=nil;config.URLCredentialStorage=nil;
     config.requestCachePolicy=NSURLRequestReloadIgnoringLocalCacheData;
-    config.timeoutIntervalForRequest=10;config.timeoutIntervalForResource=15;
+    // A cold saved-document parse can outlast a control packet. The resource
+    // timeout belongs to the session, so isolate it from polls, ACKs and edits.
+    config.timeoutIntervalForRequest=insertion?30:10;
+    config.timeoutIntervalForResource=insertion?35:15;
     // Leave room for acknowledgements and cancellation beside 16 long polls.
     config.HTTPMaximumConnectionsPerHost=20;
     _session=[NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:NSOperationQueue.mainQueue];
 }return self;}
++ (instancetype)forURL:(NSURL*)url {
+    if([url.path isEqual:@"/api/native-insert-open"]){
+        static ProbeHttpSession* client;static dispatch_once_t once;
+        dispatch_once(&once,^{client=[[ProbeHttpSession alloc] initForInsertionOpen:YES];});return client;
+    }
+    static ProbeHttpSession* client;static dispatch_once_t once;
+    dispatch_once(&once,^{client=[[ProbeHttpSession alloc] initForInsertionOpen:NO];});return client;
+}
 - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task willPerformHTTPRedirection:(NSHTTPURLResponse*)response newRequest:(NSURLRequest*)request completionHandler:(void(^)(NSURLRequest*))completionHandler {completionHandler(nil);}
 - (void)URLSession:(NSURLSession*)session dataTask:(NSURLSessionDataTask*)task didReceiveResponse:(NSURLResponse*)response completionHandler:(void(^)(NSURLSessionResponseDisposition))completionHandler {
     ProbeJsonRequest* request=self.requests[@(task.taskIdentifier)];
@@ -207,8 +212,8 @@ static NSURLRequest* documentRequest(NSURL* url,NSDictionary* snapshot){
     _response=[NSMutableData data];
     _measureOpen=[request.URL.path isEqualToString:@"/api/native-open"];
     if(_measureOpen)_requestStartedAt=NSDate.date;
-    ProbeHttpSession* client=[ProbeHttpSession shared];_session=client.session;
-    _task=[_session dataTaskWithRequest:request];client.requests[@(_task.taskIdentifier)]=self;[_task resume];
+    _client=[ProbeHttpSession forURL:request.URL];
+    _task=[_client.session dataTaskWithRequest:request];_client.requests[@(_task.taskIdentifier)]=self;[_task resume];
 }
 - (instancetype)initWithURL:(NSURL*)url body:(NSDictionary*)body completion:(ProbeReply)completion {
     if(!(self=[super init]))return nil;
@@ -242,9 +247,9 @@ static NSURLRequest* documentRequest(NSURL* url,NSDictionary* snapshot){
 - (void)cancel {
     self.cancelled=YES;self.completion=nil;self.maySend=nil;self.pendingBody=nil;
     if(self.task){
-        [self.task cancel];[[ProbeHttpSession shared].requests removeObjectForKey:@(self.task.taskIdentifier)];
+        [self.task cancel];[self.client.requests removeObjectForKey:@(self.task.taskIdentifier)];
     }
-    self.response=nil;self.task=nil;self.session=nil;
+    self.response=nil;self.task=nil;self.client=nil;
 }
 - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task willPerformHTTPRedirection:(NSHTTPURLResponse*)response newRequest:(NSURLRequest*)request completionHandler:(void(^)(NSURLRequest*))completionHandler {
     (void)session;(void)task;(void)response;(void)request;completionHandler(nil);
@@ -271,7 +276,7 @@ static NSURLRequest* documentRequest(NSURL* url,NSDictionary* snapshot){
     if(!error&&self.statusValid){id parsed=[NSJSONSerialization JSONObjectWithData:self.response options:0 error:&error];if([parsed isKindOfClass:NSDictionary.class])json=parsed;}
     if(self.statusCode>=400)error=[NSError errorWithDomain:@"NativeEquationHTTP" code:self.statusCode userInfo:nil];
     if(!json&&!error)error=[NSError errorWithDomain:@"NativeEquationTransport" code:InvalidReply userInfo:nil];
-    self.response=nil;self.task=nil;self.session=nil;
+    self.response=nil;self.task=nil;self.client=nil;
     if(callback&&!self.cancelled)callback(json,error);
 }
 @end
@@ -282,7 +287,6 @@ id EquationLabTransportRequest(NSString* path,NSDictionary* body,void(^completio
 void EquationLabTransportLaunch(NSString* url,void(^completion)(NSError*)) {
     launchEquationLabURL(NSWorkspace.sharedWorkspace,[NSURL URLWithString:url],completion);
 }
-bool EquationLabTransportConnectionRefused(NSError* error){return connectionRefused(error);}
 
 @interface ProbeEditState : NSObject
 @property(nonatomic) std::uint64_t sessionId;
@@ -1241,7 +1245,8 @@ static ProbeEditorTransport* transport=nil;
         if(error){
             if(![self active:current])return;
             if(current.activation!=self.activation){lastCaptureState=CaptureSuperseded;bridge_probe::completeEdit(current.sessionId,nullptr,0,false);return;}
-            if(connectionRefused(error)){if(!current.wakeAttempted)[self wake:current];else[self retryOpen:current];}
+            using namespace bridge_probe::word_open;
+            if(recovery(error,Kind::Edit)==Recovery::Wake){if(!current.wakeAttempted)[self wake:current];else[self retryOpen:current];}
             else if(current.preCapturedActivation){
                 // The service checks the opening Native SHA against this exact
                 // pre-DoVerb document. Never replace a rejected fast-path

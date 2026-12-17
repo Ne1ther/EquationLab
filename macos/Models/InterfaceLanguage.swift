@@ -162,7 +162,7 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "左对齐":"Left", "居中":"Center", "右对齐":"Right", "关系对齐":"Relation", "小数点对齐":"Decimal", "公式菜单":"Equation menu",
         "上方插入行":"Insert row above", "下方插入行":"Insert row below", "左侧插入列":"Insert column before", "右侧插入列":"Insert column after", "删除当前行":"Delete row", "删除当前列":"Delete column", "全部符号与模板…":"All symbols and templates…",
         "括号与围栏":"Delimiters",  "求和、极限与大运算符":"Sums, limits and large operators", "箭头与向量":"Arrows and vectors", "重音与字符标记":"Accents", "线、框与上下括注":"Lines, boxes and braces", "算术运算":"Arithmetic", "等式与不等式":"Relations", "集合":"Sets", "逻辑":"Logic", "其他":"Other",
-        "导出公式图像":"Export equation image", "加载 MathType 偏好文件…":"Load MathType preferences…", "保存 MathType 偏好文件…":"Save MathType preferences…", "此原版变体尚待原生保存验证":"This original variant is awaiting native-save validation.",
+        "导出公式图像":"Export equation image", "导出公式图像…":"Export equation image…", "加载 MathType 偏好文件…":"Load MathType preferences…", "保存 MathType 偏好文件…":"Save MathType preferences…", "此原版变体尚待原生保存验证":"This original variant is awaiting native-save validation.",
         "字母":"Letters", "已展开":"Expanded", "已收起":"Collapsed",
         "工具分类":"Tool categories", "向左翻页":"Previous page", "向右翻页":"Next page",
         "Symbol 字体缺少此变体，请先更改小写希腊字母字体。":"Symbol has no glyph for this variant. Change the lowercase Greek font first.",
@@ -207,6 +207,9 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "画布缩放":"Canvas zoom", "适合窗口":"Fit to window",
         "插入":"Insert",
         "字体与样式…":"Fonts and styles…",
+        "选中字符（局部）":"Selected characters (local)", "整条公式默认样式（全局）":"Equation defaults (global)",
+        "选中字符样式":"Selected Character Style", "默认":"Default", "恢复默认":"Restore Default", "混合样式":"Mixed styles",
+        "请先在画布中选中字符":"Select characters on the canvas first",
         "定义字号…":"Define type sizes…",
         "没有匹配的现有命令":"No matching commands",
         "MathType 兼容预览版 0.4":"MathType compatibility preview",
@@ -398,6 +401,9 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "瘦身全文行内公式（防撑行 · 另存副本）":"Compact all inline equations (copy)",
         "行内公式紧凑瘦身预检":"Compact inline equations preview",
         "非行内公式，保留原有留白。":"Equation is not inline",
-        "此行内公式已是紧凑盒尺寸。":"Inline spacing is already compact"
+        "此行内公式已是紧凑盒尺寸。":"Inline spacing is already compact",
+        "编辑提醒":"Draft prompts",
+        "草稿与未保存提醒":"Unsaved draft prompts",
+        "默认关闭：切换公式或返回 Word 时直接执行，不再弹出草稿确认提示。":"Off by default: switching equations or returning to Word proceeds directly without draft confirmation popups."
     ]
 }

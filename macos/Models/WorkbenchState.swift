@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import CryptoKit
+import ImageIO
 
 enum FormulaThumbnailBackdrop: Equatable {
     case light, dark, neutral
@@ -87,6 +88,24 @@ struct FormulaThumbnailCardStyle: Equatable {
 enum InspectorTab: String, CaseIterable, Identifiable {
     case style = "样式", spacing = "排版", document = "文档"
     var id: String { rawValue }
+}
+
+enum EquationSelectionStyle: String, Decodable {
+    case mathrm, mathbf, mathit, boldsymbol, `default`, mixed
+
+    // Mixed describes a range, never an edit the user can apply.
+    static let choices: [Self] = [.mathrm, .mathbf, .mathit, .boldsymbol, .default]
+
+    var titleKey: String {
+        switch self {
+        case .mathrm: "正体"
+        case .mathbf: "粗体"
+        case .mathit: "斜体"
+        case .boldsymbol: "粗斜体"
+        case .default: "默认"
+        case .mixed: "混合样式"
+        }
+    }
 }
 
 enum WordDocumentReadState: String, Decodable, Equatable {
@@ -176,11 +195,6 @@ struct SidebarFormula: Identifiable, Decodable, Equatable {
         guard let image else { return nil }
         return imageCacheKey ?? FormulaImageCache.cacheKey(for: image)
     }
-    fileprivate var prewarmEntry: (dataURI: String, cacheKey: NSString)? {
-        guard let image else { return nil }
-        return (image, imageCacheKey ?? FormulaImageCache.cacheKey(for: image))
-    }
-
     static func == (lhs: SidebarFormula, rhs: SidebarFormula) -> Bool {
         lhs.id == rhs.id &&
         lhs.title == rhs.title &&
@@ -221,6 +235,13 @@ private struct SidebarDelta: Decodable {
     let reset: [SidebarFormula]?
     let upserts: [SidebarFormula]?
     let numberFreshness: SidebarNumberFreshness?
+}
+
+private struct FavoriteDelta: Decodable {
+    let baseRevision: Int
+    let revision: Int
+    let count: Int
+    let upserts: [SidebarFormula]
 }
 
 final class FormulaThumbnail {
@@ -292,15 +313,26 @@ final class FormulaImageCache {
     static let shared = FormulaImageCache()
     static let maxPrewarmBatch = 32
     static let maxPendingPrewarms = 64
-    private let cache: NSCache<NSString, FormulaThumbnail> = { let result = NSCache<NSString, FormulaThumbnail>(); result.totalCostLimit = 64 * 1024 * 1024; result.countLimit = 384; return result }()
+    static let maxPixelSize = 768
+    static let byteBudget = 16 * 1024 * 1024
+    private let cache: NSCache<NSString, FormulaThumbnail> = {
+        let result = NSCache<NSString, FormulaThumbnail>()
+        result.totalCostLimit = byteBudget
+        result.countLimit = 128
+        return result
+    }()
     private let decodeQueue = DispatchQueue(label: "app.equationlab.formula-image-cache", qos: .utility)
     private let lock = NSLock()
-    private var pendingKeys = Set<String>()
+    private var pendingKeys = [NSString: DispatchGroup]()
 
     // Cryptographic SHA-256 over the full data URI ensures compact cache keys
     // never cross-contaminate thumbnails that share headers or byte lengths.
     static func cacheKey(for dataURI: String) -> NSString {
-        let digest = SHA256.hash(data: Data(dataURI.utf8))
+        let digest = dataURI.utf8.withContiguousStorageIfAvailable { bytes -> SHA256.Digest in
+            var hash = SHA256()
+            hash.update(bufferPointer: UnsafeRawBufferPointer(bytes))
+            return hash.finalize()
+        } ?? SHA256.hash(data: Data(dataURI.utf8))
         return Data(digest).base64EncodedString() as NSString
     }
 
@@ -308,12 +340,21 @@ final class FormulaImageCache {
         guard let comma = dataURI.firstIndex(of: ",") else { return nil }
         let payload = dataURI[dataURI.index(after: comma)...]
         guard let data = Data(base64Encoded: Data(payload.utf8)),
-              let image = NSImage(data: data), image.isValid,
-              image.representations.contains(where: {
-                  $0.pixelsWide > 0 && $0.pixelsHigh > 0 && $0.pixelsWide <= 32_000_000 / $0.pixelsHigh
-              }) else { return nil }
-        let thumbnail = FormulaThumbnail(image: image)
-        return (thumbnail, data.count + (Int(thumbnail.pixelSize.width) * Int(thumbnail.pixelSize.height) * 4))
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = info[kCGImagePropertyPixelWidth] as? Int, width > 0,
+              let height = info[kCGImagePropertyPixelHeight] as? Int, height > 0,
+              width <= 32_000_000 / height else { return nil }
+        // Only the sidebar needs this raster. Keep the original URI for export.
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: min(maxPixelSize, max(width, height)),
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        return (FormulaThumbnail(image: image), cg.bytesPerRow * cg.height + data.count)
     }
 
     func image(key: String) -> NSImage? {
@@ -342,30 +383,38 @@ final class FormulaImageCache {
 
     func prewarm(_ items: [(dataURI: String, cacheKey: NSString)], limit: Int = maxPrewarmBatch, completion: (() -> Void)? = nil) {
         guard limit > 0, !items.isEmpty else { completion?(); return }
-        var scheduled: [(dataURI: String, cacheKey: NSString, keyString: String)] = []
+        let batch = DispatchGroup()
+        var scheduled: [(dataURI: String, cacheKey: NSString, group: DispatchGroup)] = []
         lock.lock()
-        for item in items {
-            if scheduled.count >= limit || pendingKeys.count >= Self.maxPendingPrewarms { break }
+        for item in items.prefix(min(limit, Self.maxPrewarmBatch)) {
             if cache.object(forKey: item.cacheKey) != nil { continue }
-            let keyString = item.cacheKey as String
-            if pendingKeys.contains(keyString) { continue }
-            pendingKeys.insert(keyString)
-            scheduled.append((item.dataURI, item.cacheKey, keyString))
+            if let pending = pendingKeys[item.cacheKey] {
+                // A second visible view must wait for the shared decode too.
+                batch.enter()
+                pending.notify(queue: decodeQueue) { batch.leave() }
+                continue
+            }
+            guard pendingKeys.count < Self.maxPendingPrewarms else { continue }
+            let pending = DispatchGroup()
+            pending.enter()
+            pendingKeys[item.cacheKey] = pending
+            batch.enter()
+            scheduled.append((item.dataURI, item.cacheKey, pending))
         }
         lock.unlock()
-        guard !scheduled.isEmpty else { completion?(); return }
-        decodeQueue.async { [weak self] in
-            guard let self else { completion?(); return }
+        if let completion { batch.notify(queue: decodeQueue, execute: completion) }
+        guard !scheduled.isEmpty else { return }
+        decodeQueue.async { [self, scheduled] in
             for item in scheduled {
-                if self.cache.object(forKey: item.cacheKey) == nil,
-                   let decoded = Self.decodeImage(from: item.dataURI) {
-                    self.cache.setObject(decoded.thumbnail, forKey: item.cacheKey, cost: decoded.bytes)
+                autoreleasepool {
+                    _ = thumbnail(for: item.dataURI, cacheKey: item.cacheKey)
                 }
-                self.lock.lock()
-                self.pendingKeys.remove(item.keyString)
-                self.lock.unlock()
+                lock.lock()
+                pendingKeys.removeValue(forKey: item.cacheKey)
+                lock.unlock()
+                item.group.leave()
+                batch.leave()
             }
-            completion?()
         }
     }
 
@@ -476,6 +525,9 @@ struct WorkbenchState: Decodable {
     var documentPath = ""
     var fileCopyGeneration: Int? = nil
     var latex = ""
+    var hasSelection = false
+    var selectionStyle: EquationSelectionStyle = .default
+    var canStyleSelection: Bool { hasSelection && !readOnly && !busy && mode == "rebuild" }
     var selected: Int? = nil
     var wordInsertionEquation: Int? = nil
     var objects: [SidebarFormula] = [] {
@@ -485,11 +537,13 @@ struct WorkbenchState: Decodable {
     private var sidebarGeneration = ""
     private var sidebarRevision = 0
     var favorites: [SidebarFormula] = []
+    private var favoriteRevision = 0
     var currentEquationFavorited = false
     var canToggleFavorite = false
     var categories: [String] = []
     var templates: [FormulaTemplate] = []
     var activeCategory = "常用结构"
+    var editorFieldsBusy = false
     var fonts: [EditorField] = []
     var sizes: [EditorField] = []
     var extraSizes: [EditorField] = []
@@ -536,9 +590,20 @@ struct WorkbenchState: Decodable {
     var matrix: MatrixContext? = nil
 
     mutating func apply(_ payload: [String: Any]) throws {
+        // WKScriptMessage already bridges scalar values. NSNumber can cast both
+        // 0 and 1 to Bool, so retain the wire format's strict type checks.
+        let encoded = payload["collectionJSON"] as? [String: String]
+        let decoder = JSONDecoder()
         func value<T: Decodable>(_ key: String, _ type: T.Type) throws -> T? {
+            if let json = encoded?[key] {
+                return try decoder.decode(type, from: Data(json.utf8))
+            }
             guard let raw = payload[key] else { return nil }
-            return try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: raw, options: [.fragmentsAllowed]))
+            if type == String.self, let string = raw as? T { return string }
+            if (type == Bool.self || type == Int.self), let number = raw as? NSNumber,
+               (CFGetTypeID(number) == CFBooleanGetTypeID()) == (type == Bool.self),
+               let scalar = number as? T { return scalar }
+            return try decoder.decode(type, from: JSONSerialization.data(withJSONObject: raw, options: [.fragmentsAllowed]))
         }
         if let v = try value("activeHost", String.self) { activeHost = v }
         if let v = try value("documentName", String.self) { documentName = v }
@@ -556,11 +621,17 @@ struct WorkbenchState: Decodable {
         if let v = try value("documentPath", String.self) { documentPath = v }
         if payload["fileCopyGeneration"] is NSNull { fileCopyGeneration = nil } else if let v = try value("fileCopyGeneration", Int.self) { fileCopyGeneration = v }
         if let v = try value("latex", String.self) { latex = v }
+        if let v = try value("hasSelection", Bool.self) { hasSelection = v }
+        if let v = try value("selectionStyle", String.self) {
+            guard let style = EquationSelectionStyle(rawValue: v) else { throw CocoaError(.coderInvalidValue) }
+            selectionStyle = style
+        }
         if payload["selected"] is NSNull { selected = nil } else if let v = try value("selected", Int.self) { selected = v }
         if payload["wordInsertionEquation"] is NSNull { wordInsertionEquation = nil } else if let v = try value("wordInsertionEquation", Int.self) { wordInsertionEquation = v }
         if let v = try value("objects", [SidebarFormula].self) {
             objects = v
-            FormulaImageCache.shared.prewarm(v.compactMap(\.prewarmEntry))
+            sidebarGeneration = ""
+            sidebarRevision = 0
         }
         if let change = try value("objectsDelta", SidebarDelta.self) {
             if let reset = change.reset {
@@ -568,25 +639,32 @@ struct WorkbenchState: Decodable {
                     guard change.baseRevision == 0, change.revision > 0,
                           Set(reset.map(\.id)).count == reset.count else { throw CocoaError(.coderInvalidValue) }
                     objects = reset; sidebarGeneration = change.generation; sidebarRevision = change.revision
-                    FormulaImageCache.shared.prewarm(reset.compactMap(\.prewarmEntry))
                 }
             } else if change.generation == sidebarGeneration && change.revision > sidebarRevision {
                 guard change.baseRevision == sidebarRevision, change.revision == sidebarRevision + 1 else { throw CocoaError(.coderInvalidValue) }
                 let upserts = change.upserts ?? []
+                // One COW mutation and one stale-number scan for the whole batch.
+                // Sparse Word catalogues can have IDs different from their offsets.
+                var rows = objects
                 for row in upserts {
-                    guard let index = objects.firstIndex(where: { $0.id == row.id }) else { throw CocoaError(.coderInvalidValue) }
-                    objects[index] = row
+                    if rows.indices.contains(row.id), rows[row.id].id == row.id {
+                        rows[row.id] = row
+                    } else if let index = rows.firstIndex(where: { $0.id == row.id }) {
+                        rows[index] = row
+                    } else {
+                        throw CocoaError(.coderInvalidValue)
+                    }
                 }
                 if let freshness = change.numberFreshness {
-                    for index in objects.indices {
-                        let status = freshness.numberStatus(for: objects[index])
-                        if objects[index].numberStatus != status {
-                            objects[index].numberStatus = status
+                    for index in rows.indices {
+                        let status = freshness.numberStatus(for: rows[index])
+                        if rows[index].numberStatus != status {
+                            rows[index].numberStatus = status
                         }
                     }
                 }
+                objects = rows
                 sidebarRevision = change.revision
-                FormulaImageCache.shared.prewarm(upserts.compactMap(\.prewarmEntry))
             }
         }
         if let v = try value("wordDocumentLoading", Bool.self) { wordDocumentLoading = v }
@@ -600,13 +678,24 @@ struct WorkbenchState: Decodable {
         if let v = try value("wordDocumentTotal", Int.self) { wordDocumentTotal = v }
         if let v = try value("favorites", [SidebarFormula].self) {
             favorites = v
-            FormulaImageCache.shared.prewarm(v.compactMap(\.prewarmEntry))
+            favoriteRevision = 0
+        }
+        if let change = try value("favoritesDelta", FavoriteDelta.self), change.revision > favoriteRevision {
+            guard change.baseRevision == favoriteRevision, change.revision == favoriteRevision + 1,
+                  change.count == favorites.count else { throw CocoaError(.coderInvalidValue) }
+            for row in change.upserts {
+                guard favorites.indices.contains(row.id), favorites[row.id].id == row.id,
+                      favorites[row.id].latex == row.latex else { throw CocoaError(.coderInvalidValue) }
+            }
+            for row in change.upserts { favorites[row.id] = row }
+            favoriteRevision = change.revision
         }
         if let v = try value("currentEquationFavorited", Bool.self) { currentEquationFavorited = v }
         if let v = try value("canToggleFavorite", Bool.self) { canToggleFavorite = v }
         if let v = try value("categories", [String].self) { categories = v }
         if let v = try value("templates", [FormulaTemplate].self) { templates = v }
         if let v = try value("activeCategory", String.self) { activeCategory = v }
+        if let v = try value("editorFieldsBusy", Bool.self) { editorFieldsBusy = v }
         if let v = try value("fonts", [EditorField].self) { fonts = v }
         if let v = try value("sizes", [EditorField].self) { sizes = v }
         if let v = try value("extraSizes", [EditorField].self) { extraSizes = v }

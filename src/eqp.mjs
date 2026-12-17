@@ -191,3 +191,44 @@ export function writeEqp(typography,originalText){
  let result=originalText;for(const replacement of replacements.sort((a,b)=>b.start-a.start))result=result.slice(0,replacement.start)+replacement.value+result.slice(replacement.end);
  return result;
 }
+
+// Shared by draft recovery and DOCX typography plans. Validation must be
+// usable without opening any document or loading the rendering engine.
+export function canonicalTypography(value){return Array.isArray(value)?value.map(canonicalTypography):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonicalTypography(value[k])])):value;}
+export function requireTypographyObject(value,label){if(!value||typeof value!=='object'||Array.isArray(value)||![Object.prototype,null].includes(Object.getPrototypeOf(value)))throw Error('Invalid '+label);return value;}
+export function requireTypographyKeys(value,allowed,label){requireTypographyObject(value,label);for(const key of Object.keys(value))if(!allowed.includes(key))throw Error(`Unknown ${label} property: ${key}`);}
+function dimensions(value,kind){
+ requireTypographyObject(value,kind);const result={},limit={sizes:5,spaces:30,extraSizes:3}[kind];
+ for(const [id,edit]of Object.entries(value)){
+  if(!/^(0|[1-9]\d*)$/.test(id)||Number(id)>=limit)throw Error('Invalid '+kind+' index');
+  requireTypographyKeys(edit,['unit','value'],kind+' edit');
+  const units=kind==='sizes'?['pt','%']:['in','cm','pt','pc','%'];
+  if(!units.includes(edit.unit)||kind==='sizes'&&id==='0'&&edit.unit!=='pt'||kind==='spaces'&&[16,17,22].includes(Number(id))&&edit.unit!=='%')throw Error('Invalid '+kind+' unit');
+  const raw=typeof edit.value==='number'?String(edit.value):edit.value;
+  if(typeof raw!=='string'||raw.length>24||!/^\-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw)||!Number.isFinite(Number(raw)))throw Error('Invalid '+kind+' decimal');
+  const number=Number(raw);
+  if(kind==='sizes'&&(number<(edit.unit==='%'?1:2)||number>(edit.unit==='%'?1000:127)))throw Error('Invalid size range');
+  if(kind==='extraSizes'&&(number<=0||Number(id)<2&&edit.unit!=='%'&&(number*({in:72,cm:72/2.54,pt:1,pc:12}[edit.unit])<2||number*({in:72,cm:72/2.54,pt:1,pc:12}[edit.unit])>127)))throw Error('Invalid extra size range');
+  result[id]={unit:edit.unit,value:edit.value};
+ }
+ return result;
+}
+
+/** A declared, inspectable patch; omitted keys retain each equation's settings. */
+export function normalizeTypographyPatch(value){
+ requireTypographyKeys(value,['styles','sizes','spaces','extraSizes','fullSize'],'typography patch');const result={};
+ if(value.styles!==undefined){
+  requireTypographyObject(value.styles,'styles');const styles={};
+  for(const [id,edit]of Object.entries(value.styles)){
+   if(!/^(?:[1-9]|1[0-2])$/.test(id))throw Error('Invalid typography style index');
+   requireTypographyKeys(edit,['font','style'],'style');if(!Object.keys(edit).length)throw Error('Empty style edit');
+   if(edit.font!==undefined&&(typeof edit.font!=='string'||edit.font.length<1||edit.font.length>128||/[\x00-\x1f]/.test(edit.font)))throw Error('Invalid typography font');
+   if(edit.style!==undefined&&(!Number.isInteger(edit.style)||edit.style<0||edit.style>3))throw Error('Invalid typography style');
+   styles[id]={...edit};
+  }if(Object.keys(styles).length)result.styles=styles;
+ }
+ for(const kind of ['sizes','spaces','extraSizes'])if(value[kind]!==undefined){const edits=dimensions(value[kind],kind);if(Object.keys(edits).length)result[kind]=edits;}
+ if(value.fullSize!==undefined){if(typeof value.fullSize!=='number'||result.sizes?.[0])throw Error('Invalid or duplicate Full size');result.sizes={...result.sizes,...dimensions({0:{unit:'pt',value:value.fullSize}},'sizes')};}
+ if(!Object.keys(result).length)throw Error('Typography patch is empty');
+ return canonicalTypography(result);
+}

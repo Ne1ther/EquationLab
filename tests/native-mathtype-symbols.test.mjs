@@ -88,12 +88,20 @@ test('Verified legacy Equation Lab outputs remove their automatic STIX bracket f
 
 function fontFor(parsed, character) {
   const records = flatten(parsed.records), styles = records.filter(node => node.type === 8), fonts = records.filter(node => node.type === 17);
-  return fonts[styles[-character.typeface - 1]?.font - 1]?.name;
+  const style = character.typeface < 0 ? styles[-character.typeface - 1] : records.find(n => n.type === 18).styles[character.typeface - 1];
+  return fonts[style?.font - 1]?.name;
 }
 
-test('Explicit external STIX ell survives app edits and remains distinct from another ell in Cambria', () => {
+function legacyCambriaEll(mixed) {
+  const ole = makeNewOle(mixed ? tex`x+\star+\star` : tex`x+\star`);
+  const {native, parsed} = inspectOle(ole);
+  for (const c of characters(parsed).filter(c => c.code === 0x22c6)) native.writeUInt16LE(0x2113, 28 + c.offset);
+  return wrapNative(native, ole);
+}
+
+test('Explicit external STIX ell survives app edits while a legacy Cambria ell upgrades to MT Extra', () => {
   for (const mixed of [false, true]) {
-    const ole = makeNewOle(mixed ? tex`x+\ell+\ell` : tex`x+\ell`), {data, header, parsed} = inspectOle(ole);
+    const ole = legacyCambriaEll(mixed), {data, header, parsed} = inspectOle(ole);
     const source = Buffer.from(data), cambria = parsed.records.find(node => node.type === 17 && node.name === 'Cambria Math');
     const enc = Buffer.from([17, cambria.encoding]), font = Buffer.concat([enc, Buffer.from('STIX Two Math\0')]);
     let edited;
@@ -109,7 +117,7 @@ test('Explicit external STIX ell survives app edits and remains distinct from an
     for (const spelling of spellings) {
       const rebuilt = editFormulaOle(original, {latex: spelling + '+1', typography: symbolFont('Cambria Math')});
       const {parsed: revised} = inspectOle(rebuilt);
-      assert.deepEqual(characters(revised).filter(node => node.code === 0x2113).map(node => fontFor(revised, node)), mixed ? ['STIX Two Math', 'Cambria Math'] : ['STIX Two Math']);
+      assert.deepEqual(characters(revised).filter(node => node.code === 0x2113).map(node => fontFor(revised, node)), mixed ? ['STIX Two Math', 'MT Extra'] : ['STIX Two Math']);
       assert.ok(oleLatex(rebuilt).endsWith('+1'));
     }
   }
@@ -364,14 +372,14 @@ test('Structural edits retain later FONT_DEF records already in the preserved pr
   assert.deepEqual(parsed.records.filter(node => node.type === 17).slice(-2).map(n => n.name), ['Cambria Math', 'Preserved Font']);
 });
 
-test('Cambria Math can move from a generated ell before EQN_PREFS for both save modes', () => {
-  const original = makeNewOle(tex`x+\ell`), initial = inspectOle(original).parsed.records;
+test('Cambria Math can move from a legacy ell before EQN_PREFS for both save modes', () => {
+  const original = legacyCambriaEll(false), initial = inspectOle(original).parsed.records;
   assert.ok(initial.find(n => n.type === 17 && n.name === 'Cambria Math').start > initial.find(n => n.type === 18).start);
   for (const edit of [{}, {latex: tex`x+\ell+1`}]) {
     const result = editFormulaOle(original, {...edit, typography: symbolFont('Cambria Math')});
     const {parsed} = inspectOle(result), font = parsed.records.find(n => n.type === 17 && n.name === 'Cambria Math');
     assert.ok(font.start < parsed.records.find(n => n.type === 18).start);
     assert.equal(readTypography(result).styles[5].font, 'Cambria Math');
-    assert.equal(fontFor(parsed, characters(parsed).find(n => n.code === 0x2113)), 'Cambria Math');
+    assert.equal(fontFor(parsed, characters(parsed).find(n => n.code === 0x2113)), edit.latex ? 'MT Extra' : 'Cambria Math');
   }
 });

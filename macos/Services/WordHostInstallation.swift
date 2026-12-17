@@ -94,12 +94,13 @@ extension DesktopBridge {
     }
 
     func refreshWordApplicationAsync(
+        expectedGeneration: UInt64? = nil,
         detect: @escaping @Sendable (URL?, [URL]) -> WordHostInstallation? = { preferred, running in
             WordHostInstallation.detect(preferredURL: preferred, runningBundleURLs: running)
         },
         completion: @escaping @MainActor (Bool) -> Void
     ) {
-        let generation = invalidateWordHostProbes()
+        let generation = expectedGeneration ?? invalidateWordHostProbes()
         let preferred = UserDefaults.standard.string(forKey: "EquationLab.WordApplicationPath")
             .map { URL(fileURLWithPath: $0) }
         let runningApps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word")

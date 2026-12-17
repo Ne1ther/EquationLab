@@ -1,4 +1,4 @@
-import {createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
+import {createRequire} from 'node:module';
 import {previewNumberFormat} from './layout.mjs';
 
 const terminalStates=new Set(['opened','revealed','empty','no-document','failed','cancelled','superseded','expired']);
@@ -7,9 +7,12 @@ const idPattern=/^[0-9a-f]{64}$/;
 const retiredHostLimit=64;
 const retiredHostLifetimeMs=10*60_000;
 const workspaceHeartbeatMs=45_000;
-const catalogKey=randomBytes(32);
+const require=createRequire(import.meta.url);
+let catalogKey;
 
 export function wordCatalogProof(identity,snapshot,count,expires){
+ const {createHmac,randomBytes}=require('node:crypto');
+ catalogKey??=randomBytes(32);
  const digest=createHmac('sha256',catalogKey).update(JSON.stringify([identity,snapshot,count,expires])).digest('hex');
  return expires+'.'+digest;
 }
@@ -90,7 +93,7 @@ function copyRequest(body,now){
   if(!Number.isSafeInteger(snapshot)||snapshot<1||snapshot>0x7fffffff||!Number.isSafeInteger(count)||count<1||count>10000||!Number.isSafeInteger(index)||index<0||index>=count)throw protocolError('Invalid Word directory target');
   if(typeof proof!=='string'||!/^\d{13}\.[0-9a-f]{64}$/.test(proof))throw protocolError('Invalid Word directory proof');
   const [expires,tag]=proof.split('.');
-  if(Number(expires)<=now||!timingSafeEqual(Buffer.from(proof),Buffer.from(wordCatalogProof(identity,snapshot,count,Number(expires)))))throw protocolError('Word directory has expired or changed',409);
+  if(Number(expires)<=now||!require('node:crypto').timingSafeEqual(Buffer.from(proof),Buffer.from(wordCatalogProof(identity,snapshot,count,Number(expires)))))throw protocolError('Word directory has expired or changed',409);
   // The existing Word wire accepts a hex binding for browsing. VBA resolves
   // the retained Doc+Range and reopens the owner; the tag is not an OLE hash
   // and can never authorize insertion or be reused as a save target.
@@ -106,7 +109,7 @@ function copyRequest(body,now){
  return {target:Object.freeze({identity:target.identity,snapshot:target.snapshot,index:target.index,nativeSha256:target.nativeSha256}),documentIdentity:null};
 }
 
-export function createWordDocumentRequests({now=Date.now,makeId=()=>randomBytes(32).toString('hex'),ttlMs=60_000,recordLimit=128,maxWaiters=1}={}){
+export function createWordDocumentRequests({now=Date.now,makeId=()=>require('node:crypto').randomBytes(32).toString('hex'),ttlMs=60_000,recordLimit=128,maxWaiters=1}={}){
  if(!Number.isSafeInteger(ttlMs)||ttlMs<1000)throw new TypeError('ttlMs must be at least 1000');
  if(!Number.isSafeInteger(recordLimit)||recordLimit<4)throw new TypeError('recordLimit must be at least 4');
  if(maxWaiters!==1)throw new TypeError('the native document protocol supports exactly one long-poll waiter');

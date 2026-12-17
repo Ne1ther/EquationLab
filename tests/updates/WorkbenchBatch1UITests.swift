@@ -198,6 +198,37 @@ final class WorkbenchBatch1UITests: XCTestCase {
         )
     }
 
+    func testHorizontalWheelDecisionSupportsMouseHorizontalVerticalAndTrackpad() {
+        XCTAssertEqual(
+            HorizontalWheelDecision.resolve(
+                scrollingDeltaX: -12, scrollingDeltaY: 0, deltaX: 0, deltaY: 0,
+                hasPreciseDeltas: true, hasTrackpadPhase: true
+            ),
+            .passThroughToNative
+        )
+        XCTAssertEqual(
+            HorizontalWheelDecision.resolve(
+                scrollingDeltaX: -3, scrollingDeltaY: 0, deltaX: -3, deltaY: 0,
+                hasPreciseDeltas: false, hasTrackpadPhase: false
+            ),
+            .scrollBy(60)
+        )
+        XCTAssertEqual(
+            HorizontalWheelDecision.resolve(
+                scrollingDeltaX: -18, scrollingDeltaY: 0, deltaX: 0, deltaY: 0,
+                hasPreciseDeltas: true, hasTrackpadPhase: false
+            ),
+            .scrollBy(18)
+        )
+        XCTAssertEqual(
+            HorizontalWheelDecision.resolve(
+                scrollingDeltaX: 0, scrollingDeltaY: -2, deltaX: 0, deltaY: -2,
+                hasPreciseDeltas: false, hasTrackpadPhase: false
+            ),
+            .scrollBy(40)
+        )
+    }
+
     func testRulerTrailingLabelClearanceAndDefaultVisibility() throws {
         XCTAssertTrue(EquationRuler.shouldDrawMajorLabel(at: 0, canvasWidth: 360))
         XCTAssertTrue(EquationRuler.shouldDrawMajorLabel(at: 334, canvasWidth: 360))
@@ -245,6 +276,24 @@ final class WorkbenchBatch1UITests: XCTestCase {
 
         let unknownOutcome = DraftRecoveryBannerPresentation(recovery: state, busy: false, wordOutcomeUnknown: true)
         XCTAssertTrue(unknownOutcome.actionsDisabled)
+
+        var quietDraft = DraftRecoveryState(available: true, restored: false, updatedAt: nil, outcomeUnknown: false, error: nil)
+        XCTAssertFalse(
+            DraftRecoveryBannerPresentation(recovery: quietDraft, busy: false, wordOutcomeUnknown: false, promptsEnabled: false).showsRecoveryPill,
+            "Ordinary recovery drafts stay hidden when draft prompts are off"
+        )
+        quietDraft.outcomeUnknown = true
+        XCTAssertTrue(
+            DraftRecoveryBannerPresentation(recovery: quietDraft, busy: false, wordOutcomeUnknown: false, promptsEnabled: false).showsRecoveryPill,
+            "Unconfirmed Word outcome drafts remain visible for safety even when draft prompts are off"
+        )
+
+        let suite = "DraftPromptsDefaultsTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertFalse(DesktopBridge.defaultDraftPromptsEnabled(from: defaults))
+        defaults.set(true, forKey: DesktopBridge.draftPromptsEnabledDefaultsKey)
+        XCTAssertTrue(DesktopBridge.defaultDraftPromptsEnabled(from: defaults))
     }
 
     func testSceneSizePresetsMatchingPlannedActionsAndPowerPointHint() {

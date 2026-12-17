@@ -495,4 +495,90 @@ final class PowerPointSessionTests: XCTestCase {
         XCTAssertNil(bridge.workspacePollInterval(editorIsFrontmost: true, windowVisible: false, windowMiniaturized: false))
         XCTAssertNil(bridge.workspacePollInterval(editorIsFrontmost: false, windowVisible: true, windowMiniaturized: true))
     }
+
+    func testHostAsyncRefreshPreservesExplicitVerificationGenerationAndCompletesVerify() {
+        let bridge = DesktopBridge()
+
+        let wordGen = bridge.invalidateWordHostProbes()
+        let wordDone = expectation(description: "word refresh preserves explicit generation")
+        var wordFound = false
+        bridge.refreshWordApplicationAsync(
+            expectedGeneration: wordGen,
+            detect: { _, _ in
+                WordHostInstallation(applicationURL: URL(fileURLWithPath: "/Applications/Microsoft Word.app"), version: "16.95")
+            },
+            completion: { found in
+                wordFound = found
+                wordDone.fulfill()
+            }
+        )
+        wait(for: [wordDone], timeout: 2.0)
+        XCTAssertTrue(wordFound)
+        XCTAssertEqual(bridge.wordHostProbeGeneration, wordGen, "refreshWordApplicationAsync must not self-invalidate verifyGeneration")
+        XCTAssertEqual(bridge.wordApplicationPath, "/Applications/Microsoft Word.app")
+
+        let pptGen = bridge.invalidatePowerPointHostProbes()
+        let pptDone = expectation(description: "ppt refresh preserves explicit generation")
+        var pptFound = false
+        bridge.refreshPowerPointApplicationAsync(
+            expectedGeneration: pptGen,
+            detect: { _, _ in
+                (PowerPointHostInstallation(applicationURL: URL(fileURLWithPath: "/Applications/Microsoft PowerPoint.app"), version: "16.95"), true)
+            },
+            completion: { found in
+                pptFound = found
+                pptDone.fulfill()
+            }
+        )
+        wait(for: [pptDone], timeout: 2.0)
+        XCTAssertTrue(pptFound)
+        XCTAssertEqual(bridge.powerPointHostProbeGeneration, pptGen, "refreshPowerPointApplicationAsync must not self-invalidate verifyGeneration")
+        XCTAssertEqual(bridge.powerPointApplicationPath, "/Applications/Microsoft PowerPoint.app")
+
+        // Real verifyWordPlugin(showResult: true) must progress past refreshWordApplicationAsync instead of aborting silently.
+        bridge.verifyWordPlugin(showResult: true)
+        let wordVerifyProgressed = expectation(description: "verifyWordPlugin reaches verifier or missing-Word outcome")
+        func pollWordVerify(_ attempts: Int) {
+            if !bridge.installationMessage.isEmpty || !bridge.wordPluginDiagnosticInput.isEmpty {
+                wordVerifyProgressed.fulfill()
+            } else if attempts > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { pollWordVerify(attempts - 1) }
+            }
+        }
+        pollWordVerify(40)
+        wait(for: [wordVerifyProgressed], timeout: 3.0)
+        XCTAssertFalse(bridge.installationMessage.isEmpty)
+
+        // Real verifyPowerPointPlugin(showResult: true) must also progress past refreshPowerPointApplicationAsync.
+        bridge.installationMessage = ""
+        bridge.verifyPowerPointPlugin(showResult: true)
+        let pptVerifyProgressed = expectation(description: "verifyPowerPointPlugin reaches verifier or missing-PowerPoint outcome")
+        func pollPptVerify(_ attempts: Int) {
+            if !bridge.installationMessage.isEmpty {
+                pptVerifyProgressed.fulfill()
+            } else if attempts > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { pollPptVerify(attempts - 1) }
+            }
+        }
+        pollPptVerify(40)
+        wait(for: [pptVerifyProgressed], timeout: 3.0)
+        XCTAssertFalse(bridge.installationMessage.isEmpty)
+    }
+
+    func testPowerPointReadOnlyVerifyRequeuesWhenOverlappingInstallationRunning() {
+        let bridge = DesktopBridge()
+        let gen = bridge.invalidatePowerPointHostProbes()
+        bridge.powerPointPluginChecking = true
+        bridge.installationRunning = true
+        var applied = false
+
+        bridge.completePowerPointPluginVerification(capturedGeneration: gen, readOnlyVerify: true, showResult: true) {
+            applied = true
+        }
+
+        XCTAssertFalse(applied)
+        XCTAssertFalse(bridge.powerPointPluginChecking)
+        XCTAssertEqual(bridge.pendingPowerPointVerify?.generation, gen)
+        XCTAssertEqual(bridge.pendingPowerPointVerify?.showResult, true)
+    }
 }

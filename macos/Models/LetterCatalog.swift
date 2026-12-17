@@ -26,5 +26,8 @@ enum LetterCatalog {
         return letters
     }()
     static let commonPairs = [0, 1, 2, 3, 4, 7, 10, 11, 12, 15, 16, 17, 18, 20, 22, 23]
-    static var common: [[EquationLetter]] { commonPairs.map { pair in all.filter { $0.family == "greek" && $0.pair == pair } } }
+    static let common: [[EquationLetter]] = {
+        let pairs = Dictionary(grouping: all.filter { $0.family == "greek" }, by: \.pair)
+        return commonPairs.map { pairs[$0] ?? [] }
+    }()
 }

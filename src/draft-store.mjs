@@ -4,7 +4,7 @@ import {homedir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {inspectOle,patchRuler} from './native.mjs';
 import {makeNewOle} from './new-formula.mjs';
-import {normalizeTypographyPatch} from './document-typography.mjs';
+import {normalizeTypographyPatch} from './eqp.mjs';
 
 const SCHEMA='equationlab.draft.v1',MAX_BYTES=4_000_000,TTL=14*86400_000;
 const identifier=id=>{if(typeof id!=='string'||!/^\w{8}-\w{4}-\w{4}-\w{4}-\w{12}$/.test(id)||!/^[a-f0-9-]+$/i.test(id))throw Error('Invalid draft identifier');return id;};

@@ -4,25 +4,18 @@ import {dirname,join,resolve} from 'node:path';
 import {isMainModule} from './cli-entry.mjs';
 import {createInterface} from 'node:readline';
 import {Readable} from 'node:stream';
-import {inspectOle,oleLatex,characters,patchRuler,readRuler} from './native.mjs';
-import {makeNewOle,factoryTypography,MATHTYPE_FACTORY_SOURCE} from './new-formula.mjs';
-import {createDocx,inspectDocx,editDocx,editDocxBatch,replaceDocxEquation,arrangeDocx,hash,compactInlineForEdit} from './document.mjs';
-import {editFormulaOle,readTypography,TYPOGRAPHY_SPACES,TYPOGRAPHY_EXTRA_SIZES} from './typography-native.mjs';
-import {renderNative,nativePdf,warmNativeRenderer,storedPreviewDataUrl} from './font-renderer.mjs';
-import {maxStoredPreviewBytes,previewDataUrl,storedPreviewType} from './preview-images.mjs';
-import {readEqp,writeEqp} from './eqp.mjs';
-import {previewNumberFormat} from './layout.mjs';
-import {checkedWordNumbering,checkExistingWordNumberingTarget} from './word-numbering.mjs';
+import {ByteCache,maxStoredPreviewBytes,previewDataUrl,storedPreviewType} from './preview-images.mjs';
 import {createRenderScheduler} from './render-scheduler.mjs';
-import {auditDocx,getReferenceTargets} from './document-audit.mjs';
-import {preflightTypography,applyTypography,readTypographyPreset,readTypographyPresetFromPackage} from './document-typography.mjs';
-import {preflightNumbering,applyNumbering} from './document-numbering-plan.mjs';
-import {createDraftStore} from './draft-store.mjs';
-import {createDocumentSnapshotCache} from './document-snapshot-cache.mjs';
+import {createDocumentSnapshotCache,digest as hash} from './document-snapshot-cache.mjs';
 import {assertEditableFormula,formulaIssue,formulaMessages,formulaRPCError} from './formula-diagnostics.mjs';
-import JSZip from 'jszip';
 
-const drafts=createDraftStore(),draftBases=new Map();
+const draftBases=new ByteCache(4,10*1024*1024);
+let draftStore;
+// Keep control and status RPCs independent of the editor, ZIP and font stacks.
+const inspectDocx=async(...args)=>(await import('./document.mjs')).inspectDocx(...args);
+const createDocx=async(...args)=>(await import('./document.mjs')).createDocx(...args);
+const renderNative=async(...args)=>(await import('./font-renderer.mjs')).renderNative(...args);
+const nativePdf=async(...args)=>(await import('./font-renderer.mjs')).nativePdf(...args);
 const thumbnailSize={maxWidth:640,maxHeight:240};
 // The desktop worker's frame limit is 48 MB including catalogue metadata.
 // Count final data URLs per row, including repeated package parts.
@@ -60,18 +53,9 @@ startxref
 %%EOF
 `,'ascii').toString('base64')};
 
-function applyRuler(ole,payload){return payload.ruler===undefined?ole:patchRuler(ole,payload.ruler);}
 async function renderFormulaPreview(operation){
  try{return await operation();}
  catch(error){throw Object.assign(Error('Equation preview could not be generated',{cause:error}),formulaIssue(error,'native-preview'),{previewFailure:true});}
-}
-function editExistingFormula(ole,{mode,latex,replacements,typography}){
- if(mode==='characters'){
-  if(replacements==null)throw Error('Invalid character replacement');
-  return editFormulaOle(ole,{replacements,typography});
- }
- if(typeof latex!=='string')throw Error('Formula must be LaTeX text');
- return editFormulaOle(ole,{latex,typography});
 }
 
 async function checkCopyDestination(input,output){
@@ -120,7 +104,7 @@ async function storedImage(entry,type){
    if(length>maxStoredPreviewBytes)return null;
    chunks.push(chunk);
   }
-  return storedPreviewDataUrl(Buffer.concat(chunks,length),type);
+  return (await import('./font-renderer.mjs')).storedPreviewDataUrl(Buffer.concat(chunks,length),type);
  }catch{return null;}
 }
 
@@ -129,8 +113,9 @@ async function storedImage(entry,type){
 // across OLE activations. Recheck file identity before every reuse.
 const documentCache=createDocumentSnapshotCache({
  inspect:(buffer,options)=>inspectDocx(buffer,{...options,wordPreviewLimits:true}),
- readTypographyPreset:readTypographyPresetFromPackage,
+ readTypographyPreset:async doc=>(await import('./document-typography.mjs')).readTypographyPresetFromPackage(doc),
  extractPreviews:async(bytes,paths)=>{
+  const {default:JSZip}=await import('jszip');
   const zip=await JSZip.loadAsync(bytes),images=Object.create(null);
   let remaining=maxResponseImageBytes;
   for(const imagePath of paths){
@@ -183,12 +168,10 @@ async function verifyWordThumbnailSession(payload,expected=null){
 
 // A thumbnail is identified by ALL native bytes, including fonts, sizes,
 // spacing and rulers. Never reuse Word's stale image or cache document paths.
-const thumbnailCache=new Map();let thumbnailBytes=0;
+const thumbnailCache=new ByteCache(256,8_000_000);
 const backgroundThumbnailJobs=new Map();
 function cacheThumbnail(key,image){
- const old=thumbnailCache.get(key);if(old)thumbnailBytes-=old.length;
- thumbnailCache.delete(key);thumbnailCache.set(key,image);thumbnailBytes+=image.length;
- while(thumbnailCache.size>256||thumbnailBytes>8_000_000){const first=thumbnailCache.keys().next().value;thumbnailBytes-=thumbnailCache.get(first).length;thumbnailCache.delete(first);}
+ thumbnailCache.set(key,image,2*image.length);
  return image;
 }
 function canRenderProtectedThumbnail(object){
@@ -260,7 +243,7 @@ async function readWordSession(ticket,execution={},initial=false){
  return {...result,documentNumberingRevision:session.document?.numberingRevision??result.documentNumberingRevision,...insertion&&(session.document?.scope==='insertion'||powerpoint)?{objects:[]}:{},activePath:session.path,activeIndex,documentName:session.document?.name??null,documentIdentity,documentSnapshot:session.document?.snapshot??null,...powerpoint?{host:'powerpoint',...session.document?.requestId?{requestId:session.document.requestId}:{},...session.document?.activationMatch?{activationMatch:session.document.activationMatch}:{},...session.document?.slideId!==undefined?{slideId:session.document.slideId}:{},...session.document?.slideIndex!==undefined?{slideIndex:session.document.slideIndex}:{},...session.document?.shapeId!==undefined?{shapeId:session.document.shapeId}:{},...session.document?.slideWidthPt100!==undefined?{slideWidthPt100:session.document.slideWidthPt100}:{},...session.document?.slideHeightPt100!==undefined?{slideHeightPt100:session.document.slideHeightPt100}:{}}:{},...['selection','insertion'].includes(session.document?.scope)?{documentLoading:true,documentPosition:session.document.position,documentTotal:session.document.count}:{},...savedCatalogue?{savedCatalogue:true,documentLoading:true,documentPosition:activeIndex,documentTotal:documentContext.count}:{},...session.document?.scope==='selection'&&typeof session.catalogProof==='string'?{catalogProof:session.catalogProof,cataloguePreviewAvailable:session.cataloguePreviewAvailable===true}:{},documentContext,hasDocumentContext,wordNumberingSupported:session.numberingSupport===true,wordNumberingContextSupported:session.numberingContextSupport===true,wordNumberingExistingSupported:session.numberingExistingSupport===true&&session.acknowledgement===true,...insertion?{insertion:true,...session.layout?{insertionLayout:session.layout}:{},wordInsertionTargetCheckSupported:session.insertionTargetCheckSupport===true}:{},wordTicket:ticket};
 }
 
-function insertionLayout(value,retained){
+async function insertionLayout(value,retained){
  const allowed=new Set(['mode','numberFormat','chapter','section','equation','contextEstablished']);
  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(key=>!allowed.has(key)))throw Error('Word insertion layout is invalid');
  const modes={'inline':'inline','display':'display','right-numbered':'numbered-right','left-numbered':'numbered-left','numbered-right':'numbered-right','numbered-left':'numbered-left'};
@@ -270,7 +253,7 @@ function insertionLayout(value,retained){
  for(const key of ['chapter','section'])if(value[key]!==undefined&&(!Number.isSafeInteger(value[key])||value[key]<1||value[key]>32767))throw Error('Invalid Word chapter/section counter');
  const layout={mode,numberFormat:value.numberFormat??retained.numberFormat,chapter:value.chapter??retained.chapter,section:value.section??retained.section,equation:retained.equation};
  if(typeof layout.numberFormat!=='string'||layout.numberFormat.length>128)throw Error('Word insertion layout is invalid');
- previewNumberFormat(layout.numberFormat,layout);
+ (await import('./layout.mjs')).previewNumberFormat(layout.numberFormat,layout);
  return layout;
 }
 async function insertWordEquation(payload){
@@ -285,7 +268,7 @@ async function insertWordEquation(payload){
  if(payload.session!==undefined&&session.session!==payload.session)throw Error('Word insertion source session does not match');
  let layout=null,changedContext=false;
  if(!powerpoint){
-  layout=insertionLayout(payload.layout,session.layout);
+  layout=await insertionLayout(payload.layout,session.layout);
   changedContext=layout.chapter!==session.layout.chapter||layout.section!==session.layout.section||session.numberingContextSupport&&session.layout.contextEstablished===false&&layout.mode.startsWith('numbered-')&&/#[CS]/.test(layout.numberFormat);
   if(changedContext&&!session.numberingContextSupport)throw Error('Word insertion layout must retain the captured numbering values with this plugin; chapter/section changes require the updated plugin');
   if(changedContext&&!layout.mode.startsWith('numbered-'))throw Error('Chapter/section changes require a numbered equation');
@@ -293,6 +276,7 @@ async function insertWordEquation(payload){
  }
  const sourcePath=await realpath(session.path),inputPath=await realpath(payload.input);
  if(inputPath!==sourcePath)throw Error('Word 插入源文件不属于当前 Word 会话');
+ const {inspectOle,makeNewOle,applyRuler}=await import('./desktop-formula.mjs');
  const {objects}=await inspectDocx(await readFile(sourcePath));
  if(objects.length!==1||objects[0].mainDocument!==true||objects[0].parseError)throw Error('Word 插入源必须只包含一个原生公式');
  const expected=Buffer.from(session.native,'base64');let original,same;
@@ -318,6 +302,8 @@ async function insertWordEquation(payload){
 
 export async function desktopRequest(request,execution={}) {
  const {action,payload={}}=request;
+ const drafts=['draftStatus','draftClear','draftSave','draftRestore'].includes(action)
+  ?await (draftStore??=import('./draft-store.mjs').then(m=>m.createDraftStore())):null;
  if(action==='draftStatus')return drafts.status(payload.clientId);
  if(action==='draftClear')return drafts.clear(payload.clientId);
  if(action==='draftSave'){
@@ -333,11 +319,11 @@ export async function desktopRequest(request,execution={}) {
      // replacement worker starts. Reuse only this editor's durable, hash-
      // checked baseline; it grants no Word session or target authority.
      const previous=await drafts.load(payload.clientId);
-     if(previous?.baseOle&&hash(inspectOle(previous.baseOle).native)===s.nativeSha256)baseOle=previous.baseOle;
+     if(previous?.baseOle&&hash((await import('./native.mjs')).inspectOle(previous.baseOle).native)===s.nativeSha256)baseOle=previous.baseOle;
      else if(payload.draft?.mode==='rebuild')return drafts.save(payload.clientId,payload.draft);
      else throw error;
     }
-    draftBases.set(key,baseOle);while(draftBases.size>4)draftBases.delete(draftBases.keys().next().value);
+    draftBases.set(key,baseOle,baseOle.buffer.byteLength);
    }
   }
   return drafts.save(payload.clientId,payload.draft,baseOle);
@@ -356,17 +342,19 @@ export async function desktopRequest(request,execution={}) {
  }
  if(action==='documentAudit'||action==='documentReferenceTargets'){
   const {snapshot,mainStoryOnly}=await checkedDocumentToolsSource(payload);
+  const {auditDocx,getReferenceTargets}=await import('./document-audit.mjs');
   const report=await auditDocx(snapshot,{mainStoryOnly});
   return action==='documentAudit'?report:getReferenceTargets(report,{query:payload.query});
  }
- if(action==='documentTypographyPreset')return {preset:await readTypographyPreset((await checkedDocumentToolsSource(payload)).snapshot)};
- if(action==='documentTypographyPreflight')return preflightTypography((await checkedDocumentToolsSource(payload)).snapshot,payload.options,{checkpoint:execution.checkpoint});
- if(action==='documentNumberingPreflight')return preflightNumbering((await checkedDocumentToolsSource(payload)).snapshot,payload.options,{checkpoint:execution.checkpoint});
+ if(action==='documentTypographyPreset')return {preset:await (await import('./document-typography.mjs')).readTypographyPreset((await checkedDocumentToolsSource(payload)).snapshot)};
+ if(action==='documentTypographyPreflight')return (await import('./document-typography.mjs')).preflightTypography((await checkedDocumentToolsSource(payload)).snapshot,payload.options,{checkpoint:execution.checkpoint});
+ if(action==='documentNumberingPreflight')return (await import('./document-numbering-plan.mjs')).preflightNumbering((await checkedDocumentToolsSource(payload)).snapshot,payload.options,{checkpoint:execution.checkpoint});
  if(action==='documentTypographyApply'||action==='documentNumberingApply'){
   const {input,snapshot}=await checkedDocumentToolsSource(payload);
   if(typeof payload.output!=='string'||!payload.output)throw Error('请选择新的副本文件');
   const output=await documentCopyPath(input,payload.output);
-  const {report}=await (action==='documentTypographyApply'?applyTypography:applyNumbering)(snapshot,payload.plan,{output});
+  const apply=action==='documentTypographyApply'?(await import('./document-typography.mjs')).applyTypography:(await import('./document-numbering-plan.mjs')).applyNumbering;
+  const {report}=await apply(snapshot,payload.plan,{output});
   return report;
  }
  if(action==='wordDocumentOpen')return nativeWordRequest('native-document-request',payload);
@@ -377,29 +365,55 @@ export async function desktopRequest(request,execution={}) {
  if(action==='pptDocumentOpen')return nativeWordRequest('ppt-document-open',payload,30000);
  if(action==='pptDocumentThumbnails')return nativeWordRequest('ppt-document-thumbnails',payload,30000);
  if(action==='pptEquationActivate')return nativeWordRequest('ppt-equation-activate',payload,25000);
- if(action==='numberingPreview')return {text:previewNumberFormat(payload.pattern,payload.values)};
- if(action==='typography-default')return {profile:factoryTypography(),spaces:TYPOGRAPHY_SPACES,extraSizes:TYPOGRAPHY_EXTRA_SIZES,factorySource:MATHTYPE_FACTORY_SOURCE};
+ if(action==='numberingPreview')return {text:(await import('./layout.mjs')).previewNumberFormat(payload.pattern,payload.values)};
+ if(action==='typography-default'){
+  const {factoryTypography,TYPOGRAPHY_SPACES,TYPOGRAPHY_EXTRA_SIZES,MATHTYPE_FACTORY_SOURCE}=await import('./desktop-formula.mjs');
+  return {profile:factoryTypography(),spaces:TYPOGRAPHY_SPACES,extraSizes:TYPOGRAPHY_EXTRA_SIZES,factorySource:MATHTYPE_FACTORY_SOURCE};
+ }
  if(action==='preferencesImport'){
+  const {readEqp}=await import('./eqp.mjs');
+  const {makeNewOle,readTypography}=await import('./desktop-formula.mjs');
   const text=await readFile(payload.path,'utf8'),parsed=readEqp(text);
   const profile=readTypography(makeNewOle('x',{...parsed.typography,spaces:parsed.spaces,extraSizes:parsed.extraSizes}));
   return {profile,originalText:text,unsupported:parsed.unsupported};
  }
  if(action==='preferencesExport'){
+  const {writeEqp}=await import('./eqp.mjs');
   const text=writeEqp(payload.typography,payload.originalText);await writeFile(payload.output,text);return {path:payload.output};
  }
- if(action==='exportGraphic'){
-  const output=payload.source?await documentCopyPath(payload.source.path,payload.output):payload.output;
+ if(action==='exportGraphic'||action==='exportGraphicPreview'){
+  const {makeNewOle,editExistingFormula,applyRuler}=await import('./desktop-formula.mjs');
+  const {exportNativeGraphic}=await import('./font-renderer.mjs');
+  const isPreview=action==='exportGraphicPreview';
+  const output=isPreview?null:(payload.source?await documentCopyPath(payload.source.path,payload.output):payload.output);
   let ole;
   if(payload.source){const {objects}=await readDocument(payload.source.path,payload.source.sourceSha256),o=objects[payload.source.index];if(!o)throw Error('原公式不存在');assertEditableFormula(o);ole=editExistingFormula(o.ole,{...payload.source,latex:payload.latex,typography:payload.typography});}
   else ole=makeNewOle(payload.latex,payload.typography);
-  ole=applyRuler(ole,payload);let bytes;
-  if(payload.format==='pdf')bytes=Buffer.from((await renderFormulaPreview(()=>nativePdf(ole))).pdf,'base64');
-  else if(payload.format==='svg')bytes=Buffer.from((await renderFormulaPreview(()=>renderNative(ole,{raster:false}))).svg);
-  else if(payload.format==='png')bytes=(await renderFormulaPreview(()=>renderNative(ole))).png;
-  else throw Error('未知图像格式');
+  ole=applyRuler(ole,payload);
+  const compactInline=payload.compactInline===true;
+  if(isPreview){
+   const preview=await renderFormulaPreview(()=>renderNative(ole,{scale:4,compactInline}));
+   return {width:preview.width,height:preview.height,depth:preview.depth,png:preview.png.toString('base64')};
+  }
+  const exported=await renderFormulaPreview(()=>exportNativeGraphic(ole,{
+   format:payload.format,
+   dpi:payload.dpi??600,
+   background:payload.background,
+   quality:payload.quality??0.95,
+   compactInline,
+  }));
+  const bytes=exported.bytes;
   if(payload.source)await writeDocumentCopy(payload.source.path,output,bytes);
   else await writeFile(output,bytes);
-  return {path:payload.output,bytes:bytes.length};
+  return {
+   path:payload.output,
+   format:exported.format,
+   bytes:bytes.length,
+   width:exported.width,
+   height:exported.height,
+   ...(exported.pixelWidth!==undefined?{pixelWidth:exported.pixelWidth,pixelHeight:exported.pixelHeight,dpi:exported.dpi}:{}),
+   background:exported.background,
+  };
  }
  if(action==='wordSessionRead'){
   if(payload.verifyOnly!==true)return readWordSession(payload.ticket,execution,true);
@@ -510,6 +524,8 @@ export async function desktopRequest(request,execution={}) {
   return image?{...result,thumbnail:{nativeSha256,image}}:result;
  }
  if(action==='wordSessionSave'){
+  const {inspectOle,applyRuler,editExistingFormula}=await import('./desktop-formula.mjs');
+  const {checkedWordNumbering,checkExistingWordNumberingTarget}=await import('./word-numbering.mjs');
   if(payload.compactInline!==undefined&&typeof payload.compactInline!=='boolean')throw Error('Invalid compactInline option');
   const session=await wordSession('native-read',{ticket:payload.ticket});
   checkedWordSource(session,payload.ticket);
@@ -573,7 +589,7 @@ export async function desktopRequest(request,execution={}) {
     if(document?.path)binding={renderedDocumentScope:document.scope??'full',renderedDocumentSnapshot:document.snapshot??document.path};
     else if(session.host!=='powerpoint')binding={renderedDocumentScope:'none'};
     const wordLayout=document?.scope==='selection'?{...layoutObject?.wordPreview,pendingOwnerCapture:true}:layoutObject?.wordPreview;
-    const compactInline=session.host!=='powerpoint'&&!numbering&&await compactInlineForEdit(layoutObject,payload.compactInline);
+    const compactInline=session.host!=='powerpoint'&&!numbering&&await (await import('./document.mjs')).compactInlineForEdit(layoutObject,payload.compactInline);
     ({png,...preview}=await nativePdf(ole,{forWord:true,wordLayout,compactInline,thumbnail:needsThumbnail?thumbnailSize:undefined}));
    }
    if(png)cacheThumbnail(nativeSha256,previewDataUrl(png));
@@ -600,7 +616,8 @@ export async function desktopRequest(request,execution={}) {
   return {...result,...session.host==='powerpoint'?{host:'powerpoint',nativeSha256,...pptThumb}:{},...session.acknowledgement?{acknowledgement:true}:{}};
  }
  if(action==='validate') {
-  const ole=applyRuler(makeNewOle(payload.latex,payload.typography),payload),o=inspectOle(ole),latex=oleLatex(ole);
+  const {applyRuler,makeNewOle,inspectOle,nativeLatex,characters}=await import('./desktop-formula.mjs');
+  const ole=applyRuler(makeNewOle(payload.latex,payload.typography),payload),o=inspectOle(ole),latex=nativeLatex(o.parsed);
   const p=await renderFormulaPreview(()=>renderNative(ole,{raster:false}));
   return {latex,nativeSha256:hash(o.native),nativeBytes:o.native.length,characters:characters(o.parsed).length,svg:p.svg,warnings:p.warnings};
  }
@@ -688,6 +705,7 @@ export async function desktopRequest(request,execution={}) {
   return {path:payload.path,sourceSha256:contentHash,objects:entries,...documentToolObjects?{documentToolObjects}:{},...mainStoryOnly?{wordHasLegacyNumbering:hasLegacyNumbering}:{},documentNumberFormat:numberFormat,documentNumberingRevision:numberingRevision,documentTypographyPreset:typographyPreset};
  }
  if(action==='export') {
+  const {editExistingFormula}=await import('./desktop-formula.mjs');
   if(!Array.isArray(payload.equations)||payload.equations.length<1||payload.equations.length>500)throw Error('需要 1–500 条公式');
   const output=payload.source?await documentCopyPath(payload.source.path,payload.output):payload.output;
   const equations=payload.equations.map(e=>({latex:e.latex,label:e.label||'',typography:e.typography,layout:e.layout,ruler:e.ruler,...e.compactInline!==undefined?{compactInline:e.compactInline===true}:{}}));
@@ -704,13 +722,15 @@ export async function desktopRequest(request,execution={}) {
   return {path:payload.output,bytes:bytes.length};
  }
  if(action==='editPreview') {
+  const {applyRuler,editExistingFormula,inspectOle,nativeLatex}=await import('./desktop-formula.mjs');
   const {objects}=await readDocument(payload.input,payload.sourceSha256),o=objects[payload.index];
   if(!o)throw Error('公式不存在');
   assertEditableFormula(o);
-  const updated=applyRuler(editExistingFormula(o.ole,{...payload,mode:payload.mode==='rebuild'?'rebuild':'characters'}),payload),latex=oleLatex(updated),p=await renderFormulaPreview(()=>renderNative(updated,{raster:false}));
-  return {latex,nativeSha256:hash(inspectOle(updated).native),svg:p.svg,warnings:p.warnings};
+  const updated=applyRuler(editExistingFormula(o.ole,{...payload,mode:payload.mode==='rebuild'?'rebuild':'characters'}),payload),inspected=inspectOle(updated),latex=nativeLatex(inspected.parsed),p=await renderFormulaPreview(()=>renderNative(updated,{raster:false}));
+  return {latex,nativeSha256:hash(inspected.native),svg:p.svg,warnings:p.warnings};
  }
  if(action==='edit'||action==='save'||action==='saveBatch') {
+  const {editDocx,editDocxBatch,replaceDocxEquation}=await import('./document.mjs');
   const input=await realpath(payload.input),output=await documentCopyPath(input,payload.output);
   const buffer=await readDocumentBytes(input,payload.sourceSha256);
   if(action==='saveBatch'){
@@ -728,14 +748,15 @@ export async function desktopRequest(request,execution={}) {
  }
  if(action==='arrange') {
   const input=await realpath(payload.input),output=await documentCopyPath(input,payload.output);
-  let bytes=await arrangeDocx(await readDocumentBytes(input,payload.sourceSha256),{indices:payload.indices,layout:payload.layout,defaultNumberingFamily:'mathtype'});
+  let bytes=await (await import('./document.mjs')).arrangeDocx(await readDocumentBytes(input,payload.sourceSha256),{indices:payload.indices,layout:payload.layout,defaultNumberingFamily:'mathtype'});
   if(payload.layout?.mode?.startsWith('numbered-')&&payload.layout.numberFormat){
-   const plan=await preflightNumbering(bytes,{scope:'future',numberFormat:payload.layout.numberFormat});
-   bytes=(await applyNumbering(bytes,plan)).buffer;
+   const plan=await (await import('./document-numbering-plan.mjs')).preflightNumbering(bytes,{scope:'future',numberFormat:payload.layout.numberFormat});
+   bytes=(await (await import('./document-numbering-plan.mjs')).applyNumbering(bytes,plan)).buffer;
   }
   await writeDocumentCopy(input,output,bytes);return {path:output,bytes:bytes.length};
  }
  if(action==='preview') {
+  const {applyRuler,makeNewOle,inspectOle,editExistingFormula}=await import('./desktop-formula.mjs');
   let ole;
   if(payload.source){const {objects}=await readDocument(payload.source.path,payload.source.sourceSha256),o=objects[payload.source.index];if(!o)throw Error('原公式不存在');assertEditableFormula(o);ole=editExistingFormula(o.ole,{...payload.source,latex:payload.latex,typography:payload.typography});}
   else ole=makeNewOle(payload.latex,payload.typography);
@@ -757,7 +778,7 @@ function writeWorkerReply(reply){
 
 if(await isMainModule(import.meta.url)){
  if(process.argv.includes('--stdio-worker')){
-  const rendering=createRenderScheduler(warmNativeRenderer().catch(()=>process.stderr.write('Renderer warmup failed\n')));
+  const rendering=createRenderScheduler();
   const control=new Set(['wordSessionRead','wordSessionVerifyInsertion','wordSessionDocument','wordSessionRebind','wordSessionObject','wordSessionCancel','wordSessionStatus','wordSessionNavigate','wordDocumentOpen','wordDocumentStatus','wordDocumentCancel','wordDocumentThumbnailCancel','wordWorkspaceStatus','pptWorkspaceStatus','pptDocumentOpen','pptDocumentThumbnails','pptEquationActivate','typography-default','numberingPreview','draftStatus','draftSave','draftClear']),inflight=new Set();
   // One app-owned process, no socket/listener. Preserve the existing one-shot
   // protocol for installers and tooling. A rejected request never poisons the

@@ -122,7 +122,12 @@ try {
   const npmEnvironment=Object.fromEntries(Object.entries(process.env).filter(([key])=>!/^npm_config_/i.test(key)&&!['NODE_PATH','NODE_OPTIONS'].includes(key)));
   run(bundledNode,[npmCli,'ci','--omit=dev','--ignore-scripts','--no-audit','--no-fund','--update-notifier=false','--userconfig',join(temp,'user.npmrc'),'--globalconfig',join(temp,'global.npmrc'),'--cache',join(temp,'npm-cache'),'--registry','https://registry.npmjs.org'],{cwd:engine,stdio:'inherit',env:{...npmEnvironment,PATH:`${join(runtimeSource,'bin')}:/usr/bin:/bin:/usr/sbin:/sbin`}});
   await cp(join(root,'src'),join(engine,'src'),{recursive:true,dereference:false});
+  const headlessCli=join(engine,'bin','equationlab');
+  await copyFile(join(root,'bin','equationlab'),headlessCli);
+  await chmod(headlessCli,0o755);
+  for(const entry of ['headless-cli.mjs','mcp-server.mjs'])await access(join(engine,'src',entry));
   await cp(join(root,'skills/equation-lab'),join(resources,'skills/equation-lab'),{recursive:true,dereference:false});
+  await chmod(join(resources,'skills/equation-lab/scripts/run'),0o755);
   await mkdir(join(resources,'licenses'),{recursive:true});
   for(const file of ['LICENSE','THIRD_PARTY_NOTICES.md'])await copyFile(join(root,file),join(resources,'licenses',file));
   await cp(join(root,'assets','licenses'),join(resources,'licenses'),{recursive:true,dereference:false});
@@ -274,6 +279,18 @@ try {
   const skill=JSON.parse(run('/bin/sh',[join(resources,'skills/equation-lab/scripts/run'),'inspect',join(root,'docs/examples/equation-lab-30-formulas.docx')],{cwd:temp,env:{PATH:'/usr/bin:/bin:/usr/sbin:/sbin',TMPDIR:tmpdir()},timeout:30000}));
   if(skill.equationCount!==30||!skill.equations?.every(row=>row.nativeSha256))throw Error('Bundled Equation Lab Skill failed its standalone check.');
   report.checks.relocatedSkill={passed:true,equationCount:skill.equationCount};
+  const isolated={cwd:temp,env:{HOME:temp,PATH:'/usr/bin:/bin:/usr/sbin:/sbin',TMPDIR:temp},timeout:30000};
+  const doctor=JSON.parse(run(bundledNode,[headlessCli,'doctor'],isolated));
+  const validation=JSON.parse(run(bundledNode,[headlessCli,'validate','--latex','x^2'],isolated));
+  if(!doctor.ok||!doctor.engineReady||!doctor.headless||doctor.version!==version||
+     doctor.runtime!==bundledNode||!validation.ok||!validation.nativeSha256)throw Error('Bundled headless CLI failed.');
+  const hello={jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18',
+    capabilities:{},clientInfo:{name:'bundle-check',version}}};
+  const reply=JSON.parse(run(join(resources,'skills/equation-lab/scripts/run'),['mcp'],
+    {...isolated,input:JSON.stringify(hello)+'\n'}));
+  if(reply.id!==1||reply.result?.serverInfo?.version!==version||!reply.result?.capabilities?.tools)
+    throw Error('Bundled stdio MCP handshake failed.');
+  report.checks.headless={passed:true,version,renderer:doctor.renderer,protocolVersion:reply.result.protocolVersion};
   const boundVersion=run(bundledNode,['--input-type=module','-e','const{pathToFileURL}=await import("node:url");const{APP_VERSION}=await import(pathToFileURL(process.argv[1]));process.stdout.write(APP_VERSION);',join(engine,'src','version.mjs')],{cwd:temp,env:{PATH:'/usr/bin:/bin:/usr/sbin:/sbin'}});
   if(boundVersion!==version)throw Error('Bundled engine/app version mismatch.');
   report.checks.engineVersionBound={passed:true,version:boundVersion};

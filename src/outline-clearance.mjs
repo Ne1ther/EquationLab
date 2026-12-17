@@ -1,3 +1,4 @@
+import {ByteCache} from './preview-images.mjs';
 import {outlineCommands} from './vector-pdf.mjs';
 
 // CoreText returns glyph paths in units of 1/1000 em. Each occupied strip
@@ -7,7 +8,12 @@ const tolerance = 0.25;
 // Small clearance beyond the computed outlines for SVG placement rounding
 // and antialiasing where two high strokes nearly touch.
 const inkMargin = 3;
-const glyphProfiles = new WeakMap();
+const glyphProfiles = new ByteCache(512, 2 * 1024 * 1024);
+// Pack adjacent strips as [left, right] pairs. Allocate only pages crossed
+// by ink, so a detached accent or a negative descender needs no zero padding.
+// Float64 preserves the original JS coordinates. NaN marks an empty strip.
+const stripsPerPage = 64;
+const maxPages = 128; // 16 em of ink in 1000-unit coordinates
 
 function splitCurve(points) {
  const left=[points[0]],right=[points.at(-1)];
@@ -19,13 +25,27 @@ function splitCurve(points) {
 }
 
 function inkProfile(glyph) {
- if(glyphProfiles.has(glyph))return glyphProfiles.get(glyph);
  if(!glyph.path)return null;
+ const cached=glyphProfiles.get(glyph.path);
+ if(cached!==undefined)return cached;
  const profile=new Map();
+ let oversized=false;
  function record(minY,maxY,extent){
-  for(let strip=Math.floor(minY/band);strip<=Math.floor(maxY/band);strip++){
-   const [left,right]=extent(strip*band),previous=profile.get(strip);
-   profile.set(strip,previous?[Math.min(left,previous[0]),Math.max(right,previous[1])]:[left,right]);
+  const first=Math.floor(minY/band),last=Math.floor(maxY/band);
+  if(!Number.isSafeInteger(first)||!Number.isSafeInteger(last)||last-first>=maxPages*stripsPerPage){
+   oversized=true;return;
+  }
+  for(let strip=first;strip<=last;strip++){
+   const page=Math.floor(strip/stripsPerPage),at=2*(strip-page*stripsPerPage);
+   let edges=profile.get(page);
+   if(!edges){
+    if(profile.size>=maxPages){oversized=true;return;}
+    edges=new Float64Array(2*stripsPerPage).fill(NaN);
+    profile.set(page,edges);
+   }
+   const [left,right]=extent(strip*band);
+   if(Number.isNaN(edges[at])||left<edges[at])edges[at]=left;
+   if(Number.isNaN(edges[at+1])||right>edges[at+1])edges[at+1]=right;
   }
  }
  function line(a,b,error=0){
@@ -38,6 +58,7 @@ function inkProfile(glyph) {
   });
  }
  function curve(points,depth=0){
+  if(oversized)return;
   const a=points[0],b=points.at(-1),degree=points.length-1;
   // De Casteljau's convex-hull property bounds the deviation from the
   // parameter-matched chord by the deviations of the control points.
@@ -54,9 +75,12 @@ function inkProfile(glyph) {
   if(op==='M'){current=start=points[0];continue;}
   if(op==='Z')points.push(start);
   if(op==='Q'||op==='C')curve([current,...points]);else line(current,points[0]);
+  // Use the conservative glyph bounds for pathological outlines, never
+  // a partial profile that could let two strokes overlap.
+  if(oversized){glyphProfiles.set(glyph.path,null,0);return null;}
   current=points.at(-1);
  }
- glyphProfiles.set(glyph,profile);
+ glyphProfiles.set(glyph.path,profile,128+profile.size*(128+2*stripsPerPage*8));
  return profile;
 }
 
@@ -70,13 +94,18 @@ export function outlineLetterClearance(glyph,nextGlyph,advance,scale=1,rise=0){
  const first=inkProfile(glyph),second=inkProfile(nextGlyph);
  if(!first?.size||!second?.size)return excess;
  let clearance=0;
- for(const [strip,[left]] of second){
+ for(const [page,edges] of second)for(let at=0;at<edges.length;at+=2){
+  const left=edges[at];
+  if(Number.isNaN(left))continue;
+  const strip=page*stripsPerPage+at/2;
   // Compare every base strip touched by the transformed strip, including
   // both neighbours when a fractional baseline straddles a boundary.
   const start=Math.floor(strip*scale+rise/band),end=Math.ceil((strip+1)*scale+rise/band);
+  if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||end-start>maxPages*stripsPerPage)return excess;
   for(let i=start;i<end;i++){
-   const base=first.get(i);
-   if(base)clearance=Math.max(clearance,base[1]-left*scale+inkMargin-advance);
+   const index=Math.floor(i/stripsPerPage);
+   const right=first.get(index)?.[2*(i-index*stripsPerPage)+1];
+   if(Number.isFinite(right))clearance=Math.max(clearance,right-left*scale+inkMargin-advance);
   }
  }
  return clearance;
@@ -90,8 +119,9 @@ export function outlineRightBelow(glyph,maxY){
  if(!profile?.size)return glyph.right;
  const limit=Math.floor(maxY/band);
  let right=-Infinity;
- for(const [strip,[,r]] of profile){
-  if(strip<=limit&&r>right)right=r;
+ for(const [page,edges] of profile){
+  const last=Math.min(stripsPerPage-1,limit-page*stripsPerPage);
+  for(let at=1;at<=2*last+1;at+=2)if(edges[at]>right)right=edges[at];
  }
  return Number.isFinite(right)?right:glyph.right;
 }

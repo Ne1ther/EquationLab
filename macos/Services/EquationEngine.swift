@@ -11,7 +11,12 @@ final class EquationEngine: @unchecked Sendable {
     private static let newline = Data([0x0a])
     private var buffer = Data()
     private var generation = UUID()
-    private var pending: [String: (completion: ([String: Any]) -> Void, timeout: DispatchWorkItem, start: UInt64, action: String)] = [:]
+    private struct Header: Decodable {
+        let id: String
+        let elapsedMs: Double?
+    }
+    private let decoder = JSONDecoder()
+    private var pending: [String: (completion: ([String: Any]) -> Void, forwardJSON: ((String) -> Void)?, timeout: DispatchWorkItem, start: UInt64, action: String)] = [:]
 
     /// Start the same private worker while WebKit loads its local editor.
     /// A later request retries normally if this speculative start fails.
@@ -23,6 +28,7 @@ final class EquationEngine: @unchecked Sendable {
     }
 
     func request(id: String, action: String, payload: [String: Any], node: URL, root: URL,
+                 forwardJSON: ((String) -> Void)? = nil,
                  completion: @escaping ([String: Any]) -> Void) {
         queue.async { [self] in
             do {
@@ -31,7 +37,7 @@ final class EquationEngine: @unchecked Sendable {
                 guard bytes.count <= 5_000_000 else { throw failure("请求过大") }
                 bytes.append(10)
                 let timeout = DispatchWorkItem { [weak self] in self?.failAll("公式引擎处理超时，请重试") }
-                pending[id] = (completion, timeout, DispatchTime.now().uptimeNanoseconds, action)
+                pending[id] = (completion, forwardJSON, timeout, DispatchTime.now().uptimeNanoseconds, action)
                 queue.asyncAfter(deadline: .now() + 60, execute: timeout)
                 try input?.write(contentsOf: bytes)
                 logger.info("request sent action=\(action, privacy: .public) bytes=\(bytes.count)")
@@ -77,18 +83,31 @@ final class EquationEngine: @unchecked Sendable {
         // span hundreds of pipe reads before its terminating newline arrives.
         var searchStart = buffer.endIndex
         buffer.append(data)
+        var lineStart = buffer.startIndex
         while let end = buffer.range(of: Self.newline, in: searchStart..<buffer.endIndex)?.lowerBound {
-            guard buffer.distance(from: buffer.startIndex, to: end) <= 48_000_000 else {
+            guard buffer.distance(from: lineStart, to: end) <= 48_000_000 else {
                 failAll("公式引擎返回的数据过大"); return
             }
-            let line = Data(buffer[..<end]); buffer.removeSubrange(...end)
-            searchStart = buffer.startIndex
-            guard let result = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                  let id = result["id"] as? String, let request = pending.removeValue(forKey: id) else { continue }
+            let line = buffer[lineStart..<end]
+            lineStart = buffer.index(after: end)
+            searchStart = lineStart
+            guard let header = try? decoder.decode(Header.self, from: line),
+                  let request = pending.removeValue(forKey: header.id) else { continue }
             request.timeout.cancel()
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - request.start) / 1_000_000
-            logger.info("request action=\(request.action, privacy: .public) wall_ms=\(elapsed, format: .fixed(precision: 2)) worker_ms=\(result["elapsedMs"] as? Double ?? 0, format: .fixed(precision: 2))")
-            request.completion(result)
+            logger.info("request action=\(request.action, privacy: .public) wall_ms=\(elapsed, format: .fixed(precision: 2)) worker_ms=\(header.elapsedMs ?? 0, format: .fixed(precision: 2))")
+            if let forward = request.forwardJSON, let json = String(data: line, encoding: .utf8) {
+                forward(json)
+            } else if let result = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
+                request.completion(result)
+            } else {
+                request.completion(["ok": false, "error": "公式引擎返回的数据无效"])
+            }
+        }
+        // Compact only the unfinished tail once per pipe read. A complete
+        // document response must not reserve its peak capacity while idle.
+        if lineStart != buffer.startIndex {
+            buffer = lineStart == buffer.endIndex ? Data() : Data(buffer[lineStart...])
         }
         if buffer.count > 48_000_000 { failAll("公式引擎返回的数据过大") }
     }

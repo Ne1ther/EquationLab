@@ -2,6 +2,36 @@ import XCTest
 @testable import EquationLab
 
 final class EquationEngineTests: XCTestCase {
+    func testWebRepliesCanBypassObjectDecodingWithoutLosingNativeRequests() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let directory = environment["EQUATIONLAB_ENGINE_ROOT"], let runtime = environment["EQUATIONLAB_TEST_NODE"] else {
+            throw XCTSkip("Opt-in packaged engine integration test")
+        }
+        let engine = EquationEngine(), node = URL(fileURLWithPath: runtime), root = URL(fileURLWithPath: directory)
+        defer { engine.stop() }
+        let done = expectation(description: "raw WebKit and native replies")
+        done.expectedFulfillmentCount = 3
+        for id in ["first", "second"] {
+            engine.request(id: id, action: "validate", payload: ["latex": "x^2+1"], node: node, root: root,
+                           forwardJSON: { line in
+                let result = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+                XCTAssertEqual(result?["id"] as? String, id)
+                XCTAssertEqual(result?["ok"] as? Bool, true)
+                XCTAssertNotNil((result?["data"] as? [String: Any])?["svg"] as? String)
+                done.fulfill()
+            }) { result in
+                XCTFail("Unexpected native completion: \(result["error"] ?? "")")
+                done.fulfill()
+            }
+        }
+        engine.request(id: "native", action: "typography-default", payload: [:], node: node, root: root) { result in
+            XCTAssertEqual(result["id"] as? String, "native")
+            XCTAssertEqual(result["ok"] as? Bool, true)
+            done.fulfill()
+        }
+        await fulfillment(of: [done], timeout: 8)
+    }
+
     func testPrewarmReusesOneWorkerAndKeepsRequestsWorking() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let directory = environment["EQUATIONLAB_ENGINE_ROOT"], let runtime = environment["EQUATIONLAB_TEST_NODE"] else { throw XCTSkip("Opt-in packaged engine integration test") }

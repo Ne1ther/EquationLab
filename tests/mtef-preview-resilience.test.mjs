@@ -439,7 +439,7 @@ test('independent ink and native character overrides on large-operator glyphs bl
       {at:mark.start,end:glyph.end,raw:[]},
     ]);
     const fontOverride=change(clean,[{at:glyph.start+2,end:glyph.start+3,raw:[128+7]}]);
-    const positionOverride=change(clean,[{at:glyph.start,end:glyph.end,raw:bytes([2,4],wire.subarray(2),[0x41])}]);
+    const positionOverride=change(clean,[{at:glyph.start,end:glyph.end,raw:bytes([2,4],wire.subarray(2,5),[0x41])}]);
     assert.equal(op.selector,selector);
     assert.match((await renderNative(colored,{raster:false})).svg,/#ff0000/);
     for(const protectedOle of [colored,fontOverride,positionOverride]){
@@ -564,12 +564,17 @@ test('effective sizes of integral and summation glyphs cannot disappear during r
     assert.notEqual((await renderNative(scaled,{raster:false})).svg,(await renderNative(clean,{raster:false})).svg);
   }
 
-  const clean=makeOle(tex`\iint z`),n=all(clean).find(n=>n.type===3&&n.selector===15),mark=n.children.find(n=>n.code===0x222c);
-  const integral=[2,0,128+6,0x2b,0x22];
-  const original=change(clean,[{at:mark.start,end:mark.end,raw:[...integral,...integral]}]);
-  assert.equal(oleLatex(original),oleLatex(clean),'the two equal-size native integral pieces match the legacy compound glyph');
+  const original=makeOle(tex`\iint z`),n=all(original).find(n=>n.type===3&&n.selector===15);
+  const [first,second]=n.children.filter(n=>n.code===0x222b);
+  const legacy=change(original,[
+    {at:all(original).find(c=>c.type===10).start,raw:[17,5,...Buffer.from('Cambria Math\0'),8,5,0]},
+    {at:first.start,end:second.end,raw:[2,0,127,0x2c,0x22]},
+  ]);
+  assert.equal(oleLatex(original),oleLatex(legacy),'the two equal-size native integral pieces match the legacy compound glyph');
+  assert.deepEqual(replaceOleLatex(legacy,oleLatex(legacy)),legacy);
+  assert.deepEqual(all(replaceOleLatex(legacy,oleLatex(legacy)+'+1')).filter(n=>n.selector===15)[0].children.filter(n=>n.type===2).map(n=>n.code),[0x222b,0x222b]);
   assert.equal(oleLatex(replaceOleLatex(original,tex`\iint w`)),oleLatex(makeOle(tex`\iint w`)));
-  const differing=insert(original,mark.start+integral.length,[12]);
+  const differing=insert(original,second.start,[12]);
   assert.throws(()=>oleLatex(differing),diagnostic('native-layout',12));
 });
 

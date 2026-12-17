@@ -125,7 +125,15 @@ struct LetterLibrary: View {
                         LetterButton(item: item, bridge: bridge, selected: selected?.id == item.id, onInsert: { selected = item }, keepPanelOpen: true)
                     }
                 }.padding(2)
-                if filtered.isEmpty { Text(bridge.t("没有匹配的字母")).foregroundStyle(.secondary).padding(30) }
+                if filtered.isEmpty {
+                    WorkbenchEmptyStateCard(
+                        icon: "magnifyingglass",
+                        tint: .secondary,
+                        title: bridge.t("没有匹配的字母"),
+                        subtitle: "",
+                        compact: true
+                    )
+                }
             }.frame(minHeight: 220, maxHeight: 220)
             Divider()
             if let selected {

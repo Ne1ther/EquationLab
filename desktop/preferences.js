@@ -74,7 +74,9 @@
  try{defaults=JSON.parse(localStorage.getItem('equationlab.native-defaults')||'null');}catch{}
  const styleLabels=['文本','函数','变量','小写希腊','大写希腊','符号','向量矩阵','数字','用户 1','用户 2','MT Extra','东亚文本'];
  const sizeLabels=['完整','上下标','次级上下标','符号','次级符号'];
- const typographyChanged=()=>{window.markWorkbenchDirty?.('typography');changed();};
+ let cachedPatch,dirty;
+ function invalidateTypography(){cachedPatch=undefined;dirty=undefined;}
+ const typographyChanged=()=>{invalidateTypography();window.markWorkbenchDirty?.('typography');changed();};
  function dimensionRows(container,values,labels,kind,preset){
   container.replaceChildren();
   labels.forEach((descriptor,index)=>{
@@ -95,6 +97,7 @@
   });
  }
  function render(profile,preset=null){
+  invalidateTypography();
   if(!profile)return;base=profile;window.markWorkbenchDirty?.('typography');$('desktop-fonts').replaceChildren();
   $('desktop-factory-fonts').disabled=!!selected;
   profile.styles.forEach(style=>{
@@ -117,13 +120,13 @@
  function load(profile,preset=null){
   window.markWorkbenchDirty?.('typography');
   if(!profile){base=null;original=null;return;}
-  render(profile,preset);original=base?snapshot():null;
+  render(profile,preset);original=base?snapshot():null;dirty=false;
  }
  window.desktopTypographyLoad=profile=>load(profile);
  window.desktopTypographySnapshot=()=>base?snapshot():null;
  // Export compares with the native profile. Dirty state compares with what
  // the editor actually loaded, including any inherited app or Word preset.
- window.desktopTypographyChanged=()=>!!base&&JSON.stringify(snapshot())!==JSON.stringify(original);
+ window.desktopTypographyChanged=()=>!!base&&(dirty??=JSON.stringify(snapshot())!==JSON.stringify(original));
  window.desktopTypographyRestorePatch=patch=>{if(base)render(base,patch);};
  window.desktopImportPreferences=async()=>{
   const result=await native('preferencesImport');if(!result)return;
@@ -135,10 +138,14 @@
   const result=await native('preferencesExport',{typography:snapshot(),originalText:importedText});if(result)message('已保存 MathType 偏好：'+result.path);
  };
  window.desktopTypographyPatch=()=>{
-  if(!base)return null;const patch={styles:{},sizes:{},spaces:{},extraSizes:{}};
+  if(!base)return null;
+  if(cachedPatch!==undefined)return cachedPatch;
+  const patch={styles:{},sizes:{},spaces:{},extraSizes:{}};
   for(const row of $('desktop-fonts').children){const id=Number(row.dataset.id),original=base.styles[id-1],font=row.querySelector('input').value.trim(),style=Number(row.querySelector('select').value);if(font!==original.font||style!==original.style)patch.styles[id]={font,style};}
   for(const row of document.querySelectorAll('.preference-dimension')){const input=row.querySelector('input');if(input.disabled)continue;const value=input.value,unit=row.querySelector('select').value;if(value!==row.dataset.originalValue||unit!==row.dataset.originalUnit)patch[row.dataset.kind][row.dataset.id]={unit,value};}
-  for(const key of Object.keys(patch))if(!Object.keys(patch[key]).length)delete patch[key];return Object.keys(patch).length?patch:null;
+  for(const key of Object.keys(patch))if(!Object.keys(patch[key]).length)delete patch[key];
+  cachedPatch=Object.keys(patch).length?patch:null;
+  return cachedPatch;
  };
  const swapPreview=decodedPreviewSwap($('desktop-font-preview-image'),visible=>{
   $('desktop-font-preview').hidden=!visible;

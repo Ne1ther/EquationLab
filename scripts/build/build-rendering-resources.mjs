@@ -58,11 +58,12 @@ const tex=vm.runInNewContext(literal,Object.create(null),{timeout:1000});
 if(tex.length!==8||tex.some(row=>row.length!==8||row.some(n=>!Number.isInteger(n)||Math.abs(n)>3)))throw Error('Unexpected TeX spacing classes.');
 // Local classes: number, letter, operator, unary, binary, relation, open,
 // close, punctuation, compound. Map them to MathJax's public TeX classes.
-const classes=[0,0,1,0,2,3,4,5,6,7];
+const classes=[0,0,1,1,2,3,4,5,6,7];
 const tables=[false,true].map(script=>classes.map(a=>classes.map(b=>{
- const n=tex[a][b];return script&&n>=0?1:[1,2,3,4][Math.abs(n)];
+ // Negative TEXSPACE entries keep their thin gap in scripts; positive gaps use EF07.
+ const n=tex[a][b];return script&&n>0?7:1+Math.abs(n);
 })));
-const spacing={schema:'equationlab.open-spacing.v1',source:'MathJax 3.2.2 TeX class spacing, mapped to Equation Lab token classes',license:'Apache-2.0',sourceFile:'node_modules/mathjax-full/js/core/MmlTree/MmlNode.js',sourceSha256:hash(Buffer.from(mathjax)),classMap:classes,tables};
+const spacing={schema:'equationlab.open-spacing.v1',source:'MathJax 3.2.2 TeX class spacing with operator and unary classes shared. In scripts retain thin spaces and use EF07 for other nonzero Full gaps.',license:'Apache-2.0',sourceFile:'node_modules/mathjax-full/js/core/MmlTree/MmlNode.js',sourceSha256:hash(Buffer.from(mathjax)),classMap:classes,tables};
 await fs.writeFile(path.join(root,'src/native-template-pieces.json'),JSON.stringify(pieces,null,2)+'\n');
 await fs.writeFile(path.join(root,'src/native-spacing-tables.json'),JSON.stringify(spacing,null,2)+'\n');
 console.log(JSON.stringify({operatorFont:face.postscript,operators:codes.length,geometry:'Equation Lab parametric paths',spacing:'MathJax TeX classes',vendorInputsRead:false}));

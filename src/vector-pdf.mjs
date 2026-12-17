@@ -1,9 +1,11 @@
-import {DOMParser} from '@xmldom/xmldom';
+import {createRequire} from 'node:module';
+import {ByteCache} from './preview-images.mjs';
 
 const identity=[1,0,0,1,0,0];
 function multiply(a,b){return [a[0]*b[0]+a[2]*b[1],a[1]*b[0]+a[3]*b[1],a[0]*b[2]+a[2]*b[3],a[1]*b[2]+a[3]*b[3],a[0]*b[4]+a[2]*b[5]+a[4],a[1]*b[4]+a[3]*b[5]+a[5]];}
 const numbers=s=>(s.match(/[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:e[-+]?\d+)?/gi)||[]).map(Number);
 function transform(text){
+ if(!text)return identity;
  let result=identity;
  for(const match of text.matchAll(/(translate|scale|matrix)\(([^)]*)\)/g)){
   const v=numbers(match[2]);let m;
@@ -35,33 +37,47 @@ function arcCommands(x,y,rx,ry,rotation,large,sweep,x2,y2){
 export function outlineCommands(data){
  const tokens=data.match(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:e[-+]?\d+)?/gi)||[];
  if(data.replace(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:e[-+]?\d+)?|[\s,]/gi,''))throw Error('Invalid vector path');
- let i=0,command,x=0,y=0,sx=0,sy=0,control=null,previous='';const out=[];
+ let i=0,command,x=0,y=0,sx=0,sy=0,controlX,controlY,previous='';const out=[];
  const count={M:2,L:2,H:1,V:1,Q:4,T:2,C:6,S:4,A:7};
  while(i<tokens.length){
   if(/^[a-z]$/i.test(tokens[i]))command=tokens[i++];
   if(!command)throw Error('Missing vector path command');
   const op=command.toUpperCase(),relative=command!==op;
-  if(op==='Z'){out.push({op:'Z',values:[]});x=sx;y=sy;control=null;previous=op;command=null;continue;}
+  if(op==='Z'){out.push({op:'Z',values:[]});x=sx;y=sy;previous=op;command=null;continue;}
   const n=count[op];if(!n||i+n>tokens.length)throw Error('Unsupported vector path command '+op);
-  const v=tokens.slice(i,i+n).map(Number);if(!v.every(Number.isFinite))throw Error('Invalid vector coordinates');i+=n;
-  if(op==='A'){const x2=v[5]+(relative?x:0),y2=v[6]+(relative?y:0);out.push(...arcCommands(x,y,...v.slice(0,5),x2,y2));x=x2;y=y2;control=null;previous=op;continue;}
-  const p=(j)=>[v[j]+(relative?x:0),v[j+1]+(relative?y:0)];let values,kind=op,nextControl=null;
-  if(op==='H'){values=[v[0]+(relative?x:0),y];kind='L';}
-  else if(op==='V'){values=[x,v[0]+(relative?y:0)];kind='L';}
-  else if(op==='T'){const a=previous==='Q'||previous==='T'?[2*x-control[0],2*y-control[1]]:[x,y];values=[...a,...p(0)];kind='Q';nextControl=a;}
-  else if(op==='S'){const a=previous==='C'||previous==='S'?[2*x-control[0],2*y-control[1]]:[x,y];values=[...a,...p(0),...p(2)];kind='C';nextControl=values.slice(2,4);}
-  else {values=[];for(let j=0;j<n;j+=2)values.push(...p(j));if(op==='Q')nextControl=values.slice(0,2);if(op==='C')nextControl=values.slice(2,4);}
-  [x,y]=values.slice(-2);if(op==='M'){sx=x;sy=y;command=relative?'l':'L';}
-  out.push({op:kind,values});control=nextControl;previous=op;
+  const v=new Array(n);
+  for(let j=0;j<n;j++){
+   const value=Number(tokens[i++]);
+   if(!Number.isFinite(value))throw Error('Invalid vector coordinates');
+   v[j]=value;
+  }
+  const dx=relative?x:0,dy=relative?y:0;
+  if(op==='A'){const x2=v[5]+dx,y2=v[6]+dy;out.push(...arcCommands(x,y,...v.slice(0,5),x2,y2));x=x2;y=y2;previous=op;continue;}
+  // Keep one fixed-size coordinate array for the common M/L/Q/C paths.
+  let values=v,kind=op;
+  if(op==='H'){values=[v[0]+dx,y];kind='L';}
+  else if(op==='V'){values=[x,v[0]+dy];kind='L';}
+  else if(op==='T'){
+   const reflect=previous==='Q'||previous==='T';
+   values=[reflect?2*x-controlX:x,reflect?2*y-controlY:y,v[0]+dx,v[1]+dy];kind='Q';
+  }else if(op==='S'){
+   const reflect=previous==='C'||previous==='S';
+   values=[reflect?2*x-controlX:x,reflect?2*y-controlY:y,v[0]+dx,v[1]+dy,v[2]+dx,v[3]+dy];kind='C';
+  }else for(let j=0;j<n;j+=2){values[j]+=dx;values[j+1]+=dy;}
+  const end=values.length-2;
+  x=values[end];y=values[end+1];
+  if(op==='M'){sx=x;sy=y;command=relative?'l':'L';}
+  if(kind==='Q'||kind==='C'){controlX=values[end-2];controlY=values[end-1];}
+  out.push({op:kind,values});previous=op;
  }
  return out;
 }
 
-function rectangleCommands(element){
- const coordinate=name=>Number(element.getAttribute(name)||0);
+function rectangleCommands(element,attr){
+ const coordinate=name=>Number(attr(element,name)||0);
  const x=coordinate('x'),y=coordinate('y'),w=coordinate('width'),h=coordinate('height');
- const radiusX=element.hasAttribute('rx')?coordinate('rx'):undefined;
- const radiusY=element.hasAttribute('ry')?coordinate('ry'):undefined;
+ const radiusX=attr(element,'rx')!==null?coordinate('rx'):undefined;
+ const radiusY=attr(element,'ry')!==null?coordinate('ry'):undefined;
  const rawRx=radiusX??radiusY??0,rawRy=radiusY??radiusX??0;
  if(![x,y,w,h,rawRx,rawRy].every(Number.isFinite)||Math.min(w,h,rawRx,rawRy)<0)throw Error('Invalid vector rectangle');
  const rx=Math.min(rawRx,w/2),ry=Math.min(rawRy,h/2);
@@ -74,39 +90,89 @@ function rectangleCommands(element){
   +`${corner}${x+rx} ${y}Z`);
 }
 
+function strokeMargins({matrix:[a,b,c,d],commands,strokeWidth,lineCap,lineJoin}){
+ const radius=strokeWidth/2;
+ // A single segment (e.g. a matrix divider) has no join. Project the
+ // normal and cap in local coordinates before applying the SVG transform.
+ if(commands.length===2&&commands[0].op==='M'&&commands[1].op==='L'){
+  const [x,y]=commands[0].values,[u,v]=commands[1].values,length=Math.hypot(u-x,v-y);
+  const tx=length?(u-x)/length:1,ty=length?(v-y)/length:0;
+  const extent=(p,q)=>radius*(lineCap==='round'?Math.hypot(p,q):
+   Math.abs(q*tx-p*ty)+(lineCap==='square'?Math.abs(p*tx+q*ty):0));
+  return [extent(a,c),extent(b,d)];
+ }
+ const margin=radius*Math.max(Math.hypot(a,b),Math.hypot(c,d))*(lineJoin==='miter'?10:1);
+ return [margin,margin];
+}
+
+// Keep the same de Casteljau evaluation order as the SVG path math.
+// Work in transformed coordinates so shear and rotation retain their
+// extrema, without constructing arrays for each point and subdivision.
+function quadratic(p,q,r,t){
+ const u=1-t;
+ return u*(u*p+t*q)+t*(u*q+t*r);
+}
+function cubic(p,q,r,s,t){
+ const u=1-t,m=u*q+t*r;
+ return u*(u*(u*p+t*q)+t*m)+t*(u*m+t*(u*r+t*s));
+}
+function transformedPathBounds({matrix:[a,b,c,d,e,f],commands}){
+ let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity,drawn=false;
+ let x=0,y=0,startX=0,startY=0,endX,endY,qx,qy,rx,ry;
+ function include(px,py){
+  left=Math.min(left,px);top=Math.min(top,py);
+  right=Math.max(right,px);bottom=Math.max(bottom,py);
+ }
+ function quadraticExtremum(p,q,r){
+  const denominator=p-2*q+r;
+  if(!denominator)return;
+  const t=(p-q)/denominator;
+  if(t>0&&t<1)include(quadratic(x,qx,endX,t),quadratic(y,qy,endY,t));
+ }
+ function cubicPoint(t){
+  if(t>0&&t<1)include(cubic(x,qx,rx,endX,t),cubic(y,qy,ry,endY,t));
+ }
+ function cubicExtrema(p,q,r,s){
+  const k=-p+3*q-3*r+s,m=2*(p-2*q+r),n=q-p;
+  if(Math.abs(k)<1e-12){if(m)cubicPoint(-n/m);return;}
+  const discriminant=m*m-4*k*n;
+  if(discriminant>=0){
+   const root=Math.sqrt(discriminant);
+   cubicPoint((-m+root)/(2*k));cubicPoint((-m-root)/(2*k));
+  }
+ }
+ for(const {op,values:v} of commands){
+  const n=v.length;
+  endX=op==='Z'?startX:a*v[n-2]+c*v[n-1]+e;
+  endY=op==='Z'?startY:b*v[n-2]+d*v[n-1]+f;
+  if(op==='M'){x=startX=endX;y=startY=endY;continue;}
+  drawn=true;
+  include(x,y);include(endX,endY);
+  if(op==='Q'||op==='C'){
+   qx=a*v[0]+c*v[1]+e;qy=b*v[0]+d*v[1]+f;
+   if(op==='Q'){
+    quadraticExtremum(x,qx,endX);quadraticExtremum(y,qy,endY);
+   }else{
+    rx=a*v[2]+c*v[3]+e;ry=b*v[2]+d*v[3]+f;
+    cubicExtrema(x,qx,rx,endX);cubicExtrema(y,qy,ry,endY);
+   }
+  }
+  x=endX;y=endY;
+ }
+ return drawn?[left,top,right,bottom]:null;
+}
+
 /** Drawn bounds in SVG viewBox coordinates, including transformed curves.
  * Keep advances/empty template slots separately in the caller's layout box. */
 export function vectorInkBounds({vector}){
  let bounds=null;
  const merge=(a,b)=>a?[Math.min(a[0],b[0]),Math.min(a[1],b[1]),Math.max(a[2],b[2]),Math.max(a[3],b[3])]:b;
  const point=([a,b,c,d,e,f],x,y)=>[a*x+c*y+e,b*x+d*y+f];
- const curve=(points,t)=>{const p=points.map(x=>[...x]);for(let n=p.length-1;n>0;n--)for(let i=0;i<n;i++)for(let axis=0;axis<2;axis++)p[i][axis]=(1-t)*p[i][axis]+t*p[i+1][axis];return p[0];};
  for(const item of vector){
   const stroked=item.stroke!=='none'&&item.strokeWidth>0;if(item.fill==='none'&&!stroked)continue;
-  let box=null,current=[0,0],start=current;
-  for(const {op,values}of item.commands){
-   const points=[];for(let i=0;i<values.length;i+=2)points.push(point(item.matrix,values[i],values[i+1]));
-   if(op==='M'){current=start=points[0];continue;}
-   if(op==='Z')points.push(start);
-   // Endpoints are already transformed. Only interior Bézier extrema
-   // require interpolation, and straight segments have none.
-   const end=points.at(-1);
-   box=merge(box,[Math.min(current[0],end[0]),Math.min(current[1],end[1]),Math.max(current[0],end[0]),Math.max(current[1],end[1])]);
-   if(points.length===1){current=end;continue;}
-   const p=[current,...points],times=[];
-   for(let axis=0;axis<2;axis++){
-    const v=p.map(x=>x[axis]);
-    if(op==='Q'){const denominator=v[0]-2*v[1]+v[2];if(denominator)times.push((v[0]-v[1])/denominator);}
-    if(op==='C'){
-     const a=-v[0]+3*v[1]-3*v[2]+v[3],b=2*(v[0]-2*v[1]+v[2]),c=v[1]-v[0];
-     if(Math.abs(a)<1e-12){if(b)times.push(-c/b);}else {const discriminant=b*b-4*a*c;if(discriminant>=0)times.push((-b+Math.sqrt(discriminant))/(2*a),(-b-Math.sqrt(discriminant))/(2*a));}
-    }
-   }
-   for(const t of times)if(t>0&&t<1){const [x,y]=curve(p,t);box=merge(box,[x,y,x,y]);}
-   current=end;
-  }
+  let box=transformedPathBounds(item);
   if(!box)continue;
-  if(stroked){const [a,b,c,d]=item.matrix,margin=item.strokeWidth/2*Math.max(Math.hypot(a,b),Math.hypot(c,d))*(item.lineJoin==='miter'?10:1);box=[box[0]-margin,box[1]-margin,box[2]+margin,box[3]+margin];}
+  if(stroked){const [mx,my]=strokeMargins(item);box=[box[0]-mx,box[1]-my,box[2]+mx,box[3]+my];}
   for(const clip of item.clips??[]){const [x,y,w,h]=clip.rect,corners=[[x,y],[x+w,y],[x,y+h],[x+w,y+h]].map(([cx,cy])=>point(clip.matrix,cx,cy)),cb=corners.reduce((b,[cx,cy])=>merge(b,[cx,cy,cx,cy]),null);box=[Math.max(box[0],cb[0]),Math.max(box[1],cb[1]),Math.min(box[2],cb[2]),Math.min(box[3],cb[3])];}
   if(box[0]<=box[2]&&box[1]<=box[3])bounds=merge(bounds,box);
  }
@@ -117,69 +183,143 @@ function validateViewBox(view){
  if(view.length!==4||view[2]<=0||view[3]<=0||!view.every(Number.isFinite))throw Error('Invalid vector viewBox');
 }
 
+function validateVectorDocument(svg){
+ if(typeof svg!=='string'||svg.length>24_000_000||/<!DOCTYPE|<!ENTITY/i.test(svg))throw Error('Invalid vector document');
+}
+
+// MathJax already built an SVG tree. Traverse its LiteElements directly;
+// externally supplied SVG always goes through the XML parser. Both paths
+// use the same reference, geometry and expansion checks.
+const xmlTree={
+ tag:el=>el.nodeType===1?el.tagName:null,
+ attr:(el,key)=>el.getAttribute(key),
+ children:el=>el.childNodes,
+};
+const nativeTree={
+ tag:el=>el.kind==='#text'||el.kind==='#comment'?null:el.kind,
+ attr:(el,key)=>Object.hasOwn(el.attributes,key)?el.attributes[key]:null,
+ children:el=>el.children,
+};
+let xmlParser;
+export function parseVectorSvg(svg,{sharePaths=false}={}){
+ validateVectorDocument(svg);
+ // Native-only workers never need the XML parser.
+ if(!xmlParser){
+  const {DOMParser}=createRequire(import.meta.url)('@xmldom/xmldom');
+  xmlParser=new DOMParser({locator:false});
+ }
+ const {documentElement}=xmlParser.parseFromString(svg,'image/svg+xml');
+ return resolveVector(documentElement,xmlTree,sharePaths);
+}
+
+export function parseNativeVector(root,svg){
+ validateVectorDocument(svg);
+ return resolveVector(root,nativeTree,true);
+}
+
+// Local SVG IDs restart for each formula and may refer to other fonts.
+// Cache only immutable normalized commands by their complete path data.
+// The estimate includes command objects, array capacity and coordinates.
+const nativePaths=new ByteCache(256,2*1024*1024);
+function nativeCommands(data){
+ const cached=nativePaths.get(data);
+ if(cached)return cached;
+ const commands=outlineCommands(data);
+ for(const command of commands){
+  if(!command.values.every(Number.isFinite))throw Error('Invalid vector geometry');
+  Object.freeze(command.values);
+  Object.freeze(command);
+ }
+ Object.freeze(commands);
+ // Detach substring keys from any larger font-helper response.
+ const bytes=128+384*commands.length;
+ if(bytes+2*data.length<=nativePaths.maxBytes)nativePaths.set(Buffer.from(data).toString(),commands,bytes);
+ return commands;
+}
+
 // Root padding and page fitting only change the viewport. Resolve nested
 // viewports, references and paint once, without retaining any DOM nodes.
-export function parseVectorSvg(svg,{sharePaths=false}={}){
- if(typeof svg!=='string'||svg.length>24_000_000||/<!DOCTYPE|<!ENTITY/i.test(svg))throw Error('Invalid vector document');
- const doc=new DOMParser().parseFromString(svg,'image/svg+xml'),root=doc.documentElement,view=numbers(root.getAttribute('viewBox'));
- if(root.tagName!=='svg')throw Error('Invalid vector viewBox');
+const localReference=/^#[^\s#]+$/;
+function resolveVector(root,tree,sharePaths){
+ const {tag,attr,children}=tree;
+ if(tag(root)!=='svg')throw Error('Invalid vector viewBox');
+ const view=numbers(attr(root,'viewBox')||'');
  validateViewBox(view);
- const vector=[],glyphIds=new Map(),ids=new Map();let visits=0;
+ const vector=[],glyphIds=new Map(),ids=new Map();let visits=0,nodes=0;
  // Private render requests can share a definition's normalized path across
  // <use> elements. Public vectorPdfRequest results remain independently editable.
  const paths=sharePaths?new Map():null;
- function index(el){if(el.nodeType!==1)return;const id=el.getAttribute('id');if(id){if(ids.has(id))throw Error('Duplicate vector reference');ids.set(id,el);}for(const c of el.childNodes)index(c);}index(root);
+ function index(el){
+  if(!tag(el))return;
+  if(++nodes>200000)throw Error('Vector reference expansion exceeds limit');
+  // Check both attributes, even on unused definitions and shadowed links.
+  const href=attr(el,'href'),xlink=attr(el,'xlink:href');
+  if((href&&!localReference.test(href))||(xlink&&!localReference.test(xlink)))throw Error('External or invalid vector reference');
+  const id=attr(el,'id');
+  if(id){if(ids.has(id))throw Error('Duplicate vector reference');ids.set(id,el);}
+  for(const child of children(el))index(child);
+ }
+ index(root);
  function visit(el,parent,fill,stroke,strokeWidth,clips=[],references=[]){
-  if(el.nodeType!==1)return;
+  const name=tag(el);
+  if(!name)return;
   if(++visits>200000||references.length>64)throw Error('Vector reference expansion exceeds limit');
-  if(el.tagName==='defs')return;
-  let matrix=multiply(parent,transform(el.getAttribute('transform')||''));
-  if(el.tagName==='svg'&&el!==root){
-   const v=numbers(el.getAttribute('viewBox')),x=Number(el.getAttribute('x')||0),y=Number(el.getAttribute('y')||0),w=Number(el.getAttribute('width')),h=Number(el.getAttribute('height'));
+  if(name==='defs')return;
+  let matrix=multiply(parent,transform(attr(el,'transform')||''));
+  if(name==='svg'&&el!==root){
+   const v=numbers(attr(el,'viewBox')||''),x=Number(attr(el,'x')||0),y=Number(attr(el,'y')||0),w=Number(attr(el,'width')),h=Number(attr(el,'height'));
    if(v.length!==4||![x,y,w,h,...v].every(Number.isFinite)||w<=0||h<=0||v[2]<=0||v[3]<=0)throw Error('Invalid nested vector viewport');
    clips=[...clips,{matrix,rect:[x,y,w,h]}];
-   const aspect=el.getAttribute('preserveAspectRatio')||'xMidYMid meet';let sx=w/v[2],sy=h/v[3],dx=0,dy=0;
+   const aspect=attr(el,'preserveAspectRatio')||'xMidYMid meet';let sx=w/v[2],sy=h/v[3],dx=0,dy=0;
    if(aspect!=='none'){
     if(aspect!=='xMidYMid meet')throw Error('Unsupported nested vector alignment');
     sx=sy=Math.min(sx,sy);dx=(w-v[2]*sx)/2;dy=(h-v[3]*sy)/2;
    }
    matrix=multiply(matrix,[sx,0,0,sy,x+dx-v[0]*sx,y+dy-v[1]*sy]);
   }
-  const styles=Object.fromEntries((el.getAttribute('style')||'').split(';').filter(s=>s.includes(':')).map(s=>s.split(':').map(v=>v.trim())));
-  fill=styles.fill||el.getAttribute('fill')||fill;stroke=styles.stroke||el.getAttribute('stroke')||stroke;strokeWidth=styles['stroke-width']!==undefined?Number(styles['stroke-width']):el.hasAttribute('stroke-width')?Number(el.getAttribute('stroke-width')):strokeWidth;
-  if(el.tagName==='use'){
-   const href=el.getAttribute('href')||el.getAttribute('xlink:href');
-   if(!/^#[^\s#]+$/.test(href))throw Error('External or invalid vector reference');
+  const style=attr(el,'style');
+  const styles=style?Object.fromEntries(style.split(';').filter(s=>s.includes(':')).map(s=>s.split(':').map(v=>v.trim()))):null;
+  fill=styles?.fill||attr(el,'fill')||fill;
+  stroke=styles?.stroke||attr(el,'stroke')||stroke;
+  const width=styles?.['stroke-width']??attr(el,'stroke-width');
+  if(width!==null)strokeWidth=Number(width);
+  if(name==='use'){
+   const href=attr(el,'href')||attr(el,'xlink:href');
+   if(!href)throw Error('External or invalid vector reference');
    const id=href.slice(1),target=ids.get(id);if(!target)throw Error('Missing vector reference');if(references.includes(id))throw Error('Cyclic vector reference');
-   const x=Number(el.getAttribute('x')||0),y=Number(el.getAttribute('y')||0);if(![x,y].every(Number.isFinite))throw Error('Invalid vector reference position');
+   const x=Number(attr(el,'x')||0),y=Number(attr(el,'y')||0);if(![x,y].every(Number.isFinite))throw Error('Invalid vector reference position');
    visit(target,multiply(matrix,[1,0,0,1,x,y]),fill,stroke,strokeWidth,clips,[...references,id]);return;
   }
   const color=c=>c==='currentColor'?'#000000':c;
-  if(['path','rect','line','polyline','polygon'].includes(el.tagName)){
+  if(['path','rect','line','polyline','polygon'].includes(name)){
    let commands;
-   if(el.tagName==='path'){
+   if(name==='path'){
     commands=paths?.get(el);
     if(!commands){
-     commands=outlineCommands(el.getAttribute('d'));
+     const data=attr(el,'d');
+     if(data===null)throw Error('Invalid vector path');
+     commands=tree===nativeTree?nativeCommands(data):outlineCommands(data);
      paths?.set(el,commands);
     }
    }
-   else if(el.tagName==='line'){const p=['x1','y1','x2','y2'].map(k=>Number(el.getAttribute(k)||0));commands=outlineCommands(`M${p[0]} ${p[1]}L${p[2]} ${p[3]}`);}
-   else if(el.tagName==='polyline'||el.tagName==='polygon'){const p=numbers(el.getAttribute('points'));if(p.length<4||p.length%2)throw Error('Invalid vector polygon');commands=outlineCommands('M'+p.slice(0,2).join(' ')+'L'+p.slice(2).join(' ')+(el.tagName==='polygon'?'Z':''));}
-   else commands=rectangleCommands(el);
-   if(!matrix.every(Number.isFinite)||!Number.isFinite(strokeWidth)||!commands.every(c=>c.values.every(Number.isFinite)))throw Error('Invalid vector geometry');
-   if(el.tagName==='path'&&commands.length===0)return;
+   else if(name==='line'){const p=['x1','y1','x2','y2'].map(k=>Number(attr(el,k)||0));commands=outlineCommands(`M${p[0]} ${p[1]}L${p[2]} ${p[3]}`);}
+   else if(name==='polyline'||name==='polygon'){const p=numbers(attr(el,'points')||'');if(p.length<4||p.length%2)throw Error('Invalid vector polygon');commands=outlineCommands('M'+p.slice(0,2).join(' ')+'L'+p.slice(2).join(' ')+(name==='polygon'?'Z':''));}
+   else commands=rectangleCommands(el,attr);
+   if(!matrix.every(Number.isFinite)||!Number.isFinite(strokeWidth)||
+      ((tree!==nativeTree||name!=='path')&&!commands.every(c=>c.values.every(Number.isFinite))))throw Error('Invalid vector geometry');
+   if(name==='path'&&commands.length===0)return;
    const resolvedFill=color(fill),resolvedStroke=color(stroke);
-   if(el.tagName==='path'&&resolvedFill!=='none'&&(resolvedStroke==='none'||strokeWidth===0)){
-    const match=/^MJX-\d+-(el\d+-[0-9A-F]+)$/.exec(el.getAttribute('id')||'');
+   if(name==='path'&&resolvedFill!=='none'&&(resolvedStroke==='none'||strokeWidth===0)){
+    const match=/^MJX-\d+-(el\d+-[0-9A-F]+)$/.exec(attr(el,'id')||'');
     if(match)glyphIds.set(vector.length,match[1]);
    }
-   vector.push({matrix,commands,fill:resolvedFill,stroke:resolvedStroke,strokeWidth,clips,lineCap:el.getAttribute('stroke-linecap')||'butt',lineJoin:el.getAttribute('stroke-linejoin')||'miter'});
-  }else if(!['svg','g','title','desc'].includes(el.tagName))throw Error('Unsupported vector element '+el.tagName);
-  for(const child of el.childNodes)visit(child,matrix,fill,stroke,strokeWidth,clips,references);
+   if(vector.length>=50000)throw Error('Invalid vector outline count');
+   vector.push({matrix,commands,fill:resolvedFill,stroke:resolvedStroke,strokeWidth,clips,lineCap:attr(el,'stroke-linecap')||'butt',lineJoin:attr(el,'stroke-linejoin')||'miter'});
+  }else if(!['svg','g','title','desc'].includes(name))throw Error('Unsupported vector element '+name);
+  for(const child of children(el))visit(child,matrix,fill,stroke,strokeWidth,clips,references);
  }
  visit(root,identity,'#000000','none',0);
- if(!vector.length||vector.length>50000)throw Error('Invalid vector outline count');
+ if(!vector.length)throw Error('Invalid vector outline count');
  return {vector,viewBox:view,glyphIds};
 }
 

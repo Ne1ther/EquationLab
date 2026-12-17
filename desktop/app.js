@@ -73,8 +73,8 @@ function rulerPatch(){return editingRuler===undefined?{}:{ruler:editingRuler};}
 function matrixContext(){const env=mf._mathfield?.model?.parentEnvironment;if(!env||!['array','matrix','pmatrix','bmatrix','Bmatrix','vmatrix','Vmatrix','cases'].includes(env.environmentName))return null;return {rows:env.rows.length,columns:env.rows.reduce((n,row)=>Math.max(n,row.length),0)};}
 function historySnapshot(){return {latex:mf.value,ruler:editingRuler===undefined?null:editingRuler.map(t=>({...t})),selection:mf.selection};}
 function rulersEqual(a,b){if(a===b)return true;if(!a||!b||a.length!==b.length)return false;for(let i=0;i<a.length;i++)if(a[i].position!==b[i].position||a[i].type!==b[i].type)return false;return true;}
-function recordEditorHistory(){
- if(restoringHistory)return;const old=editorHistory[editorHistoryIndex],latex=mf.value,ruler=editingRuler===undefined?null:editingRuler;
+function recordEditorHistory(latex=mf.value){
+ if(restoringHistory)return;const old=editorHistory[editorHistoryIndex],ruler=editingRuler===undefined?null:editingRuler;
  if(old&&old.latex===latex&&rulersEqual(old.ruler,ruler))return;
  const next={latex,ruler:ruler===null?null:ruler.map(t=>({...t})),selection:mf.selection};
  editorHistory.splice(editorHistoryIndex+1);editorHistory.push(next);if(editorHistory.length>150)editorHistory.shift();editorHistoryIndex=editorHistory.length-1;
@@ -101,6 +101,30 @@ function editorUndo(redo=false){
 function handleEditorHistoryKey(event){
  if(!(event.metaKey||event.ctrlKey)||event.altKey||event.key.toLowerCase()!=='z'||event.isComposing||window.editorIsComposing?.())return;
  event.preventDefault();event.stopImmediatePropagation();editorUndo(event.shiftKey);
+}
+function applySelectionStyle(style){
+ if(busy||wordNavigating||selected?.error||mode==='characters'||mf.closest('.editor-card')?.inert)return false;
+ const selection=mf.selection;
+ if(!window.applyEquationSelectionStyle(mf,style))return false;
+ // A drag alone doesn't create a history entry. Restore that precise range
+ // on Undo, including when it was selected after the last keystroke.
+ const previous=editorHistory[editorHistoryIndex];
+ if(previous)previous.selection=selection;
+ mf.focus();
+ changed('immediate',{typing:false});
+ return true;
+}
+// AppKit normally consumes these menu shortcuts. Handle keys delivered to
+// WebKit while the native menu is still catching up with a fresh selection.
+function handleSelectionStyleKey(event){
+ if(!event.metaKey||event.ctrlKey||event.isComposing||event.defaultPrevented)return;
+ let style;
+ if(event.altKey){
+  if(!event.shiftKey&&event.code==='KeyR')style='mathrm';
+ }else if(event.code==='KeyB')style=event.shiftKey?'boldsymbol':'mathbf';
+ else if(!event.shiftKey&&event.code==='KeyI')style='mathit';
+ if(!style||!applySelectionStyle(style))return;
+ event.preventDefault();event.stopImmediatePropagation();
 }
 window.nativeReply=({id,result})=>{const p=pending.get(id);if(!p)return;pending.delete(id);const detail=result.formulaMessages?.[window.workbenchEnglish?'en':'zh']??result.error;result.ok?p.resolve(result.data):result.cancelled?p.resolve(null):p.reject(Object.assign(Error(detail),{formulaIssue:result.formulaIssue,formulaMessages:result.formulaMessages,previewFailure:result.previewFailure===true,submissionState:result.submissionState}));};
 function native(action,payload={}){
@@ -322,12 +346,12 @@ window.nativeRefreshWordDocumentList=async()=>{
 function sourceEditMode(){return mode==='rebuild'&&selected&&mf.value===selected.editorBaseline?'characters':mode;}
 function wordSourceUnavailable(){return source?.host!=='powerpoint'&&!!window.wordDocumentWorkspace?.wordDocumentUnavailable&&(!!source||!!wordTicket);}
 function message(text,error=false){$('message').textContent=text;$('message').classList.toggle('error',error);requestWorkbenchSync();}
-function status(title,detail,error=false,bytes='',warning=false){$('status-title').textContent=title;$('status-detail').textContent=detail;$('native-status').classList.toggle('error',error);$('native-status').classList.toggle('warning',warning);$('native-bytes').textContent=bytes;requestWorkbenchSync();}
+function status(title,detail,error=false,bytes='',warning=false){if($('status-title').textContent!==title)$('status-title').textContent=title;if($('status-detail').textContent!==detail)$('status-detail').textContent=detail;$('native-status').classList.toggle('error',error);$('native-status').classList.toggle('warning',warning);if($('native-bytes').textContent!==bytes)$('native-bytes').textContent=bytes;requestWorkbenchSync();}
 // A typography-only check must not flash the export controls off and on. A
 // click can wait for that check, but may never submit the previous preferences.
 let validationRunning=null,validationRequested=false,validationPending=false,validatedFormulaKey=null;
 function exportAvailable(){return !window.editorIsComposing?.()&&(valid||validationPending&&validatedFormulaKey!==null&&formulaKey()===validatedFormulaKey);}
-function controls(){const fallback=window.editorPreviewFallback;if(fallback&&!fallback.current()){window.editorPreviewFallback=null;void window.desktopStoredPreview?.(null);}const pending=wordNavigating||!!window.wordDocumentWorkspace?.pending||!!window.pptWorkspace?.pending,blocked=busy||pending||wordSourceUnavailable()||!exportAvailable();for(const id of ['export','save-edit','copy-png'])$(id).disabled=blocked;$('arrange-source').disabled=blocked;$('word-session-save').disabled=blocked||wordOutcomeUnknown||!!window.wordNumberingSaveWaiting;$('copy-latex').disabled=busy||pending||!(selected?.error?$('latex').value:mf.value).trim();document.querySelector('.editor-card').inert=busy&&!window.documentPreflightEditing||pending&&!window.pptWorkspace?.backgroundRefreshing;window.syncWordEditorControls?.();window.editorStructure?.refresh();requestWorkbenchSync();}
+function controls(){const fallback=window.editorPreviewFallback;if(fallback&&!fallback.current()){window.editorPreviewFallback=null;void window.desktopStoredPreview?.(null);}const pending=wordNavigating||!!window.wordDocumentWorkspace?.pending||!!window.pptWorkspace?.pending,blocked=busy||pending||wordSourceUnavailable()||!exportAvailable();const disable=(id,value)=>{const el=$(id);if(el.disabled!==value)el.disabled=value;};for(const id of ['export','save-edit','copy-png','arrange-source'])disable(id,blocked);disable('word-session-save',blocked||wordOutcomeUnknown||!!window.wordNumberingSaveWaiting);disable('copy-latex',busy||pending||!(selected?.error?$('latex').value:mf.value).trim());const card=document.querySelector('.editor-card'),inert=busy&&!window.documentPreflightEditing||pending&&!window.pptWorkspace?.backgroundRefreshing;if(card.inert!==inert)card.inert=inert;window.syncWordEditorControls?.();window.editorStructure?.refresh();requestWorkbenchSync();}
 window.syncWordEditorControls=()=>{
  const english=!!window.workbenchEnglish,blocked=busy||wordNavigating||!!window.wordDocumentWorkspace?.pending||!!window.pptWorkspace?.pending,unavailable=wordSourceUnavailable(),powerpoint=source?.host==='powerpoint';
  const characters=$('character-editor');
@@ -339,17 +363,21 @@ window.syncWordEditorControls=()=>{
  const save=english?(source?.insertion?(powerpoint?'Finish and Insert':'Finish and insert'):(powerpoint?'Update Equation':'Update equation')):(source?.insertion?'完成并插入':'更新公式');
  const switching=!!(window.wordDocumentWorkspace?.switching||window.pptWorkspace?.switching);
  const keepSessionBar=switching&&!$('word-session-actions').hidden;
- $('source-panel').hidden=!selected&&!wordTicket&&!keepSessionBar;
- $('word-session-actions').hidden=!wordTicket&&!keepSessionBar;
- $('word-session-cancel').disabled=blocked;
- for(const [id,label] of [['word-session-cancel',cancel],['word-session-save',save]]){$(id).textContent=label;$(id).setAttribute('aria-label',label);}
- for(const id of ['mode-rebuild','mode-characters'])$(id).disabled=blocked||unavailable||!selected||!!selected.error||wordOutcomeUnknown;
- if($('word-preview-title'))$('word-preview-title').textContent=powerpoint?(english?'PowerPoint preview':'PowerPoint 排版预览'):(english?'Word preview':'Word 排版预览');
- if(typeof document!=='undefined'&&document.body?.dataset)document.body.dataset.nativeHost=powerpoint?'powerpoint':'word';
- if($('desktop-font-preview'))$('desktop-font-preview').setAttribute('aria-label',powerpoint?(english?'PowerPoint preview, scrollable when zoomed':'PowerPoint 排版预览，放大后可滚动'):(english?'Word preview, scrollable when zoomed':'Word 排版预览，放大后可滚动'));
+ const set=(el,key,value)=>{if(el&&el[key]!==value)el[key]=value;};
+ const aria=(el,label)=>{if(el&&el.getAttribute?.('aria-label')!==label)el.setAttribute('aria-label',label);};
+ set($('source-panel'),'hidden',!selected&&!wordTicket&&!keepSessionBar);
+ set($('word-session-actions'),'hidden',!wordTicket&&!keepSessionBar);
+ set($('word-session-cancel'),'disabled',blocked);
+ for(const [id,label] of [['word-session-cancel',cancel],['word-session-save',save]]){
+  const button=$(id);set(button,'textContent',label);aria(button,label);
+ }
+ for(const id of ['mode-rebuild','mode-characters'])set($(id),'disabled',blocked||unavailable||!selected||!!selected.error||wordOutcomeUnknown);
+ set($('word-preview-title'),'textContent',powerpoint?(english?'PowerPoint preview':'PowerPoint 排版预览'):(english?'Word preview':'Word 排版预览'));
+ if(typeof document!=='undefined')set(document.body?.dataset,'nativeHost',powerpoint?'powerpoint':'word');
+ aria($('desktop-font-preview'),powerpoint?(english?'PowerPoint preview, scrollable when zoomed':'PowerPoint 排版预览，放大后可滚动'):(english?'Word preview, scrollable when zoomed':'Word 排版预览，放大后可滚动'));
  if(powerpoint&&wordTicket){
-  $('title').textContent=source?.insertion?(english?'New PowerPoint Equation':'新建 PowerPoint 公式'):(english?'Edit PowerPoint Equation':'编辑 PowerPoint 中的原生公式');
-  $('subtitle').textContent=source?.insertion?(english?'Type or paste an equation to insert it into the current slide. Canceling leaves the presentation unchanged.':'输入或粘贴公式，完成后插入当前幻灯片；取消不会修改演示文稿。'):(english?'Edit and click Update Equation, or cancel to keep the original PowerPoint equation.':'编辑后点击更新公式；也可以取消并保留 PowerPoint 原公式。');
+  set($('title'),'textContent',source?.insertion?(english?'New PowerPoint Equation':'新建 PowerPoint 公式'):(english?'Edit PowerPoint Equation':'编辑 PowerPoint 中的原生公式'));
+  set($('subtitle'),'textContent',source?.insertion?(english?'Type or paste an equation to insert it into the current slide. Canceling leaves the presentation unchanged.':'输入或粘贴公式，完成后插入当前幻灯片；取消不会修改演示文稿。'):(english?'Edit and click Update Equation, or cancel to keep the original PowerPoint equation.':'编辑后点击更新公式；也可以取消并保留 PowerPoint 原公式。'));
  }
 };
 async function ensureValid(){if(window.editorIsComposing?.())throw Error('请先完成输入法组字');if(selected?.error)throw Error(window.readOnlyFormulaDetail(selected));clearTimeout(timer);if(!valid||validatedFormulaKey!==formulaKey())await validate();if(!valid||validatedFormulaKey!==formulaKey())throw Error('请先完成原生数据检查');}
@@ -389,8 +417,7 @@ async function validate(){
  // editor, its draft and its sidebar untouched while checking that owner.
  const object=incoming.objects[incoming.activeIndex??0];
  if(!object||object.error||!object.latex?.trim())return {publish:()=>validateEditor()};
- const replacements=Object.fromEntries((object.characters??[]).filter(c=>c.editable).map(c=>[c.offset,c.char]));
- const preview=await editPreview(incoming,object,'characters',object.latex,replacements,null,object.ruler)
+ const preview=await editPreview(incoming,object,'characters',object.latex,{},null,object.ruler)
   .then(result=>({result}),error=>({error}));
  // Detaching a clean editor can leave a debounced check of its old LaTeX.
  // Don't let it replace this preview or start a second check after binding.
@@ -423,7 +450,9 @@ async function validateEditor(prepared=null){
  if(validationRunning)return validationRunning;
  validationRunning=(async()=>{
   while(validationRequested){
-   validationRequested=false;window.editorPreviewFallback=null;const rev=++revision,latex=mf.value,key=formulaKey();$('latex').value=latex;valid=false;controls();
+   validationRequested=false;window.editorPreviewFallback=null;const rev=++revision,latex=mf.value,key=formulaKey();
+   if($('latex').value!==latex)$('latex').value=latex;
+   valid=false;controls();
    if(!latex.trim()){validationPending=false;validatedFormulaKey=null;window.desktopFontPreview?.(null);controls();status('公式为空','先输入公式或选择模板。');continue;}
    const editSource=source&&selected&&!window.wordDocumentWorkspace?.wordDocumentUnavailable;
    const characterEdit=editSource&&mode==='characters';
@@ -478,7 +507,7 @@ async function validateEditor(prepared=null){
 }
 // Initial typography setup validates an empty editor before the first ticket.
 // It must not start the typing cooldown. A later deletion still counts.
-function changed(scheduleValidation=true,{typing=!!(mf.value||selected||$('latex').value)}={}){if(typing)window.noteEditorTypingActivity?.();window.cancelWordBackgroundThumbnail?.();if(window.editorIsComposing?.())return;if(selected?.error){showUnavailableFormula();return;}window.noteLatexPasteEdit?.();window.syncEquationMacros(mf);recordEditorHistory();editorViewport?.refresh();clearTimeout(timer);revision++;$('latex').value=mf.value;valid=false;validationPending=true;controls();status('正在检查原生数据…','检查通过后即可导出 MathType 对象。');if(scheduleValidation){const delay=!mf.value.trim()||scheduleValidation==='immediate'?0:140;timer=setTimeout(validate,delay);}window.draftRecovery?.schedule();}
+function changed(scheduleValidation=true,{typing=!!(mf.value||selected||$('latex').value)}={}){if(typing)window.noteEditorTypingActivity?.();window.cancelWordBackgroundThumbnail?.();if(window.editorIsComposing?.())return;if(selected?.error){showUnavailableFormula();return;}window.noteLatexPasteEdit?.();window.syncEquationSelectionStyles?.(mf);window.syncEquationMacros(mf);const latex=mf.value;recordEditorHistory(latex);editorViewport?.refresh();clearTimeout(timer);revision++;$('latex').value=latex;valid=false;validationPending=true;controls();status('正在检查原生数据…','检查通过后即可导出 MathType 对象。');if(scheduleValidation){const delay=!latex.trim()||scheduleValidation==='immediate'?0:140;timer=setTimeout(validate,delay);}window.draftRecovery?.schedule();}
 function beginEditorComposition(target){
  window.noteEditorTypingActivity?.();
  window.cancelWordBackgroundThumbnail?.();
@@ -568,7 +597,7 @@ const groups={
 '标记与函数':[['x̄','\\overline{#0}','上划线'],['x̂','\\hat{#0}','帽子'],['x⃗','\\vec{#0}','向量'],['ẋ','\\dot{#0}','点'],['sin','\\sin #0'],['cos','\\cos #0'],['log','\\log #0'],['ln','\\ln #0'],['abc','\\mathrm{#0}','正体'],['𝐱','\\mathbf{#0}','粗体'],['x̲','\\underline{#0}','下划线'],['ẍ','\\ddot{#0}','双点'],['x̂','\\widehat{#0}','宽帽符号'],['x̃','\\widetilde{#0}','宽波浪线'],['⏞','\\overbrace{#0}^{#?}','上花括注'],['⏟','\\underbrace{#0}_{#?}','下花括注'],['tan','\\tan #0'],['exp','\\exp #0']]
 };
 for(const name of Object.keys(groups)){const b=document.createElement('button');b.textContent=name;b.onclick=()=>palette(name);$('categories').append(b);}
-function palette(name){[...$('categories').children].forEach(b=>b.classList.toggle('selected',b.textContent===name));$('palette').replaceChildren();for(const [label,latex,hint]of groups[name]){const b=document.createElement('button');b.textContent=label;b.title=hint||label;b.disabled=!!selected&&(mode==='characters'||!!selected.error);if(hint){const s=document.createElement('small');s.textContent=hint;b.append(s);}b.onclick=()=>{mf.focus();mf.insert(latex,{selectionMode:'placeholder'});changed();};$('palette').append(b);}}
+function palette(name){window.workbenchCategory=name;if(document.body?.classList?.contains('native-layout'))return;[...$('categories').children].forEach(b=>b.classList.toggle('selected',b.textContent===name));$('palette').replaceChildren();for(const [label,latex,hint]of groups[name]){const b=document.createElement('button');b.textContent=label;b.title=hint||label;b.disabled=!!selected&&(mode==='characters'||!!selected.error);if(hint){const s=document.createElement('small');s.textContent=hint;b.append(s);}b.onclick=()=>{mf.focus();mf.insert(latex,{selectionMode:'placeholder'});changed();};$('palette').append(b);}}
 palette('常用结构');$('undo').onclick=()=>editorUndo();$('redo').onclick=()=>editorUndo(true);$('keyboard').onclick=()=>{if(window.mathVirtualKeyboard.visible)window.mathVirtualKeyboard.hide();else{mf.focus();window.mathVirtualKeyboard.show();}};
 async function perform(fn,acceptWordNavigation=false,{allowPreflightEditing=false}={}){if(busy||wordNavigating&&!acceptWordNavigation)return false;busy=true;window.cancelWordBackgroundThumbnail?.();window.documentPreflightEditing=allowPreflightEditing;controls();message('正在处理…');try{return await fn()!==false;}catch(e){message(e.message,true);return false;}finally{window.documentPreflightEditing=false;busy=false;controls();for(const wake of [...idleWaiters])wake();}}
 async function waitForEditorIdle(timeoutMs=25000){
@@ -626,8 +655,8 @@ window.nativeOpen=()=>perform(async()=>{
  void loadWordThumbnails(null,r);
 });
 function renderObjects(invalidate=true){window.markWorkbenchDirty?.('sidebar');if(invalidate)window.sidebarPublisher?.invalidate(window.wordDocumentWorkspace?.visibleSource(source)??source);return syncSidebar();}
-function selectObject(index,{scheduleValidation=true,restoringDraft=false}={}){const previous=selected;selected=source.objects[index];if(!selected)return;if(previous!==selected&&(previous?.error||window.editorPreviewFallback?.displayed))void window.desktopStoredPreview?.(null);loadObjectLayout(selected);mode='rebuild';$('title').textContent='编辑文档中的公式';$('eyebrow').textContent='LEGACY MATHTYPE';$('source-panel').hidden=false;$('save-edit').hidden=false;$('arrange-source').hidden=false;$('source-class').textContent=selected.progId;mf.value=selected.error&&!selected.formulaIssue?'':selected.latex||'';window.syncEquationMacros(mf);selected.editorBaseline=mf.value;editingRuler=selected.ruler??undefined;if(!restoringDraft)window.resetEditorHistory?.();window.desktopTypographyLoad?.(selected.typography);renderModes();const sidebarSync=renderObjects(false);$('original-preview').replaceChildren();if(selected.image){const image=document.createElement('img');image.hidden=true;image.onload=()=>{image.hidden=!image.naturalWidth||!image.naturalHeight;};image.onerror=()=>{image.hidden=true;};image.src=selected.image;image.alt=window.workbenchEnglish?'Equation preview':'公式预览';$('original-preview').append(image);}if(scheduleValidation)window.updateWordThumbnails?.();if(selected.error)showUnavailableFormula();else if(!restoringDraft)changed(scheduleValidation===true?'immediate':scheduleValidation,{typing:false});return sidebarSync;}
-function renderModes(){mf.readOnly=mode==='characters'||!!selected?.error;$('latex').readOnly=mode==='characters'||!!selected?.error;for(const b of $('palette').querySelectorAll('button'))b.disabled=mode==='characters'||!!selected?.error;$('mode-characters').classList.toggle('selected',mode==='characters');$('mode-rebuild').classList.toggle('selected',mode==='rebuild');$('character-editor').hidden=mode!=='characters';$('character-editor').replaceChildren();$('mode-note').textContent=mode==='characters'?'只修改字符字节，保留原生结构、样式和伴随数据。支持数字、英文字母及已确认编码的希腊字母。':'可编辑分式、根式和上下标等结构；修改结构可能重新排布局部样式。只替换字符时可用“保留结构”。';for(const c of (selected?.characters||[]).filter(c=>c.editable)){const label=document.createElement('label');label.textContent=c.char+' →';const input=document.createElement('input');input.value=c.char;input.maxLength=1;input.dataset.offset=c.offset;input.setAttribute('aria-label',`替换字符 ${c.char}，位置 ${c.offset}`);input.disabled=c.editable!==true||!!selected.error;input.readOnly=!!$('character-editor').inert;if(c.editReason)input.title=c.editReason;input.oninput=previewCharacterEdit;label.append(input);$('character-editor').append(label);}if(selected?.error){mf.readOnly=true;valid=false;}if(window.workbenchEnglish!==undefined)window.setWorkbenchLanguage?.(window.workbenchEnglish?'en':'zh-Hans');}
+function selectObject(index,{scheduleValidation=true,restoringDraft=false}={}){const previous=selected;selected=source.objects[index];if(!selected)return;if(previous!==selected&&(previous?.error||window.editorPreviewFallback?.displayed))void window.desktopStoredPreview?.(null);loadObjectLayout(selected);mode='rebuild';$('title').textContent='编辑文档中的公式';$('eyebrow').textContent='LEGACY MATHTYPE';$('source-panel').hidden=false;$('save-edit').hidden=false;$('arrange-source').hidden=false;$('source-class').textContent=selected.progId;mf.value=selected.error&&!selected.formulaIssue?'':selected.latex||'';window.syncEquationSelectionStyles?.(mf);window.syncEquationMacros(mf);selected.editorBaseline=mf.value;editingRuler=selected.ruler??undefined;if(!restoringDraft)window.resetEditorHistory?.();window.desktopTypographyLoad?.(selected.typography);renderModes();const sidebarSync=renderObjects(false);$('original-preview').replaceChildren();if(selected.image){const image=document.createElement('img');image.hidden=true;image.onload=()=>{image.hidden=!image.naturalWidth||!image.naturalHeight;};image.onerror=()=>{image.hidden=true;};image.src=selected.image;image.alt=window.workbenchEnglish?'Equation preview':'公式预览';$('original-preview').append(image);}if(scheduleValidation)window.updateWordThumbnails?.();if(selected.error)showUnavailableFormula();else if(!restoringDraft)changed(scheduleValidation===true?'immediate':scheduleValidation,{typing:false});return sidebarSync;}
+function renderModes(){mf.readOnly=mode==='characters'||!!selected?.error;$('latex').readOnly=mode==='characters'||!!selected?.error;for(const b of $('palette').querySelectorAll('button'))b.disabled=mode==='characters'||!!selected?.error;$('mode-characters').classList.toggle('selected',mode==='characters');$('mode-rebuild').classList.toggle('selected',mode==='rebuild');$('character-editor').hidden=mode!=='characters';$('character-editor').replaceChildren();$('mode-note').textContent=mode==='characters'?'只修改字符字节，保留原生结构、样式和伴随数据。支持数字、英文字母及已确认编码的希腊字母。':'可编辑分式、根式和上下标等结构；修改结构可能重新排布局部样式。只替换字符时可用“保留结构”。';if(mode==='characters')for(const c of (selected?.characters||[]).filter(c=>c.editable)){const label=document.createElement('label');label.textContent=c.char+' →';const input=document.createElement('input');input.value=c.char;input.maxLength=1;input.dataset.offset=c.offset;input.setAttribute('aria-label',`替换字符 ${c.char}，位置 ${c.offset}`);input.disabled=c.editable!==true||!!selected.error;input.readOnly=!!$('character-editor').inert;if(c.editReason)input.title=c.editReason;input.oninput=previewCharacterEdit;label.append(input);$('character-editor').append(label);}if(selected?.error){mf.readOnly=true;valid=false;}if(window.workbenchEnglish!==undefined)window.setWorkbenchLanguage?.(window.workbenchEnglish?'en':'zh-Hans');}
 async function previewCharacterEdit(){
  window.noteEditorTypingActivity?.();
  window.cancelWordBackgroundThumbnail?.();
@@ -1199,6 +1228,9 @@ async function loadWordThumbnails(ticket,document,indices=[selected?.index??docu
  const visible=()=>workspace?workspace.visibleSource(source):source;
  const revision=()=>[document.documentSnapshot,document.documentNumberingRevision,document.liveNumberingRevision,document.sourceSha256].join(':');
  const canPreload=document.hasDocumentContext&&!document.documentLoading&&!document.documentLoadFailed&&!document.catalogProof&&/^[a-f0-9]{64}$/.test(document.sourceSha256??'');
+ // Never turn a large document into thousands of background RPCs and
+ // retained data URIs. The visible rows and the nearby window stay live.
+ const scanOffscreen=canPreload&&document.objects.length<=256;
  if(window.wordThumbnailsSuspended||wordNavigating||document.documentLoading||document.catalogProof||(document?.host!=='powerpoint'&&workspace?.wordDocumentUnavailable)||wordTicket!==ticket||visible()!==document||
     !ticket&&!document.fileCopyGeneration&&!canPreload)return;
  const generation=window.wordSessionGeneration??0;
@@ -1245,7 +1277,7 @@ async function loadWordThumbnails(ticket,document,indices=[selected?.index??docu
  }
  for(const index of indices)if(needsThumbnail(index)&&!job.inFlight.has(index))job.queue.add(index);
  if(job.running){job.wake?.();return;}
- if(!job.queue.size&&(!canPreload||!job.near.size&&job.cursor>=document.objects.length))return;
+ if(!job.queue.size&&!job.near.size&&(!scanOffscreen||job.cursor>=document.objects.length))return;
  job.running=true;
  const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms)),retried=new Set();
  const active=new Set(),ready=[];
@@ -1326,6 +1358,7 @@ async function loadWordThumbnails(ticket,document,indices=[selected?.index??docu
     job.near.delete(candidate);
    }
    if(!job.near.size){
+    if(!scanOffscreen)return;
     while(job.cursor<document.objects.length&&!eligible(job.cursor))job.cursor++;
     if(job.cursor>=document.objects.length)return;
    }
@@ -1386,6 +1419,7 @@ window.nativeRequestWordThumbnail=index=>{
  const document=workspace?workspace.visibleSource(source):source;
  if(!document||document.catalogProof)return;
  (document.visibleThumbnailIndices??=new Set()).add(index);
+ if(document.objects[index]?.image)return;
  window.cancelWordBackgroundThumbnail();
  void loadWordThumbnails(wordTicket,document,[index]);
 };
@@ -1409,7 +1443,13 @@ window.nativeWordThumbnailVisibility=value=>{try{
     item.fileCopyGeneration!==document.fileCopyGeneration||!Number.isInteger(item.index))return;
  if(item.visible===true)window.nativeRequestWordThumbnail(item.index);else if(item.visible===false)window.nativeReleaseWordThumbnail(item.index);
 }catch{}};
-window.nativeResetSidebar=()=>{window.sidebarPublisher?.reset();window.markWorkbenchDirty?.('sidebar');requestWorkbenchSync();};
+window.nativeResetSidebar=()=>{
+ // Swift commits a patch atomically. Replay all fields after a rejected frame.
+ window.sidebarPublisher?.reset();
+ workbenchLastFields.clear();
+ window.markWorkbenchDirty?.('all');
+ requestWorkbenchSync();
+};
 
 async function bindSelectedWordFormula(){
  // Kept as a validation boundary for callers. The original Word owner now
@@ -1781,11 +1821,11 @@ function requestWorkbenchSync(){
  // the background. Native controls still need current state in that case.
  setTimeout(()=>{workbenchScheduled=false;try{publishWorkbenchState();}catch(error){window.webkit.messageHandlers.native.postMessage({action:'workbenchError',payload:{error:error.message}});}},16);
 }
-function workbenchFields(container,kind){
+function workbenchFields(container,kind,disable=busy){
  return [...$(container).children].map(row=>{
   const input=row.querySelector('input'),select=row.querySelector('select');
   if(!input)return null;
-  return {id:kind+'-'+row.dataset.id,label:row.querySelector('span')?.textContent||'',value:input.value,options:[],disabled:input.disabled||busy,unit:kind==='font'?'':select?.value||'',units:kind==='font'?[]:[...select?.options||[]].map(o=>o.value),style:kind==='font'?select?.value||'0':'0'};
+  return {id:kind+'-'+row.dataset.id,label:row.querySelector('span')?.textContent||'',value:input.value,options:[],disabled:input.disabled||disable,unit:kind==='font'?'':select?.value||'',units:kind==='font'?[]:[...select?.options||[]].map(o=>o.value),style:kind==='font'?select?.value||'0':'0'};
  }).filter(Boolean);
 }
 function documentSidebarState(){const pptDeck=window.pptWorkspace?.visibleDeck?.(source);const documentSource=pptDeck||(window.wordDocumentWorkspace?window.wordDocumentWorkspace.visibleSource(source):source);if(window.sidebarPublisher)return {documentSource,...window.sidebarPublisher.snapshot(documentSource)};return {documentSource,objects:(documentSource?.objects||[]).map(o=>({id:o.index,position:documentSource.documentPosition===undefined?o.index+1:documentSource.documentPosition+1,label:'公式 '+(o.index+1),detail:o.formulaMessages?.zh??(o.error?'这条公式已设为只读，保留原始 MathType 数据。':'原生 MathType · '+(o.application||'MathType')),...o.formulaMessages?{detailEnglish:o.formulaMessages.en}:{},latex:o.latex||'',image:o.image||null,readOnly:!!o.error||o.readOnly===true,numberText:(o.layout?.numberText??o.numberText)?.trim()||null,...Number.isInteger(o.slideIndex)?{slideIndex:o.slideIndex}:{},...Number.isInteger(o.slideOrdinal)?{slideOrdinal:o.slideOrdinal}:{},...Number.isInteger(o.slideEquationCount)?{slideEquationCount:o.slideEquationCount}:{},numberStatus:documentSource.numberingRefreshNeeded?"stale":!o.layout?.numberText&&documentSource.documentLoading?"pending":"snapshot"} ))};}
@@ -1817,7 +1857,7 @@ window.markWorkbenchDirty=(scope='all')=>{
  if(Array.isArray(scope)){for(const item of scope)if(Object.hasOwn(workbenchDirty,item))workbenchDirty[item]=true;return;}
  if(Object.hasOwn(workbenchDirty,scope))workbenchDirty[scope]=true;
 };
-let lastPostedWorkbenchNonDeltaJson=null;
+const workbenchCollectionKeys=new Set(['fonts','sizes','extraSizes','spaces','layout','templates','objectsDelta','favorites','favoritesDelta']);
 function publishWorkbenchState(){
  const fullRefresh=workbenchLastFields.size===0;
  const pptDeck=window.pptWorkspace?.visibleDeck?.(source);
@@ -1827,9 +1867,13 @@ function publishWorkbenchState(){
  const sidebar=needSidebar?documentSidebarState():{documentSource:workbenchCachedSidebar.documentSource,objects:workbenchCachedSidebar.objects,delta:null};
  if(needSidebar){workbenchCachedSidebar={documentSource:sidebar.documentSource,objects:sidebar.objects};workbenchDirty.sidebar=false;}
  const documentSource=sidebar.documentSource;
- const needTypography=fullRefresh||workbenchDirty.typography||busy!==workbenchCachedRawBusy||!workbenchLastFields.has('fonts');
- const needLayout=fullRefresh||workbenchDirty.layout||busy!==workbenchCachedRawBusy||!workbenchLastFields.has('layout');
- workbenchCachedRawBusy=busy;
+ // A save temporarily disables all fields. Only legacy clients need this
+ // transient flag merged into each individual field.
+ const incremental=window.equationLabWorkbenchVersion>=2;
+ const disable=!incremental&&busy;
+ const needTypography=fullRefresh||workbenchDirty.typography||disable!==workbenchCachedRawBusy||!workbenchLastFields.has('fonts');
+ const needLayout=fullRefresh||workbenchDirty.layout||disable!==workbenchCachedRawBusy||!workbenchLastFields.has('layout');
+ workbenchCachedRawBusy=disable;
  const isPowerPointActive=source?.host==='powerpoint'||documentSource?.host==='powerpoint';
  const rawRetained=!wordTicket&&!selected&&documentSource?(documentSource.retainedSelectedIndex??(isPowerPointActive?window.pptWorkspace?.retainedSelectedIndex:window.wordDocumentWorkspace?.retainedSelectedIndex)??null):null;
  const retainedSelected=Number.isInteger(rawRetained)&&rawRetained>=0&&rawRetained<sidebar.objects.length?rawRetained:null;
@@ -1839,6 +1883,7 @@ function publishWorkbenchState(){
   workbenchCachedRulerChanged=JSON.stringify(editingRuler??[])!==JSON.stringify(selected?.ruler??[]);
  }
  const state={
+  ...window.equationSelectionState?.(mf),
   activeHost:isPowerPointActive?'powerpoint':(wordTicket||documentSource?.hasDocumentContext||source?.fileCopyGeneration!=null)?'word':'standalone',
   documentName:isPowerPointActive?(documentSource?.documentName||'PowerPoint 演示文稿'):(documentSource?.documentName||window.wordDocumentWorkspace?.documentName||window.wordDocumentWorkspace?.otherWordDocumentName||(wordTicket?'Word 中的公式':source?.path?.split(/[\\/]/).pop()||'新建公式')),otherWordDocumentName:window.wordDocumentWorkspace?.otherWordDocumentName||null,wordDocumentUnavailable:!isPowerPointActive&&!!window.wordDocumentWorkspace?.wordDocumentUnavailable,documentPath:source?.path||'',latex:selected?.error?$('latex').value:mf.value,
   openWordDocuments:window.wordDocumentWorkspace?.openDocuments||[],wordWorkspaceConnected:!!window.wordDocumentWorkspace?.connected,wordDocumentIdentity:window.wordDocumentWorkspace?.documentIdentity||null,
@@ -1857,28 +1902,38 @@ function publishWorkbenchState(){
   wordDocumentReadState:isPowerPointActive?null:(window.wordDocumentWorkspace?.documentReadState??null),
   wordCatalogAvailable:!!(source?.catalogProof||source?.savedCatalogue),
 
-  activeCategory:[...$('categories').children].find(b=>b.classList.contains('selected'))?.textContent||'常用结构',
+  activeCategory:window.workbenchCategory||[...$('categories').children].find(b=>b.classList.contains('selected'))?.textContent||'常用结构',
   numbering:selected?{hasDocumentContext:!!source.hasDocumentContext||!wordTicket,actualNumber:selected.layout?.numberText||null,chapter:selected.layout?.chapter??null,section:selected.layout?.section??null,equation:selected.layout?.equation??null,bookmark:selected.layout?.bookmarkName??null,referenceCount:selected.layout?.referenceCount??null,position:(source.documentPosition??selected.index)+1,total:source.documentTotal??source.objects.length,format:selected.layout?.numberFormat??null,mode:selected.layout?.mode??'unknown'}:null,
   statusTitle:$('status-title').textContent,statusDetail:$('status-detail').textContent,statusError:!!selected?.error||$('native-status').classList.contains('error'),statusWarning:$('native-status').classList.contains('warning'),matrix:matrixContext(),
   draftRecovery:window.draftRecoveryState??{available:false},message:$('message').textContent,messageError:$('message').classList.contains('error'),valid,canExport:!wordNavigating&&!window.wordNumberingSaveWaiting&&exportAvailable(),wordOutcomeUnknown,busy:busy||wordNavigating||!!window.wordDocumentWorkspace?.pending||!!window.pptWorkspace?.pending,mode:selected?mode:'rebuild',readOnly:!!mf.readOnly||busy&&!window.documentPreflightEditing||wordNavigating,
   canSaveEdit:!$('save-edit').hidden,canArrange:!$('arrange-source').hidden,canFactoryReset:!$('desktop-factory-fonts').disabled,arrangeAll:$('arrange-all').checked,zoom:workbenchZoom,effectiveZoom:editorViewport.effectiveZoom,keyboardVisible:!!window.mathVirtualKeyboard?.visible,ruler:editingRuler??[],rulerChanged:workbenchCachedRulerChanged,canUndo:canMoveEditorHistory(),canRedo:canMoveEditorHistory(true)
  };
  Object.assign(state,window.syncFavoriteButton?.(state.latex));
+ if(incremental)state.editorFieldsBusy=busy;
  if(needTypography){
-  state.fonts=workbenchFields('desktop-fonts','font');
-  state.sizes=workbenchFields('desktop-sizes','sizes');
-  state.extraSizes=workbenchFields('desktop-extra-sizes','extraSizes');
-  state.spaces=workbenchFields('desktop-spaces','spaces');
+  state.fonts=workbenchFields('desktop-fonts','font',disable);
+  state.sizes=workbenchFields('desktop-sizes','sizes',disable);
+  state.extraSizes=workbenchFields('desktop-extra-sizes','extraSizes',disable);
+  state.spaces=workbenchFields('desktop-spaces','spaces',disable);
   workbenchDirty.typography=false;
  }
  if(needLayout){
   state.layout=['layout-mode','layout-format','layout-chapter','layout-section'].map(id=>{
-   const el=$(id);return {id,label:{'layout-mode':'公式位置','layout-format':'编号格式','layout-chapter':'章','layout-section':'节'}[id],value:el.value,options:[...el.options||[]].map(o=>({value:o.value,label:o.textContent})),disabled:el.disabled||busy,unit:'',units:[],style:'0'};
+   const el=$(id);return {id,label:{'layout-mode':'公式位置','layout-format':'编号格式','layout-chapter':'章','layout-section':'节'}[id],value:el.value,options:[...el.options||[]].map(o=>({value:o.value,label:o.textContent})),disabled:el.disabled||disable,unit:'',units:[],style:'0'};
   });
   state.compactInlineBox=compactInlineBox;
   workbenchDirty.layout=false;
  }
- const delta={};for(const [key,value]of Object.entries(state)){const encoded=JSON.stringify(value);if(encoded!==workbenchLastFields.get(key)){workbenchLastFields.set(key,encoded);delta[key]=value;}}
+ const delta={};
+ for(const key of Object.keys(state)){
+  const value=state[key];
+  // Scalar values (including the entire LaTeX string) already compare by
+  // value. Only structured fields need a snapshot for in-place edits.
+  const signature=value!==null&&typeof value==='object'?JSON.stringify(value):value;
+  if(signature===workbenchLastFields.get(key))continue;
+  workbenchLastFields.set(key,signature);
+  delta[key]=value;
+ }
  if(!workbenchLastFields.has('templates')){
   // Groups are built once per web editor load, including after a WebKit restart.
   delta.categories=Object.keys(groups);
@@ -1895,16 +1950,21 @@ function publishWorkbenchState(){
   else publishFavoriteCards(delta);
  }
  if(sidebar.delta)delta.objectsDelta=sidebar.delta;else if(!window.sidebarPublisher&&needSidebar)delta.objects=sidebar.objects;
- if(Object.keys(delta).length){
-  if(delta.objectsDelta){
-   lastPostedWorkbenchNonDeltaJson=null;
-   window.webkit.messageHandlers.native.postMessage({action:'workbenchState',payload:delta});
-  }else{
-   const encoded=JSON.stringify(delta);
-   if(encoded!==lastPostedWorkbenchNonDeltaJson){
-    lastPostedWorkbenchNonDeltaJson=encoded;
-    window.webkit.messageHandlers.native.postMessage({action:'workbenchState',payload:delta});
-   }
+ const keys=Object.keys(delta);
+ if(keys.length){
+  // The v2 receiver decodes these strings directly, avoiding a WebKit
+  // dictionary tree followed by another JSONSerialization round trip.
+  if(incremental)for(const key of keys){
+   if(!workbenchCollectionKeys.has(key))continue;
+   const cached=workbenchLastFields.get(key);
+   (delta.collectionJSON??={})[key]=typeof cached==='string'?cached:JSON.stringify(delta[key]);
+   delete delta[key];
+  }
+  try{window.webkit.messageHandlers.native.postMessage({action:'workbenchState',payload:delta});}
+  catch(error){
+   workbenchLastFields.clear();
+   window.sidebarPublisher?.reset();
+   throw error;
   }
  }
  document.body.classList.toggle('character-mode',!!selected&&mode==='characters');
@@ -1916,18 +1976,28 @@ function publishFavoriteCards(delta){
  const keys=new Set(favorites.map(item=>item.latex??item));
  for(const latex of workbenchFavoriteImages.keys())if(!keys.has(latex))workbenchFavoriteImages.delete(latex);
  const imageFor=latex=>workbenchFavoriteImages.get(latex)||sourceImages?.get(latex)||null;
- if(!previous||previous.length!==favorites.length||favorites.some((item,index)=>{
-  const row=previous[index],latex=item.latex??item;
-  return row.latex!==latex||row.title!==item.title||row.image!==imageFor(latex);
- })){
-  delta.favorites=favorites.map((item,id)=>{
-   const latex=item.latex??item;
-   return {id,label:'收藏 '+(id+1),...item.title?{title:item.title}:{},detail:'收藏公式',latex,image:imageFor(latex),readOnly:false};
-  });
-  workbenchLastFields.set('favorites',delta.favorites);
+ let revision=workbenchFavoriteCache.revision??0;
+ let reset=!previous||previous.length!==favorites.length;
+ const upserts=[];
+ for(let id=0;id<favorites.length;id++){
+  const item=favorites[id],latex=item.latex??item,row=previous?.[id],image=imageFor(latex);
+  if(row?.latex!==latex)reset=true;
+  else if(row.title===item.title&&row.image===image)continue;
+  upserts.push({id,label:'收藏 '+(id+1),...item.title?{title:item.title}:{},detail:'收藏公式',latex,image,readOnly:false});
+ }
+ if(reset||upserts.length){
+  const rows=reset?favorites.map((_,id)=>previous?.[id]):previous.slice();
+  for(const row of upserts)rows[row.id]=row;
+  workbenchLastFields.set('favorites',rows);
+  if(!reset&&window.equationLabWorkbenchVersion>=2){
+   delta.favoritesDelta={baseRevision:revision,revision:++revision,count:rows.length,upserts};
+  }else{
+   revision=0;
+   delta.favorites=rows;
+  }
  }
  const missing=favorites.some(item=>!workbenchFavoriteImages.has(item.latex??item)&&!sourceImages?.has(item.latex??item));
- workbenchFavoriteCache={list:favorites,objects:source?.objects,imageCount:workbenchFavoriteImages.size,missing};
+ workbenchFavoriteCache={list:favorites,objects:source?.objects,imageCount:workbenchFavoriteImages.size,missing,revision};
  workbenchDirty.favorites=false;
 }
 window.resumeFavoriteThumbnails=()=>{
@@ -1995,7 +2065,12 @@ window.workbenchAction=async(action,payload={})=>{
  }else if(action==='preferencesExport'){
   await perform(()=>window.desktopExportPreferences());
  }else if(action==='exportGraphic'){
-  await perform(async()=>{await ensureValid();const original=source&&selected?{path:source.path,sourceSha256:source.fileCopyGeneration?source.sourceSha256:undefined,index:selected.index,mode:sourceEditMode(),replacements:Object.fromEntries([...$('character-editor').querySelectorAll('input')].map(e=>[e.dataset.offset,e.value]))}:undefined;const result=await native('exportGraphic',{format:payload.format,latex:mf.value,typography:window.desktopTypographyPatch?.(),source:original,...rulerPatch()});if(result)message('已导出：'+result.path);});
+  await perform(async()=>{await ensureValid();const original=source&&selected?{path:source.path,sourceSha256:source.fileCopyGeneration?source.sourceSha256:undefined,index:selected.index,mode:sourceEditMode(),replacements:Object.fromEntries([...$('character-editor').querySelectorAll('input')].map(e=>[e.dataset.offset,e.value]))}:undefined;const result=await native('exportGraphic',{format:payload.format,dpi:payload.dpi,background:payload.background,quality:payload.quality,compactInline:payload.compactInline===true,latex:mf.value,typography:window.desktopTypographyPatch?.(),source:original,...rulerPatch()});if(result)message('已导出：'+result.path);});
+ }else if(action==='exportGraphicPreview'){
+  try{
+   const original=source&&selected?{path:source.path,sourceSha256:source.fileCopyGeneration?source.sourceSha256:undefined,index:selected.index,mode:sourceEditMode(),replacements:Object.fromEntries([...$('character-editor').querySelectorAll('input')].map(e=>[e.dataset.offset,e.value]))}:undefined;
+   await native('exportGraphicPreview',{requestId:payload.requestId,compactInline:payload.compactInline===true,latex:mf.value,typography:window.desktopTypographyPatch?.(),source:original,...rulerPatch()});
+  }catch{}
  }else if(action==='insertCatalog'){
   if(mf.readOnly)return false;if(typeof payload.latex!=='string'||payload.latex.length>20000)throw Error('无效的模板');mf.insert(payload.latex,{selectionMode:'placeholder'});changed();
  }else if(action==='matrixInsert'){
@@ -2013,6 +2088,8 @@ window.workbenchAction=async(action,payload={})=>{
  }else if(action==='editorCommand'){
   if(payload.command==='undo'||payload.command==='redo')return editorUndo(payload.command==='redo');
   const allowed=['cutToClipboard','copyToClipboard','pasteFromClipboard','selectAll','addRowBefore','addRowAfter','addColumnBefore','addColumnAfter','removeRow','removeColumn','insertTab'];if(!allowed.includes(payload.command))throw Error('未知的编辑命令');if(mf.readOnly&&payload.command!=='copyToClipboard'&&payload.command!=='selectAll')return false;mf.focus();if(payload.command==='insertTab')mf.insert('\\eltab ',{selectionMode:'after'});else{const matrix=matrixContext();if(['addRowBefore','addRowAfter','addColumnBefore','addColumnAfter','removeRow','removeColumn'].includes(payload.command)){if(!matrix)throw Error('请先把光标放在矩阵单元格内');if(payload.command.startsWith('addRow')&&matrix.rows>=31||payload.command.startsWith('addColumn')&&matrix.columns>=31)throw Error('原版矩阵每维最多31');if(payload.command==='removeRow'&&matrix.rows<=1||payload.command==='removeColumn'&&matrix.columns<=1)throw Error('矩阵至少保留一行一列');}mf.executeCommand(payload.command);}if(!['copyToClipboard','selectAll'].includes(payload.command))changed();
+ }else if(action==='applySelectionStyle'){
+  return applySelectionStyle(payload.style);
  }else if(action==='operatorLimits'){
   if(mf.readOnly)return false;if(!window.setEquationOperatorLimits(mf,payload.placement))return false;changed();
  }else if(action==='editorStructure'){
@@ -2230,7 +2307,12 @@ window.mathVirtualKeyboard?.addEventListener('virtual-keyboard-toggle',requestWo
 // Both entry points share the native menu; no web-menu animation or label rendering.
 mf.menuItems=[];mf.addEventListener('contextmenu',event=>{event.preventDefault();event.stopImmediatePropagation();window.webkit.messageHandlers.native.postMessage({action:'editorMenu',payload:{matrix:matrixContext(),x:event.clientX,y:event.clientY}});},{capture:true});
 for(const target of [mf,$('latex')])target.addEventListener('keydown',handleEditorHistoryKey,true);
+mf.addEventListener('keydown',handleSelectionStyleKey,true);
 window.resetEditorHistory();
 
 mf.addEventListener('selection-change',requestWorkbenchSync);
-window.editorStructure=window.installEquationStructureControls(mf,{onChange:changed,onSelection:requestWorkbenchSync});
+window.editorStructure=window.installEquationStructureControls(mf,{onChange:changed,onSelection:requestWorkbenchSync,applySelectionStyle});
+for(const target of [mf,$('latex')])target.addEventListener('focus',()=>{
+ window.editorStructure?.refresh();
+ requestWorkbenchSync();
+});

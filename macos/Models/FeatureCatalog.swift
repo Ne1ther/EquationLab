@@ -68,9 +68,27 @@ enum FeatureCatalog {
               let data = try? Data(contentsOf: url), let result = try? JSONDecoder().decode(Document.self, from: data) else { return [] }
         return result.items
     }()
-    private static let sections = Dictionary(grouping: all, by: \.category).mapValues { CatalogSection($0) }
-    private static let empty = CatalogSection([])
-    static func section(_ category: String) -> CatalogSection { sections[key(category)] ?? empty }
+    private final class CachedSection {
+        let value: CatalogSection
+        init(_ items: [CatalogItem]) { value = CatalogSection(items) }
+    }
+    private static let sections: NSCache<NSString, CachedSection> = {
+        let cache = NSCache<NSString, CachedSection>()
+        cache.countLimit = 3
+        cache.totalCostLimit = 1024 * 1024
+        return cache
+    }()
+    static func section(_ category: String) -> CatalogSection {
+        let categoryKey = key(category)
+        if let cached = sections.object(forKey: categoryKey as NSString) { return cached.value }
+        let items = all.filter { $0.category == categoryKey }
+        let section = CachedSection(items)
+        let cost = items.reduce(0) { bytes, item in
+            bytes + 3 * MemoryLayout<CatalogItem>.stride + item.label.utf8.count + item.latex.utf8.count + item.hint.utf8.count
+        }
+        sections.setObject(section, forKey: categoryKey as NSString, cost: cost)
+        return section.value
+    }
     private static let categoryKeys = ["常用结构": "structures", "积分与求和": "largeOperators", "矩阵": "matrices", "运算与关系": "operators", "标记与函数": "markings"]
     private static let categoryTitles = ["常用结构": "全部结构", "积分与求和": "全部大运算符", "矩阵": "全部矩阵与多行", "运算与关系": "全部符号", "标记与函数": "全部标记与函数"]
     static func key(_ category: String) -> String { categoryKeys[category] ?? "letters" }

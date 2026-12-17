@@ -189,35 +189,48 @@ struct FormatInspector: View {
         VStack(spacing: 0) {
             Picker(t("检查器"), selection: $navigation.selectedTab) {
                 ForEach(InspectorTab.allCases) { Text(t($0.rawValue)).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden().padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 10)
-            Divider()
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(WorkbenchSurface.subtleSeparator(colorScheme))
+                    .frame(height: 0.5)
+            }
+
             ScrollViewReader { scroll in
                 VStack(spacing: 0) {
                     ZStack(alignment: .topLeading) {
                         if mountedTabs.contains(.style) || navigation.selectedTab == .style {
                             tabContainer(for: .style) {
                                 ScrollView {
-                                    VStack(alignment: .leading, spacing: 18) {
+                                    VStack(alignment: .leading, spacing: 12) {
                                         styleSections
-                                    }.padding(18)
+                                    }
+                                    .padding(14)
                                 }
                             }
                         }
                         if mountedTabs.contains(.spacing) || navigation.selectedTab == .spacing {
                             tabContainer(for: .spacing) {
                                 ScrollView {
-                                    LazyVStack(alignment: .leading, spacing: 18) {
+                                    LazyVStack(alignment: .leading, spacing: 12) {
                                         spacingSections
-                                    }.padding(18)
+                                    }
+                                    .padding(14)
                                 }
                             }
                         }
                         if mountedTabs.contains(.document) || navigation.selectedTab == .document {
                             tabContainer(for: .document) {
                                 ScrollView {
-                                    VStack(alignment: .leading, spacing: 18) {
+                                    VStack(alignment: .leading, spacing: 12) {
                                         documentSections
-                                    }.padding(18)
+                                    }
+                                    .padding(14)
                                 }
                             }
                         }
@@ -230,14 +243,14 @@ struct FormatInspector: View {
                         } label: {
                             Label(label("文档工具", "Document tools"), systemImage: "doc.text.magnifyingglass")
                         }
-                        .buttonStyle(WorkbenchButtonStyle(surface: true))
+                        .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 8))
                         .fixedSize()
                         .help(t("文档检查与批量处理"))
 
                         InspectorPresetMenuView(bridge: bridge)
                     }
-                    .font(.caption)
-                    .padding(.horizontal, 16)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .padding(.horizontal, 14)
                     .modifier(WorkbenchFooter())
                 }
                 .onChange(of: navigation.documentToolsRequest) { _, request in
@@ -303,9 +316,9 @@ struct FormatInspector: View {
         )
         let coralTint = WorkbenchIconPalette.color(for: .presetSlide, colorScheme: colorScheme)
 
-        InspectorSection("场景字号预设", icon: "textformat.size.larger", language: snapshot.language) {
+        InspectorSection("场景字号预设", icon: "textformat.size.larger", tint: .accentColor, language: snapshot.language) {
             if showPowerPointHint {
-                let bannerShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
+                let bannerShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
                 HStack(spacing: 8) {
                     Image(systemName: "play.rectangle.fill")
                         .font(.system(size: 12, weight: .semibold))
@@ -353,34 +366,57 @@ struct FormatInspector: View {
                 ForEach(SceneSizePreset.allCases) { preset in
                     let isMatched = matchedPreset == preset
                     let chipTint = WorkbenchIconPalette.color(for: preset.iconKind, colorScheme: colorScheme)
+                    let iconTile = RoundedRectangle(cornerRadius: 5.5, style: .continuous)
                     Button {
                         applySizePreset(preset)
                     } label: {
-                        VStack(alignment: .leading, spacing: 5) {
+                        VStack(alignment: .leading, spacing: 7) {
                             HStack(spacing: 5) {
-                                WorkbenchIcon(kind: preset.iconKind, tint: chipTint, size: 14)
+                                ZStack {
+                                    iconTile
+                                        .fill(chipTint.opacity(isMatched ? (colorScheme == .dark ? 0.24 : 0.15) : (colorScheme == .dark ? 0.13 : 0.08)))
+                                    WorkbenchIcon(kind: preset.iconKind, tint: chipTint, size: 13.5)
+                                }
+                                .frame(width: 22, height: 22)
+
                                 Spacer(minLength: 2)
+
                                 Text(preset.fullSizeDisplay)
                                     .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                                     .monospacedDigit()
-                                    .foregroundStyle(isMatched ? chipTint : .secondary)
+                                    .foregroundStyle(isMatched ? chipTint : Color.secondary)
+                                    .padding(.horizontal, 5.5)
+                                    .padding(.vertical, 1.5)
+                                    .background(
+                                        isMatched
+                                            ? chipTint.opacity(colorScheme == .dark ? 0.18 : 0.11)
+                                            : WorkbenchSurface.recessedFill(colorScheme),
+                                        in: Capsule(style: .continuous)
+                                    )
                                     .lineLimit(1)
                             }
-                            Text(preset.title(english: english))
-                                .font(.system(size: 11, weight: isMatched ? .semibold : .medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
+                            HStack(spacing: 4) {
+                                Text(preset.title(english: english))
+                                    .font(.system(size: 11.5, weight: isMatched ? .semibold : .medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                Spacer(minLength: 0)
+                                Circle()
+                                    .fill(isMatched ? chipTint : Color.clear)
+                                    .frame(width: 5, height: 5)
+                                    .accessibilityHidden(true)
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 7)
                     }
                     .buttonStyle(WorkbenchButtonStyle(
                         tint: chipTint,
                         selected: isMatched,
                         surface: true,
                         horizontalPadding: 8,
-                        cornerRadius: WorkbenchMetrics.cardCornerRadius
+                        cornerRadius: WorkbenchMetrics.cornerRadius
                     ))
                     .disabled(sizePresetsDisabled)
                     .accessibilityLabel("\(preset.title(english: english)), \(preset.fullSizeDisplay)")
@@ -397,44 +433,94 @@ struct FormatInspector: View {
     private var styleSections: some View {
         Group {
             sceneSizePresetSection
-            Divider()
-            InspectorSection("字体与样式", language: snapshot.language) {
+
+            InspectorSection("字体与样式", icon: "textformat", tint: .indigo, language: snapshot.language) {
+                SelectionStyleControls(bridge: bridge, store: bridge.selectionStyleStore, language: snapshot.language)
+                Divider()
+                Text(t("整条公式默认样式（全局）"))
+                    .font(.system(size: 11.5, weight: .medium))
                 Picker(t("样式"), selection: Binding(get: { snapshot.fontRole }, set: { bridge.fontRole = $0 })) {
                     ForEach(snapshot.fonts) { Text(t($0.label)).tag($0.id) }
-                }.controlSize(.small)
-                if let field = snapshot.fonts.first(where: { $0.id == snapshot.fontRole }) ?? snapshot.fonts.first {
-                    FontEditorRow(bridge: bridge, field: field, language: snapshot.language, showLabel: false).equatable()
                 }
-                InspectorDisclosure("全部 \(snapshot.fonts.count) 类字体", language: snapshot.language, isExpanded: $showAllFonts) {
-                    LazyVStack(spacing: 14) {
-                        ForEach(snapshot.fonts) { FontEditorRow(bridge: bridge, field: $0, language: snapshot.language, showLabel: true).equatable() }
-                    }.padding(.top, 10)
-                }.font(.caption).monospacedDigit()
-                Text(t("每类字体与字形写入原生公式设置。")).font(.caption2).foregroundStyle(.secondary)
+                .controlSize(.small)
+
+                if let field = snapshot.fonts.first(where: { $0.id == snapshot.fontRole }) ?? snapshot.fonts.first {
+                    FontEditorRow(bridge: bridge, field: field, language: snapshot.language, showLabel: false)
+                        .equatable()
+                }
+
+                InspectorDisclosure(
+                    "全部 \(snapshot.fonts.count) 类字体",
+                    badge: "\(snapshot.fonts.count)",
+                    language: snapshot.language,
+                    isExpanded: $showAllFonts
+                ) {
+                    LazyVStack(spacing: 12) {
+                        ForEach(snapshot.fonts) {
+                            FontEditorRow(bridge: bridge, field: $0, language: snapshot.language, showLabel: true)
+                                .equatable()
+                        }
+                    }
+                    .padding(.top, 8)
+                }
+                .font(.caption)
+                .monospacedDigit()
+
+                Text(t("每类字体与字形写入原生公式设置。"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
-            Divider()
-            InspectorSection("标准字号", language: snapshot.language) {
-                ForEach(snapshot.sizes) { DimensionEditorRow(bridge: bridge, field: $0, language: snapshot.language).equatable() }
-                InspectorDisclosure("额外字号", language: snapshot.language, isExpanded: $showExtraSizes) {
-                    VStack(spacing: 8) {
-                        ForEach(snapshot.extraSizes) { DimensionEditorRow(bridge: bridge, field: $0, language: snapshot.language).equatable() }
-                    }.padding(.top, 8)
-                }.font(.caption)
+
+            InspectorSection("标准字号", icon: "textformat.size", tint: .blue, language: snapshot.language) {
+                VStack(spacing: 7) {
+                    ForEach(snapshot.sizes) {
+                        DimensionEditorRow(bridge: bridge, field: $0, language: snapshot.language)
+                            .equatable()
+                    }
+                }
+                InspectorDisclosure(
+                    "额外字号",
+                    badge: snapshot.extraSizes.isEmpty ? nil : "\(snapshot.extraSizes.count)",
+                    language: snapshot.language,
+                    isExpanded: $showExtraSizes
+                ) {
+                    VStack(spacing: 7) {
+                        ForEach(snapshot.extraSizes) {
+                            DimensionEditorRow(bridge: bridge, field: $0, language: snapshot.language)
+                                .equatable()
+                        }
+                    }
+                    .padding(.top, 8)
+                }
+                .font(.caption)
             }
         }
     }
 
     private var spacingSections: some View {
         Group {
-            InspectorSection("原生间距", lazy: true, language: snapshot.language) {
-                Text(t("30 项原版间距可分别定义；预览尚未完全复现所有间距。")).font(.caption).foregroundStyle(.secondary)
-                ForEach(snapshot.spaces) { DimensionEditorRow(bridge: bridge, field: $0, language: snapshot.language).equatable() }
+            InspectorSection("原生间距", icon: "arrow.left.and.right", tint: .teal, lazy: true, language: snapshot.language) {
+                Text(t("30 项原版间距可分别定义；预览尚未完全复现所有间距。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach(snapshot.spaces) {
+                    DimensionEditorRow(bridge: bridge, field: $0, language: snapshot.language)
+                        .equatable()
+                }
             }
-            Divider()
-            InspectorSection("矩阵与多行", language: snapshot.language) {
-                Button(t("浏览矩阵与对齐模板")) { bridge.action("category", ["name": "矩阵"]) }
-                    .controlSize(.small)
-                Text(t("选择模板后，在画布中逐格编辑；Tab 前往下一个位置。")).font(.caption2).foregroundStyle(.secondary)
+
+            InspectorSection("矩阵与多行", icon: "square.grid.2x2", tint: .purple, language: snapshot.language) {
+                Button {
+                    bridge.action("category", ["name": "矩阵"])
+                } label: {
+                    Label(t("浏览矩阵与对齐模板"), systemImage: "square.grid.2x2")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 9))
+                Text(t("选择模板后，在画布中逐格编辑；Tab 前往下一个位置。"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -460,32 +546,80 @@ struct FormatInspector: View {
                 compactDocumentStatusFallback(availability)
             }
             documentTools(availability).id(documentToolsAnchor)
-            Divider()
             InspectorCopyExportSection(bridge: bridge)
-            Divider()
-            InspectorSection("Word 插件", language: snapshot.language) {
-                Label(t(snapshot.nativeWordStatus), systemImage: "puzzlepiece.extension")
-                    .font(.caption2).foregroundStyle(.secondary)
-                Button(t(snapshot.installationRunning ? "正在安装…" : "安装 Word 插件…")) { bridge.installWordPlugin() }
-                    .controlSize(.small).disabled(snapshot.installationRunning)
-                Button(t("检查连接")) { bridge.verifyWordPlugin(showResult: true) }
-                    .controlSize(.small).disabled(snapshot.installationRunning)
+            InspectorSection("编辑提醒", icon: "bell.badge", tint: .orange, language: snapshot.language) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(t("草稿与未保存提醒"))
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 4)
+                    Toggle(t("草稿与未保存提醒"), isOn: Binding(
+                        get: { snapshot.draftPromptsEnabled },
+                        set: { bridge.draftPromptsEnabled = $0 }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                }
+                Text(t("默认关闭：切换公式或返回 Word 时直接执行，不再弹出草稿确认提示。"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Button(t("查看兼容性说明…")) { bridge.showCompatibility = true }.buttonStyle(.borderless).font(.caption)
+            InspectorSection("Word 插件", icon: "puzzlepiece.extension", tint: .blue, language: snapshot.language) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(snapshot.nativeWordStatus.contains("已") || snapshot.nativeWordStatus.lowercased().contains("ready") || snapshot.nativeWordStatus.lowercased().contains("connected") ? Color.green : Color.secondary.opacity(0.6))
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                    Text(t(snapshot.nativeWordStatus))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 6) {
+                    Button {
+                        bridge.installWordPlugin()
+                    } label: {
+                        Text(t(snapshot.installationRunning ? "正在安装…" : "安装 Word 插件…"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 8))
+                    .disabled(snapshot.installationRunning)
+
+                    Button {
+                        bridge.verifyWordPlugin(showResult: true)
+                    } label: {
+                        Text(t("检查连接"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 9))
+                    .fixedSize()
+                    .disabled(snapshot.installationRunning)
+                }
+            }
+            Button {
+                bridge.showCompatibility = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 11))
+                    Text(t("查看兼容性说明…"))
+                        .font(.caption)
+                }
+                .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 4)
+            .padding(.top, 2)
         }
     }
 
     private func compactDocumentStatusFallback(_ availability: DocumentToolAvailability) -> some View {
-        let cardShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
-        return VStack(alignment: .leading, spacing: 8) {
-            Label {
-                Text(label("当前公式编号", "Current equation"))
-            } icon: {
-                Image(systemName: "number.square")
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.tint)
-            }
-            .font(.system(size: 12, weight: .semibold))
+        InspectorSection(label("当前公式编号", "Current equation"), icon: "number.square", tint: .accentColor, language: snapshot.language) {
             Text(availability.message(english: english) ?? label("在 Word 中打开文档或打开 DOCX 副本后可查看编号。", "Open a Word document or DOCX copy to inspect numbering."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -498,26 +632,19 @@ struct FormatInspector: View {
                     : label("刷新文档快照", "Refresh snapshot")) {
                     bridge.invoke(action)
                 }
-                .controlSize(.small)
+                .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 10))
+                .font(.system(size: 11.5, weight: .medium))
             } else if availability == .noDocument && !snapshot.wordSessionActive {
                 Button(t("打开文件副本…")) { bridge.invoke("nativeOpen") }
-                    .controlSize(.small)
+                    .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 10))
+                    .font(.system(size: 11.5, weight: .medium))
             }
-        }
-        .padding(11)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(colorScheme == .dark ? 0.36 : 0.42), in: cardShape)
-        .overlay {
-            cardShape
-                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), lineWidth: 0.5)
-                .allowsHitTesting(false)
         }
     }
 
     private func documentTools(_ availability: DocumentToolAvailability) -> some View {
-        let cardShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
         let batchNumberingDisabled = availability != .ready || numberingFormatInvalid
-        return InspectorSection("文档检查与批量处理", icon: "doc.text.magnifyingglass", language: snapshot.language) {
+        return InspectorSection("文档检查与批量处理", icon: "doc.text.magnifyingglass", tint: .indigo, language: snapshot.language) {
             if let message = availability.message(english: english) {
                 Text(message)
                     .font(.caption2)
@@ -539,7 +666,7 @@ struct FormatInspector: View {
                 Button { bridge.invoke("nativeDocumentAudit") } label: {
                     toolLabel(label("检查编号与引用…", "Check numbering and references…"), icon: "checklist")
                 }
-                .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 8))
+                .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 9))
                 .disabled(availability != .ready)
 
                 Menu {
@@ -551,10 +678,10 @@ struct FormatInspector: View {
                     Divider()
                     Button(label("将文档预设载入当前草稿", "Load document preset into draft")) { bridge.invoke("nativeUseDocumentTypography") }
                 } label: {
-                    toolLabel(label("应用当前公式样式…", "Apply current formula style…"), icon: "textformat")
+                    toolLabel(label("应用当前公式样式…", "Apply current formula style…"), icon: "textformat", trailingChevron: true)
                 }
                 .menuStyle(.borderlessButton)
-                .modifier(WorkbenchMenuSurface())
+                .modifier(WorkbenchMenuSurface(horizontalPadding: 9))
                 .disabled(availability != .ready)
 
                 Menu {
@@ -563,14 +690,14 @@ struct FormatInspector: View {
                     Button(label("全部已有编号（另存副本）", "All existing numbers (copy)")) { bridge.invoke("nativeDocumentNumberingPlan", argument: "all") }
                     Button(label("仅设为后续新增默认（另存副本）", "Future equations default only (copy)")) { bridge.invoke("nativeDocumentNumberingPlan", argument: "future") }
                 } label: {
-                    toolLabel(label("将编号格式应用到副本…", "Apply numbering format to a copy…"), icon: "list.number")
+                    toolLabel(label("将编号格式应用到副本…", "Apply numbering format to a copy…"), icon: "list.number", trailingChevron: true)
                 }
                 .menuStyle(.borderlessButton)
-                .modifier(WorkbenchMenuSurface())
+                .modifier(WorkbenchMenuSurface(horizontalPadding: 9))
                 .disabled(batchNumberingDisabled)
                 .help(label("使用上方“位置与编号”中设置的编号格式。", "Uses the number format set under Placement & numbering above."))
             }
-            .font(.caption)
+            .font(.system(size: 11.5, weight: .medium))
 
             if let action = availability.refreshAction {
                 Button(availability == .contextMissing
@@ -580,26 +707,32 @@ struct FormatInspector: View {
                     : label("刷新文档快照", "Refresh snapshot")) {
                     bridge.invoke(action)
                 }
-                .controlSize(.small)
+                .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 10))
+                .font(.system(size: 11.5, weight: .medium))
             } else if availability == .noDocument && !snapshot.wordSessionActive {
                 Button(t("打开文件副本…")) { bridge.invoke("nativeOpen") }
-                    .controlSize(.small)
+                    .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 10))
+                    .font(.system(size: 11.5, weight: .medium))
             }
-        }
-        .padding(11)
-        .background(.quaternary.opacity(colorScheme == .dark ? 0.30 : 0.36), in: cardShape)
-        .overlay {
-            cardShape
-                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), lineWidth: 0.5)
-                .allowsHitTesting(false)
         }
     }
 
-    private func toolLabel(_ title: String, icon: String) -> some View {
-        Label(title, systemImage: icon)
-            .lineLimit(2)
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
+    private func toolLabel(_ title: String, icon: String, trailingChevron: Bool = false) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: icon)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 15)
+            Text(title)
+                .lineLimit(1)
+                .minimumScaleFactor(0.88)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if trailingChevron {
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+        }
     }
 }
 
@@ -621,9 +754,13 @@ private struct InspectorPresetMenuView: View {
             Button(t("恢复此公式原始设置")) { bridge.action("click", ["id": "desktop-reset-fonts"]) }
             Button(t("设为新公式默认")) { bridge.action("click", ["id": "desktop-default-fonts"]) }.disabled(!snapshot.valid)
         } label: {
-            Label(t("原版默认与预设"), systemImage: "slider.horizontal.3").frame(maxWidth: .infinity)
+            Label(t("原版默认与预设"), systemImage: "slider.horizontal.3")
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(maxWidth: .infinity)
         }
-        .menuStyle(.borderlessButton).controlSize(.small)
+        .menuStyle(.borderlessButton)
+        .controlSize(.small)
         .disabled(snapshot.busy)
         .modifier(WorkbenchMenuSurface())
     }
@@ -632,6 +769,8 @@ private struct InspectorPresetMenuView: View {
 private struct InspectorCopyExportSection: View {
     let bridge: DesktopBridge
     @ObservedObject private var store: EditorActionStore
+    @State private var latexFlash = 0
+    @State private var pngFlash = 0
 
     init(bridge: DesktopBridge) {
         self.bridge = bridge
@@ -642,14 +781,85 @@ private struct InspectorCopyExportSection: View {
     private func t(_ source: String) -> String { snapshot.language.text(source) }
 
     var body: some View {
-        InspectorSection("复制与导出", language: snapshot.language) {
-            Button { bridge.action("click", ["id": "copy-latex"]) } label: { Label(t("复制 LaTeX"), systemImage: "doc.on.doc") }
-                .disabled(snapshot.busy || !snapshot.hasLatex)
-            Button { bridge.action("click", ["id": "copy-png"]) } label: { Label(t("复制公式图片"), systemImage: "photo") }
+        InspectorSection("复制与导出", icon: "square.and.arrow.up", tint: .accentColor, language: snapshot.language) {
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Button {
+                        bridge.action("click", ["id": "copy-latex"])
+                        latexFlash += 1
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Text(t("复制 LaTeX"))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.86)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 8))
+                    .workbenchConfirmationFlash(trigger: latexFlash, tint: .green)
+                    .disabled(snapshot.busy || !snapshot.hasLatex)
+
+                    Button {
+                        bridge.action("click", ["id": "copy-png"])
+                        pngFlash += 1
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "photo")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Text(t("复制公式图片"))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.86)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 8))
+                    .workbenchConfirmationFlash(trigger: pngFlash, tint: .green)
+                    .disabled(snapshot.busy || !snapshot.canExport)
+                }
+
+                Button {
+                    bridge.showExportGraphic = true
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 15)
+                        Text(t("导出公式图像…"))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        WorkbenchShortcutBadge("⌥⌘E")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 9))
                 .disabled(snapshot.busy || !snapshot.canExport)
-            Button { bridge.invoke("nativeExport") } label: { Label(t("导出 MathType Word…"), systemImage: "square.and.arrow.up") }
+
+                Button {
+                    bridge.invoke("nativeExport")
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 15)
+                        Text(t("导出 MathType Word…"))
+                            .fontWeight(.semibold)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        WorkbenchShortcutBadge("⇧⌘S")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(WorkbenchButtonStyle(tint: .accentColor, selected: true, surface: true, horizontalPadding: 9))
                 .disabled(!snapshot.canExport || snapshot.busy || snapshot.wordSessionActive)
-        }.buttonStyle(WorkbenchButtonStyle()).font(.caption)
+            }
+            .font(.system(size: 11.5, weight: .medium))
+        }
     }
 }
 
@@ -703,22 +913,61 @@ struct NumberingHelpPopoverButton: View {
 
 private struct InspectorDisclosure<Content: View>: View {
     let title: String
+    let badge: String?
     let language: InterfaceLanguage
     @Binding var isExpanded: Bool
     @ViewBuilder let content: () -> Content
-    init(_ title: String, language: InterfaceLanguage, isExpanded: Binding<Bool>, @ViewBuilder content: @escaping () -> Content) {
-        self.title = title; self.language = language; _isExpanded = isExpanded; self.content = content
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(
+        _ title: String,
+        badge: String? = nil,
+        language: InterfaceLanguage,
+        isExpanded: Binding<Bool>,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.title = title
+        self.badge = badge
+        self.language = language
+        _isExpanded = isExpanded
+        self.content = content
     }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button { isExpanded.toggle() } label: {
+            Button {
+                if reduceMotion {
+                    isExpanded.toggle()
+                } else {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        isExpanded.toggle()
+                    }
+                }
+            } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).frame(width: 12)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 12)
                     Text(language.text(title))
-                    Spacer(minLength: 0)
-                }.frame(maxWidth: .infinity, minHeight: 28, alignment: .leading).contentShape(Rectangle())
+                        .font(.system(size: 11.5, weight: .medium))
+                    Spacer(minLength: 4)
+                    if let badge {
+                        Text(badge)
+                            .font(.system(size: 10, weight: .medium, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1)
+                            .background(WorkbenchSurface.recessedFill(colorScheme), in: Capsule(style: .continuous))
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(WorkbenchButtonStyle(horizontalPadding: 4))
+            .buttonStyle(WorkbenchButtonStyle(horizontalPadding: 6))
             .accessibilityLabel(language.text(title))
             .accessibilityValue(language.usesEnglish ? (isExpanded ? "Expanded" : "Collapsed") : (isExpanded ? "已展开" : "已折叠"))
             .accessibilityHint(language.text("展开或折叠设置"))
@@ -730,33 +979,126 @@ private struct InspectorDisclosure<Content: View>: View {
 private struct InspectorSection<Content: View>: View {
     let title: String
     let icon: String?
+    let tint: Color
     let lazy: Bool
+    let card: Bool
     let language: InterfaceLanguage
     @ViewBuilder var content: Content
-    init(_ title: String, icon: String? = nil, lazy: Bool = false, language: InterfaceLanguage, @ViewBuilder content: () -> Content) {
+
+    init(
+        _ title: String,
+        icon: String? = nil,
+        tint: Color = .accentColor,
+        lazy: Bool = false,
+        card: Bool = true,
+        language: InterfaceLanguage,
+        @ViewBuilder content: () -> Content
+    ) {
         self.title = title
         self.icon = icon
+        self.tint = tint
         self.lazy = lazy
+        self.card = card
         self.language = language
         self.content = content()
     }
-    private var header: some View {
-        Label { Text(language.text(title)) } icon: {
-            Image(systemName: icon ?? (title.contains("字体") ? "textformat" : title.contains("字号") ? "textformat.size" : title.contains("Word") ? "doc.text" : title.contains("复制") ? "square.and.arrow.up" : title.contains("矩阵") ? "square.grid.2x2" : "arrow.left.and.right"))
-                .symbolRenderingMode(.hierarchical).foregroundStyle(.tint)
-        }.font(.system(size: 12, weight: .semibold))
+
+    private var resolvedSymbol: String {
+        icon ?? (
+            title.contains("字体") ? "textformat" :
+            title.contains("字号") ? "textformat.size" :
+            title.contains("Word") ? "doc.text" :
+            title.contains("复制") ? "square.and.arrow.up" :
+            title.contains("矩阵") ? "square.grid.2x2" :
+            "arrow.left.and.right"
+        )
     }
-    var body: some View {
+
+    private var header: some View {
+        HStack(spacing: 7) {
+            WorkbenchSectionBadgeIcon(systemName: resolvedSymbol, tint: tint, size: 20)
+            Text(language.text(title))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+    }
+
+    @ViewBuilder
+    private var stackBody: some View {
         if lazy {
-            LazyVStack(alignment: .leading, spacing: 10) {
+            LazyVStack(alignment: .leading, spacing: 9) {
                 header
                 content
-            }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 9) {
                 header
                 content
-            }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    var body: some View {
+        if card {
+            stackBody
+                .padding(11)
+                .workbenchCard(cornerRadius: WorkbenchMetrics.cardCornerRadius)
+        } else {
+            stackBody
+        }
+    }
+}
+
+private struct SelectionStyleControls: View {
+    let bridge: DesktopBridge
+    @ObservedObject var store: SelectionStyleStore
+    let language: InterfaceLanguage
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let current = store.snapshot.style
+        let title = language.text("选中字符（局部）")
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                Spacer(minLength: 2)
+                if current == .mixed {
+                    Text(language.text(EquationSelectionStyle.mixed.titleKey))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            // Mixed styles and empty selections have no active segment.
+            HStack(spacing: 1) {
+                ForEach(EquationSelectionStyle.choices, id: \.self) { style in
+                    let selected = current == style
+                    Button {
+                        bridge.applySelectionStyle(style)
+                    } label: {
+                        Text(language.text(style.titleKey))
+                            .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(WorkbenchButtonStyle(
+                        selected: selected, horizontalPadding: 1,
+                        cornerRadius: WorkbenchMetrics.compactCornerRadius
+                    ))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(2)
+            .background(WorkbenchSurface.recessedFill(colorScheme), in: RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius))
+            .disabled(!store.snapshot.canApply)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(title)
+            .help(current == nil ? language.text("请先在画布中选中字符") : title)
         }
     }
 }
@@ -771,9 +1113,16 @@ private struct FontEditorRow: View, Equatable {
     let field: EditorField
     let language: InterfaceLanguage
     var showLabel: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
     static func == (lhs: FontEditorRow, rhs: FontEditorRow) -> Bool {
         lhs.field == rhs.field && lhs.language == rhs.language && lhs.showLabel == rhs.showLabel
     }
+
+    private var styleName: String {
+        language.text(["正体", "粗体", "斜体", "粗斜体"][(Int(field.style) ?? 0) & 3])
+    }
+
     private var sampleFont: Font {
         let key = "\(field.value)\u{0}\(field.style)" as NSString
         if let font = Self.samples.object(forKey: key) { return Font(font) }
@@ -785,21 +1134,59 @@ private struct FontEditorRow: View, Equatable {
         Self.samples.setObject(chosen as NSFont, forKey: key)
         return Font(chosen as NSFont)
     }
+
     var body: some View {
+        let specimenShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
         VStack(alignment: .leading, spacing: 7) {
-            if showLabel { Text(language.text(field.label)).font(.caption).foregroundStyle(.secondary) }
-            FontFamilyPicker(value: bridge.fieldBinding(field.id, fallback: field.value), placeholder: language.text("选择字体或输入名称搜索"), accessibilityLabel: language.text(field.label) + " · " + language.text("字体名称"))
-                .frame(height: 28)
+            if showLabel {
+                Text(language.text(field.label))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            FontFamilyPicker(
+                value: bridge.fieldBinding(field.id, fallback: field.value),
+                placeholder: language.text("选择字体或输入名称搜索"),
+                accessibilityLabel: language.text(field.label) + " · " + language.text("字体名称")
+            )
+            .frame(height: 28)
+
             Picker(language.text("样式"), selection: Binding(get: { field.style }, set: { bridge.action("fontStyle", ["id": field.id, "value": $0]) })) {
                 ForEach([("0", "正体"), ("1", "粗体"), ("2", "斜体"), ("3", "粗斜体")], id: \.0) { value, title in
                     Text(language.text(title)).tag(value)
                 }
-            }.pickerStyle(.segmented).labelsHidden().controlSize(.small)
-            Text("Aa Bb  αβ  123").font(sampleFont).frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
-                .padding(.horizontal, 9).background(.background, in: RoundedRectangle(cornerRadius: 6))
-                .accessibilityLabel(language.text("字体预览"))
-                .accessibilityValue(field.value + " · " + language.text(["正体", "粗体", "斜体", "粗斜体"][(Int(field.style) ?? 0) & 3]))
-        }.disabled(field.disabled)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("Aa Bb  αβ  123")
+                    .font(sampleFont)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(styleName)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .accessibilityHidden(true)
+            }
+            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+            .padding(.horizontal, 10)
+            .background(
+                colorScheme == .dark
+                    ? WorkbenchSurface.recessedFill(colorScheme)
+                    : Color(nsColor: .textBackgroundColor).opacity(0.92),
+                in: specimenShape
+            )
+            .overlay {
+                specimenShape.strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.55)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(language.text("字体预览"))
+            .accessibilityValue(field.value + " · " + styleName)
+        }
+        .disabled(field.disabled)
     }
 }
 
@@ -812,15 +1199,27 @@ private struct DimensionEditorRow: View, Equatable {
     }
     var body: some View {
         HStack(spacing: 7) {
-            Text(language.text(field.label)).font(.system(size: 11)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            Text(language.text(field.label))
+                .font(.system(size: 11.2))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.88)
+                .frame(maxWidth: .infinity, alignment: .leading)
             TextField(language.text("数值"), text: bridge.fieldBinding(field.id, fallback: field.value))
-                .textFieldStyle(.roundedBorder).frame(width: 64).multilineTextAlignment(.trailing)
-                .font(.system(size: 11.5, design: .rounded)).monospacedDigit()
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 64)
+                .multilineTextAlignment(.trailing)
+                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                .monospacedDigit()
                 .accessibilityLabel(language.text("\(field.label)数值"))
             Picker(language.text("单位"), selection: Binding(get: { field.unit }, set: { bridge.action("unit", ["id": field.id, "value": $0]) })) {
                 ForEach(field.units, id: \.self) { Text($0).tag($0) }
-            }.labelsHidden().frame(width: 57).controlSize(.small)
-                .accessibilityLabel(language.text("\(field.label)单位"))
-        }.disabled(field.disabled)
+            }
+            .labelsHidden()
+            .frame(width: 57)
+            .controlSize(.small)
+            .accessibilityLabel(language.text("\(field.label)单位"))
+        }
+        .disabled(field.disabled)
     }
 }

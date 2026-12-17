@@ -17,23 +17,27 @@ const MAX_OLE_BYTES=16*1024*1024;
 const cat=(...parts)=>Buffer.concat(parts.map(p=>Buffer.isBuffer(p)?p:Buffer.from(p)));
 const uint=n=>{if(!Number.isInteger(n)||n<0||n>65535)throw Error('Invalid native font index');if(n<255)return Buffer.from([n]);const b=Buffer.alloc(3);b[0]=255;b.writeUInt16LE(n,1);return b;};
 function object(value,label){if(!value||typeof value!=='object'||Array.isArray(value))throw Error(`Invalid ${label}`);return value;}
-function dimensions(bytes,position){
- const start=position,count=bytes[position++],values=[];let digits=[],padding;
- while(values.length<count){
-  if(position>=bytes.length)throw Error('Truncated typography dimension array');
-  const b=bytes[position++];
-  for(const [index,nibble]of [b>>4,b&15].entries()){
-   if(values.length===count)break;
-   if(nibble===15){if(!digits.length)throw Error('Empty typography dimension');values.push(digits);digits=[];if(values.length===count&&index===0)padding=b&15;}else digits.push(nibble);
-  }
+// MtefReader has already decoded each dimension up to its 0xf terminator.
+// Recover the original byte ranges for edits, including the unused nibble.
+function dimensions(bytes,start,values){
+ let nibbles=0;
+ for(const digits of values){
+  if(!digits.length)throw Error('Empty typography dimension');
+  nibbles+=digits.length+1;
  }
- return {start,end:position,values,padding};
+ const end=start+1+Math.ceil(nibbles/2);
+ if(end>bytes.length||bytes[start]!==values.length)throw Error('Truncated typography dimension array');
+ return {start,end,values,padding:nibbles%2?bytes[end-1]&15:undefined};
 }
 function valueOf(d){
  const unit=UNIT_NAMES[d[0]];if(!unit)throw Error(`Unknown native dimension unit ${d[0]}`);
- const value=d.slice(1).map(n=>n<10?String(n):n===10?'.':n===11?'-':null);
- if(value.some(v=>v===null)||!value.length||!/^\-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value.join('')))throw Error('Unknown native dimension value');
- return {unit,value:value.join('')};
+ let value='';
+ for(let i=1;i<d.length;i++){
+  if(d[i]>11)throw Error('Unknown native dimension value');
+  value+='0123456789.-'[d[i]];
+ }
+ if(!/^\-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value))throw Error('Unknown native dimension value');
+ return {unit,value};
 }
 function preservedDimension(d){
  try{return valueOf(d);}catch{return {unit:UNIT_NAMES[d[0]]??null,value:null,unsupported:true,rawNibbles:[...d]};}
@@ -46,38 +50,54 @@ function encodeDimensions(values,source){
 }
 function encodingName(index,encodings){return index===1?'MTCode':index===2?'Unknown':index===3?'Symbol':index===4?'MTExtra':encodings[index-5]?.name;}
 function knownEncoding(index,encodings){return ['MTCode','Symbol','MTExtra','WinAllBasicCodePages','WinAllCodePages','WinANSI'].includes(encodingName(index,encodings));}
-function collect(nodes,predicate){const out=[];function walk(ns){for(const n of ns){if(predicate(n))out.push(n);if(n.children)walk(n.children);}}walk(nodes);return out;}
 function state(ole,inspected){
  if(!Buffer.isBuffer(ole)&&!(ole instanceof Uint8Array))throw Error('Typography requires an OLE byte buffer');
  if(ole.length>MAX_OLE_BYTES)throw Error('OLE typography input exceeds 16 MiB');
  const source=inspected??inspectOle(ole),prefs=source.parsed.records.filter(n=>n.type===18);
  if(prefs.length!==1)throw Error('Typography requires exactly one top-level EQN_PREFS record');
  const pref=prefs[0];if(pref.options!==0)throw Error('Unknown EQN_PREFS options; source unchanged');
- if(collect(source.parsed.records,n=>n.type===18).length!==1)throw Error('Nested equation preference overrides are not supported');
- const fonts=collect(source.parsed.records,n=>n.type===17),encodings=collect(source.parsed.records,n=>n.type===19);
+ const fonts=[],encodings=[],characters=[],explicitStyles=[];
+ let localSizeCount=0;
+ function index(nodes){
+  for(const node of nodes){
+   switch(node.type){
+    case 2: characters.push(node);break;
+    case 8: explicitStyles.push(node);break;
+    case 9: localSizeCount++;break;
+    case 17: fonts.push(node);break;
+    case 18: if(node!==pref)throw Error('Nested equation preference overrides are not supported');break;
+    case 19: encodings.push(node);break;
+   }
+   if(node.children)index(node.children);
+  }
+ }
+ index(source.parsed.records);
  if(pref.styles.length>255)throw Error('Invalid style definition count');
  for(const s of pref.styles){if(s.style&~3)throw Error('Unknown native character style bits');if(s.font>fonts.length)throw Error('Missing native font definition');}
- const raw=source.data.subarray(pref.start,pref.end),sizes=dimensions(raw,2),spaces=dimensions(raw,sizes.end);
+ const raw=source.data.subarray(pref.start,pref.end),sizes=dimensions(raw,2,pref.sizes),spaces=dimensions(raw,sizes.end,pref.spaces);
  if(sizes.values.length<5)throw Error('Equation preferences do not define all five standard sizes');
  // Standard sizes must be understood. Extra/future sizes and spacing retain
  // unknown dimensions as opaque values; only understood source slots may be
  // edited, and untouched raw nibbles are never normalized or repaired.
- sizes.values.slice(0,5).forEach(valueOf);
- return {...source,pref,raw,sizes,spaces,fonts,encodings,characters:collect(source.parsed.records,n=>n.type===2)};
+ const standardSizes=sizes.values.slice(0,5).map(valueOf);
+ return {...source,pref,raw,sizes,standardSizes,spaces,fonts,encodings,characters,explicitStyles,localSizeCount};
+}
+
+function formattingSummary(s,spaces,extraSizes){
+ return {
+  warnings:[...(spaces.some(d=>d.unsupported)?['Unknown spacing dimensions are preserved as opaque raw nibbles; they are not interpreted or repaired.']:[]),...(extraSizes.some(d=>d.unsupported)?['Unknown extra size dimensions are preserved as opaque raw nibbles; they are not interpreted or repaired.']:[]),...(s.sizes.padding?['Unknown size-array padding is preserved; that array cannot be edited safely.']:[]),...(s.spaces.padding?['Unknown spacing-array padding is preserved; that array cannot be edited safely.']:[])],
+  explicitStyleCount:s.explicitStyles.length,
+  localSizeCount:s.localSizeCount
+ };
 }
 
 /** Native preferences only. Positive typefaces use these style definitions;
  * negative typefaces, local SIZE/NUDGE and formula records remain independent. */
 export function readTypography(ole,inspected){
- const s=state(ole,inspected);
+ const s=state(ole,inspected),spaces=s.spaces.values.map(preservedDimension),extraSizes=s.sizes.values.slice(5).map(preservedDimension);
  return {
   styles:STYLE_LABELS.map((label,i)=>{const style=s.pref.styles[i]||{font:0,style:0},font=s.fonts[style.font-1];return {id:i+1,label,font:font?.name||'',style:style.style,fontIndex:style.font,encoding:font?.encoding??null};}),
-  sizes:s.sizes.values.slice(0,5).map(valueOf),
-  spaces:s.spaces.values.map(preservedDimension),
-  warnings:[...(s.spaces.values.some(d=>preservedDimension(d).unsupported)?['Unknown spacing dimensions are preserved as opaque raw nibbles; they are not interpreted or repaired.']:[]),...(s.sizes.values.slice(5).some(d=>preservedDimension(d).unsupported)?['Unknown extra size dimensions are preserved as opaque raw nibbles; they are not interpreted or repaired.']:[]),...(s.sizes.padding?['Unknown size-array padding is preserved; that array cannot be edited safely.']:[]),...(s.spaces.padding?['Unknown spacing-array padding is preserved; that array cannot be edited safely.']:[])],
-  extraSizes:s.sizes.values.slice(5).map(preservedDimension),
-  explicitStyleCount:collect(s.parsed.records,n=>n.type===8).length,
-  localSizeCount:collect(s.parsed.records,n=>n.type===9).length,
+  sizes:s.standardSizes,spaces,extraSizes,...formattingSummary(s,spaces,extraSizes),
   units:[...UNIT_NAMES],
   sourceApplication:s.parsed.application,
   scope:'equation-preferences; explicit per-character styles and local sizes are preserved'
@@ -224,7 +244,7 @@ function migrateFontDefinitions(s,styles,newFonts,edits){
   if(lateFonts.includes(entry))erase(entry);
   else if(remapEncoding(node.encoding)!==undefined&&remapEncoding(node.encoding)!==node.encoding)replaceIndex(node,remapEncoding(node.encoding));
  }
- for(const style of collect(s.parsed.records,n=>n.type===8)){
+ for(const style of s.explicitStyles){
   const next=remapFont(style.font);
   if(next!==undefined&&next!==style.font)replaceIndex(style,next);
  }
@@ -247,19 +267,27 @@ function migrateFontDefinitions(s,styles,newFonts,edits){
  * are structurally writable, not a claim of original-dialog validation or
  * exact rendering. Unknown/missing source slots cannot be edited or filled.
  */
-export function patchTypography(ole,patch){return patchPreferences(ole,patch);}
+export function patchTypography(ole,patch){return patchPreferences(ole,patch).ole;}
+
+// The copy planner needs the exact stream verified by the writer. Keep the
+// CFB and parsed records local, returning only the stream and source counts.
+export function patchTypographyForPlan(ole,patch){
+ const source=state(ole);
+ const before=formattingSummary(source,source.spaces.values.map(preservedDimension),source.sizes.values.slice(5).map(preservedDimension));
+ return {...patchPreferences(ole,patch,{source}),before};
+}
 
 /** Resolve style preferences against the final formula. Character replacements
  * still use their original offsets, then remap positions for the new font. */
 export function editFormulaOle(ole,{latex,replacements,typography}={}){
- if(latex!==undefined)return replaceOleLatex(ole,latex,typography?(source,context)=>patchPreferences(source,typography,context):undefined);
+ if(latex!==undefined)return replaceOleLatex(ole,latex,typography?(source,context)=>patchPreferences(source,typography,context).ole:undefined);
  const edited=replacements===undefined?ole:editCharacters(ole,replacements);
  return typography?patchTypography(edited,typography):edited;
 }
 
-function patchPreferences(ole,patch,{inspected,rebuildFrom}={}){
+function patchPreferences(ole,patch,{inspected,rebuildFrom,source}={}){
  object(patch,'typography patch');for(const k of Object.keys(patch))if(!['styles','fullSize','sizes','spaces','extraSizes'].includes(k))throw Error(`Unknown typography option ${k}`);
- const s=state(ole,inspected),styles=s.pref.styles.map(x=>({...x})),sizes=s.sizes.values.map(x=>[...x]),spaces=s.spaces.values.map(x=>[...x]),newFonts=[],fontEdits=[];
+ const s=source??state(ole,inspected),styles=s.pref.styles.map(x=>({...x})),sizes=s.sizes.values.map(x=>[...x]),spaces=s.spaces.values.map(x=>[...x]),newFonts=[],fontEdits=[];
  let styleChanged=false,sizeChanged=false,spaceChanged=false;
  if(patch.styles!==undefined){object(patch.styles,'styles patch');
   for(const [key,edit]of Object.entries(patch.styles)){
@@ -276,13 +304,13 @@ function patchPreferences(ole,patch,{inspected,rebuildFrom}={}){
  if(patch.sizes!==undefined){object(patch.sizes,'sizes patch');for(const [key,edit]of Object.entries(patch.sizes)){if(!/^[0-4]$/.test(key))throw Error('Size ids must be integers from 0 through 4');edits[key]=edit;}}
  if(patch.fullSize!==undefined){if(typeof patch.fullSize!=='number')throw Error('fullSize must be a number in points');if(edits[0]!==undefined)throw Error('Specify Full size using either fullSize or sizes[0], not both');edits[0]={unit:'pt',value:patch.fullSize};}
  for(const [key,edit]of Object.entries(edits)){
-  const id=Number(key),next=sizePatch(edit,id),current=valueOf(sizes[id]);
+  const id=Number(key),next=sizePatch(edit,id),current=s.standardSizes[id];
   if(typeof edit.value==='number'&&current.unit===edit.unit&&Number(current.value)===edit.value)continue;
   if(!Buffer.from(next).equals(Buffer.from(sizes[id]))){sizes[id]=next;sizeChanged=true;}
  }
  if(patch.extraSizes!==undefined)sizeChanged=applyDimensions(patch.extraSizes,sizes,{offset:5,count:3,kind:'extra'})||sizeChanged;
  if(patch.spaces!==undefined)spaceChanged=applyDimensions(patch.spaces,spaces,{count:30,kind:'space'});
- if(!styleChanged&&!sizeChanged&&!spaceChanged)return Buffer.from(ole);
+ if(!styleChanged&&!sizeChanged&&!spaceChanged)return {ole:Buffer.from(ole),native:s.native};
  nativeLatex(s.parsed);
  const fonts=migrateFontDefinitions(s,styles,newFonts,fontEdits);
  const sizeBytes=sizeChanged?encodeDimensions(sizes,s.sizes):s.raw.subarray(s.sizes.start,s.sizes.end);
@@ -300,5 +328,5 @@ function patchPreferences(ole,patch,{inspected,rebuildFrom}={}){
   const index=s.cfb.FileIndex.indexOf(old),path=s.cfb.FullPaths[index],current=check.cfb.FileIndex[check.cfb.FullPaths.indexOf(path)];
   if(!current||!Buffer.from(current.content).equals(Buffer.from(old.content)))throw Error('Typography validation failed: companion stream changed');
  }
- return result;
+ return {ole:result,native:check.native};
 }

@@ -45,7 +45,6 @@ void replyToLaunchInBackground(NSError* error){
 }
 }
 
-bool EquationLabTransportConnectionRefused(NSError* error){return [error.domain isEqual:NSURLErrorDomain]&&error.code==NSURLErrorCannotConnectToHost;}
 id EquationLabTransportRequest(NSString* path,NSDictionary* body,void(^reply)(NSDictionary*,NSError*)) {
     check(NSThread.isMainThread,"insertion entered shared HTTP client on a background queue");
     [calls addObject:@{@"operation":path,@"body":body}];
@@ -310,8 +309,76 @@ static void testInsertionTargetCheck(){
     check(!EquationLabWordInsertionActive()&&!EquationLabClaimWordInsertion(nullptr),"fragment slipped through while an outstanding verification was unanswered");
 }
 
+static void testOpenRecovery(){
+    using namespace bridge_probe::word_open;
+    auto urlError=[](NSInteger code){return [NSError errorWithDomain:NSURLErrorDomain code:code userInfo:nil];};
+    auto posix=[](NSInteger code){return [NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:nil];};
+    auto http=[](NSInteger code){return [NSError errorWithDomain:@"NativeEquationHTTP" code:code userInfo:nil];};
+    auto wrapped=[NSError errorWithDomain:@"wrapper" code:1 userInfo:@{NSUnderlyingErrorKey:posix(EPIPE)}];
+    auto stream=[NSError errorWithDomain:@"wrapper" code:2 userInfo:@{@"_kCFStreamErrorDomainKey":@1,@"_kCFStreamErrorCodeKey":@(ECONNRESET)}];
+    auto cancelled=[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:@{NSUnderlyingErrorKey:posix(EPIPE)}];
+    for(NSError* error in @[urlError(NSURLErrorNetworkConnectionLost),urlError(NSURLErrorCannotConnectToHost),
+                            urlError(NSURLErrorTimedOut),posix(ECONNRESET),posix(EPIPE),wrapped,stream]){
+        check(recovery(error,Kind::Edit)==Recovery::Fail,"ambiguous failure enabled replay of an OLE edit");
+        reset();delayOpen=YES;check(begin(51,true)==0&&openReply,"open failure fixture missing");
+        delayOpen=NO;openReply(nil,error);
+        check([last(@"launch")[@"url"] isEqual:@"equationlab://wake"],"transient disconnect did not wake service");
+        check(waitUntil(^{return insertion.fragment!=nil;},2),"transient disconnect did not retry");
+        check(count(@"launch")==2&&count(@"/api/native-insert-open")==2&&count(@"/api/native-poll")==1,
+              "disconnect launched the editor or consumed the insertion more than once");
+        check([callFor(@"/api/native-insert-open",0) isEqual:callFor(@"/api/native-insert-open",1)],
+              "retry changed insertion identity, capture, capabilities or layout");
+        check(EquationLabClaimWordInsertion(nullptr)&&!EquationLabClaimWordInsertion(nullptr),"recovered fragment was not one-shot");
+        EquationLabFinishWordInsertion(true);
+    }
+    check(recovery(posix(ECONNREFUSED),Kind::Edit)==Recovery::Wake&&
+          recovery(posix(ECONNREFUSED),Kind::Insertion)==Recovery::Wake,"POSIX refusal no longer wakes Word service");
+    reset();delayLaunch=YES;delayOpen=YES;check(begin()==0&&openReply,"lost socket fixture missing");
+    openReply(nil,urlError(NSURLErrorNetworkConnectionLost));
+    void(^lateWake)(NSError*)=launchReply;launchReply=nil;delayLaunch=NO;delayOpen=NO;
+    check(waitUntil(^{return insertion.fragment!=nil;},2)&&lateWake,"reconnect waited on a stalled service wake");
+    lateWake(ackFailure());
+    check(insertion.fragment&&count(@"launch")==2,"late wake failure invalidated a recovered editor");
+    EquationLabFinishWordInsertion(true);
+    for(NSError* error in @[http(400),http(409),http(413),cancelled,posix(EACCES),urlError(NSURLErrorBadURL)]){
+        reset();delayOpen=YES;check(begin()==0&&openReply,"terminal error fixture missing");openReply(nil,error);
+        check(!EquationLabWordInsertionActive()&&EquationLabWordInsertionError()==1&&!count(@"launch")&&
+              count(@"/api/native-insert-open")==1,"terminal failure retried or woke the service");
+    }
+    // Busy is independent of transport recovery. If the service then exits,
+    // allow a single wake and give a request already sent its full HTTP budget.
+    reset();delayOpen=YES;check(begin()==0&&openReply,"busy fixture missing");openReply(nil,http(503));
+    check(waitUntil(^{return count(@"/api/native-insert-open")==2;},2)&&!count(@"launch"),"busy service was relaunched or not retried");
+    openReply(nil,posix(ECONNREFUSED));
+    check(waitUntil(^{return count(@"/api/native-insert-open")==3;},2)&&count(@"launch")==1,"busy retry suppressed wake after a disconnect");
+    insertion.serviceWakeDeadline=-1;[insertion checkServiceWakeDeadline];
+    check(EquationLabWordInsertionActive(),"wake timer aborted an in-flight snapshot");
+    openReply(@{@"ticket":ticket},nil);
+    check(insertion.fragment&&count(@"launch")==2,"late snapshot within HTTP budget was discarded");
+    EquationLabFinishWordInsertion(true);
+
+    reset();delayOpen=YES;check(begin()==0&&openReply,"busy deadline fixture missing");openReply(nil,http(503));
+    insertion.serviceWakeDeadline=-1;
+    check(waitUntil(^{return !EquationLabWordInsertionActive();},2)&&count(@"/api/native-insert-open")==1&&
+          EquationLabWordInsertionError()==1,"delayed retry ignored expired service deadline");
+
+    reset();openingRequestId=[@"d" stringByPaddingToLength:64 withString:@"d" startingAtIndex:0];
+    delayOpen=YES;check(begin()==0&&openReply,"delayed App request fixture missing");
+    insertion.documentRequestWatchUntil=[NSDate dateWithTimeIntervalSinceNow:-1];
+    openReply(@{@"ticket":ticket},nil);
+    check(!EquationLabWordInsertionActive()&&!count(@"launch")&&count(@"/api/native-cancel")==1,
+          "expired App request launched a stale editor or left its ticket active");
+    reset();delayLaunch=YES;check(begin()==0&&launchReply,"delayed App launch fixture missing");
+    insertion.documentRequestWatchUntil=[NSDate dateWithTimeIntervalSinceNow:-1];
+    documentRequestState=@"cancelled";launchReply(nil);documentRequestState=@"opened";
+    check(!EquationLabWordInsertionActive()&&count(@"/api/native-document-status")==1&&count(@"/api/native-cancel")==1,
+          "delayed launch bypassed the first App cancellation check");
+    openingRequestId=nil;
+}
+
 int main(){@autoreleasepool{try{
     calls=[NSMutableArray array];delayedAckReplies=[NSMutableArray array];
+    testOpenRecovery();
     reset();openingRequestId=@"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";delayOpen=YES;
     check(begin()==0,"pending App insertion did not begin");openReply(nil,ackFailure());
     check(!EquationLabWordInsertionActive()&&count(@"/api/native-document-cancel")==1,"failed App open left its document request waiting");
@@ -371,7 +438,7 @@ int main(){@autoreleasepool{try{
     reset();delayLaunch=YES;refusedOpensRemaining=1;
     check(begin()==0&&launchReply!=nil,"service wake timeout fixture missing");
     replyToLaunchInBackground(nil);
-    insertion.serviceWakeDeadline=[NSDate dateWithTimeIntervalSinceNow:-1];
+    insertion.serviceWakeDeadline=-1;
     [insertion checkServiceWakeDeadline];
     check(!EquationLabWordInsertionActive()&&EquationLabWordInsertionError()==1,"service wake timeout did not retire the opening");
     [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
@@ -532,5 +599,5 @@ int main(){@autoreleasepool{try{
     const auto idleCycleMs=testInsertionPolling();
     testInsertionTargetCheck();
     [NSFileManager.defaultManager removeItemAtURL:fixture error:nil];
-    std::cout<<"{\"idle_65ms_cycle_ms\":"<<idleCycleMs<<",\"blank_open_without_placeholder\":true,\"token_bound_one_shot_fragment\":true,\"second_insertion_rejected\":true,\"late_open_retired_after_cancel\":true,\"launch_failure_cleanup\":true,\"malformed_fragment_rejected\":true,\"close_before_apply_fails_ack\":true,\"lost_ack_retry_success\":true,\"duplicate_finish_cancel_idempotent\":true,\"saved_ack_not_downgraded\":true,\"late_callback_new_insertion_isolated\":true,\"cancel_race_delivered_receipt_rejected\":true,\"all_five_ACKs_lost_reported\":true,\"uncertain_outcome_is_immutable\":true,\"uncertain_ACK_retries_preserve_body\":true,\"cold_service_recovered\":true,\"opening_and_staging_failures_allow_next_insertion\":true,\"lost_completion_delivery_retried\":true,\"successful_poll_resets_failure_budget\":true,\"background_launches_use_main_queue\":true,\"late_launches_respect_cancel_and_timeouts\":true,\"completion_retry_targets_only_its_claim\":true,\"lost_completion_notice_releases_claim\":true,\"bounded_stale_temp_sweep_preserves_active_and_unrelated_files\":true,\"bounded_insertion_long_poll\":true,\"legacy_poll_backoff\":true,\"immediate_target_answer\":true,\"duplicate_actions_deduplicated\":true,\"real_word_or_gui_used\":false}\n";return 0;
+    std::cout<<"{\"idle_65ms_cycle_ms\":"<<idleCycleMs<<",\"blank_open_without_placeholder\":true,\"token_bound_one_shot_fragment\":true,\"second_insertion_rejected\":true,\"late_open_retired_after_cancel\":true,\"launch_failure_cleanup\":true,\"malformed_fragment_rejected\":true,\"close_before_apply_fails_ack\":true,\"lost_ack_retry_success\":true,\"duplicate_finish_cancel_idempotent\":true,\"saved_ack_not_downgraded\":true,\"late_callback_new_insertion_isolated\":true,\"cancel_race_delivered_receipt_rejected\":true,\"all_five_ACKs_lost_reported\":true,\"uncertain_outcome_is_immutable\":true,\"uncertain_ACK_retries_preserve_body\":true,\"retryable_open_recovered_once\":true,\"busy_then_disconnect_recovered\":true,\"late_wake_ignored\":true,\"expired_app_open_retired\":true,\"cold_service_recovered\":true,\"opening_and_staging_failures_allow_next_insertion\":true,\"lost_completion_delivery_retried\":true,\"successful_poll_resets_failure_budget\":true,\"background_launches_use_main_queue\":true,\"late_launches_respect_cancel_and_timeouts\":true,\"completion_retry_targets_only_its_claim\":true,\"lost_completion_notice_releases_claim\":true,\"bounded_stale_temp_sweep_preserves_active_and_unrelated_files\":true,\"bounded_insertion_long_poll\":true,\"legacy_poll_backoff\":true,\"immediate_target_answer\":true,\"duplicate_actions_deduplicated\":true,\"real_word_or_gui_used\":false}\n";return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}}

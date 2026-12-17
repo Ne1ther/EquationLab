@@ -8,18 +8,20 @@ import {createDocx,inspectDocx,replaceDocxEquation,hash} from '../src/document.m
 // An original synthetic expression, encoded with the old fixed-size Symbol
 // CHAR pair: MTCode 2329/232A and Symbol positions E1/F1. No document fixture.
 function oldFixedAngles(latex){
- const modern=makeOle(latex),{parsed,data,header}=inspectOle(modern),records=[];
- function walk(nodes){for(const n of nodes){if(n.type===2&&[0x27e8,0x27e9].includes(n.code))records.push(n);if(n.children)walk(n.children);}}
+ const old=makeOle(latex),{parsed,data,header}=inspectOle(old),records=[];
+ // The current writer uses the original MathType pair. Synthesize the
+ // previous Equation Lab Unicode spelling independently for comparison.
+ function walk(nodes){for(const n of nodes){if(n.type===2&&[0x2329,0x232a].includes(n.code))records.push(n);if(n.children)walk(n.children);}}
  walk(parsed.records);assert.ok(records.length>0);
  const pieces=[];let offset=0;
  for(const n of records){
-  assert.equal(n.options,0);assert.equal(n.typeface,6);
-  pieces.push(data.subarray(offset,n.start));const record=Buffer.from(data.subarray(n.start,n.end));
-  record[1]|=4;record.writeUInt16LE(n.code===0x27e8?0x2329:0x232a,n.codeOffset-n.start);
-  pieces.push(record,Buffer.from([n.code===0x27e8?0xe1:0xf1]));offset=n.end;
+  assert.equal(n.options,4);assert.equal(n.typeface,6);
+  pieces.push(data.subarray(offset,n.start));const record=Buffer.from(data.subarray(n.start,n.fontPositionOffset));
+  record[1]=0;record.writeUInt16LE(n.code===0x2329?0x27e8:0x27e9,n.codeOffset-n.start);
+  pieces.push(record);offset=n.end;
  }
  pieces.push(data.subarray(offset));const mtef=Buffer.concat(pieces),h=Buffer.from(header);h.writeUInt32LE(mtef.length,8);
- return {modern,old:wrapNative(Buffer.concat([h,mtef]),modern)};
+ return {modern:wrapNative(Buffer.concat([h,mtef]),old),old};
 }
 const angleState=ole=>characters(inspectOle(ole).parsed).filter(n=>[0x2329,0x232a,0x27e8,0x27e9].includes(n.code)).map(({code,typeface,fontPosition})=>({code,typeface,fontPosition}));
 
@@ -55,7 +57,7 @@ test('Character edits preserve old bracket codes and positions; structural edits
 });
 
 test('The Symbol outline alias does not replace the declared outlines of another native font',async()=>{
- const source=makeOle('\\ell\\ell'),original=inspectOle(source),native=Buffer.from(original.native);
+ const source=makeOle('\\star\\star'),original=inspectOle(source),native=Buffer.from(original.native);
  const glyphs=characters(original.parsed);assert.equal(glyphs.length,2);assert.ok(glyphs.every(n=>n.typeface<0));
  for(const [i,n]of glyphs.entries())native.writeUInt16LE(0x2329+i,28+n.offset);
  const font=original.parsed.records.find(n=>n.type===17&&n.name==='Cambria Math');

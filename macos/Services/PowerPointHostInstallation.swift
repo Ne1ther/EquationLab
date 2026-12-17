@@ -39,6 +39,7 @@ extension DesktopBridge {
     }
 
     func refreshPowerPointApplicationAsync(
+        expectedGeneration: UInt64? = nil,
         detect: @escaping @Sendable (URL?, [URL]) -> (PowerPointHostInstallation?, Bool) = { preferred, running in
             let host = PowerPointHostInstallation.detect(preferredURL: preferred, runningBundleURLs: running)
             let registryInstalled = FileManager.default.fileExists(atPath: PowerPointHostInstallation.registryPath)
@@ -46,7 +47,7 @@ extension DesktopBridge {
         },
         completion: @escaping @MainActor (Bool) -> Void
     ) {
-        let generation = invalidatePowerPointHostProbes()
+        let generation = expectedGeneration ?? invalidatePowerPointHostProbes()
         let preferred = UserDefaults.standard.string(forKey: "EquationLab.PowerPointApplicationPath")
             .map { URL(fileURLWithPath: $0) }
         let runningApps = NSRunningApplication.runningApplications(withBundleIdentifier: PowerPointHostInstallation.bundleIdentifier)

@@ -1,5 +1,4 @@
 import {isMainModule} from './cli-entry.mjs';
-import {localServer} from './server.mjs';
 import {APP_VERSION} from './version.mjs';
 
 function listen(server,port){
@@ -13,6 +12,7 @@ const stop=server=>!server?.listening?Promise.resolve():new Promise(resolve=>ser
 
 /** Start the local-only native Word transport without taking over an occupied port. */
 export async function startAppServices({nativePort=37952}={}){
+ const {localServer}=await import('./server.mjs');
  const nativeServer=localServer({port:nativePort});
  let nativeOwned=true;
  try{await listen(nativeServer,nativePort);}catch(error){

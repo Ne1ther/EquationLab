@@ -35,8 +35,9 @@ test('Native TeX stays private and releases per-formula filters even on conversi
  assert.equal(tex.mathNode,null);
 });
 
-test('One SVG parse serves validation, Word page fitting, both boxes and scaled thumbnails',async t=>{
+test('One TeX conversion without XML reparsing serves validation, Word page fitting, both boxes and scaled thumbnails',async t=>{
  const ole=makeOle('\\frac{m+1}{2}'),thumbnail={maxWidth:130,maxHeight:80};
+ const compile=t.mock.method(TeX.prototype,'compile');
  const parse=t.mock.method(DOMParser.prototype,'parseFromString');
  const classic=await validate(ole);
  for(const compactInline of [false,true]){
@@ -60,7 +61,24 @@ test('One SVG parse serves validation, Word page fitting, both boxes and scaled 
   }}),/页面信息/);
  }
  assert.deepEqual(await validate(ole),classic);
- assert.equal(parse.mock.calls.filter(c=>c.arguments[1]==='image/svg+xml').length,1);
+ assert.equal(parse.mock.calls.filter(c=>c.arguments[1]==='image/svg+xml').length,0);
+ assert.equal(compile.mock.callCount(),1);
+});
+
+test('Concurrent previews share layout and identical pixel work, with isolated caller buffers',async()=>{
+ const ole=makeOle('h_7+4');
+ await validate(makeOle('4+h_7')); // Populate the same font/code pairs.
+ const start=nativeRendererStats();
+ const previews=await Promise.all(Array.from({length:24},(_,i)=>
+  renderNative(Buffer.from(ole),{compactInline:i%3===1,scale:i%3===2?2:4})));
+ const end=nativeRendererStats();
+ assert.equal(end.renderMisses-start.renderMisses,1);
+ assert.equal(end.helperRequests-start.helperRequests,3);
+ assert.notEqual(previews[0].width,previews[1].width);
+ assert.equal(previews[0].png.readUInt32BE(16),2*previews[2].png.readUInt32BE(16));
+ const saved=Buffer.from(previews[0].png);
+ previews[0].png.fill(0);
+ assert.deepEqual(previews[3].png,saved);
 });
 
 test('Render hits cannot share mutable metadata, PNG bytes or stale raster options',async()=>{

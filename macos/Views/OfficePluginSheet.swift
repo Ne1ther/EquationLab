@@ -3,24 +3,67 @@ import SwiftUI
 
 struct OfficePluginSheet: View {
     @ObservedObject var bridge: DesktopBridge
-    let showsSkillFirst: Bool
-    var preferredHost: OfficeHostProduct? = nil
+    let preferredHost: OfficeHostProduct?
+    @State private var showingAI: Bool
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showingPowerPointInstallConfirm = false
 
+    init(bridge: DesktopBridge, showsSkillFirst: Bool, preferredHost: OfficeHostProduct? = nil) {
+        self.bridge = bridge
+        self.preferredHost = preferredHost
+        _showingAI = State(initialValue: showsSkillFirst)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
                 sheetHeader
-                Spacer()
-                Button(bridge.t("完成")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer(minLength: 8)
+                Button {
+                    showingAI.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: showingAI ? "puzzlepiece.extension" : "sparkles")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(showingAI ? Color.accentColor : Color.purple)
+                        Text(showingAI ? skillText("Office 插件", "Office Plugins") : skillText("AI 与 Agent", "AI & Agents"))
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                }
+                .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 10))
+                .disabled(bridge.installationRunning)
+
+                Button(bridge.t("完成")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
-            ScrollView { pluginContent.padding(.trailing, 6) }
-                .frame(maxHeight: 520)
-            if bridge.installationRunning { ProgressView(bridge.t("正在处理插件…")).controlSize(.small) }
+
+            Rectangle()
+                .fill(WorkbenchSurface.subtleSeparator(colorScheme))
+                .frame(height: 0.5)
+
+            ScrollView {
+                Group {
+                    if showingAI {
+                        SkillInstallationCard(english: bridge.language.usesEnglish)
+                    } else {
+                        pluginContent
+                    }
+                }
+                .padding(.trailing, 4)
+            }
+            .id(showingAI)
+            .frame(height: 520)
+
+            if bridge.installationRunning {
+                ProgressView(bridge.t("正在处理插件…"))
+                    .controlSize(.small)
+            }
         }
-        .padding(26).frame(width: 620)
-        .task {
+        .padding(24)
+        .frame(width: 628)
+        .task(id: showingAI) {
+            guard !showingAI else { return }
             try? await Task.sleep(nanoseconds: 260_000_000)
             guard !Task.isCancelled else { return }
             bridge.verifyWordPlugin()
@@ -46,12 +89,10 @@ struct OfficePluginSheet: View {
     }
 
     private var pluginContent: some View {
-        let showPowerPointFirst = !showsSkillFirst &&
-            preferredHost == .powerpoint &&
+        let showPowerPointFirst = preferredHost == .powerpoint &&
             (bridge.powerPointPluginConnected || bridge.state.powerPointWorkspaceConnected ||
              (bridge.wordSessionActive && bridge.activeNativeHost == "powerpoint"))
-        return VStack(alignment: .leading, spacing: 16) {
-            if showsSkillFirst { SkillInstallationCard(english: bridge.language.usesEnglish) }
+        return VStack(alignment: .leading, spacing: 14) {
             if showPowerPointFirst {
                 powerPointInstallation
                 wordInstallation
@@ -59,172 +100,238 @@ struct OfficePluginSheet: View {
                 wordInstallation
                 powerPointInstallation
             }
-            if !showsSkillFirst { SkillInstallationCard(english: bridge.language.usesEnglish) }
         }
     }
 
     private var powerPointInstallation: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    OfficeProductLabel(bridge: bridge, product: .powerpoint).font(.headline)
-                    Text(skillText("可选 · 非默认推荐", "Optional"))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(.quaternary))
-                }
-                if bridge.powerPointApplicationPath.isEmpty {
-                    Text(bridge.t("没有找到桌面版 Microsoft PowerPoint。请安装 PowerPoint，或选择它的实际位置。"))
-                        .foregroundStyle(.secondary)
-                } else {
+        let riskShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                OfficeProductLabel(bridge: bridge, product: .powerpoint)
+                    .font(.system(size: 14.5, weight: .semibold))
+                Text(skillText("可选 · 非默认推荐", "Optional"))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 2)
+                    .background(WorkbenchSurface.recessedFill(colorScheme), in: Capsule(style: .continuous))
+                    .overlay {
+                        Capsule(style: .continuous)
+                            .strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
+                    }
+                Spacer(minLength: 0)
+            }
+
+            if bridge.powerPointApplicationPath.isEmpty {
+                Text(bridge.t("没有找到桌面版 Microsoft PowerPoint。请安装 PowerPoint，或选择它的实际位置。"))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
                     Text("Microsoft PowerPoint \(bridge.powerPointApplicationVersion)")
-                    Text(bridge.powerPointApplicationPath).font(.caption).foregroundStyle(.secondary)
+                        .font(.system(size: 12.5, weight: .medium))
+                    Text(bridge.powerPointApplicationPath)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                 }
-                Text(skillText("在幻灯片中插入原生 MathType 公式、双击原地编辑，支持深色背景透明排版。",
-                               "Insert native MathType equations into slides and double-click to edit in place with transparent backgrounds."))
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(bridge.t(bridge.nativePowerPointStatus)).font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(skillText("权限与风险说明（默认不推荐安装）", "Permissions & Risks (Not Recommended by Default)"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
-                    Text(skillText(
-                        "• 需要写入用户 PowerPoint 启动目录；若启用顶栏新建公式，还需一次管理员授权（Touch ID / 密码）向 /Library/Application Support/Microsoft/Registries/com.microsoft.PowerPoint/ 写入 EquationLab.reg。\n• 会注册 Equation.DSMT4 处理器，可能与已安装的 MathType / MathCapture 存在冲突；跳过管理员授权则仅启用双击编辑，不修改系统目录。\n• 随时可点击“移除…”一并清理用户组件与系统注册表文件。",
-                        "• Writes add-in files to your user PowerPoint Startup folder. Enabling new equation insertion also requires one-time administrator authorization to write EquationLab.reg to /Library/Application Support/Microsoft/Registries/com.microsoft.PowerPoint/.\n• Registers Equation.DSMT4, which may conflict with an existing MathType / MathCapture add-in. Declining admin authorization keeps double-click editing without modifying system files.\n• Use “Remove…” anytime to uninstall both user files and EquationLab.reg."
-                    ))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.orange.opacity(0.08))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(Color.orange.opacity(0.22), lineWidth: 0.75)
-                        }
+            }
+
+            Text(skillText("在幻灯片中插入原生 MathType 公式、双击原地编辑，支持深色背景透明排版。",
+                           "Insert native MathType equations into slides and double-click to edit in place with transparent backgrounds."))
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(bridge.t(bridge.nativePowerPointStatus))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Label(
+                    skillText("权限与风险说明（默认不推荐安装）", "Permissions & Risks (Not Recommended by Default)"),
+                    systemImage: "exclamationmark.triangle.fill"
                 )
-                HStack {
-                    Button(skillText("安装 / 更新 PowerPoint 插件…", "Install / Update PowerPoint add-in…")) {
-                        showingPowerPointInstallConfirm = true
-                    }
-                    .buttonStyle(.bordered)
-                    Button(bridge.t("检查连接")) { bridge.verifyPowerPointPlugin(showResult: true) }
-                    Button(bridge.t("移除…")) { bridge.uninstallPowerPointPlugin() }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
+
+                Text(skillText(
+                    "• 需要写入用户 PowerPoint 启动目录；若启用顶栏新建公式，还需一次管理员授权（Touch ID / 密码）向 /Library/Application Support/Microsoft/Registries/com.microsoft.PowerPoint/ 写入 EquationLab.reg。\n• 会注册 Equation.DSMT4 处理器，可能与已安装的 MathType / MathCapture 存在冲突；跳过管理员授权则仅启用双击编辑，不修改系统目录。\n• 随时可点击“移除…”一并清理用户组件与系统注册表文件。",
+                    "• Writes add-in files to your user PowerPoint Startup folder. Enabling new equation insertion also requires one-time administrator authorization to write EquationLab.reg to /Library/Application Support/Microsoft/Registries/com.microsoft.PowerPoint/.\n• Registers Equation.DSMT4, which may conflict with an existing MathType / MathCapture add-in. Declining admin authorization keeps double-click editing without modifying system files.\n• Use “Remove…” anytime to uninstall both user files and EquationLab.reg."
+                ))
+                .font(.caption)
+                .lineSpacing(1.5)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(WorkbenchSurface.bannerFill(tint: .orange, colorScheme), in: riskShape)
+            .overlay {
+                riskShape.strokeBorder(WorkbenchSurface.bannerBorder(tint: .orange, colorScheme), lineWidth: 0.7)
+            }
+
+            HStack(spacing: 8) {
+                Button(skillText("安装 / 更新 PowerPoint 插件…", "Install / Update PowerPoint add-in…")) {
+                    showingPowerPointInstallConfirm = true
                 }
-                .disabled(bridge.installationRunning || bridge.powerPointPluginChecking)
-                if bridge.wordOfficeAccessRequired {
-                    Button(skillText("允许访问 Office 文件夹…", "Allow access to Office folder…")) { bridge.chooseWordOfficeDirectory() }
-                        .disabled(bridge.installationRunning || bridge.powerPointPluginChecking)
-                }
-                HStack {
-                    Button(skillText("选择 PowerPoint 应用…", "Choose PowerPoint…")) { bridge.choosePowerPointApplication() }
-                }
-                .controlSize(.small)
-                .disabled(bridge.installationRunning || bridge.powerPointPluginChecking)
-                Text(skillText("保存演示文稿并退出 PowerPoint 后安装。重新打开 PowerPoint 即可使用 Equation Lab 顶栏。",
-                               "Save your presentations and quit PowerPoint before installing. Reopen PowerPoint to use the Equation Lab ribbon."))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                .buttonStyle(.bordered)
+                Button(bridge.t("检查连接")) { bridge.verifyPowerPointPlugin(showResult: true) }
+                Button(bridge.t("移除…")) { bridge.uninstallPowerPointPlugin() }
+            }
+            .disabled(bridge.installationRunning || bridge.powerPointPluginChecking)
+
+            if bridge.wordOfficeAccessRequired {
+                Button(skillText("允许访问 Office 文件夹…", "Allow access to Office folder…")) { bridge.chooseWordOfficeDirectory() }
+                    .disabled(bridge.installationRunning || bridge.powerPointPluginChecking)
+            }
+
+            HStack {
+                Button(skillText("选择 PowerPoint 应用…", "Choose PowerPoint…")) { bridge.choosePowerPointApplication() }
+            }
+            .controlSize(.small)
+            .disabled(bridge.installationRunning || bridge.powerPointPluginChecking)
+
+            Text(skillText("保存演示文稿并退出 PowerPoint 后安装。重新打开 PowerPoint 即可使用 Equation Lab 顶栏。",
+                           "Save your presentations and quit PowerPoint before installing. Reopen PowerPoint to use the Equation Lab ribbon."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .workbenchCard(cornerRadius: WorkbenchMetrics.panelCornerRadius, elevated: true)
     }
 
     private var wordInstallation: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 12) {
-                OfficeProductLabel(bridge: bridge, product: .word).font(.headline)
-                if bridge.wordApplicationPath.isEmpty {
-                    Text(bridge.t("没有找到桌面版 Microsoft Word。请安装 Word，或选择它的实际位置。"))
-                        .foregroundStyle(.secondary)
-                } else {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                OfficeProductLabel(bridge: bridge, product: .word)
+                    .font(.system(size: 14.5, weight: .semibold))
+                Text(skillText("主力推荐", "Recommended"))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.10), in: Capsule(style: .continuous))
+                Spacer(minLength: 0)
+            }
+
+            if bridge.wordApplicationPath.isEmpty {
+                Text(bridge.t("没有找到桌面版 Microsoft Word。请安装 Word，或选择它的实际位置。"))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
                     Text("Microsoft Word \(bridge.wordApplicationVersion)")
-                    Text(bridge.wordApplicationPath).font(.caption).foregroundStyle(.secondary)
+                        .font(.system(size: 12.5, weight: .medium))
+                    Text(bridge.wordApplicationPath)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                 }
-                Text(bridge.t("固定顶栏、公式插入与双击编辑、编号和引用。按照窗口提示完成安装即可。"))
+            }
+
+            Text(bridge.t("固定顶栏、公式插入与双击编辑、编号和引用。按照窗口提示完成安装即可。"))
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if bridge.wordPluginSetupPending {
+                Text(bridge.t("App 已安装，Word 插件尚未配置。按提示允许访问 Word 文件夹后，点击安装插件。"))
+                    .font(.callout)
+                    .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
-                if bridge.wordPluginSetupPending {
-                    Text(bridge.t("App 已安装，Word 插件尚未配置。按提示允许访问 Word 文件夹后，点击安装插件。"))
-                        .font(.callout)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Text(bridge.t(bridge.nativeWordStatus)).font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    Button(bridge.wordPluginInstallationPending ? (bridge.language.usesEnglish ? "Continue Word plugin setup…" : "继续安装 / 更新 Word 插件…") : bridge.t("安装 / 更新 Word 插件…")) { bridge.installWordPlugin() }
-                        .buttonStyle(.borderedProminent)
-                    Button(bridge.t("检查连接")) { bridge.verifyWordPlugin(showResult: true) }
-                    Button(bridge.t("移除…")) { bridge.uninstallWordPlugin() }
-                }
-                .disabled(bridge.installationRunning)
-                if bridge.wordOfficeAccessRequired {
-                    Button(bridge.t("允许访问 Word 文件夹…")) { bridge.chooseWordOfficeDirectory() }
-                        .disabled(bridge.installationRunning)
-                }
-                HStack {
-                    Button(skillText("复制连接诊断", "Copy connection diagnostics")) { bridge.copyWordConnectionDiagnostics() }
-                        .disabled(bridge.copyingWordDiagnostics)
-                        .help(skillText("仅复制版本与连接状态。", "Copies only versions and connection status."))
-                    Button(bridge.t("选择 Word 应用…")) { bridge.chooseWordApplication() }
-                }
-                .controlSize(.small)
-                .disabled(bridge.installationRunning)
-                Text(skillText("保存文档并退出 Word 后安装。重新打开 Word，即可使用 Equation Lab 顶栏。",
-                               "Save your documents and quit Word before installing. Reopen Word to use the Equation Lab ribbon."))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
+            }
+
+            Text(bridge.t(bridge.nativeWordStatus))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Button(bridge.wordPluginInstallationPending ? (bridge.language.usesEnglish ? "Continue Word plugin setup…" : "继续安装 / 更新 Word 插件…") : bridge.t("安装 / 更新 Word 插件…")) { bridge.installWordPlugin() }
+                    .buttonStyle(.borderedProminent)
+                Button(bridge.t("检查连接")) { bridge.verifyWordPlugin(showResult: true) }
+                Button(bridge.t("移除…")) { bridge.uninstallWordPlugin() }
+            }
+            .disabled(bridge.installationRunning)
+
+            if bridge.wordOfficeAccessRequired {
+                Button(bridge.t("允许访问 Word 文件夹…")) { bridge.chooseWordOfficeDirectory() }
+                    .disabled(bridge.installationRunning)
+            }
+
+            HStack(spacing: 8) {
+                Button(skillText("复制连接诊断", "Copy connection diagnostics")) { bridge.copyWordConnectionDiagnostics() }
+                    .disabled(bridge.copyingWordDiagnostics)
+                    .help(skillText("仅复制版本与连接状态。", "Copies only versions and connection status."))
+                Button(bridge.t("选择 Word 应用…")) { bridge.chooseWordApplication() }
+            }
+            .controlSize(.small)
+            .disabled(bridge.installationRunning)
+
+            Text(skillText("保存文档并退出 Word 后安装。重新打开 Word，即可使用 Equation Lab 顶栏。",
+                           "Save your documents and quit Word before installing. Reopen Word to use the Equation Lab ribbon."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .workbenchCard(cornerRadius: WorkbenchMetrics.panelCornerRadius, elevated: true)
     }
 
     @ViewBuilder
     private var sheetHeader: some View {
-        HStack(spacing: 8) {
-            if showsSkillFirst {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.purple)
-                    .accessibilityHidden(true)
-                Text(skillText("AI Skill 与 Office 插件", "AI Skill & Office Plugins"))
+        HStack(spacing: 9) {
+            if showingAI {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.purple.opacity(colorScheme == .dark ? 0.22 : 0.12))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.purple.opacity(colorScheme == .dark ? 0.30 : 0.20), lineWidth: 0.6)
+                        }
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.purple)
+                }
+                .frame(width: 32, height: 32)
+                .accessibilityHidden(true)
+
+                Text(skillText("AI 与 Agent 接入中心", "AI & Agent Integrations"))
             } else {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     if let wordImage = WorkbenchArtwork.word {
                         Image(nsImage: wordImage)
                             .resizable()
                             .renderingMode(.original)
                             .scaledToFit()
-                            .frame(width: 21, height: 21)
+                            .frame(width: 22, height: 22)
                     } else {
                         Image(systemName: "doc.text")
                             .foregroundStyle(.tint)
                             .font(.system(size: 16, weight: .semibold))
-                            .frame(width: 21, height: 21)
+                            .frame(width: 22, height: 22)
                     }
                     if let pptImage = WorkbenchArtwork.powerpoint {
                         Image(nsImage: pptImage)
                             .resizable()
                             .renderingMode(.original)
                             .scaledToFit()
-                            .frame(width: 21, height: 21)
+                            .frame(width: 22, height: 22)
                     } else {
                         Image(systemName: "play.rectangle.fill")
                             .foregroundStyle(.orange)
                             .font(.system(size: 16, weight: .semibold))
-                            .frame(width: 21, height: 21)
+                            .frame(width: 22, height: 22)
                     }
                 }
                 .accessibilityHidden(true)
                 Text(skillText("Office 插件", "Office Plugins"))
             }
         }
-        .font(.title2.bold())
+        .font(.system(size: 18, weight: .semibold))
     }
 
     private func skillText(_ chinese: String, _ english: String) -> String {

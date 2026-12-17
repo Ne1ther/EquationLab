@@ -80,7 +80,20 @@ final class NativeTextInputMonitor: ObservableObject {
     }
 }
 
+extension EquationSelectionStyle {
+    var shortcut: KeyboardShortcut? {
+        switch self {
+        case .mathrm: KeyboardShortcut("r", modifiers: [.command, .option])
+        case .mathbf: KeyboardShortcut("b")
+        case .mathit: KeyboardShortcut("i")
+        case .boldsymbol: KeyboardShortcut("b", modifiers: [.command, .shift])
+        case .default, .mixed: nil
+        }
+    }
+}
+
 struct WorkbenchCommands: Commands {
+    static let rulerShortcut = KeyboardShortcut("r", modifiers: [.command, .shift])
     @ObservedObject var bridge: DesktopBridge
     @ObservedObject var updater: AppUpdater
     @ObservedObject private var appearanceState: InterfaceAppearanceState
@@ -121,8 +134,26 @@ struct WorkbenchCommands: Commands {
         }
         CommandGroup(after: .saveItem) {
             Menu(bridge.t("导出公式图像")) {
-                ForEach(["svg", "pdf", "png"], id: \.self) { format in Button(format.uppercased() + "…") { bridge.action("exportGraphic", ["format": format]) }.disabled(!bridge.state.canExport || bridge.state.busy) }
+                Button(bridge.t("导出公式图像…")) { bridge.showExportGraphic = true }
+                    .keyboardShortcut("e", modifiers: [.command, .option])
+                    .disabled(!bridge.state.canExport || bridge.state.busy)
+                Divider()
+                ForEach(ExportGraphicFormat.vectorFormats) { format in
+                    Button(format.displayName + "…") {
+                        bridge.action("exportGraphic", ["format": format.rpcFormat, "fileExtension": format.defaultFileExtension])
+                    }
+                    .disabled(!bridge.state.canExport || bridge.state.busy)
+                }
+                Divider()
+                ForEach(ExportGraphicFormat.rasterFormats) { format in
+                    Button(format.displayName + "…") {
+                        bridge.action("exportGraphic", ["format": format.rpcFormat, "fileExtension": format.defaultFileExtension, "dpi": 600])
+                    }
+                    .disabled(!bridge.state.canExport || bridge.state.busy)
+                }
             }
+            Divider()
+            Toggle(bridge.t("草稿与未保存提醒"), isOn: $bridge.draftPromptsEnabled)
             Divider()
             Button(bridge.t("关闭窗口")) { bridge.editorWindow?.performClose(nil) }.keyboardShortcut("w")
         }
@@ -170,7 +201,8 @@ struct WorkbenchCommands: Commands {
             Button(bridge.t("复制公式图片")) { bridge.action("click", ["id": "copy-png"]) }.disabled(bridge.state.busy || !bridge.state.canExport)
         }
         CommandGroup(after: .sidebar) {
-            Button(bridge.t(bridge.showRuler ? "隐藏标尺" : "显示标尺")) { bridge.showRuler.toggle() }.keyboardShortcut("r", modifiers: [.command, .option])
+            Button(bridge.t(bridge.showRuler ? "隐藏标尺" : "显示标尺")) { bridge.showRuler.toggle() }
+                .keyboardShortcut(Self.rulerShortcut)
             Button(bridge.t(bridge.showInspector ? "隐藏检查器" : "显示检查器")) { bridge.showInspector.toggle() }
                 .keyboardShortcut("i", modifiers: [.command, .option])
             Button(bridge.t("数学键盘")) { bridge.action("click", ["id": "keyboard"]) }.disabled(bridge.state.busy)
@@ -223,6 +255,17 @@ struct WorkbenchCommands: Commands {
 
     @CommandsBuilder private var commandsPart3: some Commands {
         CommandMenu(bridge.t("格式")) {
+            Menu(bridge.t("选中字符样式")) {
+                ForEach(EquationSelectionStyle.choices, id: \.self) { style in
+                    Button(bridge.t(style == .default ? "恢复默认" : style.titleKey)) {
+                        guard !NativeTextInputMonitor.isNativeTextInput(NSApp?.keyWindow?.firstResponder) else { return }
+                        bridge.applySelectionStyle(style)
+                    }
+                    .keyboardShortcut(style.shortcut)
+                }
+            }
+            .disabled(!bridge.state.canStyleSelection || textFocus.isNativeTextFocused)
+            Divider()
             Button(bridge.t("字体与样式…")) { bridge.inspectorTab = .style; bridge.showInspector = true }
             Button(bridge.t("定义字号…")) { bridge.inspectorTab = .style; bridge.showInspector = true }
             Button(bridge.t("定义间距…")) { bridge.inspectorTab = .spacing; bridge.showInspector = true }
@@ -348,7 +391,9 @@ struct CommandSearch: View {
             ("letters", "全部字母", "character.book.closed.fill"),
             ("favorite", favorite.favoriteActionTitle, favorite.currentEquationFavorited ? "star.fill" : "star"),
             ("copyLatex", "复制 LaTeX", "doc.on.doc"),
-            ("copyPNG", "复制公式图片", "photo"), ("office-plugins", "安装 / 管理 Office 插件", "puzzlepiece.extension"), ("install", "安装 / 更新 Word 插件", "puzzlepiece.extension"),
+            ("copyPNG", "复制公式图片", "photo"),
+            ("exportGraphic", "导出公式图像…", "photo.on.rectangle.angled"),
+            ("office-plugins", "安装 / 管理 Office 插件", "puzzlepiece.extension"), ("install", "安装 / 更新 Word 插件", "puzzlepiece.extension"),
             ("compatibility", "兼容性说明", "info.circle")
         ]
     }
@@ -359,7 +404,7 @@ struct CommandSearch: View {
         if bridge.state.busy && !["fonts", "spacing", "document", "letters", "compatibility", "office-plugins"].contains(id) { return false }
         return switch id {
         case "new", "open": !bridge.wordSessionActive
-        case "save", "copyPNG": bridge.state.canExport && !bridge.state.busy
+        case "save", "copyPNG", "exportGraphic": bridge.state.canExport && !bridge.state.busy
         case "favorite": bridge.favoriteToggleStore.snapshot.canToggleFavorite
         case "copyLatex": !bridge.state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case "install": !bridge.installationRunning
@@ -425,7 +470,16 @@ struct CommandSearch: View {
                         }
                     }
                 }
-                if results.isEmpty { Text(bridge.t("没有匹配的现有命令")).foregroundStyle(.secondary) }
+                if results.isEmpty {
+                    WorkbenchEmptyStateCard(
+                        icon: "magnifyingglass",
+                        tint: .secondary,
+                        title: bridge.t("没有匹配的现有命令"),
+                        subtitle: "",
+                        compact: true
+                    )
+                    .listRowSeparator(.hidden)
+                }
             }.listStyle(.inset)
         }.frame(width: 560, height: 480).onAppear { focused = true }
     }
@@ -463,6 +517,7 @@ struct CommandSearch: View {
         case "favorite": bridge.toggleCurrentFavorite(bridge.favoriteToggleStore.snapshot)
         case "copyLatex": bridge.action("click", ["id": "copy-latex"])
         case "copyPNG": bridge.action("click", ["id": "copy-png"])
+        case "exportGraphic": bridge.exportGraphicPending = true
         case "install": bridge.installWordPlugin()
         case "office-plugins": bridge.showOfficePlugins = true
         default: bridge.showCompatibility = true

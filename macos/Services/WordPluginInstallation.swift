@@ -264,7 +264,7 @@ extension DesktopBridge {
                 return
             }
             guard self.wordHostProbeGeneration == verifyGeneration else { return }
-            self.refreshWordApplicationAsync { [weak self] found in
+            self.refreshWordApplicationAsync(expectedGeneration: verifyGeneration) { [weak self] found in
                 guard let self else { return }
                 if self.installationRunning {
                     if self.wordHostProbeGeneration == verifyGeneration {

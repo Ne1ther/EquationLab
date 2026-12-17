@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';import {readFile,writeFile,stat,access} from 'node:fs/promises';import JSZip from 'jszip';
-import {checkedWordSnapshotZip} from '../src/word-snapshot.mjs';import {inspectDocx,createDocx,hash,compactInlineForEdit} from '../src/document.mjs';import {inspectOle} from '../src/native.mjs';import {nativeSessionOperation} from '../src/word-native-session.mjs';
+import {checkedWordSnapshotZip} from '../src/word-snapshot.mjs';import {inspectDocx,createDocx,flatOpc,hash,compactInlineForEdit} from '../src/document.mjs';import {inspectOle} from '../src/native.mjs';import {nativeSessionOperation} from '../src/word-native-session.mjs';
 import {desktopRequest,documentSnapshotCacheStats} from '../src/desktop-rpc.mjs';
 import {nativePdf} from '../src/font-renderer.mjs';
 const source=await readFile(new URL('../docs/examples/equation-lab-30-formulas.docx',import.meta.url)),original=await inspectDocx(source),zip=await JSZip.loadAsync(source),compact=new JSZip();
@@ -71,6 +71,72 @@ async function close(ticket){
  await nativeSessionOperation('native-cancel',{ticket}).catch(()=>{});
  await nativeSessionOperation('native-poll',{ticket}).catch(()=>{});
 }
+
+test('Saved cursor insertion keeps header and footnote equations outside the body count',async t=>{
+ const call=localService(t),archive=await JSZip.loadAsync(bytes);
+ const namespaces='xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+ const equation='<w:p><w:r><w:object><o:OLEObject ProgID="Equation.DSMT4" r:id="rEquation"/></w:object></w:r></w:p>';
+ const main=await archive.file('word/document.xml').async('string');
+ archive.file('word/document.xml',main.replace(/<w:sectPr[^>]*>/,'<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>$&<w:headerReference w:type="default" r:id="rHeader"/>'),{createFolders:false});
+ let relationships=await archive.file('word/_rels/document.xml.rels').async('string');
+ let types=await archive.file('[Content_Types].xml').async('string');
+ for(const [part,kind,id,xml] of [['header1','header','rHeader',`<w:hdr ${namespaces}>${equation}</w:hdr>`],['footnotes','footnotes','rFootnotes',`<w:footnotes ${namespaces}><w:footnote w:id="1">${equation}</w:footnote></w:footnotes>`]]){
+  relationships=relationships.replace('</Relationships>',`<Relationship Id="${id}" Target="${part}.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/${kind}"/></Relationships>`);
+  types=types.replace('</Types>',`<Override PartName="/word/${part}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}+xml"/></Types>`);
+  archive.file(`word/${part}.xml`,xml,{createFolders:false});
+  archive.file(`word/_rels/${part}.xml.rels`,`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rEquation" Target="embeddings/${part}.bin" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject"/></Relationships>`,{createFolders:false});
+  archive.file(`word/embeddings/${part}.bin`,original.objects[0].ole,{createFolders:false});
+ }
+ archive.file('word/_rels/document.xml.rels',relationships,{createFolders:false});
+ archive.file('[Content_Types].xml',types,{createFolders:false});
+ const input=body(0),document={...input.document,index:-1,ooxml:await archive.generateAsync({type:'base64',compression:'DEFLATE'})};
+ const {ticket}=await nativeSessionOperation('native-insert-open',{session:input.session,acknowledgement:true,document,layout:{mode:'inline'}});
+ t.after(()=>close(ticket));
+ const read=await call('wordSessionRead',{ticket});
+ assert.equal(read.documentContext.count,30);assert.equal(read.objects.length,30);
+ assert.equal(read.documentToolObjects.length,32);assert.equal(read.activeIndex,null);
+});
+
+test('Saved cursor insertion tolerates InlineShapes drift without loosening edit or anchor checks',async t=>{
+ const call=localService(t),archive=await JSZip.loadAsync(bytes);
+ const main=await archive.file('word/document.xml').async('string');
+ // The text box is in the main XML part but outside Word's body InlineShapes.
+ const box=`<w:p><w:r><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:object><o:OLEObject ProgID="Equation.DSMT4" r:id="${original.objects[0].element.getAttribute('r:id')}"/></w:object></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>`;
+ archive.file('word/document.xml',main.replace('<w:sectPr',box+'<w:sectPr'),{createFolders:false});
+ const input=body(0);
+ input.document.ooxml=await archive.generateAsync({type:'base64',compression:'DEFLATE'});
+ const open=(patch,id=String(session++))=>nativeSessionOperation('native-insert-open',{session:id,acknowledgement:true,document:{...input.document,index:-1,...patch},layout:{mode:'inline'}});
+ const insertionAfter={index:0,nativeSha256:original.objects[0].nativeSha256};
+ await assert.rejects(nativeSessionOperation('native-open',input),/equation count/);
+ await assert.rejects(open({insertionAfter}),/equation count/);
+ await assert.rejects(open({insertionAfter:{...insertionAfter,nativeSha256:original.objects[1].nativeSha256}}),/anchor/);
+ await assert.rejects(open({insertionAfter:null}),/anchor/);
+ await assert.rejects(open({ooxml:input.document.ooxml+'!'}),/Invalid saved Word snapshot/);
+ const id=String(session++),{ticket}=await open({},id);
+ t.after(()=>close(ticket));
+ const read=await call('wordSessionRead',{ticket});
+ assert.equal(read.insertion,true);assert.equal(read.activeIndex,null);
+ assert.equal(read.documentContext.count,31);assert.equal(read.objects.length,31);
+ const latex='a+b',preview=await call('validate',{latex,previewOnly:true});
+ await call('wordSessionInsert',{ticket,input:read.activePath,layout:read.insertionLayout,latex});
+ const result=await nativeSessionOperation('native-poll',{ticket});
+ assert.equal(result.state,'complete');assert.equal(hash(Buffer.from(result.native,'base64')),preview.nativeSha256);
+ assert.equal((await inspectDocx(Buffer.from(result.docx,'base64'))).objects.length,1);
+ assert.equal((await nativeSessionOperation('native-ack',{ticket,session:id,ok:true})).state,'committed');
+ const other=await open({count:32});
+ t.after(()=>close(other.ticket));
+ assert.equal(other.documentContext.count,31);
+});
+
+test('A cursor snapshot upgrade still requires the original live count and a complete directory',async t=>{
+ const input=body(0),document={...input.document,index:-1};
+ const cursor={...document,scope:'insertion',encoding:undefined,ooxml:await flatOpc(await createDocx([]))};
+ const {ticket}=await nativeSessionOperation('native-insert-open',{session:input.session,acknowledgement:true,document:cursor,layout:{mode:'inline'}});
+ t.after(()=>close(ticket));
+ const enrich=count=>nativeSessionOperation('native-enrich',{ticket,session:input.session,initialSnapshot:cursor.snapshot,document:{...document,snapshot:2,count}});
+ await assert.rejects(enrich(29),/changed while loading/);
+ assert.deepEqual(await enrich(30),{ok:true});
+});
 
 test('directory limits references to the main story while the full snapshot keeps header and damaged rows',async t=>{
  const call=localService(t),input=body(0),archive=await JSZip.loadAsync(bytes);
