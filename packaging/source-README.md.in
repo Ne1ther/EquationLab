@@ -18,6 +18,8 @@
 <p align="center">
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.0/Equation-Lab-0.9.0.pkg"><strong>⬇ 下载 v0.9.0 安装包（build 127）</strong></a>
   &nbsp;·&nbsp;
+  <a href="#搭配无头-climcp-server-与本地-ai-skill-使用">⌨ 无头 CLI / MCP</a>
+  &nbsp;·&nbsp;
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4">▶ 29 秒演示</a>
   &nbsp;·&nbsp;
   <a href="docs/examples/equation-lab-30-formulas.docx">30 公式示例</a>
@@ -30,7 +32,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/preview/workbench-0.8.2.png" alt="Equation Lab 0.8.2 深色模式工作台，显示新版双色组件库图标、智能深炭底排版预览、三态外观切换与 30 公式实时侧栏" width="100%">
+  <img src="docs/preview/workbench-0.9.0.png" alt="Equation Lab 0.9.0 深色模式工作台：横纹字标、双色组件库图标、2×2 场景字号预设、底部 4 模式视图切换与 30 公式实时侧栏" width="100%">
 </p>
 
 > [!NOTE]
@@ -56,8 +58,8 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>文档预检与批量整理</strong><br><br>
-      打开右侧 <strong>文档 → 文档检查与批量处理</strong>，一次排查全文编号、断开引用、锁定字段与混用格式；把当前公式的字体、字号、间距或编号格式按范围批量应用，或存为文档样式预设。先看逐项预检结果，再<strong>另存 Word 副本</strong>，在 Word 打开副本点<strong>更新编号</strong>即可重算。<br><br>
+      <strong>文档预检、行内防撑行与批量整理</strong><br><br>
+      打开右侧 <strong>文档 → 文档检查与批量处理</strong>，一次排查全文编号、断开引用、锁定字段与混用格式；新建行内公式默认启用<strong>行内紧凑防撑行</strong>（减少 Word 1.5 倍行距被撑开），也可一键<strong>瘦身全文旧行内公式</strong>，或批量统一字体、字号、间距与编号格式。先看逐项预检结果，再<strong>另存 Word 副本</strong>，在 Word 打开副本点<strong>更新编号</strong>即可重算。<br><br>
       <a href="docs/document-tools.md">文档工具详细用法</a>
     </td>
     <td width="50%" valign="top">
@@ -85,15 +87,25 @@
 ## 界面与演示
 
 <p align="center">
-  <a href="docs/preview/workbench-light-0.8.2.png"><img src="docs/preview/workbench-light-0.8.2.png" alt="Equation Lab 0.8.2 浅色模式工作台" width="100%"></a><br>
-  <sub><strong>浅色模式工作台</strong> · 支持跟随系统 / 浅色 / 深色三态外观，排版预览支持浅底与深炭底智能暗墨适配</sub>
+  <a href="docs/preview/workbench-light-0.9.0.png"><img src="docs/preview/workbench-light-0.9.0.png" alt="Equation Lab 0.9.0 浅色模式工作台与新版文档面板" width="100%"></a><br>
+  <sub><strong>浅色模式工作台 &amp; 文档编排面板</strong> · 支持跟随系统 / 浅色 / 深色三态外观，右侧集成公式编号、行内紧凑防撑行与批量文档工具</sub>
 </p>
 
 <table>
   <tr>
     <td width="50%" valign="top" align="center">
-      <a href="docs/preview/word-ribbon-0.7.4.png"><img src="docs/preview/word-ribbon-0.7.4.png" alt="Equation Lab 在 Word for Mac 中的功能区" width="100%"></a><br>
-      <sub><strong>Word for Mac 功能区</strong> · 插入公式、左右编号、交叉引用与一键更新编号</sub>
+      <a href="docs/preview/word-ribbon-0.9.0.png"><img src="docs/preview/word-ribbon-0.9.0.png" alt="Equation Lab 0.9.0 在 Word for Mac 中的 Kubai 线性双色功能区" width="100%"></a><br>
+      <sub><strong>Word for Mac 功能区（新版 Kubai 线性双色）</strong> · 7 大 13 小齐整排版，插入公式、交叉引用与一键更新编号</sub>
+    </td>
+    <td width="50%" valign="top" align="center">
+      <a href="docs/preview/ai-integration-0.9.0.png"><img src="docs/preview/ai-integration-0.9.0.png" alt="Equation Lab 0.9.0 AI 与 Agent 接入中心" width="100%"></a><br>
+      <sub><strong>AI 与 Agent 接入中心</strong> · 一键同步 5 家客户端 Skill、安装无头 CLI 与复制标准 MCP 配置</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top" align="center">
+      <a href="docs/preview/export-image-0.9.0.png"><img src="docs/preview/export-image-0.9.0.png" alt="Equation Lab 0.9.0 导出公式图像弹窗（6 格式）" width="100%"></a><br>
+      <sub><strong>导出公式图像（⌥⌘E）</strong> · 矢量 PDF / SVG / EPS 与高分 PNG / TIFF / JPEG，支持透明底与紧凑边框</sub>
     </td>
     <td width="50%" valign="top" align="center">
       <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4"><img src="docs/preview/demo-0.7.4.jpg" alt="观看 29 秒实操演示" width="100%"></a><br>
@@ -103,7 +115,7 @@
 </table>
 
 <p align="center">
-  <a href="docs/preview/README.md">查看更多实际截图（深浅色工作台、实拍对比、模板库、字母库、30 公式样稿）→</a>
+  <a href="docs/preview/README.md">查看更多实际截图（v0.9.0 全套、三方实拍对比、模板库、字母库、历史版本）→</a>
 </p>
 
 ---
@@ -122,7 +134,26 @@
 
 ## 搭配无头 CLI、MCP Server 与本地 AI Skill 使用
 
-在 App 工具栏打开 **AI → AI 与 Agent 集成…**，可以一键安装或更新共享 Skill（`~/.agents/skills/equation-lab`）、复制标准 **MCP Server** 配置，或直接调用打包好的无头命令行 `equationlab`（也可从 Release 页面单独下载免 GUI 的原生 / 便携无头包）。支持处理**已保存的 `.docx` 文件**（检查、单进程批量排版、新建公式并另存新副本）、通过 `inspect-pptx` 盘点 `.pptx` 演示文稿中的公式，以及导出 6 种格式的公式图像；在 Word 光标处插入或编辑未保存文档，直接用 Word 插件即可。
+无头命令行 `equationlab` 与标准 `stdio` **MCP Server** 随桌面 App 内置，也同步托管在 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.0) 的独立压缩包里，无需打开桌面窗口即可批量处理已保存的 `.docx` / `.pptx` 或导出 6 种格式公式图片：
+
+- **已装桌面版（最省事）**：在工具栏打开 **AI → AI 与 Agent 接入中心…**，一键安装 `~/.local/bin/equationlab`、同步共享 Skill（`~/.agents/skills/equation-lab`）并复制各客户端 MCP 配置。
+- **免装 GUI 独立下载（托管于 GitHub Releases，需 Node.js 24+）**：
+  - [⬇ macOS Apple Silicon 原生无头包（含原生渲染与 6 格式导出）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.0/equation-lab-headless-0.9.0-darwin-arm64.tar.gz)
+  - [⬇ 跨平台便携无头包（Linux / Windows / CI 检查与批改）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.0/equation-lab-headless-0.9.0-portable.tar.gz)
+
+```sh
+# 1. 下载并解压 macOS 原生无头包（跨平台请换成 portable.tar.gz）
+mkdir -p ~/.local/share/equationlab ~/.local/bin
+curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.0/equation-lab-headless-0.9.0-darwin-arm64.tar.gz \
+  | tar -xz --strip-components=1 -C ~/.local/share/equationlab
+ln -sf ~/.local/share/equationlab/bin/equationlab ~/.local/bin/equationlab
+
+# 2. 自检、查看文档公式、批量统一字号并瘦身行内公式，或启动 stdio MCP Server
+equationlab doctor
+equationlab inspect paper.docx --summary
+equationlab format paper.docx --preset gb-thesis --compact-inline --out paper-12pt.docx
+equationlab mcp
+```
 
 | 客户端 | 接入方式 | 调用方式 |
 | --- | --- | --- |

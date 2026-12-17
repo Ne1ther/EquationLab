@@ -1,24 +1,44 @@
 # 演示与实际截图 · Demo and screenshots
 
-## Equation Lab 0.8.3 · build 121
+## Equation Lab 0.9.0 · build 127
+
+![Equation Lab 0.9.0 深色模式工作台](workbench-0.9.0.png)
+
+深色模式工作台：横纹 `Equation Lab` 字标、16×16 双色组件图标、2×2 场景字号预设、底部 4 模式视图切换（双栏 / 仅预览 / 仅源码 / 专注画布）、自动深浅色排版预览与 30 公式实时侧栏。
+
+Dark-mode workbench: striped `Equation Lab` wordmark, 16×16 duotone component icons, 2×2 scene size presets, 4-mode canvas dock (Split / Preview / Source / Focus), adaptive preview backdrop, and live 30-equation sidebar.
+
+![Equation Lab 0.9.0 浅色模式工作台](workbench-light-0.9.0.png)
+
+浅色模式工作台与新版「文档」编排面板：整合当前公式编号、行内紧凑防撑行开关与文档预检/批量样式工具。
+
+Light-mode workbench and refreshed Document inspector: unified equation numbering badge, Compact inline box toggle, and document audit/batch tools.
+
+![Equation Lab 0.9.0 Word for Mac Kubai 线性双色功能区](word-ribbon-0.9.0.png)
+
+Word for Mac 功能区：新版 Kubai 线性双色图标 + 原版 `e²` 主按钮，7 大 13 小齐整排版（无落单列）。
+
+Word for Mac ribbon: Kubai line-duo icons with the original `e²` main button in a balanced 7-large / 13-small layout.
+
+![Equation Lab 0.9.0 AI 与 Agent 接入中心](ai-integration-0.9.0.png)
+
+AI 与 Agent 接入中心：一键同步 5 家客户端共享 Skill、安装无头命令行 `equationlab` 与复制标准 `stdio` MCP 配置。
+
+AI & Agent Integration Hub: one-click Skill sync across 5 clients, headless `equationlab` CLI setup, and ready-to-copy `stdio` MCP config.
+
+![Equation Lab 0.9.0 导出公式图像（6 格式）](export-image-0.9.0.png)
+
+导出公式图像（`⌥⌘E`）：支持矢量 PDF / SVG / EPS 与最高 1200 DPI 的 PNG / TIFF / JPEG，支持透明/纯白背景与紧凑边框。
+
+Export Equation Graphic (`⌥⌘E`): vector PDF / SVG / EPS and up to 1200 DPI PNG / TIFF / JPEG with transparent/white backdrop and compact bounds.
+
+## 同文档 12 pt 真机三方实拍对比 · Same-document 12 pt layout comparison
 
 ![同文档 12 pt 真机三方实拍对比（0.8.3）](word-comparison-0.8.3.png)
 
-同文档 12 pt Word 原生 PDF（300 DPI）实拍对比：左为 Word 原生公式（OMML · Cambria Math），中为 Windows 原版 MathType 7.8（WMF+OLE），右为 Equation Lab v0.8.3（内置开源 STIXTwoMath 直立光学大号积分号，修复分式/根式双重缩字与基线偏移，底层标准 `Equation.DSMT4` 原生对象，可发给 Windows MathType 双击继续编辑）。
+同文档 12 pt Word 原生 PDF（300 DPI）实拍对比：左为 Word 原生公式（OMML · Cambria Math），中为 Windows 原版 MathType 7.8（WMF+OLE），右为 Equation Lab（内置开源 STIXTwoMath 直立光学大号积分号，底层标准 `Equation.DSMT4` 原生对象，可发给 Windows MathType 双击继续编辑）。
 
-Same-document 12 pt Word native PDF (300 DPI) comparison: Word native OMML (Cambria Math) on the left, Windows MathType 7.8 (WMF+OLE) in the middle, and Equation Lab v0.8.3 on the right (bundled STIXTwoMath upright optical integrals, fixed fraction/radical scaling and baseline alignment; standard `Equation.DSMT4` native objects editable in Windows MathType).
-
-![Equation Lab 深色模式工作台](workbench-0.8.2.png)
-
-深色模式工作台：6 大双色组件库图标、Word 排版预览深炭底智能暗墨适配、顶部跟随系统 / 浅色 / 深色三态外观按钮与 30 公式实时侧栏。
-
-Dark-mode workbench: custom duotone component library icons, smart charcoal dark-backdrop preview, three-way System / Light / Dark appearance toggle, and live 30-equation sidebar.
-
-![Equation Lab 浅色模式工作台](workbench-light-0.8.2.png)
-
-浅色模式工作台：AppKit 原生浅色外观与编辑画布、侧栏、检查器完整联动。
-
-Light-mode workbench: native AppKit light appearance synced across the canvas, sidebar, and inspector.
+Same-document 12 pt Word native PDF (300 DPI) comparison: Word native OMML (Cambria Math) on the left, Windows MathType 7.8 (WMF+OLE) in the middle, and Equation Lab on the right (bundled STIXTwoMath upright optical integrals; standard `Equation.DSMT4` native objects editable in Windows MathType).
 
 [下载演示所用的 30 公式 Word 文档](../examples/equation-lab-30-formulas.docx) · [PDF](../examples/equation-lab-30-formulas.pdf)
 
@@ -26,6 +46,10 @@ Light-mode workbench: native AppKit light appearance synced across the canvas, s
 <summary>旧版截图与视频 · Earlier screenshots and video</summary>
 
 ## Equation Lab 0.8.2 · build 120
+
+![Equation Lab 0.8.2 深色模式工作台](workbench-0.8.2.png)
+
+![Equation Lab 0.8.2 浅色模式工作台](workbench-light-0.8.2.png)
 
 ![同文档 12 pt 真机三方实拍对比（0.8.2）](word-comparison-0.8.2.png)
 

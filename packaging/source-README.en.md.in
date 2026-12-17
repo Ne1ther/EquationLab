@@ -18,6 +18,8 @@
 <p align="center">
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.0/Equation-Lab-0.9.0.pkg"><strong>⬇ Download v0.9.0 Installer (build 127)</strong></a>
   &nbsp;·&nbsp;
+  <a href="#using-the-headless-cli-mcp-server--local-ai-skill">⌨ Headless CLI / MCP</a>
+  &nbsp;·&nbsp;
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4">▶ 29s Walkthrough</a>
   &nbsp;·&nbsp;
   <a href="docs/examples/equation-lab-30-formulas.docx">30-Equation Sample</a>
@@ -30,7 +32,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/preview/workbench-0.8.2.png" alt="Equation Lab 0.8.2 dark-mode workbench showing duotone component icons, smart charcoal dark-backdrop preview, three-way appearance menu, and live 30-equation sidebar" width="100%">
+  <img src="docs/preview/workbench-0.9.0.png" alt="Equation Lab 0.9.0 dark-mode workbench showing striped wordmark, duotone component icons, 2x2 size presets, 4-mode canvas dock, and live 30-equation sidebar" width="100%">
 </p>
 
 > [!NOTE]
@@ -56,8 +58,8 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>Batch checks &amp; document-copy tools</strong><br><br>
-      Open <strong>Document → Document checks and batch tools</strong> to audit equation numbers, broken references, locked fields, and mixed styles. Apply the current equation’s fonts, sizes, spacing, or numbering format across a chosen scope, or save a document style preset. Review the per-item preflight first, then <strong>save a new Word copy</strong> and run <strong>Update Numbers</strong> in Word.<br><br>
+      <strong>Batch checks, compact inline spacing &amp; copy tools</strong><br><br>
+      Open <strong>Document → Document checks and batch tools</strong> to audit equation numbers, broken references, locked fields, and mixed styles. New inline equations enable <strong>Compact inline box</strong> by default to reduce 1.5x line-spacing stretching in Word, and you can batch-compact existing inline equations or unify fonts, sizes, spacing, and numbering in a new Word copy after inspecting the per-item preflight.<br><br>
       <a href="docs/document-tools.md">Document tools guide</a>
     </td>
     <td width="50%" valign="top">
@@ -85,15 +87,25 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
 ## Screenshots & walkthrough
 
 <p align="center">
-  <a href="docs/preview/workbench-light-0.8.2.png"><img src="docs/preview/workbench-light-0.8.2.png" alt="Equation Lab 0.8.2 light-mode workbench" width="100%"></a><br>
-  <sub><strong>Light-mode workbench</strong> · System / Light / Dark appearance with light and smart charcoal dark-backdrop preview</sub>
+  <a href="docs/preview/workbench-light-0.9.0.png"><img src="docs/preview/workbench-light-0.9.0.png" alt="Equation Lab 0.9.0 light-mode workbench and Document inspector" width="100%"></a><br>
+  <sub><strong>Light-mode workbench &amp; Document inspector</strong> · System / Light / Dark appearance with equation numbering, Compact inline box toggle, and batch document tools</sub>
 </p>
 
 <table>
   <tr>
     <td width="50%" valign="top" align="center">
-      <a href="docs/preview/word-ribbon-0.7.4.png"><img src="docs/preview/word-ribbon-0.7.4.png" alt="Equation Lab ribbon in Word for Mac" width="100%"></a><br>
-      <sub><strong>Word for Mac ribbon</strong> · Insert equations, left/right numbers, cross-references, and update numbering</sub>
+      <a href="docs/preview/word-ribbon-0.9.0.png"><img src="docs/preview/word-ribbon-0.9.0.png" alt="Equation Lab 0.9.0 Kubai line-duo ribbon in Word for Mac" width="100%"></a><br>
+      <sub><strong>Word for Mac ribbon (Kubai line-duo)</strong> · Balanced 7-large / 13-small layout for equation insertion, cross-references, and numbering updates</sub>
+    </td>
+    <td width="50%" valign="top" align="center">
+      <a href="docs/preview/ai-integration-0.9.0.png"><img src="docs/preview/ai-integration-0.9.0.png" alt="Equation Lab 0.9.0 AI and Agent Integration Hub" width="100%"></a><br>
+      <sub><strong>AI &amp; Agent Integration Hub</strong> · One-click Skill sync across 5 clients, headless CLI installer, and ready-to-copy MCP config</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top" align="center">
+      <a href="docs/preview/export-image-0.9.0.png"><img src="docs/preview/export-image-0.9.0.png" alt="Equation Lab 0.9.0 6-format equation graphic export sheet" width="100%"></a><br>
+      <sub><strong>Export Equation Graphic (⌥⌘E)</strong> · Vector PDF / SVG / EPS and high-DPI PNG / TIFF / JPEG with transparent backdrop and compact bounds</sub>
     </td>
     <td width="50%" valign="top" align="center">
       <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4"><img src="docs/preview/demo-0.7.4.jpg" alt="Watch the 29-second walkthrough" width="100%"></a><br>
@@ -103,7 +115,7 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
 </table>
 
 <p align="center">
-  <a href="docs/preview/README.md">More screenshots (dark &amp; light workbench, layout comparison, template library, symbol picker, 30-equation sample) →</a>
+  <a href="docs/preview/README.md">More screenshots (full v0.9.0 gallery, layout comparison, template library, symbol picker, earlier versions) →</a>
 </p>
 
 ---
@@ -122,7 +134,26 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
 
 ## Using the headless CLI, MCP Server &amp; local AI Skill
 
-Open **AI → AI &amp; Agent Integration…** in the toolbar to install or update the shared Skill (`~/.agents/skills/equation-lab`), copy standard **MCP Server** config, or run the bundled headless CLI (`equationlab`; standalone native and portable headless tarballs are also available on GitHub Releases). Best for **saved `.docx` files** (inspection, fast single-process batch styling, creating equations into a new copy), `inspect-pptx` for PowerPoint decks, and exporting equations in 6 graphic formats; use the Word plugin when inserting at the cursor or working on an unsaved document.
+The standalone `equationlab` CLI and standard `stdio` **MCP Server** are bundled inside the desktop app and also hosted directly as standalone tarballs on [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.0), so you can inspect or batch-edit saved `.docx` / `.pptx` files and export 6 graphic formats without launching the GUI:
+
+- **With the macOS desktop app (easiest)**: open **AI → AI &amp; Agent Integration…** in the toolbar to install `~/.local/bin/equationlab`, sync the shared Skill (`~/.agents/skills/equation-lab`), and copy MCP config in one click.
+- **Standalone headless downloads (hosted on GitHub Releases, requires Node.js 24+)**:
+  - [⬇ macOS Apple Silicon native headless tarball (with native rendering &amp; 6-format export)](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.0/equation-lab-headless-0.9.0-darwin-arm64.tar.gz)
+  - [⬇ Cross-platform portable headless tarball (Linux / Windows / CI inspection &amp; batch edits)](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.0/equation-lab-headless-0.9.0-portable.tar.gz)
+
+```sh
+# 1. Download and extract the macOS native headless tarball (use portable.tar.gz on Linux/Windows)
+mkdir -p ~/.local/share/equationlab ~/.local/bin
+curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.0/equation-lab-headless-0.9.0-darwin-arm64.tar.gz \
+  | tar -xz --strip-components=1 -C ~/.local/share/equationlab
+ln -sf ~/.local/share/equationlab/bin/equationlab ~/.local/bin/equationlab
+
+# 2. Check environment, inspect equations, batch-format + compact inline boxes, or start stdio MCP
+equationlab doctor
+equationlab inspect paper.docx --summary
+equationlab format paper.docx --preset gb-thesis --compact-inline --out paper-12pt.docx
+equationlab mcp
+```
 
 | Client | Setup | How to invoke |
 | --- | --- | --- |
