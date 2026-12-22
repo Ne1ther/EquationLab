@@ -87,7 +87,84 @@ extension EquationSelectionStyle {
         case .mathbf: KeyboardShortcut("b")
         case .mathit: KeyboardShortcut("i")
         case .boldsymbol: KeyboardShortcut("b", modifiers: [.command, .shift])
-        case .default, .mixed: nil
+        case .default, .mixed, .mathsf, .mathtt: nil
+        }
+    }
+}
+
+// The inspector, Style / Format menus and command search all send the same
+// actions. IDs also let users find annotations by their LaTeX command names.
+enum SelectionCommand: Identifiable {
+    case slot(EquationSelectionSlot?)
+    case style(EquationSelectionStyle)
+    case dialog(SelectionStyleStore.Dialog)
+    case color(EquationSelectionColor?)
+    case wrap(EquationSelectionAnnotation)
+
+    static let fontChoices: [Self] = [.slot(nil)] + EquationSelectionSlot.allCases.map { .slot($0) }
+        + [.dialog(.font), .style(.mathsf), .style(.mathtt)]
+    static let faces = EquationSelectionStyle.faces.map(Self.style)
+    static let colors: [Self] = EquationSelectionColor.allCases.map { .color($0) } + [.dialog(.color), .color(nil)]
+    static let annotations = EquationSelectionAnnotation.allCases.map(Self.wrap)
+    static let all = fontChoices + faces + colors + annotations
+    static let byID = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
+
+    var id: String {
+        switch self {
+        case .slot(let slot): "slot.\(slot?.rawValue ?? 0)"
+        case .style(let style): "style.\(style.rawValue)"
+        case .dialog(let dialog): "dialog.\(dialog.rawValue)"
+        case .color(let color): "color.\(color?.rawValue ?? "clear")"
+        case .wrap(let annotation): "wrap.\(annotation.rawValue)"
+        }
+    }
+
+    var titleKey: String {
+        switch self {
+        case .slot(let slot): slot?.titleKey ?? "数学默认"
+        case .style(let style): style.titleKey
+        case .dialog(let dialog): dialog.titleKey
+        case .color(let color): color?.titleKey ?? "恢复默认颜色"
+        case .wrap(let annotation): annotation.titleKey
+        }
+    }
+
+    var shortcut: KeyboardShortcut? {
+        if case .style(let style) = self { return style.shortcut }
+        return nil
+    }
+
+    private var group: (title: String, icon: String) {
+        switch self {
+        case .color, .dialog(.color): ("选中字符颜色", "paintpalette")
+        case .wrap: ("标注选中内容", "pencil.tip")
+        default: ("选中字符样式", "textformat")
+        }
+    }
+
+    func searchItem(language: InterfaceLanguage) -> CommandSearchResults.Command {
+        (id, language.text(group.title) + " · " + language.text(titleKey), group.icon)
+    }
+
+    var searchAlias: String {
+        switch self {
+        case .wrap(let annotation): "\\" + annotation.rawValue
+        case .style(let style): "\\" + style.rawValue
+        case .color(let color): color?.rawValue ?? ""
+        default: ""
+        }
+    }
+
+    @MainActor func perform(on bridge: DesktopBridge, fromSearch: Bool = false) {
+        guard bridge.state.canStyleSelection else { return }
+        switch self {
+        case .slot(let slot): bridge.applySelectionSlot(slot)
+        case .style(let style): bridge.applySelectionStyle(style)
+        case .color(let color): bridge.applySelectionColor(color?.rawValue)
+        case .wrap(let annotation): bridge.wrapSelection(annotation)
+        case .dialog(let dialog):
+            if fromSearch { bridge.selectionStyleStore.pendingDialog = dialog }
+            else { bridge.selectionStyleStore.dialog = dialog }
         }
     }
 }
@@ -253,6 +330,17 @@ struct WorkbenchCommands: Commands {
         }
     }
 
+    private func selectionButtons(_ commands: [SelectionCommand]) -> some View {
+        ForEach(commands) { command in
+            Button(bridge.t(command.titleKey)) {
+                guard !NativeTextInputMonitor.isNativeTextInput(NSApp?.keyWindow?.firstResponder) else { return }
+                command.perform(on: bridge)
+            }
+            .keyboardShortcut(command.shortcut)
+            .disabled(!bridge.state.canStyleSelection || textFocus.isNativeTextFocused)
+        }
+    }
+
     @CommandsBuilder private var commandsPart3: some Commands {
         CommandMenu(bridge.t("格式")) {
             Menu(bridge.t("选中字符样式")) {
@@ -261,10 +349,13 @@ struct WorkbenchCommands: Commands {
                         guard !NativeTextInputMonitor.isNativeTextInput(NSApp?.keyWindow?.firstResponder) else { return }
                         bridge.applySelectionStyle(style)
                     }
-                    .keyboardShortcut(style.shortcut)
                 }
             }
             .disabled(!bridge.state.canStyleSelection || textFocus.isNativeTextFocused)
+            Menu(bridge.t("选中字符颜色")) { selectionButtons(SelectionCommand.colors) }
+                .disabled(!bridge.state.canStyleSelection || textFocus.isNativeTextFocused)
+            Menu(bridge.t("标注选中内容")) { selectionButtons(SelectionCommand.annotations) }
+                .disabled(!bridge.state.canStyleSelection || textFocus.isNativeTextFocused)
             Divider()
             Button(bridge.t("字体与样式…")) { bridge.inspectorTab = .style; bridge.showInspector = true }
             Button(bridge.t("定义字号…")) { bridge.inspectorTab = .style; bridge.showInspector = true }
@@ -282,9 +373,15 @@ struct WorkbenchCommands: Commands {
             Button(bridge.t("设为新公式默认")) { bridge.action("click", ["id": "desktop-default-fonts"]) }.disabled(!bridge.state.valid || bridge.state.busy)
         }
         CommandMenu(bridge.t("样式")) {
-            ForEach(bridge.state.fonts) { field in
-                Button(bridge.t("定义\(field.label)样式…")) {
-                    bridge.fontRole = field.id; bridge.inspectorTab = .style; bridge.showInspector = true
+            selectionButtons(SelectionCommand.fontChoices)
+            Divider()
+            selectionButtons(SelectionCommand.faces)
+            Divider()
+            Menu(bridge.t("定义全局 12 类样式…")) {
+                ForEach(bridge.state.fonts) { field in
+                    Button(bridge.t("定义\(field.label)样式…")) {
+                        bridge.fontRole = field.id; bridge.inspectorTab = .style; bridge.showInspector = true
+                    }
                 }
             }
         }
@@ -349,7 +446,13 @@ struct CommandSearchResults {
             return
         }
         func matches(_ content: String) -> Bool { content.localizedCaseInsensitiveContains(query) }
-        self.commands = commands.filter { matches("\(localize($0.title)) \($0.title)") }
+        self.commands = commands.filter { command in
+            if matches("\(localize(command.title)) \(command.title)") { return true }
+            guard let choice = SelectionCommand.byID[command.id] else { return false }
+            return matches(choice.searchItem(language: .simplifiedChinese).title) ||
+                   matches(choice.searchItem(language: .english).title) ||
+                   matches(choice.searchAlias)
+        }
         self.letters = letters().filter { matches("\($0.name) \($0.symbol) \($0.latex) \($0.unicode)") }
         self.templates = templates.filter { item in
             let title = item.hint.isEmpty ? item.label : item.hint
@@ -383,7 +486,7 @@ struct CommandSearch: View {
     }
     private var commands: [CommandSearchResults.Command] {
         let favorite = bridge.favoriteToggleStore.snapshot
-        return [
+        let general: [CommandSearchResults.Command] = [
             ("new", "新建公式", "plus.circle"), ("open", "打开 Word 文档", "folder"),
             ("save", saveCommandLabel, "square.and.arrow.down"),
             ("fonts", "字体、样式与字号", "textformat"), ("spacing", "定义 30 项原生间距", "arrow.left.and.right"),
@@ -396,11 +499,14 @@ struct CommandSearch: View {
             ("office-plugins", "安装 / 管理 Office 插件", "puzzlepiece.extension"), ("install", "安装 / 更新 Word 插件", "puzzlepiece.extension"),
             ("compatibility", "兼容性说明", "info.circle")
         ]
+        guard bridge.state.canStyleSelection || !query.isEmpty else { return general }
+        return general + SelectionCommand.all.map { $0.searchItem(language: bridge.language) }
     }
     private func letterAvailable(_ item: EquationLetter) -> Bool {
         !bridge.state.readOnly && item.isAvailable(lowercaseGreekFont: bridge.state.fonts.first { $0.id == "font-4" }?.value ?? "Symbol")
     }
     private func commandAvailable(_ id: String) -> Bool {
+        if SelectionCommand.byID[id] != nil { return bridge.state.canStyleSelection }
         if bridge.state.busy && !["fonts", "spacing", "document", "letters", "compatibility", "office-plugins"].contains(id) { return false }
         return switch id {
         case "new", "open": !bridge.wordSessionActive
@@ -505,6 +611,10 @@ struct CommandSearch: View {
     private func executeCommand(_ id: String) {
         guard commandAvailable(id) else { return }
         dismiss()
+        if let selection = SelectionCommand.byID[id] {
+            selection.perform(on: bridge, fromSearch: true)
+            return
+        }
         switch id {
         case "new": bridge.invoke("nativeNew")
         case "open": bridge.invoke("nativeOpen")

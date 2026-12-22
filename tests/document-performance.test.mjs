@@ -14,7 +14,7 @@ test('reading a DOCX and inspecting its presets does not load MathJax',()=>{
   'import {createDocx,inspectDocx} from "./src/document.mjs";' +
   'import {readTypographyPreset} from "./src/document-typography.mjs";' +
   'const bytes=await createDocx([]);await inspectDocx(bytes);await readTypographyPreset(bytes);' +
-  'console.log(Object.keys(createRequire(import.meta.url).cache).filter(name=>name.includes("mathjax-full")).length);';
+  'process.stdout.write(String(Object.keys(createRequire(import.meta.url).cache).filter(name=>name.includes("mathjax-full")).length));';
  const count=execFileSync(process.execPath,['--input-type=module','-e',source],{cwd:new URL('../',import.meta.url),encoding:'utf8'});
  assert.equal(count.trim(),'0');
 });

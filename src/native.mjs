@@ -14,6 +14,15 @@ const cat = (...parts) => Buffer.concat(parts.map(p => Buffer.isBuffer(p) ? p : 
 // The v5 spec defines length framing for all future records. MathType's
 // record 102 is an equation comment (type and data), with no layout role.
 const COMMENT_RECORD = 102;
+// Automatic x and explicitly choosing Variable produce identical CHAR bytes.
+// A skippable v5 comment marks that choice on the immediately following CHAR.
+// The actual binding is always in CHAR/EQN_PREFS or FONT_STYLE_DEF.
+const selectionTag=Buffer.from('ELStyle\0v1\0');
+const selectionComment=cat([COMMENT_RECORD,selectionTag.length],selectionTag);
+// User 1/2 are faces 9/10 in EQN_PREFS. Face 11 is reserved for MT Extra.
+const selectionFaces=new Map([[1,1],[2,2],[3,3],[7,7],[10,9],[11,10]]);
+const selectionSlots=new Map([...selectionFaces].map(([slot,face])=>[face,slot]));
+const validFamily=family=>!!family?.trim()&&[...family].length<=128&&!/\p{Cc}/u.test(family);
 const isDefinition = type => [8,15,16,17,18,19].includes(type);
 const isSizeRecord = type => type >= 9 && type <= 14;
 function nativeError(message, code='native-unsupported', details={}) {
@@ -63,7 +72,12 @@ export class MtefReader {
   list(depth = 0) {
     if (depth > 100) throw Error('MTEF nesting limit');
     const nodes = [];
-    while (true) { const n = this.record(depth); if (n.type === 0) break; nodes.push(n); }
+    while (true) {
+      const n = this.record(depth);
+      if (n.type === 0) break;
+      if (n.type===2&&nodes.at(-1)?.selectionTag) n.explicitSelection=true;
+      nodes.push(n);
+    }
     return nodes;
   }
   record(depth = 0) {
@@ -102,6 +116,7 @@ export class MtefReader {
     else if (type === 7) { const count=this.byte(); n.tabs=Array.from({length:count},()=>({type:this.byte(),position:this.word()})); }
     else if (type >= 100) {
       const length=this.uint(),offset=this.p;this.skip(length);
+      if(type===COMMENT_RECORD&&this.b.subarray(offset,this.p).equals(selectionTag))n.selectionTag=true;
       if(type===COMMENT_RECORD&&this.platform===1){
         const label='TeX Input Language\0',comment=this.b.toString('latin1',offset,this.p);
         if(comment.startsWith(label)&&comment.endsWith('\0'))n.texInput=comment.slice(label.length,-1);
@@ -275,10 +290,10 @@ export function latexAst(input) {
   // A TeX argument without braces is ONE atom. Consuming its postfix here
   // incorrectly changes x_i^2 into x_{i^2}, or an integral's two limits into one.
   function group(){white();if(text[p]==='{'){p++;return seq('}');}return atom();}
-  function textGroup(){
+  function textGroup(literal=false){
     white();if(text[p++]!=='{')throw Error('Text/style command requires a braced argument');
     let s='',level=1;
-    while(p<text.length){const c=text[p++];if(c==='{'){level++;continue;}if(c==='}'){if(--level===0)return s;continue;}
+    while(p<text.length){const c=text[p++];if(c==='{'){if(literal)throw Error('Unexpected group inside style argument');level++;continue;}if(c==='}'){if(--level===0)return s;continue;}
       if(c==='\\'){const next=text[p++];if(next===undefined||!/[{}%$#&_\\ ]/.test(next))throw Error('Unsupported command inside text argument');s+=next;}else s+=c;}
     throw Error('Unclosed text group');
   }
@@ -346,6 +361,16 @@ export function latexAst(input) {
         const parsed=/^([1-9a-f][0-9a-f]{0,3})(?:-([sw])([0-9a-f]{1,4}))?$/.exec(wire);
         if(!/^(?:b[1-4]|u(?:[0-9a-f]{2}){1,128})$/.test(encoding)||!/^[0-3]$/.test(bits)||!parsed||parsed[2]==='s'&&parseInt(parsed[3],16)>255)throw Error('Invalid preserved STIX glyph');
         return {kind:'stixGlyph',body,binding:{encoding,bits:Number(bits),code:parseInt(parsed[1],16),wire,position:parsed[2]?parseInt(parsed[3],16):undefined,widePosition:parsed[2]==='w'}};
+      }
+      if(command==='mtslot'){
+        const slot=textGroup(true);
+        if(!selectionFaces.has(Number(slot))||String(Number(slot))!==slot)throw Error('Invalid MathType style slot');
+        return {kind:'style',style:{slot:Number(slot)},body:group()};
+      }
+      if(command==='mtfont'){
+        const font=textGroup(true),bits=textGroup(true);
+        if(!validFamily(font)||!/^[0-3]$/.test(bits))throw Error('Invalid MathType font family or style bits');
+        return {kind:'style',style:{font,bits:Number(bits)},body:group()};
       }
       if(command==='textcolor'){
         const color=textGroup();if(!/^#[0-9a-f]{6}$/i.test(color))throw Error('Color must be a six-digit RGB value');
@@ -714,13 +739,16 @@ function sourceContext(parsed,implicitStixBindings,operators=sourceOperatorBindi
   }};
 }
 function combineStyle(parent,command){
- const value=parent&&typeof parent==='object'?{...parent}:{family:'serif',bits:0};
- if(command==='mathsf')value.family='sans';else if(command==='mathtt')value.family='mono';
- else if(command==='mathrm'){value.family='serif';value.bits=0;}
- else value.bits=command==='mathbf'?1:command==='mathit'?2:3;
- return value;
+ if(typeof command==='object')return command;
+ if(command==='mathsf'||command==='mathtt')return {family:command==='mathsf'?'sans':'mono',bits:parent?.bits??0};
+ if(command==='mathrm')return {family:'serif',bits:0};
+ const bits=command==='mathbf'?1:command==='mathit'?2:3;
+ return parent?.font?{font:parent.font,bits}:{family:parent?.family??'serif',bits};
 }
+const isSelectionStyle=style=>!!(style?.slot||style?.font);
 function authoredTypeface(ctx,value,style){
+ if(style?.slot)return selectionFaces.get(style.slot);
+ if(style?.font)return ctx.explicit(style,value);
  const mathematical=nativeGreekGlyphs.has(value)||nativeMathGlyphs.has(value);
  // MathLive can commit an IME character in math mode.
  const eastAsianFont=!style&&!mathematical&&eastAsianTextFont(value);
@@ -750,7 +778,7 @@ function authoredCharRecord(value,ctx,style,embellishments){
  if(value==='*'&&!style)value='∗';
  if(value==='⟨'||value==='⟩')value=value==='⟨'?'〈':'〉';
  if(value==='‖'&&!style)return charRecord(value,{typeface:12,embellishments});
- const code=value.codePointAt(0),legacy=legacyGlyph(code);
+ const code=value.codePointAt(0),legacy=!isSelectionStyle(style)&&legacyGlyph(code);
  const extra=mtExtraPosition(code);
  if(extra!==undefined&&!style){
   const typeface=ctx.fonts[ctx.preferenceStyles[10]?.font-1]?.encoding===4?11:ctx.explicit({font:'MT Extra',encoding:'MTExtra',bits:0},value);
@@ -763,7 +791,8 @@ function authoredCharRecord(value,ctx,style,embellishments){
   const face=typeface??6,definition=face<0?ctx.styles[-face-1]:ctx.preferenceStyles[face-1];
   if(ctx.fonts[definition?.font-1]?.encoding===3)fontPosition=symbolPosition;
  }
- return charRecord(value,{typeface,fontPosition,embellishments});
+ const record=charRecord(value,{typeface,fontPosition,embellishments});
+ return isSelectionStyle(style)&&typeface!==9&&typeface!==10?cat(selectionComment,record):record;
 }
 function stixCharRecord(value,ctx,binding,embellishments){
  const original=String.fromCharCode(binding.code),matching=original===value||glyphLatex({code:binding.code})===glyphLatex({code:value.codePointAt(0)});
@@ -828,6 +857,9 @@ function emit(n,ctx,style){
   if(n.kind==='space')return charRecord(String.fromCharCode(n.code),{typeface:24});
   if(n.kind==='replacementGlyph')return charRecord('\ufffd',{typeface:11,fontPosition:0x6e});
   if(n.kind==='missingGlyph')return charRecord('\uf700',{typeface:ctx.explicit({font:n.font,encoding:n.encoding,bits:n.bits},'\uf700'),fontPosition:n.position});
+  if((n.kind==='text'||n.kind==='function')&&isSelectionStyle(style)){
+    return cat(...[...n.value].map(value=>authoredCharRecord(value,ctx,style)));
+  }
   if(n.kind==='text'){
     const count=ctx.badText.get(n.value);
     if(count){
@@ -973,7 +1005,7 @@ function emit(n,ctx,style){
       throw Error(`Accent \\${n.command??embellishmentMacro(n.embellishment)} requires one character; use a wide accent for a group`);
     }
     if(c.binding)return stixCharRecord(c.node.value,ctx,c.binding,c.embellishments);
-    if(c.node.kind==='text'){
+    if(c.node.kind==='text'&&!isSelectionStyle(c.style)){
       const value=c.node.value,typeface=ctx.textTypeface(value);
       return charRecord(value,{typeface,embellishments:c.embellishments});
     }
@@ -1135,7 +1167,7 @@ function* characterRecords(records){
 }
 
 function hasNestedComments(records){
-  return records.some(n=>n.children?.some(child=>child.type===COMMENT_RECORD)||n.children&&hasNestedComments(n.children));
+  return records.some(n=>n.children?.some(child=>child.type===COMMENT_RECORD&&!child.selectionTag)||n.children&&hasNestedComments(n.children));
 }
 
 function encodeFormulaBody(parsed,text){
@@ -1330,8 +1362,12 @@ function displayRecords(parsed,mode,{allowUnknownExtensions=false}={}){
 }
 const scriptByGlyph=new Map(Object.entries(scriptLetters).map(([letter,glyph])=>[glyph,letter]));
 const bigOperatorGlyphs=new Set(Object.values(bigOperators).map(op=>op.value));
-function glyphLatex(n){
+function glyphLatex(n,selected=false){
   if(n.code===undefined)previewError('Character has no MTCode mapping');const c=String.fromCharCode(n.code);
+  if(selected){
+    if(c==='*')return c;
+    if(reverseSpaces[c]||c==='~'||c==="'")return preservedMacro('text',escapedText(c));
+  }
   const legacy=legacyGlyph(n.code);if(legacy)return legacy.latex;
   // Older MathType CHAR records use these MTCode values for mathematical
   // angle brackets, including fixed-size brackets outside fence templates.
@@ -1352,6 +1388,7 @@ function glyphLatex(n){
   if(greekLetters.has(c))return c;
   if(/[{}%$#&_]/.test(c))return '\\'+c;
   if(/^[A-Za-z0-9+*\-=().,\[\]\/|:;<>!?]$/.test(c))return c;
+  if(selected&&!/[\p{Cc}\p{Co}\p{Cs}]/u.test(c))return preservedMacro('text',escapedText(c));
   previewError(`Preview of MTCode U+${n.code.toString(16)} is unsupported`);
 }
 function decodedFonts(parsed){
@@ -1365,7 +1402,9 @@ export function nativeRgbColor(n){
   return '#'+n.components.map(v=>Math.round(v*255/1000).toString(16).padStart(2,'0')).join('');
 }
 function decoderContext(parsed){
-  const fonts=decodedFonts(parsed),colors=['#000000'],charColors=new Map(),recordColors=new Map();let color=colors[0];
+  // Native color index zero resets to automatic ink. An explicit black
+  // COLOR_DEF must remain selectable and clearable after reopening.
+  const fonts=decodedFonts(parsed),colors=[''],charColors=new Map(),recordColors=new Map();let color=colors[0];
   function colorWalk(nodes){for(const n of nodes){
     if(n.type===16)colors.push(nativeRgbColor(n));
     else if(n.type===15){
@@ -1382,7 +1421,7 @@ function decoderContext(parsed){
   return {...fonts,fullPointSize,charColors,recordColors,inheritedColor:colors[0],legacyAutomaticStix:parsed.legacyAutomaticStix,operatorGlyphs:sourceOperatorBindings(parsed).bindings};
 }
 function stixBinding(node,ctx){
-  if(ctx.legacyAutomaticStix||node.typeface>=0||node.code===undefined||node.code===0xf700)return null;
+  if(ctx.legacyAutomaticStix||node.explicitSelection||node.typeface>=0||node.code===undefined||node.code===0xf700)return null;
   const style=ctx.styles[-node.typeface-1],font=ctx.fonts[style?.font-1];
   if(font?.name.toLowerCase()!=='stix two math'||style.style&~3)return null;
   const name=ctx.encodings[font.encoding-5]?.name;
@@ -1408,8 +1447,15 @@ function sourceStixBindings(parsed){
   }}
   walk(parsed.records);return bindings;
 }
-function editableColor(text,color,ctx){return !ctx.fontToken&&color&&color!==ctx.inheritedColor?`\\textcolor{${color}}{${text}}`:text;}
+function editableColor(text,color,ctx){
+  if(ctx.fontToken||color===undefined||color===ctx.inheritedColor)return text;
+  return preservedMacro('textcolor',color||'#000000',text);
+}
 function structureColorContext(n,ctx){return ctx.fontToken?ctx:{...ctx,inheritedColor:ctx.recordColors.get(n.start)??ctx.inheritedColor};}
+function fontCommand(family,bits){
+  if(!validFamily(family))previewError('Invalid local font family');
+  return 'mtfont{'+[...family].map(escapedText).join('')+'}{'+bits+'}';
+}
 function characterStyle(n,ctx){
   if(n.typeface===24&&spaceLatex.has(n.code))return null;
   if(n.typeface===23&&n.code===9&&n.fontPosition===9)return null;
@@ -1418,22 +1464,27 @@ function characterStyle(n,ctx){
   if(n.typeface<0){const s=ctx.styles[-n.typeface-1];if(!s)previewError(`Unknown explicit font style ${n.typeface}`);({style,font}=s);}
   else {
     const s=ctx.preferences[n.typeface-1];if(s){style=s.style;font=s.font;}
-    if(![1,2,3,4,5,6,7,8,11,12].includes(n.typeface)&&!(ctx.copying&&[9,10].includes(n.typeface)&&font))previewError(`Preview of typeface ${n.typeface} is unsupported`,{recordType:2});
+    if(![1,2,3,4,5,6,7,8,11,12].includes(n.typeface)&&!([9,10].includes(n.typeface)&&font))previewError(`Preview of typeface ${n.typeface} is unsupported`,{recordType:2});
     defaultBits=[3,4].includes(n.typeface)?2:n.typeface===7?1:0;
     if(style===undefined)style=defaultBits;
   }
   if(style&~3)previewError('Unknown character style bits');
   const family=font?ctx.fonts[font-1]?.name:undefined;
   if(font&&!family)previewError(`Missing font definition ${font}`);
+  if(n.explicitSelection&&n.typeface<0)return fontCommand(family,style);
+  if(selectionSlots.has(n.typeface)&&(n.explicitSelection||n.typeface===9||n.typeface===10)){
+    return 'mtslot{'+selectionSlots.get(n.typeface)+'}';
+  }
   if(legacyGlyph(n.code)&&style===0&&(n.code>=0xe000||/^(Euclid Math (One|Two)|MT Extra)$/i.test(family)))return null;
   const variantGreek=nativeGreekGlyphs.has(String.fromCharCode(n.code));
   if(family==='STIX Two Math'&&(style===0&&(n.code>=128||n.code===0x5b||n.code===0x5d)||style===2&&variantGreek))return null;
   if(n.typeface===12)return n.code===0x2016||nativeMathGlyphs.has(String.fromCharCode(n.code))?null:'text';
   if(n.typeface<0&&family&&usesBundledMathOutline(n.code,family,characterEncoding(n,ctx))&&style===(variantGreek?2:0))return null;
   if(n.typeface<0&&style===0&&family&&textFontFallbacks(family))return 'text';
-  // Editable LaTeX describes content and broad styles; exact family names stay
-  // in MTEF and are rendered separately through CoreText, never inferred from
-  // the MathLive input field's default math font.
+  // Preserve imported Other fonts too. Keep existing command spellings for
+  // built-in text styles, legacy encodings and automatic math glyphs.
+  if(n.typeface<0&&family&&!/^(Times New Roman|Symbol|Arial|Courier New|MT Extra|Euclid Math (One|Two)|STIX Two Math)$/i.test(family)&&
+     !usesBundledMathOutline(n.code,family,characterEncoding(n,ctx)))return fontCommand(family,style);
   if(n.typeface===2&&style===0)return 'function';
   if(n.typeface===1&&style===0)return 'text';
   if(n.typeface===7)return style===1?'mathbf':style===3?'boldsymbol':style===2?'mathit':'mathrm';
@@ -1445,6 +1496,7 @@ function characterStyle(n,ctx){
   return style===0?'mathrm':style===1?'mathbf':style===2?'mathit':'boldsymbol';
 }
 function escapedText(c){return /[{}%$#&_\\]/.test(c)?'\\'+c:c;}
+function isSelectionCommand(style){return typeof style==='string'&&style.startsWith('mt');}
 function renderChar(n,ctx){
   // The prime renderer supplies a separate colored glyph. Other marks use
   // a wrapper around the whole accent and cannot represent independent ink.
@@ -1469,10 +1521,18 @@ function renderChar(n,ctx){
     return `\\mtmissing{f700}{${n.fontPosition}}{${font}}{${encoding}}{${definition.style}}`;
   }
   const style=ctx.fontToken?null:characterStyle(n,ctx);
-  let text=ctx.fontToken?ctx.fontToken(n,reverseSpaces[String.fromCharCode(n.code)]||''):style==='text'&&!reverseSpaces[String.fromCharCode(n.code)]?'':glyphLatex(n);
-  if(reverseSpaces[String.fromCharCode(n.code)]){}
-  else if(style==='text')text=`\\text{${escapedText(String.fromCharCode(n.code))}}`;
-  else if(style&&style!=='function'){for(const command of (Array.isArray(style)?[...style].reverse():[style]))text=`\\${command}{${text}}`;}
+  const value=String.fromCharCode(n.code);
+  let text;
+  if(ctx.fontToken)text=ctx.fontToken(n,reverseSpaces[value]||'');
+  else if(isSelectionCommand(style))text=preservedMacro(style,glyphLatex(n,true));
+  else if(reverseSpaces[value])text=reverseSpaces[value];
+  else if(style==='text')text=preservedMacro('text',escapedText(value));
+  else {
+    text=glyphLatex(n);
+    if(style&&style!=='function'){
+      for(const command of (Array.isArray(style)?[...style].reverse():[style]))text=preservedMacro(command,text);
+    }
+  }
   const stix=!ctx.fontToken&&stixBinding(n,ctx);
   if(stix)text=preservedMacro('mtstix',stix.encoding,stix.bits,stix.wire,glyphLatex(n));
   if(n.children){for(const e of n.children){
@@ -1738,12 +1798,26 @@ function renderNodes(nodes,ctx,{top=false}={}){
   const textCharacter=c=>c?.type===2&&c.code!==undefined&&c.code!==0xf700&&!(c.options&0xc1)&&
     (c.typeface<0||c.code===0x20||!reverseSpaces[String.fromCharCode(c.code)])&&characterStyle(c,ctx)==='text';
   const eastAsianTypeface=c=>eastAsianTextFont(String.fromCharCode(c.code))?c.typeface:null;
+  const localCommand=c=>{
+    if(c?.type!==2||c.children||c.options&0xc0||c.code===undefined||c.code===0xf700||
+       !(c.explicitSelection||c.typeface===9||c.typeface===10||c.typeface<0))return;
+    const style=characterStyle(c,ctx);
+    if(isSelectionCommand(style))return style;
+  };
   const out=[];let lastScriptCombined=false;
   for(let i=0;i<nodes.length;i++){
     const n=nodes[i];
     if(n.type===1)out.push(renderLine(n,ctx));
     else if(n.type===2){
-      if(!ctx.fontToken&&n.options===0x80){
+      const command=!ctx.fontToken&&localCommand(n);
+      if(command){
+        const color=ctx.charColors.get(n.start);
+        let body=glyphLatex(n,true);
+        while(localCommand(nodes[i+1])===command&&ctx.charColors.get(nodes[i+1].start)===color){
+          body+=glyphLatex(nodes[++i],true);
+        }
+        out.push(editableColor(preservedMacro(command,body),color,ctx));
+      }else if(!ctx.fontToken&&n.options===0x80){
         let literal=escapedText(String.fromCharCode(n.code));
         while(nodes[i+1]?.type===2&&nodes[i+1].options===0x80)literal+=escapedText(String.fromCharCode(nodes[++i].code));
         out.push(editableColor('\\text{'+literal+'}',ctx.charColors.get(n.start),ctx));

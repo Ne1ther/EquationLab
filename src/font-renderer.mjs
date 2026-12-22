@@ -516,6 +516,13 @@ async function layoutNative(ole,allowUnknownExtensions){
   // Old Equation Lab objects also used ASCII '-' in Symbol; render it as a
   // mathematical minus without changing stored data or text hyphens.
   const lowerFont=state.font.toLowerCase(),symbol=lowerFont==='symbol',symbolStar=symbol&&n.code===0x2a;
+  // An explicitly chosen face can share its name and code point with an
+  // automatic math fallback. Keep the selected CoreText family and traits
+  // for all output formats. Legacy encoded glyphs still need translation.
+  const bound=n.explicitSelection||n.typeface===9||n.typeface===10;
+  if(bound&&!symbol&&lowerFont!=='mt extra'&&legacyOutline(n.code,state.font)===null){
+   return registeredGlyph(n.code,state.font,state.style,state);
+  }
   // Upgrade default math integrals (\int, \iint, \iiint, \oint, ...) to the
   // bundled STIX Two Math upright optical display glyphs (.updsp), matching
   // Windows MathType's upright silhouette instead of Apple Symbol's slanted

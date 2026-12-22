@@ -1053,11 +1053,107 @@ private struct InspectorSection<Content: View>: View {
     }
 }
 
+extension EquationSelectionColor {
+    static func swatch(_ hex: String?) -> Color {
+        let rgb = hex.flatMap(Self.rgb) ?? 0
+        return Color(.sRGB, red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255,
+                     blue: Double(rgb & 255) / 255)
+    }
+
+    static func hex(_ color: Color) -> String? {
+        guard let srgb = NSColor(color).usingColorSpace(.sRGB) else { return nil }
+        func byte(_ value: CGFloat) -> Int { Int((min(1, max(0, value)) * 255).rounded()) }
+        return String(format: "#%02x%02x%02x", byte(srgb.redComponent), byte(srgb.greenComponent), byte(srgb.blueComponent))
+    }
+}
+
 private struct SelectionStyleControls: View {
     let bridge: DesktopBridge
     @ObservedObject var store: SelectionStyleStore
     let language: InterfaceLanguage
     @Environment(\.colorScheme) private var colorScheme
+
+    private var fontLabel: String {
+        let selection = store.snapshot
+        if let family = selection.selectionFontFamily { return family }
+        if let slot = selection.selectionSlot.flatMap(EquationSelectionSlot.init(rawValue:)) {
+            return language.text(slot.titleKey)
+        }
+        if let style = selection.style, [.mathtt, .mathsf, .mixed].contains(style) {
+            return language.text(style.titleKey)
+        }
+        return language.text(selection.style == .default ? "数学默认" : "样式槽位")
+    }
+
+    private var menus: some View {
+        HStack(spacing: 6) {
+            Menu {
+                ForEach(SelectionCommand.fontChoices) { command in
+                    Button(language.text(command.titleKey)) { command.perform(on: bridge) }
+                }
+            } label: {
+                Text(fontLabel).lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .accessibilityLabel(language.text("样式槽位"))
+            .accessibilityValue(fontLabel)
+            .help(fontLabel)
+
+            Menu(language.text("标注")) {
+                ForEach(SelectionCommand.annotations) { command in
+                    Button(language.text(command.titleKey)) { command.perform(on: bridge) }
+                }
+            }
+            .fixedSize()
+            .help(language.text("标注选中内容"))
+        }
+        .controlSize(.small)
+    }
+
+    private var colors: some View {
+        let current = store.snapshot.selectionColor
+        return HStack(spacing: 3) {
+            ForEach(EquationSelectionColor.allCases, id: \.self) { color in
+                let selected = current == color.rawValue
+                Button {
+                    bridge.applySelectionColor(color.rawValue)
+                } label: {
+                    Circle()
+                        .fill(EquationSelectionColor.swatch(color.rawValue))
+                        .overlay(Circle().strokeBorder(.secondary.opacity(0.4), lineWidth: 0.6))
+                        .frame(width: 14, height: 14)
+                        .padding(2)
+                        .overlay(Circle().strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 1.5))
+                        .frame(width: 21, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(language.text(color.titleKey))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .help(language.text(color.titleKey))
+            }
+            Spacer(minLength: 0)
+            ColorPicker(language.text("自定义颜色…"), selection: Binding(
+                get: { EquationSelectionColor.swatch(current) },
+                set: { color in
+                    if let hex = EquationSelectionColor.hex(color), hex != store.snapshot.selectionColor {
+                        bridge.applySelectionColor(hex)
+                    }
+                }
+            ), supportsOpacity: false)
+            .labelsHidden()
+            .controlSize(.small)
+            .help(language.text("自定义颜色…"))
+            Button {
+                bridge.applySelectionColor(nil)
+            } label: {
+                Image(systemName: "arrow.counterclockwise").frame(width: 22, height: 22)
+            }
+            .accessibilityLabel(language.text("恢复默认颜色"))
+            .help(language.text("恢复默认颜色"))
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(language.text("选中字符颜色"))
+    }
 
     var body: some View {
         let current = store.snapshot.style
@@ -1076,7 +1172,7 @@ private struct SelectionStyleControls: View {
             // Mixed styles and empty selections have no active segment.
             HStack(spacing: 1) {
                 ForEach(EquationSelectionStyle.choices, id: \.self) { style in
-                    let selected = current == style
+                    let selected = store.snapshot.selectionSlot == nil && current == style
                     Button {
                         bridge.applySelectionStyle(style)
                     } label: {
@@ -1095,11 +1191,103 @@ private struct SelectionStyleControls: View {
             }
             .padding(2)
             .background(WorkbenchSurface.recessedFill(colorScheme), in: RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius))
-            .disabled(!store.snapshot.canApply)
             .accessibilityElement(children: .contain)
             .accessibilityLabel(title)
-            .help(current == nil ? language.text("请先在画布中选中字符") : title)
+            menus
+            colors
         }
+        .disabled(!store.snapshot.canApply)
+        .help(current == nil ? language.text("请先在画布中选中字符") : title)
+    }
+}
+
+// Keep the sheet available when the inspector is hidden or showing another
+// tab, without subscribing WorkbenchView to every selection update.
+struct SelectionDialogPresenter: View {
+    let bridge: DesktopBridge
+    @ObservedObject var store: SelectionStyleStore
+
+    var body: some View {
+        Color.clear.frame(width: 0, height: 0)
+            .sheet(item: $store.dialog) { dialog in
+                SelectionDialog(bridge: bridge, dialog: dialog)
+            }
+    }
+}
+
+private struct SelectionDialog: View {
+    let bridge: DesktopBridge
+    let dialog: SelectionStyleStore.Dialog
+    @Environment(\.dismiss) private var dismiss
+    @State private var family: String
+    @State private var bits: Int
+    @State private var color: Color
+
+    init(bridge: DesktopBridge, dialog: SelectionStyleStore.Dialog) {
+        self.bridge = bridge
+        self.dialog = dialog
+        let selection = bridge.selectionStyleStore.snapshot
+        // User 1/2 have editor IDs 10/11 and global font rows 9/10.
+        let slot = selection.selectionSlot ?? 3
+        let row = bridge.state.fonts.first { $0.id == "font-\(slot >= 10 ? slot - 1 : slot)" }
+        let preset: String? = switch selection.style {
+        case .mathsf: "Arial"
+        case .mathtt: "Courier New"
+        default: nil
+        }
+        let face = selection.style.flatMap { EquationSelectionStyle.faces.firstIndex(of: $0) }
+        let defaultBits = selection.selectionSlot == nil ? (preset == nil ? face : 0) : nil
+        let family = selection.selectionFontFamily ?? preset ?? row?.value ?? ""
+        _family = State(initialValue: family.isEmpty ? "Times New Roman" : family)
+        _bits = State(initialValue: selection.selectionFontBits ?? defaultBits ?? Int(row?.style ?? "") ?? 0)
+        _color = State(initialValue: EquationSelectionColor.swatch(selection.selectionColor))
+    }
+
+    private func apply() {
+        if dialog == .font {
+            // Commit a typed family even when Return invokes the default button.
+            NSApp.keyWindow?.makeFirstResponder(nil)
+            guard SelectionStyleStore.validFamily(family) else { return }
+            bridge.applySelectionFont(family: family, bits: bits)
+        } else if let hex = EquationSelectionColor.hex(color) {
+            bridge.applySelectionColor(hex)
+        }
+        dismiss()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if dialog == .font {
+                Text(bridge.t("选中字符样式")).font(.headline)
+                FontFamilyPicker(value: $family, placeholder: bridge.t("选择字体或输入名称搜索"),
+                                 accessibilityLabel: bridge.t("字体名称")).frame(height: 28)
+                Picker(bridge.t("样式"), selection: $bits) {
+                    ForEach(EquationSelectionStyle.faces.indices, id: \.self) { index in
+                        Text(bridge.t(EquationSelectionStyle.faces[index].titleKey)).tag(index)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                if SelectionStyleStore.validFamily(family) {
+                    Text("Aa Bb  αβ  123")
+                        .font(FontEditorRow.sampleFont(family: family, style: bits))
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .accessibilityLabel(bridge.t("字体预览"))
+                } else {
+                    Text(bridge.t("请输入不含控制字符且不超过 128 个字符的字体名称。"))
+                        .font(.caption).foregroundStyle(.red)
+                }
+            } else {
+                ColorPicker(bridge.t("选中字符颜色"), selection: $color, supportsOpacity: false)
+            }
+            HStack {
+                Spacer()
+                Button(bridge.t("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(bridge.t("应用")) { apply() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 360)
     }
 }
 
@@ -1123,11 +1311,10 @@ private struct FontEditorRow: View, Equatable {
         language.text(["正体", "粗体", "斜体", "粗斜体"][(Int(field.style) ?? 0) & 3])
     }
 
-    private var sampleFont: Font {
-        let key = "\(field.value)\u{0}\(field.style)" as NSString
+    static func sampleFont(family: String, style: Int) -> Font {
+        let key = "\(family)\u{0}\(style)" as NSString
         if let font = Self.samples.object(forKey: key) { return Font(font) }
-        let base = CTFontCreateWithName(field.value as CFString, 18, nil)
-        let style = Int(field.style) ?? 0
+        let base = CTFontCreateWithName(family as CFString, 18, nil)
         let traits = CTFontSymbolicTraits(rawValue: (style & 1 != 0 ? CTFontSymbolicTraits.traitBold.rawValue : 0)
             | (style & 2 != 0 ? CTFontSymbolicTraits.traitItalic.rawValue : 0))
         let chosen = CTFontCreateCopyWithSymbolicTraits(base, 18, nil, traits, [.traitBold, .traitItalic]) ?? base
@@ -1161,7 +1348,7 @@ private struct FontEditorRow: View, Equatable {
 
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("Aa Bb  αβ  123")
-                    .font(sampleFont)
+                    .font(Self.sampleFont(family: field.value, style: Int(field.style) ?? 0))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer(minLength: 4)

@@ -22,7 +22,7 @@ function createConverter(integrals){
     AJ:'\\underset{\\leftharpoondown}',
   };
   const arities={
-    mtstix:4,mtmissing:5,mtpile:3,mtmatrix:4,mtfrac:3,mtbigop:6,
+    mtslot:2,mtfont:3,mtstix:4,mtmissing:5,mtpile:3,mtmatrix:4,mtfrac:3,mtbigop:6,
     mtjstat:1,mtdoublearrow:3,mtdoubleoverline:1,mtdoubleunderline:1,
     elrows:2,elruler:3,eltab:0,sfrac:2,underrightharpoon:1,
   };
@@ -70,6 +70,14 @@ function createConverter(integrals){
     if(name.startsWith('mtemb'))return marks[name.slice(5)]+'{'+values[0]+'}';
     const [first,second,third,fourth,below,above]=values;
     switch(name){
+      case 'mtslot':
+        if(first==='7')return '\\mathbf{'+second+'}';
+        if(first==='1'||first==='2')return '\\mathrm{'+second+'}';
+        return second;
+      case 'mtfont':{
+        const command=['mathrm','mathbf','mathit','boldsymbol'][Number(second)];
+        return command?'\\'+command+'{'+third+'}':third;
+      }
       case 'mtstix':case 'mtmatrix':return fourth;
       case 'mtpile':return third;
       case 'elrows':return second;
@@ -151,6 +159,10 @@ function createConverter(integrals){
         if(/[\^_]\s*$/.test(result))output='{'+output+'}';
       }else{
         output=replacement(name,values);
+        if(name==='mtslot'&&output===values[1]){
+          if(/[_^]\s*$/.test(result))output='{'+output+'}';
+          else if(/\\[A-Za-z]+$/.test(result)&&/^[A-Za-z]/.test(output))output=' '+output;
+        }
       }
       result+=output;
       if(/\\[A-Za-z]+$/.test(output)&&/[A-Za-z]/.test(text[args.end]??''))result+=' ';

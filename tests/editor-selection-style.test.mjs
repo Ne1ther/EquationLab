@@ -128,6 +128,88 @@ globalThis.ready=(async()=>{
  check(!await command('mathit')&&f.value===before,'ignore stale canvas range');
  f.focus();f.selection=0;await sleep(50);
  check(bar.hidden&&!bridge().hasSelection,'hidden when collapsed');
+
+ const slot=slot=>workbenchAction('applySelectionSlot',{slot});
+ const font=(family,bits)=>workbenchAction('applySelectionFont',{family,bits});
+ const color=color=>workbenchAction('applySelectionColor',{color});
+ const wrap=command=>workbenchAction('wrapSelection',{command});
+ const history=command=>workbenchAction('editorCommand',{command});
+ check(!await slot(7)&&!await font('Arial',1)&&!await color('#334455')&&!await wrap('boxed'),'no range');
+ document.getElementById('latex').blur();
+ // The native typography RPC is stubbed. Supply its Vector-Matrix row and
+ // drive the same field and fontStyle actions that the inspector sends.
+ const row=document.createElement('label');
+ row.className='preference-font';row.dataset.id='7';
+ row.innerHTML='<input value="Times New Roman"><select><option value="3">BI</option><option value="0">R</option></select>';
+ row.querySelector('input').onchange=row.querySelector('select').onchange=()=>changed(false,{typing:false});
+ document.getElementById('desktop-fonts').append(row);
+ function glyphMatches(family,weight,style){
+  flushEquationMathfieldRender(f);
+  const glyph=[...f.shadowRoot.querySelectorAll('[data-equationlab-owner] span')].find(x=>x.textContent==='w'&&!x.children.length);
+  if(!glyph)return false;
+  const ink=getComputedStyle(glyph);
+  return ink.fontFamily.includes(family)&&ink.fontWeight===weight&&ink.fontStyle===style;
+ }
+ load('M_{awSz}');selectLast('S',2);
+ out.slots=[];
+ for(const id of [7,1,2,3,10,11]){
+  const steps=editorHistory.length;
+  check(await slot(id)&&editorHistory.length===steps+1,'one slot edit');
+  check(f.value==='M_{a\\mtslot{'+id+'}{wS}z}'&&f.selection.direction==='backward','rebind the same letters');
+  check(equationSelectionState(f).selectionSlot===id,'active slot');
+  if(id===7){
+   await until(()=>bridge().selectionSlot===id&&bridge().latex===f.value);
+   await until(()=>glyphMatches('Times New Roman','700','italic'));
+   await workbenchAction('field',{id:'font-7',value:'Helvetica Neue'});
+   await workbenchAction('fontStyle',{id:'font-7',value:'0'});
+   await until(()=>glyphMatches('Helvetica Neue','400','normal'));
+   check(editorHistory.length===steps+1,'changing global face does not edit local text');
+  }
+  out.slots.push(f.value);
+ }
+ row.remove();
+ check(await font('Times New Roman',3),'custom typeface');
+ await until(()=>bridge().selectionFontFamily==='Times New Roman'&&bridge().selectionFontBits===3&&bridge().selectionSlot===null);
+ await until(()=>glyphMatches('Times New Roman','700','italic'));
+ check(await command('mathit')&&f.value==='M_{a\\mtfont{Times New Roman}{2}{wS}z}','adjust Other style bits');
+ check(await color('#1133AA'),'color local font');
+ await until(()=>bridge().selectionColor==='#1133aa'&&bridge().latex===f.value);
+ check(f.value==='M_{a\\textcolor{#1133aa}{\\mtfont{Times New Roman}{2}{wS}}z}','preserve metadata');
+ check(await history('undo')&&!equationSelectionState(f).selectionColor&&equationSelectionState(f).selectionFontBits===2,'undo color');
+ check(await history('redo')&&equationSelectionState(f).selectionColor==='#1133aa','redo color');
+ check(await slot(null)&&f.value==='M_{a\\textcolor{#1133aa}{wS}z}','automatic math keeps color');
+ check(await color(null)&&f.value==='M_{awSz}','clear color');
+ for(const style of ['mathsf','mathtt']){
+  check(await command(style)&&current()===style&&f.value==='M_{a\\'+style+'{wS}z}','select '+style);
+ }
+ const unchanged=f.value;
+ check(!await slot(9)&&!await slot('7')&&!await font('',2)&&!await font('x\n',0)&&!await font('x'.repeat(129),3)&&
+  !await font('Arial',4)&&!await color('#123')&&!await color('red')&&!await wrap('sqrt')&&f.value===unchanged,'invalid commands');
+ f.readOnly=true;
+ check(!await slot(7)&&!await font('Arial',0)&&!await color(null)&&!await wrap('vec'),'read-only commands');
+ f.readOnly=false;
+ load('\\mtfrac{3}{\\mtslot{7}{awz}}{x}');selectLast('w');
+ check(await font('A&B',1)&&f.value==='\\mtfrac{3}{\\mtslot{7}{a}\\mtfont{A\\&B}{1}{w}\\mtslot{7}{z}}{x}','split nested slot');
+ selectLast('w');f.insert('b',{selectionMode:'after'});changed(false,{typing:false});
+ check(f.value==='\\mtfrac{3}{\\mtslot{7}{a}\\mtfont{A\\&B}{1}{b}\\mtslot{7}{z}}{x}','edit visible font body');
+ selectLast('b');check(await command('default')&&f.value==='\\mtfrac{3}{\\mtslot{7}{a}b\\mtslot{7}{z}}{x}','keep siblings');
+ load('\\textcolor{#123456}{\\frac{ab}{cd}}');selectLast('b');
+ check(await color(null)&&f.value==='\\frac{\\textcolor{#123456}{a}b}{\\textcolor{#123456}{cd}}','partial inherited color');
+ load('a\\placeholder{}b');selectLast('a');
+ check(await wrap('boxed')&&f.value==='\\boxed{a}\\placeholder{}b','keep neighbouring placeholder');
+ out.annotations=[];
+ for(const name of ['boxed','cancel','vec','overline','underline']){
+  load('\\frac{\\boldsymbol{\\beta}+x}{\\mtslot{7}{y}}');f.select();
+  check(current()==='mixed'&&await color('#001188'),'mixed expression color');
+  const body=f.value,steps=editorHistory.length;
+  check(await wrap(name)&&editorHistory.length===steps+1,'single annotation undo');
+  check(f.value==='\\'+name+'{'+body+'}'&&f.value.includes('\\boldsymbol{\\beta}')&&f.value.includes('#001188'),'wrap '+name);
+  check(!/\\bm\b|htmlData|equationlab-|\\placeholder/.test(f.value),'no stale argument or color placeholder');
+  out.annotations.push(f.value);
+  check(await history('undo')&&f.value===body,'unwrap via undo');
+  check(await history('redo')&&f.value===out.annotations.at(-1)&&equationSelectionState(f).selectionColor==='#001188','restore wrapper');
+  check(await color(null)&&!f.value.includes('textcolor')&&f.value.includes('\\boldsymbol{\\beta}'),'clear after wrap');
+ }
 })().catch(e=>{out.error=String(e);out.stack=e.stack;});
 globalThis.readout=()=>out;`;
 
@@ -165,4 +247,15 @@ test('Selected characters in the real editor retain selection, history, preview 
   'M_{'+(style==='default'?'\\beta':'\\'+style+'{\\beta}')+',\\mathrm{S}}');
  assert.deepEqual(result.greek,beta);
  for(const latex of result.greek)assert.equal(oleLatex(makeOle(latex)).replace(/\\beta\s*/g,'\\beta'),latex);
+ await t.test('Slot bindings and annotations emitted by MathLive remain editable in native data',()=>{
+  assert.equal(result.slots.length,6);
+  for(const latex of result.slots)assert.equal(oleLatex(makeOle(latex)),latex);
+  assert.equal(result.annotations.length,5);
+  for(const latex of result.annotations){
+   const decoded=oleLatex(makeOle(latex));
+   assert.match(decoded,/\\mtslot\{7\}\{y\}/);
+   assert.match(decoded,/\\textcolor\{#001188\}/);
+   assert.match(decoded,/\\boldsymbol\{\\beta\s*\}/);
+  }
+ });
 });

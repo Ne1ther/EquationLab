@@ -202,14 +202,51 @@ final class InspectorRenderStore: ObservableObject {
 // has no highlighted style, even if MathLive reports a style at its position.
 @MainActor
 final class SelectionStyleStore: ObservableObject {
+    static let detailKeys: Set<String> = ["selectionSlot", "selectionFontFamily", "selectionFontBits", "selectionColor"]
+    enum Dialog: String, Identifiable {
+        case font, color
+        var id: String { rawValue }
+        var titleKey: String { self == .font ? "其他字体…" : "自定义颜色…" }
+    }
+
+    @Published var dialog: Dialog?
+    var pendingDialog: Dialog?
+
     struct Snapshot: Equatable {
         var style: EquationSelectionStyle?
         var canApply = false
+        var selectionSlot: Int?
+        var selectionFontFamily: String?
+        var selectionFontBits: Int?
+        var selectionColor: String?
+
+        mutating func apply(_ payload: [String: Any]) throws {
+            // A missing key keeps the previous value. An explicit null clears it.
+            func detail<T>(_ key: String, _ previous: T?, _ valid: (T) -> Bool) throws -> T? {
+                guard let raw = payload[key] else { return previous }
+                if raw is NSNull { return nil }
+                guard let value = raw as? T, valid(value),
+                      !(raw is NSNumber && CFGetTypeID(raw as CFTypeRef) == CFBooleanGetTypeID())
+                else { throw CocoaError(.coderInvalidValue) }
+                return value
+            }
+            selectionSlot = try detail("selectionSlot", selectionSlot) { EquationSelectionSlot(rawValue: $0) != nil }
+            selectionFontFamily = try detail("selectionFontFamily", selectionFontFamily, SelectionStyleStore.validFamily)
+            selectionFontBits = try detail("selectionFontBits", selectionFontBits) { (0...3).contains($0) }
+            selectionColor = try detail("selectionColor", selectionColor) { EquationSelectionColor.rgb($0) != nil }?.lowercased()
+        }
     }
     @Published private(set) var snapshot = Snapshot()
 
-    func updateIfNeeded(_ state: WorkbenchState) {
-        let next = Snapshot(style: state.hasSelection ? state.selectionStyle : nil, canApply: state.canStyleSelection)
+    nonisolated static func validFamily(_ value: String) -> Bool {
+        value.unicodeScalars.count <= 128 && !value.trimmingCharacters(in: .equationEditorWhitespace).isEmpty &&
+            !value.unicodeScalars.contains { $0.properties.generalCategory == .control }
+    }
+
+    func updateIfNeeded(_ state: WorkbenchState, details: Snapshot? = nil) {
+        var next = state.hasSelection ? (details ?? snapshot) : Snapshot()
+        next.style = state.hasSelection ? state.selectionStyle : nil
+        next.canApply = state.canStyleSelection
         if snapshot != next { snapshot = next }
     }
 }
@@ -513,16 +550,25 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
 
     // Only these keys are independent of the inspector, sidebar and shelf.
     // Native edits and unknown fields always take the complete path.
-    private static let editingKeys: Set<String> = [
+    private static let editingKeys = SelectionStyleStore.detailKeys.union([
         "latex", "hasSelection", "selectionStyle", "valid", "canExport", "statusTitle", "statusDetail", "statusWarning",
         "statusError", "currentEquationFavorited", "canToggleFavorite", "matrix", "message"
-    ]
+    ])
     private var editingPatch = false
 
     func applyWorkbenchStatePayload(_ payload: [String: Any]) throws {
         guard !payload.isEmpty else { return }
         var next = state
         try next.apply(payload)
+        // These fields live only in the local controls. A color-only update
+        // never publishes a new WorkbenchState or touches the document stores.
+        let detailKeys = SelectionStyleStore.detailKeys
+        if !detailKeys.isDisjoint(with: payload.keys) {
+            var details = selectionStyleStore.snapshot
+            try details.apply(payload)
+            selectionStyleStore.updateIfNeeded(next, details: details)
+            if payload.keys.allSatisfy(detailKeys.contains) { return }
+        }
         editingPatch = payload.keys.allSatisfy(Self.editingKeys.contains)
         state = next
     }
@@ -1550,6 +1596,27 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     func applySelectionStyle(_ style: EquationSelectionStyle) {
         guard state.canStyleSelection, style != .mixed else { return }
         action("applySelectionStyle", ["style": style.rawValue])
+    }
+
+    func applySelectionSlot(_ slot: EquationSelectionSlot?) {
+        guard state.canStyleSelection else { return }
+        action("applySelectionSlot", ["slot": slot.map { $0.rawValue as Any } ?? NSNull()])
+    }
+
+    func applySelectionFont(family: String, bits: Int) {
+        guard state.canStyleSelection, SelectionStyleStore.validFamily(family), (0...3).contains(bits) else { return }
+        action("applySelectionFont", ["family": family, "bits": bits])
+    }
+
+    func applySelectionColor(_ hex: String?) {
+        guard state.canStyleSelection else { return }
+        if let hex, EquationSelectionColor.rgb(hex) == nil { return }
+        action("applySelectionColor", ["color": hex.map { $0.lowercased() as Any } ?? NSNull()])
+    }
+
+    func wrapSelection(_ annotation: EquationSelectionAnnotation) {
+        guard state.canStyleSelection else { return }
+        action("wrapSelection", ["command": annotation.rawValue])
     }
 
     func action(_ action: String, _ payload: [String: Any] = [:]) {

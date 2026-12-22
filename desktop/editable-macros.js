@@ -153,11 +153,64 @@
     return result;
   };
 
+  const fontMacros = new WeakMap();
+  const validFamily = value => typeof value === 'string' && !!value.trim() &&
+    [...value].length <= 128 && !/\p{Cc}/u.test(value);
+  host.validEquationFontFamily = validFamily;
+  host.equationFontMacro = atom => fontMacros.get(atom);
+
+  // Deserialize only the new wrapper using MathLive's own atom classes.
+  // The detached model never reparses or replaces the rest of the formula.
+  host.makeEquationWrapper = function(model, json) {
+    const scratch = new model.constructor(model.mathfield, 'math', model.root);
+    scratch.setState({mode:'math',selection:{ranges:[[0,0]]},content:{type:'root',body:[json]}});
+    return scratch.root.removeBranch('body')[0];
+  };
+  host.makeEquationFontMacro = function(model, binding) {
+    const {slot, family, bits} = binding;
+    const name = slot ? 'mtslot' : 'mtfont', count = definitions.get(name).count;
+    const prefix = slot ? '{' + slot + '}' : '{' + family.replace(/[{}%$#&_\\]/g,'\\$&') + '}{' + bits + '}';
+    const macro = host.makeEquationWrapper(model,{
+      type:'macro', command:'\\' + name, captureSelection:false, args:prefix + '{{}}',
+      body:[{type:'mord',command:'\\htmlData',args:[markerPrefix + name + ',equationlab-arg=' + count],body:[]}]
+    });
+    fontMacros.set(macro,binding);
+    return macro;
+  };
+
+  // MathLive has its own fixed set of math variants. Override the painted
+  // glyphs only, leaving the editable argument and serialized style intact.
+  function renderFontMacro(context) {
+    const result = Object.getPrototypeOf(this).render.call(this,context);
+    const {family,bits} = this.equationTypeface;
+    function paint(box) {
+      if (box.value && !box.cssProperties?.['font-family']) {
+        if (family) box.setStyle('font-family', "'" + CSS.escape(family) + "'");
+        box.setStyle('font-weight', bits & 1 ? 'bold' : 'normal');
+        box.setStyle('font-style', bits & 2 ? 'italic' : 'normal');
+      }
+      for (const child of box.children || []) paint(child);
+    }
+    if (result) paint(result);
+    return result;
+  }
+
   host.syncEquationMacros = function syncEquationMacros(mathfield) {
     const root = mathfield?._mathfield?.model?.root;
     if (!root) return {changed:0,macros:0};
     let changed = 0, macros = 0, layoutChanged = false;
-    const visited = new Set();
+    const visited = new Set(), slotFonts = new Map();
+    function slotFont(slot) {
+      if (!slotFonts.has(slot)) {
+        // Macro IDs 10/11 address MTEF User 1/2 (9/10). Face 11 is MT Extra.
+        const id = slot >= 10 ? slot - 1 : slot;
+        const row = mathfield.ownerDocument?.querySelector('.preference-font[data-id="' + id + '"]');
+        const family = row?.querySelector('input')?.value.trim();
+        const bits = Number(row?.querySelector('select')?.value ?? (slot === 7 ? 1 : slot === 3 ? 2 : 0));
+        slotFonts.set(slot,{family:validFamily(family) ? family : null,bits});
+      }
+      return slotFonts.get(slot);
+    }
     function commit(atom) {
       if (!atom || visited.has(atom)) return;
       visited.add(atom);
@@ -175,6 +228,20 @@
       if (!definition || definition.count === 0) return;
       macros++;
       const old = originalArguments(atom.macroArgs || '',definition.count), current = new Map();
+      if (name === 'mtslot' || name === 'mtfont') {
+        const binding = name === 'mtslot' ? {slot:Number(old[0])} :
+          {family:old[0].replace(/\\([{}%$#&_\\])/g,'$1'),bits:Number(old[1])};
+        if (name === 'mtslot' ? /^(1|2|3|7|10|11)$/.test(old[0]) :
+            validFamily(binding.family) && /^[0-3]$/.test(old[1])) {
+          fontMacros.set(atom,binding);
+          const face = binding.slot ? slotFont(binding.slot) : binding;
+          if (face.family !== atom.equationTypeface?.family || face.bits !== atom.equationTypeface?.bits) {
+            atom.equationTypeface = face;
+            atom.render = renderFontMacro;
+            layoutChanged = true;
+          }
+        }
+      }
       if (name === 'mtbigop' && ['21','22'].includes(old[0])) {
         // The shared macro definition cannot branch on its native selector.
         // Reflect the original selector in the rendered operator while the

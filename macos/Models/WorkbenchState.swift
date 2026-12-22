@@ -91,10 +91,11 @@ enum InspectorTab: String, CaseIterable, Identifiable {
 }
 
 enum EquationSelectionStyle: String, Decodable {
-    case mathrm, mathbf, mathit, boldsymbol, `default`, mixed
+    case mathrm, mathbf, mathit, boldsymbol, mathsf, mathtt, `default`, mixed
 
-    // Mixed describes a range, never an edit the user can apply.
-    static let choices: [Self] = [.mathrm, .mathbf, .mathit, .boldsymbol, .default]
+    // The first four faces are ordered by MTEF's bold (1) / italic (2) bits.
+    static let faces: [Self] = [.mathrm, .mathbf, .mathit, .boldsymbol]
+    static let choices: [Self] = faces + [.default]
 
     var titleKey: String {
         switch self {
@@ -102,9 +103,62 @@ enum EquationSelectionStyle: String, Decodable {
         case .mathbf: "粗体"
         case .mathit: "斜体"
         case .boldsymbol: "粗斜体"
+        case .mathsf: "无衬线"
+        case .mathtt: "等宽"
         case .default: "默认"
         case .mixed: "混合样式"
         }
+    }
+}
+
+enum EquationSelectionSlot: Int, CaseIterable {
+    case vector = 7, text = 1, function = 2, variable = 3, user1 = 10, user2 = 11
+
+    var titleKey: String {
+        switch self {
+        case .vector: "向量-矩阵"
+        case .text: "文本"
+        case .function: "函数"
+        case .variable: "变量"
+        case .user1: "用户 1"
+        case .user2: "用户 2"
+        }
+    }
+}
+
+enum EquationSelectionAnnotation: String, CaseIterable {
+    case boxed, cancel, vec, overline, underline
+
+    var titleKey: String {
+        switch self {
+        case .boxed: "方框高亮"
+        case .cancel: "斜删除线"
+        case .vec: "向量箭头"
+        case .overline: "上划线"
+        case .underline: "下划线"
+        }
+    }
+}
+
+enum EquationSelectionColor: String, CaseIterable {
+    case black = "#000000", blue = "#17468f", red = "#cf2a30", green = "#168348"
+    case orange = "#e57512", purple = "#8045bf", white = "#ffffff"
+
+    var titleKey: String {
+        switch self {
+        case .black: "黑色"
+        case .blue: "深蓝"
+        case .red: "红色"
+        case .green: "绿色"
+        case .orange: "橙色"
+        case .purple: "紫色"
+        case .white: "白色"
+        }
+    }
+
+    static func rgb(_ hex: String) -> UInt32? {
+        guard hex.utf8.count == 7, hex.first == "#", hex.dropFirst().allSatisfy(\.isHexDigit) else { return nil }
+        return UInt32(hex.dropFirst(), radix: 16)
     }
 }
 

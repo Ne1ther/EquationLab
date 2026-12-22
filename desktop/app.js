@@ -21,6 +21,8 @@ const editorMacros={
  ,mtpile:{def:'#3',args:3,expand:false}
  ,mtmissing:{def:'\\square',args:5,expand:false}
  ,mtstix:{def:'#4',args:4,expand:false}
+ ,mtslot:{def:'#2',args:2,expand:false}
+ ,mtfont:{def:'#3',args:3,expand:false}
  ,underrightharpoon:{def:'\\underset{\\rightharpoonup}{#1}',args:1,expand:false}
  ,hline:{def:'\\hspace{0em}',args:0,expand:false}
 };
@@ -102,10 +104,10 @@ function handleEditorHistoryKey(event){
  if(!(event.metaKey||event.ctrlKey)||event.altKey||event.key.toLowerCase()!=='z'||event.isComposing||window.editorIsComposing?.())return;
  event.preventDefault();event.stopImmediatePropagation();editorUndo(event.shiftKey);
 }
-function applySelectionStyle(style){
+function editSelection(edit,...args){
  if(busy||wordNavigating||selected?.error||mode==='characters'||mf.closest('.editor-card')?.inert)return false;
  const selection=mf.selection;
- if(!window.applyEquationSelectionStyle(mf,style))return false;
+ if(!edit(mf,...args))return false;
  // A drag alone doesn't create a history entry. Restore that precise range
  // on Undo, including when it was selected after the last keystroke.
  const previous=editorHistory[editorHistoryIndex];
@@ -114,6 +116,8 @@ function applySelectionStyle(style){
  changed('immediate',{typing:false});
  return true;
 }
+function applySelectionStyle(style){return editSelection(window.applyEquationSelectionStyle,style);}
+function applySelectionColor(hexOrNull){return editSelection(window.applyEquationSelectionColor,hexOrNull);}
 // AppKit normally consumes these menu shortcuts. Handle keys delivered to
 // WebKit while the native menu is still catching up with a fresh selection.
 function handleSelectionStyleKey(event){
@@ -2090,6 +2094,14 @@ window.workbenchAction=async(action,payload={})=>{
   const allowed=['cutToClipboard','copyToClipboard','pasteFromClipboard','selectAll','addRowBefore','addRowAfter','addColumnBefore','addColumnAfter','removeRow','removeColumn','insertTab'];if(!allowed.includes(payload.command))throw Error('未知的编辑命令');if(mf.readOnly&&payload.command!=='copyToClipboard'&&payload.command!=='selectAll')return false;mf.focus();if(payload.command==='insertTab')mf.insert('\\eltab ',{selectionMode:'after'});else{const matrix=matrixContext();if(['addRowBefore','addRowAfter','addColumnBefore','addColumnAfter','removeRow','removeColumn'].includes(payload.command)){if(!matrix)throw Error('请先把光标放在矩阵单元格内');if(payload.command.startsWith('addRow')&&matrix.rows>=31||payload.command.startsWith('addColumn')&&matrix.columns>=31)throw Error('原版矩阵每维最多31');if(payload.command==='removeRow'&&matrix.rows<=1||payload.command==='removeColumn'&&matrix.columns<=1)throw Error('矩阵至少保留一行一列');}mf.executeCommand(payload.command);}if(!['copyToClipboard','selectAll'].includes(payload.command))changed();
  }else if(action==='applySelectionStyle'){
   return applySelectionStyle(payload.style);
+ }else if(action==='applySelectionSlot'){
+  return editSelection(window.applyEquationSelectionSlot,payload.slot);
+ }else if(action==='applySelectionFont'){
+  return editSelection(window.applyEquationSelectionFont,payload.family,payload.bits);
+ }else if(action==='applySelectionColor'){
+  return applySelectionColor(payload.color);
+ }else if(action==='wrapSelection'){
+  return editSelection(window.wrapEquationSelection,payload.command);
  }else if(action==='operatorLimits'){
   if(mf.readOnly)return false;if(!window.setEquationOperatorLimits(mf,payload.placement))return false;changed();
  }else if(action==='editorStructure'){

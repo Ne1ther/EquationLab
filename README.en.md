@@ -9,14 +9,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.0"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.1"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-2f3437?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Office-Word%20%2B%20Optional%20PowerPoint-1f6feb?style=flat-square" alt="Word and optional PowerPoint for Mac">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.0/Equation-Lab-0.9.0.pkg"><strong>⬇ Download v0.9.0 Installer (build 127)</strong></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.1/Equation-Lab-0.9.1.pkg"><strong>⬇ Download v0.9.1 Installer (build 128)</strong></a>
   &nbsp;·&nbsp;
   <a href="#using-the-headless-cli-mcp-server--local-ai-skill">⌨ Headless CLI / MCP</a>
   &nbsp;·&nbsp;
@@ -48,7 +48,7 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
   <tr>
     <td width="50%" valign="top">
       <strong>In-place Word editing, per-character styles &amp; 6-format export</strong><br><br>
-      Use the <strong>Equation Lab</strong> ribbon in Word to insert inline, centered, or left/right-numbered equations, or <strong>double-click an existing MathType equation</strong> to edit in place. Select any individual character or subscript (such as <code>w</code>) to toggle upright / bold / italic / bold-italic locally, or press <strong>⌥⌘E</strong> to export clean equation graphics in PDF, SVG, pure-vector EPS, PNG, TIFF, or JPEG (up to 1200 DPI). Spacing and layout are aligned closer to Windows MathType 7.8 using open-source STIX Two Math and system fonts, and the optional <strong>PowerPoint plugin</strong> can be enabled from <strong>Office Plugins</strong>.<br><br>
+      Use the <strong>Equation Lab</strong> ribbon in Word to insert inline, centered, or left/right-numbered equations, or <strong>double-click an existing MathType equation</strong> to edit in place. Select any individual character or sub-expression to switch upright / bold / italic locally, bind native <strong>MathType style slots</strong> (Vector-Matrix / Text / Function / User 1–2), pick any <strong>custom macOS font</strong>, apply selection colors, or wrap in boxes / cancel / vector arrows — or press <strong>⌥⌘E</strong> to export clean equation graphics in PDF, SVG, pure-vector EPS, PNG, TIFF, or JPEG (up to 1200 DPI). Spacing and layout are aligned closer to Windows MathType 7.8 using open-source STIX Two Math and system fonts, and the optional <strong>PowerPoint plugin</strong> can be enabled from <strong>Office Plugins</strong>.<br><br>
       <a href="docs/features.md">Editor guide</a> · <a href="docs/draft-recovery.md">Draft recovery</a>
     </td>
     <td width="50%" valign="top">
@@ -123,7 +123,7 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
 ## Quick start
 
 1. Save your open documents and quit both **Word** and **Equation Lab**.
-2. Download `Equation-Lab-0.9.0.pkg` from [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) (verify against `SHA256SUMS.txt`) and run the installer. If you only need CLI/MCP automation without the desktop UI, standalone native and portable headless tarballs are published on the same release page.
+2. Download `Equation-Lab-0.9.1.pkg` from [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) (verify against `SHA256SUMS.txt`) and run the installer. If you only need CLI/MCP automation without the desktop UI, standalone native and portable headless tarballs are published on the same release page.
 3. Open **Equation Lab** first, grant Office folder access if prompted, and run **Install / Update Word plugin**.
 4. Reopen **Word** to use the **Equation Lab** ribbon at the top, or double-click an existing MathType equation. To also enable **PowerPoint**, open the **Office Plugins** panel in the top-right toolbar and review its permissions and risks first (see [Install &amp; Troubleshooting](docs/install.md)).
 
@@ -134,17 +134,17 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
 
 ## Using the headless CLI, MCP Server &amp; local AI Skill
 
-The standalone `equationlab` CLI and standard `stdio` **MCP Server** are bundled inside the desktop app and also hosted directly as standalone tarballs on [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.0), so you can inspect or batch-edit saved `.docx` / `.pptx` files and export 6 graphic formats without launching the GUI:
+The standalone `equationlab` CLI and standard `stdio` **MCP Server** are bundled inside the desktop app and also hosted directly as standalone tarballs on [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.1), so you can inspect or batch-edit saved `.docx` / `.pptx` files and export 6 graphic formats without launching the GUI:
 
 - **With the macOS desktop app (easiest)**: open **AI → AI &amp; Agent Integration…** in the toolbar to install `~/.local/bin/equationlab`, sync the shared Skill (`~/.agents/skills/equation-lab`), and copy MCP config in one click.
 - **Standalone headless downloads (hosted on GitHub Releases, requires Node.js 24+)**:
-  - [⬇ macOS Apple Silicon native headless tarball (with native rendering &amp; 6-format export)](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.0/equation-lab-headless-0.9.0-darwin-arm64.tar.gz)
-  - [⬇ Cross-platform portable headless tarball (Linux / Windows / CI inspection &amp; batch edits)](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.0/equation-lab-headless-0.9.0-portable.tar.gz)
+  - [⬇ macOS Apple Silicon native headless tarball (with native rendering &amp; 6-format export)](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.1/equation-lab-headless-0.9.1-darwin-arm64.tar.gz)
+  - [⬇ Cross-platform portable headless tarball (Linux / Windows / CI inspection &amp; batch edits)](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.1/equation-lab-headless-0.9.1-portable.tar.gz)
 
 ```sh
 # 1. Download and extract the macOS native headless tarball (use portable.tar.gz on Linux/Windows)
 mkdir -p ~/.local/share/equationlab ~/.local/bin
-curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.0/equation-lab-headless-0.9.0-darwin-arm64.tar.gz \
+curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.1/equation-lab-headless-0.9.1-darwin-arm64.tar.gz \
   | tar -xz --strip-components=1 -C ~/.local/share/equationlab
 ln -sf ~/.local/share/equationlab/bin/equationlab ~/.local/bin/equationlab
 

@@ -1,5 +1,19 @@
 # 版本记录
 
+## 0.9.1 · build128
+
+- **选中局部字符直接绑定 MathType 原生样式槽位**。在公式中选中任意字母或片段后，可直接设为 **向量-矩阵**、**文本**、**函数**、**变量**、**用户 1**、**用户 2** 或恢复默认数学（例如把变量直接切到向量-矩阵粗体槽位），底层写入标准 MTEF `typeface` 槽位编号（用户 1/2 对应原生槽位 9/10，不占用原生 11 号 `MT Extra`），并动态联动全局 12 样式字体与斜体定义；同时采用可跳过的 MTEF 注释标记保留显式槽位绑定，不影响既有 `\mathbf` 反编译行为。
+- **局部自定义字体与无衬线 / 等宽快捷样式**。支持为选中字符单独指定任意已安装的 macOS 字体及常规 / 粗体 / 斜体 / 粗斜体样式，底层按标准 MTEF `FONT_DEF` + `FONT_STYLE_DEF` 编码，并新增无衬线（`\mathsf`）与等宽（`\mathtt`）局部样式入口；已在 DOCX 往返与 PDF / SVG / EPS / PNG 图形导出及真机 WKWebView 自动化测试中完成验证（Windows MathType 7.8 真机对新增局部槽位与自定义字体的往返暂未实测）。
+- **局部选区文字颜色**。将引擎既有的 MTEF `COLOR_DEF` + `COLOR` 编码接入编辑器与检查器，支持在选区上通过 7 色快捷色板、原生系统取色器或清除颜色按钮为局部公式上色，同步接入顶部「格式 → 选区颜色」菜单。
+- **一键包裹标注、升级「样式」菜单与 `⌘K` 命令检索**。选中任意公式片段后可一键非破坏式套用方框（`\boxed`）、删除线（`\cancel`）、向量箭头（`\vec`）、上划线（`\overline`）或下划线（`\underline`）；升级顶部 **样式** 菜单（上半部分直接作用于当前选区，下半部分定义全局 12 样式），全部新动作同步接入 `⌘K` 命令检索与中英文界面；复制 LaTeX 时自动展开为标准公开 LaTeX，不泄露内部宏；新增选区属性严格隔离在细粒度 `SelectionStyleStore` 内，打字期间不触发侧栏、模板栏与检查器重绘。本版未改动 Word / PowerPoint 原生组件，升级后无需重装插件。
+
+- **Bind selected characters directly to native MathType style slots.** Select any character or sub-expression and assign it to **Vector-Matrix**, **Text**, **Function**, **Variable**, **User 1**, **User 2**, or reset to automatic Math; writes native MTEF `typeface` slot indices (mapping User 1/2 cleanly to native slots 9/10 without clobbering `MT Extra` slot 11), dynamically follows the global 12-style font definitions, and preserves explicit slot bindings via skippable MTEF comments without altering existing `\mathbf` decompilation.
+- **Per-selection custom fonts plus Sans-Serif & Monospace styles.** Apply any installed macOS font family and regular/bold/italic/bold-italic combination to a selection via standard MTEF `FONT_DEF` + `FONT_STYLE_DEF` records, alongside quick Sans-Serif (`\mathsf`) and Monospace (`\mathtt`) controls; verified across automated DOCX round-trip, PDF/SVG/EPS/PNG export, and WKWebView selection tests (live Windows MathType 7.8 round-trip for these new local slot/custom-font edits has not yet been tested).
+- **Per-selection text color.** Exposes the engine's existing MTEF `COLOR_DEF` + `COLOR` encoding in the editor, Inspector (7 quick swatches, native `ColorPicker`, and clear), and `Format → Selection Color` menu.
+- **One-click non-destructive wrapping annotations, upgraded `Style` menu & `⌘K` search.** Wrap a selection in `\boxed`, `\cancel`, `\vec`, `\overline`, or `\underline` without overwriting its contents; upgrades the top **Style** menu (selection styles on top, global 12-style definitions below) and adds all actions to `⌘K` Command Search in both Chinese and English; expands internal macros cleanly on public LaTeX copy; and isolates all new selection attributes inside `SelectionStyleStore` so typing causes zero extra sidebar/inspector/shelf redraws. Word and PowerPoint native plugins are unchanged in this release.
+
+[下载 0.9.1 · Download 0.9.1](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.1)
+
 ## 0.9.0 · build127
 
 - **与 Windows MathType 7.8 深度对齐与双向互通实测**。基于真实 Windows MathType 7.8.0.0 完成 80 条覆盖根式、积分、分式、矩阵、上/下标、希腊字母、花体/双线体与多行对齐的公式双轮互测（80/80 双向正常打开编辑、0 替换乱码字符，200/200 间距表逐项对齐，基线 75/80 精确一致、66/80 宽高误差 ≤ 1 pt）。**需要提前说明**：原版 MathType 使用的 Euclid、MT Extra 及 Windows 商业字体存在版权限制，开源项目无法打包分发，因此 Mac 端显示无法做到与原版 MathType 字体 100% 一模一样；Equation Lab 在底层 MTEF 字体语义、字号与间距上尽量贴齐，并在 Mac 端采用开源 `STIX Two Math` 与系统字体渲染，文件发回 Windows MathType 仍可正常双击编辑。

@@ -134,7 +134,12 @@ struct WorkbenchView: View {
         .sheet(isPresented: $bridge.showCommands, onDismiss: {
             if bridge.matrixBuilderPending { bridge.matrixBuilderPending = false; bridge.showMatrixBuilder = true }
             else if bridge.exportGraphicPending { bridge.exportGraphicPending = false; bridge.showExportGraphic = true }
+            else if let dialog = bridge.selectionStyleStore.pendingDialog {
+                bridge.selectionStyleStore.pendingDialog = nil
+                if bridge.state.canStyleSelection { bridge.selectionStyleStore.dialog = dialog }
+            }
         }) { CommandSearch(bridge: bridge) }
+        .background(SelectionDialogPresenter(bridge: bridge, store: bridge.selectionStyleStore))
         .sheet(isPresented: $bridge.showCompatibility) { CompatibilitySheet(bridge: bridge) }
         .sheet(isPresented: $updater.showPanel) { AppUpdateSheet(updater: updater, bridge: bridge) }
         .modifier(OfficePluginSheetPresenter(bridge: bridge, presentation: bridge.officePluginPresentation) {
