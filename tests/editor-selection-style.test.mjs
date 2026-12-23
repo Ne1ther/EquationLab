@@ -208,6 +208,57 @@ globalThis.ready=(async()=>{
  selectLast('b');check(await command('default')&&f.value==='\\mtfrac{3}{\\mtslot{7}{a}b\\mtslot{7}{z}}{x}','keep siblings');
  load('\\textcolor{#123456}{\\frac{ab}{cd}}');selectLast('b');
  check(await color(null)&&f.value==='\\frac{\\textcolor{#123456}{a}b}{\\textcolor{#123456}{cd}}','partial inherited color');
+ // Coloring or wrapping an entire superscript/subscript must keep ^ and _ attached
+ // to their base instead of emitting invalid e\textcolor{#...}{^{-2x}} or e\boxed{^{-2x}}.
+ load('1+e^{-2x}');
+ const supAtom=f._mathfield.model.atoms.find(a=>a.type==='subsup');
+ const supLast=f._mathfield.model.offsetOf(supAtom);
+ const supFirst=supLast-supAtom.children.length;
+ f.selection={ranges:[[supFirst,supLast]],direction:'forward'};
+ check(await color('#cf2a30')&&f.value==='1+e^{\\textcolor{#cf2a30}{-2x}}'&&equationSelectionState(f).selectionColor==='#cf2a30','color full superscript without splitting base');
+ out.scriptColor=f.value;
+ // Verify the superscript structure boundary tightly hugs -2x visually on BOTH
+ // collapsed click and real pointer drag-select (when the selection bar appears
+ // and shifts .math-viewport, making MathLive's cached getElementInfo stale).
+ load('\\left(\\frac{2}{1+e^{\\textcolor{#cf2a30}{-2x}}}\\right)^2');
+ f.selection=0;editorStructure.refresh();await sleep(80);
+ const mSup=f._mathfield.model;
+ const minusAtom=mSup.atoms.findLast(a=>a.value==='−');
+ const xAtom=mSup.atoms.findLast(a=>a.value==='x');
+ const twoAtom=mSup.atoms.findLast(a=>a.value==='2'&&a.parent===xAtom.parent);
+ const eAtom=mSup.atoms.findLast(a=>a.value==='e');
+ const mRect=f.shadowRoot.querySelector('[data-atom-id="'+minusAtom.id+'"]').getBoundingClientRect();
+ const xStartRect=f.shadowRoot.querySelector('[data-atom-id="'+xAtom.id+'"]').getBoundingClientRect();
+ const dragTarget=f.shadowRoot.querySelector('[part=content]');
+ dragTarget.setPointerCapture=dragTarget.releasePointerCapture=()=>{};
+ const dragPt=(type,cx,cy)=>dragTarget.dispatchEvent(new PointerEvent(type,{
+  clientX:cx,clientY:cy,bubbles:true,composed:true,cancelable:true,
+  button:0,buttons:type==='pointerup'?0:1,isPrimary:true,pointerId:7
+ }));
+ const dragY=(xStartRect.top+xStartRect.bottom)/2;
+ dragPt('pointerdown',mRect.left+1,dragY);await sleep(40);
+ dragPt('pointermove',xStartRect.right-1,dragY);await sleep(40);
+ dragPt('pointerup',xStartRect.right-1,dragY);
+ await sleep(100);
+ const boundary=document.querySelector('.editor-structure-boundary');
+ const baseBounds=f.shadowRoot.querySelector('[data-atom-id="'+eAtom.id+'"]').getBoundingClientRect();
+ const twoBounds=f.shadowRoot.querySelector('[data-atom-id="'+twoAtom.id+'"]').getBoundingClientRect();
+ const xBounds=f.shadowRoot.querySelector('[data-atom-id="'+xAtom.id+'"]').getBoundingClientRect();
+ const bRect=boundary&&!boundary.hidden?boundary.getBoundingClientRect():null;
+ check(!!bRect&&!bar.hidden&&bRect.height>=15&&bRect.height<=24&&
+  Math.abs(bRect.top-twoBounds.top)<=6&&bRect.bottom<=baseBounds.bottom-6&&Math.abs(bRect.bottom-xBounds.bottom)<=6,
+  'tight live superscript dashed boundary after drag ('+JSON.stringify({bRect:bRect&&{t:bRect.top,b:bRect.bottom,h:bRect.height},twoBounds:{t:twoBounds.top,b:twoBounds.bottom},xBounds:{t:xBounds.top,b:xBounds.bottom},baseBounds:{t:baseBounds.top,b:baseBounds.bottom}})+')');
+ load('1+e^{\\textcolor{#cf2a30}{-2x}}');
+ const supAtom2=f._mathfield.model.atoms.find(a=>a.type==='subsup');
+ const supLast2=f._mathfield.model.offsetOf(supAtom2);
+ const supFirst2=supLast2-supAtom2.children.length;
+ f.selection={ranges:[[supFirst2,supLast2]],direction:'forward'};
+ check(await wrap('boxed')&&f.value==='1+e^{\\boxed{\\textcolor{#cf2a30}{-2x}}}','wrap full superscript without splitting base');
+ out.scriptWrap=f.value;
+ load('\\textcolor{#cf2a30}{1+e^{-2x}}');
+ selectLast('e');
+ check(await color(null)&&!f.value.includes('\\textcolor{#cf2a30}{^')&&f.value.includes('e^{\\textcolor{#cf2a30}{-2x}}'),'clear base color keeps superscript valid');
+ out.scriptBaseClear=f.value;
  load('a\\placeholder{}b');selectLast('a');
  check(await wrap('boxed')&&f.value==='\\boxed{a}\\placeholder{}b','keep neighbouring placeholder');
  out.annotations=[];
@@ -308,6 +359,10 @@ test('Selected characters in the real editor retain selection, history, preview 
    assert.match(decoded,/\\mtslot\{7\}\{y\}/);
    assert.match(decoded,/\\textcolor\{#001188\}/);
    assert.match(decoded,/\\boldsymbol\{\\beta\s*\}/);
+  }
+  for(const latex of [result.scriptColor,result.scriptWrap,result.scriptBaseClear]){
+   assert.doesNotMatch(latex,/\\(?:textcolor\{[^}]+\}|boxed)\{\^/);
+   assert.ok(makeOle(latex).length>0);
   }
  });
 });

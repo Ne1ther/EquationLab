@@ -919,7 +919,7 @@ struct FormulaSidebar: View {
                     Text(snapshot.wordDocumentRebinding
                         ? label("正在重新读取此公式所属文档… 当前草稿已保留。", "Reading the Word document for this equation… Your draft is kept.")
                         : snapshot.wordDocumentRebindFailed
-                        ? label("未能绑定所属文档，已保持单公式模式且保留当前草稿。", "Could not verify the Word document; kept single-equation mode and your draft.")
+                        ? snapshot.language.rebindFailureMessage(snapshot.wordDocumentRebindFailureReason)
                         : label("未读取此公式所属文档，当前仅编辑单条公式；重新读取不会丢失草稿。", "Document context was not captured; editing this equation only. Re-reading keeps your draft."))
                         .font(.caption).foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1490,6 +1490,7 @@ struct FormulaThumbnailAsyncView: View {
                             .interpolation(.high)
                             .scaledToFit()
                             .colorInvert()
+                            .hueRotation(.degrees(180))
                             .opacity(0.92)
                     } else {
                         Image(nsImage: thumbnail.image)

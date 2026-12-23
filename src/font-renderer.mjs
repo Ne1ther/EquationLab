@@ -18,7 +18,7 @@ import {nativeDimension32} from './native-dimensions.mjs';
 import {withNativeLayout} from './native-layout.mjs';
 import {legacyGlyph,legacyOutline,mathFontPosition,mtExtraPosition} from './legacy-glyphs.mjs';
 import {wordPreviewBox} from './word-preview.mjs';
-import {eastAsianTextFont,textFontFallbacks as textFallbacks} from './native-text-fonts.mjs';
+import {eastAsianTextFont,textFontFallbacks as textFallbacks,validTypographyFontName} from './native-text-fonts.mjs';
 import {ByteCache,isStoredPreviewCandidate,pngPreviewDimensions,previewDataUrl} from './preview-images.mjs';
 
 const adaptor=liteAdaptor();RegisterHTMLHandler(adaptor);
@@ -240,6 +240,16 @@ function enqueueHelper(operation){
  return result;
 }
 const helperRequest=request=>enqueueHelper(send=>send(request));
+// The native picker has its own catalog. Only an actual request to use a
+// nonstandard family should start the helper. Concurrent callers share one
+// read, and a failed read can be retried after the helper is rebuilt.
+let systemFontsPromise;
+export function availableSystemFonts(){
+ return systemFontsPromise??=helperRequest({availableFonts:true}).then(({fonts})=>{
+  if(!Array.isArray(fonts)||!fonts.every(validTypographyFontName))throw Error('Invalid CoreText font catalog');
+  return Object.freeze(fonts);
+ }).catch(error=>{systemFontsPromise=undefined;throw error;});
+}
 // Ask CoreText once, and only on encountering a font whose legacy encoding
 // can change the selected outline. An ordinary macOS Symbol has a Unicode
 // cmap. A Windows Symbol has private F0xx slots and a different integral.
@@ -280,7 +290,7 @@ function encodedGlyph(n,state,installed){
   const face=tryFace('MT Extra',extra);
   if(face)return face;
  }
- if(family==='mt extra'){
+ if(family==='mt extra'||family==='euclid extra'){
   const face=tryFace(state.font,extra);
   if(face)return face;
  }
@@ -627,7 +637,7 @@ async function layoutNative(ole,allowUnknownExtensions){
    if(!Number.isFinite(size))throw Error('Missing explicit native SIZE without EQN_PREFS');
    if(!color)throw Error('Missing explicit native color without EQN_PREFS');
    const encoding=encodings[(localFont?.encoding??definition.encoding)-5];
-   if(/^(?:Euclid(?: Symbol| Math One| Math Two)?|MT Extra|Symbol)$/i.test(font)||
+   if(/^(?:Euclid(?: Symbol| Extra| Math One| Math Two)?|MT Extra|Symbol)$/i.test(font)||
       ((legacyGlyph(n.code)||mtExtraPosition(n.code)!==undefined)&&usesBundledMathOutline(n.code,font,encoding)))probeMathFonts=true;
    states.set(n.start,{font,encoding,style:definition.style,size,logicalSize,color});
   }
@@ -658,6 +668,7 @@ async function layoutNative(ole,allowUnknownExtensions){
   const encoded=encodedGlyph(n,state,installed);
   if(encoded)return registeredGlyph(encoded.code,encoded.font,state.style,state,['STIX Two Math'],{position:encoded.position});
   if(state.font.toLowerCase()==='euclid symbol'&&!installed?.has('euclid symbol'))state={...state,font:'Symbol'};
+  if(state.font.toLowerCase()==='euclid extra'&&!installed?.has('euclid extra'))state={...state,font:'MT Extra'};
   // MTEF's Symbol position for '*' has no Unicode U+002A outline in the
   // macOS Symbol face. Draw the equivalent mathematical asterisk from the
   // shipped STIX face for preview only; keep the source MTEF font and bytes.

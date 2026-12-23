@@ -50,6 +50,7 @@ struct SidebarRenderSnapshot: Equatable {
     var wordDocumentContextMissing = false
     var wordDocumentRebinding = false
     var wordDocumentRebindFailed = false
+    var wordDocumentRebindFailureReason: String?
     var wordDocumentReadState: WordDocumentReadState? = nil
     var wordCatalogAvailable = false
     var wordDocumentTotal = 0
@@ -95,6 +96,7 @@ struct SidebarRenderSnapshot: Equatable {
         lhs.wordDocumentContextMissing == rhs.wordDocumentContextMissing &&
         lhs.wordDocumentRebinding == rhs.wordDocumentRebinding &&
         lhs.wordDocumentRebindFailed == rhs.wordDocumentRebindFailed &&
+        lhs.wordDocumentRebindFailureReason == rhs.wordDocumentRebindFailureReason &&
         lhs.wordDocumentReadState == rhs.wordDocumentReadState &&
         lhs.wordCatalogAvailable == rhs.wordCatalogAvailable &&
         lhs.wordDocumentTotal == rhs.wordDocumentTotal &&
@@ -129,6 +131,8 @@ final class SidebarRenderStore: ObservableObject {
 }
 
 struct InspectorRenderSnapshot: Equatable {
+    var userPresets = UserPresetCatalog()
+    var activeCustomPreset: UserPresetReference?
     var fonts: [EditorField] = []
     var sizes: [EditorField] = []
     var extraSizes: [EditorField] = []
@@ -158,6 +162,8 @@ struct InspectorRenderSnapshot: Equatable {
     var installationRunning = false
 
     static func == (lhs: InspectorRenderSnapshot, rhs: InspectorRenderSnapshot) -> Bool {
+        lhs.activeCustomPreset == rhs.activeCustomPreset &&
+        lhs.userPresets == rhs.userPresets &&
         lhs.fontRole == rhs.fontRole &&
         lhs.language == rhs.language &&
         lhs.effectiveOfficeHost == rhs.effectiveOfficeHost &&
@@ -245,8 +251,8 @@ final class SelectionStyleStore: ObservableObject {
     @Published private(set) var snapshot = Snapshot()
 
     nonisolated static func validFamily(_ value: String) -> Bool {
-        value.unicodeScalars.count <= 128 && !value.trimmingCharacters(in: .equationEditorWhitespace).isEmpty &&
-            !value.unicodeScalars.contains { $0.properties.generalCategory == .control }
+        value.utf8.count <= 128 && !value.trimmingCharacters(in: .equationEditorWhitespace).isEmpty &&
+            value.rangeOfCharacter(from: .controlCharacters) == nil
     }
 
     func updateIfNeeded(_ state: WorkbenchState, details: Snapshot? = nil) {
@@ -521,6 +527,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             wordDocumentContextMissing: state.wordDocumentContextMissing,
             wordDocumentRebinding: state.wordDocumentRebinding,
             wordDocumentRebindFailed: state.wordDocumentRebindFailed,
+            wordDocumentRebindFailureReason: state.wordDocumentRebindFailureReason,
             wordDocumentReadState: state.wordDocumentReadState,
             wordCatalogAvailable: state.wordCatalogAvailable,
             wordDocumentTotal: state.wordDocumentTotal,
@@ -543,6 +550,8 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             return disabled
         }
         inspectorStore.updateIfNeeded(InspectorRenderSnapshot(
+            userPresets: state.userPresets,
+            activeCustomPreset: state.activeCustomPreset,
             fonts: editorFields(state.fonts),
             sizes: editorFields(state.sizes),
             extraSizes: editorFields(state.extraSizes),
@@ -630,7 +639,9 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     ])
     private var editingPatch = false
     private var isolatedPatch = false
-    private static let localKeys = editingKeys.union(["canUndo", "canRedo", "messageError"])
+    private static let localKeys = editingKeys.union([
+        "canUndo", "canRedo", "messageError", "userPresets", "activeCustomPreset", "wordDocumentRebindFailureReason"
+    ])
 
     func applyWorkbenchStatePayload(_ payload: [String: Any]) throws {
         guard !payload.isEmpty else { return }
@@ -1810,10 +1821,11 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         else if action == "exportGraphic" { exportGraphicState.finishExport(requestID: id, result: failure) }
     }
 
-    func action(_ action: String, _ payload: [String: Any] = [:]) {
+    func action(_ action: String, _ payload: [String: Any] = [:], completion: (([String: Any]?) -> Void)? = nil) {
         let graphic = action == "exportGraphic" || action == "exportGraphicPreview"
-        guard !updateInstallInputSuspended, !graphic || webView != nil else {
+        guard !updateInstallInputSuspended, (!graphic && completion == nil) || webView != nil else {
             graphicActionFailed(action, payload: payload, error: nil)
+            completion?(nil)
             return
         }
         if action == "category", let name = payload["name"] as? String, state.categories.contains(name) { state.activeCategory = name }
@@ -1831,6 +1843,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             }
             if action == "toggleFavorite", (try? result.get()) as? Bool != true { self?.awaitingFavoriteAdd = false }
             if case .failure(let error) = result { self?.state.message = error.localizedDescription; self?.state.messageError = true }
+            completion?((try? result.get()) as? [String: Any])
         }
     }
     func previewNumbering(_ pattern: String, chapter: Int, section: Int, equation: Int, completion: @escaping (String?) -> Void) {
@@ -1921,6 +1934,13 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         }
         guard let id = body["id"] as? String else { return }
         var payload = body["payload"] as? [String: Any] ?? [:]
+        if action.hasPrefix("userPresets") {
+            guard message.webView === webView, message.frameInfo.isMainFrame,
+                  message.frameInfo.request.url?.isFileURL == true else {
+                reply(id, ["ok": false, "error": t("预设请求必须来自本机编辑器。")], to: message)
+                return
+            }
+        }
         if let token = payload.removeValue(forKey: "quitToken") {
             // A message sent before expiry may reach this process after it.
             guard let origin = message.webView, origin === webView, message.frameInfo.isMainFrame,
@@ -2047,6 +2067,23 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             runAfterFileSelection(panel, id: id, action: action, payload: payload, pathKey: "path")
             return
         }
+        if action == "userPresetsImport" || action == "userPresetsExport" {
+            let importing = action == "userPresetsImport"
+            let panel: NSSavePanel
+            if importing {
+                let openPanel = NSOpenPanel()
+                openPanel.allowsMultipleSelection = false
+                openPanel.resolvesAliases = false
+                panel = openPanel
+            } else {
+                panel = NSSavePanel()
+                panel.nameFieldStringValue = "Equation Lab Presets.json"
+            }
+            panel.allowedContentTypes = [.json]
+            panel.title = t(importing ? "导入预设包" : "导出预设包")
+            runAfterFileSelection(panel, id: id, action: action, payload: payload, pathKey: importing ? "input" : "output")
+            return
+        }
         if action == "chooseDocumentToolSource" {
             let panel = NSOpenPanel()
             panel.allowedContentTypes = [UTType(filenameExtension: "docx")!]
@@ -2090,7 +2127,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             run(id, action: action, payload: payload)
             return
         }
-        if ["export", "edit", "save", "saveBatch", "arrange", "documentTypographyApply", "documentNumberingApply"].contains(action) {
+        if ["export", "edit", "saveEdit", "save", "saveBatch", "arrange", "documentTypographyApply", "documentNumberingApply"].contains(action) {
             let panel = NSSavePanel(); panel.allowedContentTypes = [UTType(filenameExtension: "docx")!]
             panel.nameFieldStringValue = language.usesEnglish ? (action == "export" ? "MathType equation.docx" : action == "arrange" ? "Equations arranged-copy.docx" : "Equations edited-copy.docx") : (action == "export" ? "MathType原生公式.docx" : action == "arrange" ? "公式已编排-副本.docx" : "公式已编辑-副本.docx")
             panel.message = t("保存含原生 MathType 对象的 Word 文档")

@@ -10,7 +10,12 @@ const flag = description => ({ type: 'boolean', description });
 const hash = description => string(description, '^[0-9a-f]{64}$');
 const latex = string('LaTeX expression without math delimiters.');
 const mode = { type: 'string', enum: ['inline', 'display', 'numbered-right', 'numbered-left'] };
-const preset = { type: 'string', enum: ['gb-thesis', 'cjk-5', 'ieee', 'ppt'] };
+const preset = string('Built-in gb-thesis, cjk-5, ieee, ppt or a saved custom style name.');
+const font = string('Font family on this Mac or a supported portable family.');
+const style = object({ font, style: { type: 'integer', minimum: 0, maximum: 3 } });
+const typography = object({
+  styles: object(Object.fromEntries(Array.from({ length: 12 }, (_, i) => [i + 1, style]))),
+}, ['styles']);
 const size = { type: 'number', minimum: 4, maximum: 96, description: 'Full font size in points.' };
 const compactInline = flag('Use tighter padding for inline equations.');
 const index = { type: 'integer', minimum: 0, description: 'Zero-based equation index from inspect.' };
@@ -22,9 +27,9 @@ const transaction = {
   dryRun: flag('Preflight only. Supply out unless dryRun is true.'),
   allowSkipped: flag('Allow writing ready targets even when some are skipped. Defaults to false.'),
 };
-const formula = object({ latex, mode, compactInline }, ['latex']);
+const formula = object({ latex, mode, compactInline, typography }, ['latex']);
 const edit = object({
-  index, nativeSha256: hash('Native hash for this index from the same inspection.'), latex, compactInline,
+  index, nativeSha256: hash('Native hash for this index from the same inspection.'), latex, compactInline, typography,
 }, ['index', 'nativeSha256']);
 const counter = { type: 'integer', minimum: 1, maximum: 32767 };
 
@@ -51,14 +56,14 @@ const tools = [
     errorsOnly: flag('List only equations with issues.'),
   }, ['input']),
   tool('create', 'create_docx', 'Create a new DOCX containing editable MathType equations in array order.', {
-    out, mode, preset, compactInline,
+    out, mode, preset, compactInline, font,
     formulas: { type: 'array', minItems: 1, maxItems: 500, items: { oneOf: [latex, formula] } },
   }, ['out', 'formulas']),
-  tool('edit', 'edit_docx', 'Replace formulas or change compactInline in a new DOCX. Bind the source and every edit to one inspection.', {
-    input, out, sourceSha256, edits: { type: 'array', minItems: 1, items: edit },
+  tool('edit', 'edit_docx', 'Change formulas, fonts or inline padding in a new DOCX. Bind the source and every edit to one inspection.', {
+    input, out, sourceSha256, font, edits: { type: 'array', minItems: 1, items: edit },
   }, ['input', 'out', 'sourceSha256', 'edits']),
   tool('format', 'format_docx', 'Preflight or write typography and inline padding changes. Choose at least one change.', {
-    ...transaction, preset, size, compactInline, font: string('Font family, e.g. Times New Roman.'),
+    ...transaction, preset, size, compactInline, font, typography,
     indices: { type: 'array', minItems: 1, uniqueItems: true, items: index },
   }, ['input', 'sourceSha256']),
   tool('number', 'number_docx', 'Preflight or write a new DOCX numbering format. Update fields in Word to verify live numbering.', {
@@ -193,8 +198,9 @@ function session(queue) {
     if (['format', 'number'].includes(selected.command) && !args.dryRun && !args.out) {
       return invalid('Give an unused out path or set dryRun to true.');
     }
-    if (selected.command === 'edit' && args.edits.some(item => item.latex === undefined && item.compactInline === undefined)) {
-      return invalid('Each edit needs latex or compactInline.');
+    if (selected.command === 'edit' && !args.font && args.edits.some(item =>
+      item.latex === undefined && item.compactInline === undefined && item.typography === undefined)) {
+      return invalid('Each edit needs latex, font, typography or compactInline.');
     }
     try {
       return result(toolResult(protocol, await queue.run(selected.command, args)));

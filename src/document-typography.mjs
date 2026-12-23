@@ -3,7 +3,7 @@ import {resolve,posix} from 'node:path';
 import {createHash} from 'node:crypto';
 import {XMLSerializer} from '@xmldom/xmldom';
 import {assertDocxCopyWritable,docxEquationSafetyReason,docxPartWriter,inspectDocx,isInlineEquationObject,storedWordPreviewMatches,verifyDocxOutput,NS} from './document.mjs';
-import {patchTypography,patchTypographyForPlan} from './typography-native.mjs';
+import {patchTypography,patchTypographyForPlan,prepareTypographyFonts} from './typography-native.mjs';
 import {ByteCache} from './preview-images.mjs';
 import {makeNewOle} from './new-formula.mjs';
 import {docxPartName,docxRelationshipsPart,openDocxPackage,parseDocxXml,readDocxInput,resolveDocxPart} from './document-audit.mjs';
@@ -119,6 +119,8 @@ async function makePlan(bytes,options,{checkpoint,reuseDocument}={},{prepared,pr
  const compactInline=options.compactInline===true;
  const preset=options.preset===undefined?undefined:options.preset===null?null:normalizeTypographyPreset(options.preset);
  const patch=options.typography===undefined?(preset?.typography??null):normalizeTypographyPatch(options.typography);
+ if(patch?.styles)await prepareTypographyFonts(patch);
+ if(preset?.typography.styles&&preset.typography!==patch)await prepareTypographyFonts(preset.typography);
  if(preset)patchTypography(makeNewOle('x'),preset.typography);
  if(!patch&&preset===undefined&&!compactInline)throw Error('A typography patch or document preset is required');
  const document=await inspectDocx(bytes,{checkpoint,wordPreviewLimits:true,typographyPatch:!!patch}),indices=options.indices??(patch||compactInline?document.objects.map(o=>o.index):[]);

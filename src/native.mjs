@@ -725,7 +725,10 @@ function sourceContext(parsed,implicitStixBindings,operators=sourceOperatorBindi
     if(index<0){index=colors.length;colors.push(components);extras.push(cat([16,0],...components.map(u16)));}return index+1;
   },textTypeface(value,eastAsianFont=eastAsianTextFont(value)){
     if(eastAsianFont&&preferenceStyles[11]?.font)return 12;
-    if(isLegacyTextFont(fonts[preferenceStyles[0]?.font-1]?.name))return 1;
+    const text=fonts[preferenceStyles[0]?.font-1];
+    // A system CJK family chosen for Text can own Han runs when the optional
+    // East Asian slot is empty. Retain portable families' existing bindings.
+    if(isLegacyTextFont(text?.name)||eastAsianFont&&encodings[text?.encoding-5]==='WinAllCodePages'&&!textFontFallbacks(text.name))return 1;
     const font=eastAsianFont??extendedTextFont(value);
     if(!font)return 1;
     const encoding=font==='Segoe UI Symbol'&&usesBundledMathOutline(value.codePointAt(0),font)
@@ -734,7 +737,15 @@ function sourceContext(parsed,implicitStixBindings,operators=sourceOperatorBindi
   },explicit(style,value){
     if(typeof style==='string')style=combineStyle(null,style);
     const symbolic=!/^[\x20-\x7e]$/.test(value)&&!reverseSpaces[value];
-    const family=style.font??(style.family==='math'?windowsMathFont(value.codePointAt(0)):style.family==='sans'?'Arial':style.family==='mono'?'Courier New':symbolic?'Symbol':'Times New Roman');
+    const code=value.codePointAt(0);
+    const prefFont=(...ids)=>{for(const id of ids){const name=fonts[preferenceStyles[id-1]?.font-1]?.name;if(name)return name;}};
+    const inheritedFamily=()=>{
+      if(!symbolic)return /^[0-9]$/.test(value)?prefFont(8,3,1)??'Times New Roman':prefFont(3,1)??'Times New Roman';
+      if(code>=0x03b1&&code<=0x03c9||code===0x03d5||code===0x03d6||code===0x03f1||code===0x03f5)return prefFont(4,6)??'Symbol';
+      if(code>=0x0391&&code<=0x03a9)return prefFont(5,6)??'Symbol';
+      return prefFont(6)??'Symbol';
+    };
+    const family=style.font??(style.family==='math'?windowsMathFont(code):style.family==='sans'?'Arial':style.family==='mono'?'Courier New':inheritedFamily());
     const defineEncoding=name=>{let i=encodings.indexOf(name);if(i<0){i=encodings.length;encodings.push(name);extras.push(cat([19],Buffer.from(name+'\0','utf8')));}return i+5;};
     let encoding;
     if(style.nativeEncoding){
@@ -1530,8 +1541,19 @@ function characterStyle(n,ctx){
   if(n.typeface<0&&family&&usesBundledMathOutline(n.code,family,characterEncoding(n,ctx))&&style===(variantGreek?2:0))return null;
   if(n.typeface<0&&style===0&&family&&textFontFallbacks(family))return 'text';
   // Preserve imported Other fonts too. Keep existing command spellings for
-  // built-in text styles, legacy encodings and automatic math glyphs.
-  if(n.typeface<0&&family&&!/^(Times New Roman|Symbol|Arial|Courier New|MT Extra|Euclid Math (One|Two)|STIX Two Math)$/i.test(family)&&
+  // built-in text styles, legacy encodings, automatic math glyphs, and
+  // characters that inherit the equation's own preference family.
+  const inheritedPref=(()=>{
+    const ch=String.fromCharCode(n.code),symbolic=!/^[\x20-\x7e]$/.test(ch)&&!reverseSpaces[ch];
+    const prefFont=(...ids)=>{for(const id of ids){const name=ctx.fonts[ctx.preferences[id-1]?.font-1]?.name;if(name)return name;}};
+    if(!symbolic)return /^[0-9]$/.test(ch)?prefFont(8,3,1):prefFont(3,1);
+    if(n.code>=0x03b1&&n.code<=0x03c9||n.code===0x03d5||n.code===0x03d6||n.code===0x03f1||n.code===0x03f5)return prefFont(4,6);
+    if(n.code>=0x0391&&n.code<=0x03a9)return prefFont(5,6);
+    return prefFont(6);
+  })();
+  if(n.typeface<0&&family&&family.toLowerCase()!==inheritedPref?.toLowerCase()&&
+     !/^(Symbol|Arial|Courier New|MT Extra|Euclid Math (One|Two)|STIX Two Math)$/i.test(family)&&
+     !(inheritedPref===undefined&&/^Times New Roman$/i.test(family))&&
      !usesBundledMathOutline(n.code,family,characterEncoding(n,ctx)))return fontCommand(family,style);
   if(n.typeface===2&&style===0)return 'function';
   if(n.typeface===1&&style===0)return 'text';

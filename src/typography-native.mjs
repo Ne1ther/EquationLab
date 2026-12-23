@@ -1,6 +1,6 @@
 import {editCharacters,inspectOle,nativeLatex,replaceOleLatex,symbolOperatorPosition,wrapNative} from './native.mjs';
 import {EQP_SPACING_KEYS,EQP_SIZE_KEYS} from './eqp.mjs';
-import {defaultTextEncoding,portableTextFonts} from './native-text-fonts.mjs';
+import {defaultTextEncoding,portableTextFonts,validTypographyFontName} from './native-text-fonts.mjs';
 
 const UNIT_NAMES=Object.freeze(['in','cm','pt','pc','%']);
 const STYLE_LABELS=['Text','Function','Variable','L.C. Greek','U.C. Greek','Symbol','Vector-Matrix','Number','User 1','User 2','MT Extra','East Asian Text'];
@@ -10,9 +10,49 @@ const SPACE_LABELS=['行距','矩阵行距','矩阵列距','上标高度','下�
 // not published; no guessed factory min/max is attached to these descriptors.
 export const TYPOGRAPHY_SPACES=Object.freeze(EQP_SPACING_KEYS.map((key,id)=>Object.freeze({id,key,label:SPACE_LABELS[id],units:Object.freeze([16,17,22].includes(id)?['%']:[...UNIT_NAMES]),range:null,rendering:'preserved-native-preference; exact layout not implemented'})));
 export const TYPOGRAPHY_EXTRA_SIZES=Object.freeze(EQP_SIZE_KEYS.slice(5).map((key,id)=>Object.freeze({id,key,label:['用户字号 1','用户字号 2','缩小/放大增量'][id],units:UNIT_NAMES,range:id<2?'absolute: 2–127 pt; relative: positive':'positive increment; vendor maximum unknown'})));
-// Symbol/MT Extra use predefined encodings 3/4. Font changes are limited to
-// known mappings or a known encoding already declared by the source.
+// Keep the published, portable catalog independent of the current Mac.
 export const TYPOGRAPHY_FONTS=Object.freeze(['Times New Roman','Arial','Calibri','Courier New','Cambria','Cambria Math','Symbol','MT Extra',...portableTextFonts]);
+const fontKey=name=>name.normalize('NFC').toLowerCase();
+const builtins=new Map(TYPOGRAPHY_FONTS.map(name=>[fontKey(name),name]));
+// These are byte-encoded fonts even when CoreText lists them beside Unicode
+// families. EuclidMath1/2 are ENCODING_DEF names, not predefined indices.
+const mathEncodings=new Map([
+ ['symbol',3],['euclid symbol',3],['mt extra',4],['euclid extra',4],
+ ['euclid math one','EuclidMath1'],['euclid math two','EuclidMath2']
+]);
+let systemFonts;
+export function setSystemTypographyFonts(names){
+ const fonts=new Map();
+ for(const name of names)if(validTypographyFontName(name))fonts.set(fontKey(name),name);
+ systemFonts=fonts;
+}
+function checkedFontKey(name){
+ if(!validTypographyFontName(name))throw Error('Invalid font name');
+ return fontKey(name);
+}
+function verifiedFont(name,key){
+ const canonical=builtins.get(key)??systemFonts?.get(key);
+ if(!canonical)throw Error(`Font ${name} has no verified native encoding mapping; source unchanged`);
+ return canonical;
+}
+// Never import MathJax/CoreText for a factory, size-only or portable patch.
+// Keep the writer synchronous and independent of renderer startup order.
+export async function prepareTypographyFonts(patch){
+ if(!patch?.styles||typeof patch.styles!=='object')return;
+ for(const edit of Object.values(patch.styles)){
+  if(edit?.font===undefined)continue;
+  const key=checkedFontKey(edit.font);
+  if(builtins.has(key))continue;
+  if(!systemFonts){
+   const {availableSystemFonts}=await import('./font-renderer.mjs');
+   if(availableSystemFonts){
+    const names=await availableSystemFonts();
+    if(!systemFonts)setSystemTypographyFonts(names);
+   }
+  }
+  verifiedFont(edit.font,key);
+ }
+}
 const MAX_OLE_BYTES=16*1024*1024;
 const cat=(...parts)=>Buffer.concat(parts.map(p=>Buffer.isBuffer(p)?p:Buffer.from(p)));
 const uint=n=>{if(!Number.isInteger(n)||n<0||n>65535)throw Error('Invalid native font index');if(n<255)return Buffer.from([n]);const b=Buffer.alloc(3);b[0]=255;b.writeUInt16LE(n,1);return b;};
@@ -142,23 +182,31 @@ function applyDimensions(edits,values,{offset=0,count,kind}){
  return changed;
 }
 function chooseFont(s,name,newFonts,styleId,currentIndex){
- if(typeof name!=='string'||name.length<1||name.length>128||/[\x00-\x1f]/.test(name))throw Error('Invalid font name');
- const family=name.toLowerCase();
+ const family=checkedFontKey(name),canonical=verifiedFont(name,family);
+ const mathEncoding=mathEncodings.get(family);
  // Segoe UI Symbol also carries local text glyphs with WinAllCodePages.
  // The Symbol preference needs the Unicode operator mapping regardless of
  // which same-name FONT_DEF was encountered first in the equation.
- const requiredEncoding=styleId===6&&family==='segoe ui symbol'?'WinAllBasicCodePages':null;
- // A same-family edit keeps the definition already bound to the slot.
+ const system=!builtins.has(family);
+ if(system&&styleId===6&&mathEncoding&&mathEncoding!==3)throw Error('This font has no verified Symbol operator mapping');
+ const requiredEncoding=mathEncoding??(styleId===6&&(family==='segoe ui symbol'||system)?'WinAllBasicCodePages':
+  system?(styleId===12?'WinAllCodePages':defaultTextEncoding(canonical)):null);
+ const matches=f=>fontKey(f.name)===family&&(typeof requiredEncoding==='number'
+  ?f.encoding===requiredEncoding:!requiredEncoding||encodingName(f.encoding,s.encodings)===requiredEncoding);
  const current=s.fonts[currentIndex-1];
- const index=current?.name.toLowerCase()===family?currentIndex:
-  s.fonts.findIndex(f=>f.name.toLowerCase()===family&&(!requiredEncoding||encodingName(f.encoding,s.encodings)===requiredEncoding))+1;
- if(index){if(!knownEncoding(s.fonts[index-1].encoding,s.encodings))throw Error('This font uses an unknown native encoding');return {index,encoding:s.fonts[index-1].encoding,name:s.fonts[index-1].name};}
- let encoding,canonical;
- if(family==='symbol'){encoding=3;canonical='Symbol';}
- else if(family==='mt extra'){encoding=4;canonical='MT Extra';}
+ if(current&&fontKey(current.name)===family&&!matches(current)){
+  if(mathEncoding)throw Error('This font uses an incompatible native math encoding');
+  if(!knownEncoding(current.encoding,s.encodings))throw Error('This font uses an unknown native encoding');
+ }
+ const index=current&&matches(current)?currentIndex:s.fonts.findIndex(matches)+1;
+ if(index){
+  const font=s.fonts[index-1];
+  if(!mathEncoding&&!knownEncoding(font.encoding,s.encodings))throw Error('This font uses an unknown native encoding');
+  return {index,encoding:font.encoding,name:font.name};
+ }
+ let encoding;
+ if(typeof mathEncoding==='number')encoding=mathEncoding;
  else {
-  canonical=TYPOGRAPHY_FONTS.find(f=>f.toLowerCase()===family);
-  if(!canonical)throw Error(`Font ${name} has no verified native encoding mapping; source unchanged`);
   const encodingLabel=requiredEncoding??defaultTextEncoding(canonical);
   let at=s.encodings.findIndex(e=>e.name===encodingLabel);
   if(at<0&&(requiredEncoding||encodingLabel==='WinAllCodePages')){

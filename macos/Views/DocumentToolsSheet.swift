@@ -415,7 +415,7 @@ struct DocumentToolsSheet: View {
         if isCompactInlineOnly {
             return label("作用范围：全文行内公式（仅压缩留白，不改字体字号）", "Scope: All inline equations (compact padding only)")
         }
-        if allTargets.count == 1 {
+        if allTargets.count == 1 && result["userPreset"] == nil {
             return label("作用范围：当前公式", "Scope: Current equation")
         }
         return label("作用范围：全文公式", "Scope: All equations")
@@ -453,6 +453,12 @@ struct DocumentToolsSheet: View {
     }
 
     private var typographyConsequenceText: String {
+        if let preset = result["userPreset"] as? [String: String], let name = preset["name"] {
+            let message = preset["kind"] == "layout"
+                ? "按排版预设“%@”更新副本中预检通过的公式间距。字体、字号和跳过的公式保持原样。"
+                : "将样式预设“%@”应用到副本中预检通过的公式。跳过的公式保持原样。"
+            return String(format: bridge.t(message), name)
+        }
         if isTypographyPresetOnly {
             return presetChanged
                 ? label("不会改动任何已有公式；仅在副本中写入文档样式预设，供后续新建公式载入。", "Existing equations are untouched. Only the document style preset for future equations is saved in the copy.")

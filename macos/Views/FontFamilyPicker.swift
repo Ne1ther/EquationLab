@@ -7,7 +7,10 @@ struct FontFamilyPicker: NSViewRepresentable {
     @Binding var value: String
     var placeholder: String
     var accessibilityLabel: String
-    private static let families = NSFontManager.shared.availableFontFamilies.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    var invalidFamily: Binding<Bool> = .constant(false)
+    private static let families = NSFontManager.shared.availableFontFamilies
+        .filter(SelectionStyleStore.validFamily)
+        .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSComboBox {
@@ -69,8 +72,16 @@ struct FontFamilyPicker: NSViewRepresentable {
             commit(view.stringValue, in: view)
         }
         private func commit(_ text: String, in view: NSComboBox) {
+            // Validate raw input first. Trimming must not turn a trailing
+            // control character or an oversized FONT_DEF into an accepted name.
+            let valid = SelectionStyleStore.validFamily(text)
+            parent.invalidFamily.wrappedValue = !valid && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard valid else {
+                view.stringValue = committedValue
+                return
+            }
             let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let chosen = text.isEmpty ? committedValue : (FontFamilyPicker.families.first { $0.caseInsensitiveCompare(text) == .orderedSame } ?? text)
+            let chosen = FontFamilyPicker.families.first { $0.caseInsensitiveCompare(text) == .orderedSame } ?? text
             if view.stringValue != chosen { view.stringValue = chosen }
             guard chosen != committedValue else { return }
             committedValue = chosen

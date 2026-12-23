@@ -500,6 +500,43 @@ test('P0-2 (host supplement): rebindWordDocument preserves active draft across m
  }
 });
 
+test('Word rebind failures provide actionable bilingual recovery without altering the draft',async()=>{
+ const rebind=app.slice(app.indexOf('async function rebindWordDocument('),app.indexOf('async function loadWordDocument('));
+ for(const [reason,zh,en] of [
+  ['mismatch',/选中原公式/,/select the original equation/],
+  ['missing-anchor',/从 Word 重新打开/,/reopening the equation from Word/],
+  ['timeout',/等待 Word 响应/,/Wait for Word to respond/],
+  ['capture-failed',/关闭 Word 对话框/,/dismiss any Word dialogs/],
+  ['unrecognized',/关闭 Word 对话框/,/dismiss any Word dialogs/],
+  ['exception',/关闭 Word 对话框/,/dismiss any Word dialogs/],
+ ])for(const english of [false,true]){
+  const e=editor(),c=e.context,messages=[];
+  Object.assign(e.initial,{hasDocumentContext:false,documentRebindFailed:true,documentRebindFailureReason:'old'});
+  c.window.workbenchEnglish=english;
+  c.message=(text,error)=>messages.push({text,error});
+  c.native=async()=>{
+   assert.equal(e.initial.documentRebindFailureReason,null);
+   assert.equal(e.initial.documentRebindFailed,false);
+   if(reason==='exception')throw Error('offline');
+   return {state:'failed',reason};
+  };
+  vm.runInContext(rebind,c);
+  assert.equal(await c.rebindWordDocument(),false);
+  assert.equal(e.initial.documentRebindFailureReason,['exception','unrecognized'].includes(reason)?'capture-failed':reason);
+  assert.equal(e.initial.documentRebinding,false);
+  assert.equal(e.initial.documentRebindFailed,true);
+  assert.equal(messages.at(-1).error,true);
+  assert.match(messages.at(-1).text,english?en:zh);
+  assert.match(messages.at(-1).text,english?/draft is preserved/:/保留当前草稿/);
+  assert.equal(c.source,e.initial);
+  assert.equal(c.selected,e.old);
+  assert.equal(c.mf.value,'live draft');
+  assert.deepEqual(c.mf.selection.ranges,[[2,4]]);
+  assert.equal(c.editingRuler,e.ruler);
+  assert.deepEqual(c.history,['original','live draft']);
+ }
+});
+
 test('A visibility frame ignores stale documents without dropping valid siblings',async()=>{
  const {showBatch,source,requests}=thumbnailVisibilityTest(async()=>{});
  showBatch([{index:2,path:'stale',visible:true},null,{index:4,path:source.path,visible:true},

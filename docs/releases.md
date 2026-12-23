@@ -1,5 +1,29 @@
 # 版本记录
 
+## 0.9.3 · build130
+
+> 特别感谢社区贡献者 [@TonyHu0117](https://github.com/TonyHu0117)（`MathType-to-Mac`）提出的系统字体与自定义预设实践思路，本版本以原生 macOS / CoreText / MTEF 架构完成了全新落地。
+
+- **全局 12 类样式全面支持本机已安装 macOS 字体**。在右侧「字体与样式」中可直接通过原生 `FontFamilyPicker` 搜索并选用任意已安装的 macOS 字体（拉丁与中文字体均支持），底层按需通过 CoreText 懒发现校验并写入标准 MTEF `FONT_DEF`（原厂与便携预设零额外进程开销），同时严格保留符号编码保护与既有 `Euclid` / `Symbol` / `MT Extra` 字节映射；无头 CLI 与 MCP Server 同步支持本机字体。
+- **纯原生命名自定义样式与排版预设**。新增「自定义样式预设（字体 + 字号）」与「自定义排版预设（30 项间距）」管理体系：支持在右侧检查器底部「原版默认与预设」菜单保存当前设置、快速载入、按预检批量应用到 Word 副本，以及通过原生弹窗重命名、删除、导入/导出 JSON 预设包（数据保存在 `~/Library/Application Support/Equation Lab/user-presets.json`）；无头 CLI 同步支持 `--preset` 直接复用命名预设；新增 `presets` 脏标记隔离，150 公式打字期间 0 额外重绘。
+- **上/下标选区上色、虚线框定位与字体保真修复**。
+  - 修复在画布中选中整段上标或下标（如 `1+e^{-2x}` 里的 `-2x`）并上色或套框时将颜色误挂到 `subsup` 容器导致导出失败（`e\textcolor{...}{^{-2x}}`）的问题。
+  - 修复上/下标结构虚线框在点按与拖动选中时的错位：改用 Shadow DOM 实时 `getBoundingClientRect()`（绕过 MathLive 0.111.1 选中条展开后 `getElementInfo().bounds` 的旧缓存偏移）叠加真实字形墨迹裁剪，点按和拖动都紧贴目标上下标。
+  - 修复非 `Times New Roman` 公式在对局部字符施加 `\mathbf` / `\mathrm` / `\mathit` / `\boldsymbol` 时回退为 `Times New Roman`，以及保存写回 Word 脱离会话后继续预览/编辑丢失该公式自身排版设置的问题（已有公式默认沿用自身字体，新建默认 `Times New Roman`）。
+- **界面与细节修复**。修复深色模式下侧栏缩略图占比很小的红字被反色成青色（补齐 `.hueRotation(.degrees(180))`）；修复保存写回 Word 后右侧「文档 → 当前公式编号」丢失保留行编号而误显示为第 1 式（如 `(2.4)` 误显 `(2.1)`）；修复「场景字号预设」高亮只核对完整字号而不核对全部 5 项字号的 Bug；细化 Word 单公式重绑失败时的四类可操作提示（文档不匹配 / 缺锚点 / 超时 / 抓取失败）。本版未改动 Word / PowerPoint 原生组件，升级后无需重装插件。
+
+> Special thanks to community contributor [@TonyHu0117](https://github.com/TonyHu0117) (`MathType-to-Mac`) for the ideas and feedback on installed system fonts and custom presets, re-implemented natively across CoreText, MTEF, and SwiftUI in this release.
+
+- **Installed macOS font support across all 12 global styles.** Search and apply any installed macOS Latin or CJK font directly in **Fonts & Styles** via native `FontFamilyPicker`, validated lazily through CoreText (zero helper startup cost for factory/portable patches) and written cleanly as standard MTEF `FONT_DEF` records while preserving symbol-encoding guards and `Euclid`/`Symbol`/`MT Extra` byte mappings; also supported in the headless CLI and MCP Server.
+- **Pure native named Style & Layout presets.** Save, load, manage, import/export JSON bundles, and batch-apply named **Style presets** (fonts & sizes) and **Layout presets** (30 spacings) to Word copies with full preflight from the Inspector’s **Defaults & Presets** menu (stored in `~/Library/Application Support/Equation Lab/user-presets.json`), and reuse named presets via CLI `--preset`; isolated behind a dedicated `presets` dirty flag so typing triggers zero extra redraws.
+- **Superscript/subscript selection styling, dashed-outline alignment & font fidelity fixes.**
+  - Prevents coloring or wrapping an entire superscript/subscript (e.g. `-2x` in `1+e^{-2x}`) from painting onto MathLive’s `subsup` container and generating invalid `e\textcolor{...}{^{-2x}}`.
+  - Fixes dashed structure-outline misalignment on both click and pointer drag-selection by reading live Shadow DOM `getBoundingClientRect()` (bypassing MathLive 0.111.1’s stale `getElementInfo().bounds` cache after the selection toolbar shifts the viewport) combined with real glyph ink metrics.
+  - Preserves the equation’s own global font family on local `\mathbf`/`\mathrm`/`\mathit`/`\boldsymbol` overrides and across post-Word-save detach (existing equations inherit their own fonts; new equations default to `Times New Roman`).
+- **UI & diagnostic polish.** Adds `.hueRotation(.degrees(180))` alongside dark-mode sidebar `.colorInvert()` so small red highlights no longer invert to cyan; retains the saved equation’s numbering metadata in the Document panel after saving back to Word instead of falling back to equation 1; fixes `SceneSizePreset.matching` to verify all 5 size fields; and clarifies Word single-equation rebind failure messages across mismatch, missing-anchor, timeout, and capture failures. Word and PowerPoint native plugins are unchanged in this release.
+
+[下载 0.9.3 · Download 0.9.3](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.3)
+
 ## 0.9.2 · build129
 
 - **全栈 15 项真 Bug 修复（引擎 / DOCX / Portable / PPT / macOS GUI）**。

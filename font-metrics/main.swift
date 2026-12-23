@@ -74,7 +74,7 @@ struct VectorClip: Decodable { let matrix: [Double]; let rect: [Double] }
 struct VectorGlyph: Decodable { let postscript: String; let glyphId: Int; let code: Int; let syntheticItalic: Bool? }
 struct VectorOutline: Decodable { let matrix: [Double]; let commands: [OutlineCommand]?; let commandIndex: Int?; let fill: String; let stroke: String; let strokeWidth: Double; let clips: [VectorClip]?; let lineCap: String?; let lineJoin: String?; let glyph: VectorGlyph? }
 struct Thumbnail: Decodable { let width: Double; let height: Double; let viewBox: [Double]; let scale: Double }
-struct Request: Decodable { let faces: [Face]?; let probeMathFonts: Bool?; let vector: [VectorOutline]?; let packedCommands: PackedCommands?; let viewBox: [Double]?; let png: String?; let width: Double?; let height: Double?; let format: String?; let scale: Double?; let dpi: Double?; let background: String?; let quality: Double?; let storedPreview: String?; let compactStoredPreview: Bool?; let thumbnail: Thumbnail? }
+struct Request: Decodable { let availableFonts: Bool?; let faces: [Face]?; let probeMathFonts: Bool?; let vector: [VectorOutline]?; let packedCommands: PackedCommands?; let viewBox: [Double]?; let png: String?; let width: Double?; let height: Double?; let format: String?; let scale: Double?; let dpi: Double?; let background: String?; let quality: Double?; let storedPreview: String?; let compactStoredPreview: Bool?; let thumbnail: Thumbnail? }
 
 // Each base64 entry contains little-endian Float64 values: an ASCII opcode
 // followed by exactly 0, 2, 4 or 6 coordinates. Paths are local to the request
@@ -588,6 +588,14 @@ private var glyphCache = Cache<GlyphKey, GlyphResult>(limit: 1024, budget: 2 * 1
 func process(_ bytes: Data) throws -> Data {
     guard bytes.count <= 24_000_000 else { throw NSError(domain: "EquationFont", code: 1, userInfo: [NSLocalizedDescriptionKey: "Font request too large"]) }
     let request = try decoder.decode(Request.self, from: bytes)
+    if request.availableFonts == true {
+        let families = CTFontManagerCopyAvailableFontFamilyNames() as? [String] ?? []
+        let names = Set(families.filter {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            $0.utf8.count <= 128 && $0.rangeOfCharacter(from: .controlCharacters) == nil
+        })
+        return try encoder.encode(["fonts": names.sorted()])
+    }
     if let storedPreview = request.storedPreview {
         return try JSONSerialization.data(withJSONObject: readStoredPreview(storedPreview, compact: request.compactStoredPreview == true))
     }
@@ -793,7 +801,7 @@ private let windowsSymbol: CTFont? = {
     return nil
 }()
 private let installedMathFonts: [String] = {
-    var names = ["Euclid", "Euclid Symbol", "Euclid Math One", "Euclid Math Two", "MT Extra", "Times New Roman"].filter {
+    var names = ["Euclid", "Euclid Symbol", "Euclid Extra", "Euclid Math One", "Euclid Math Two", "MT Extra", "Times New Roman"].filter {
         (CTFontCopyFamilyName(namedFont($0)) as String).caseInsensitiveCompare($0) == .orderedSame
     }
     if windowsSymbol != nil { names.append("Symbol") }
@@ -804,7 +812,7 @@ private func glyphForPosition(_ position: Int, family: String, font: CTFont) -> 
     switch family.lowercased() {
     case "symbol":
         guard windowsSymbol != nil else { return nil }
-    case "euclid symbol", "euclid math one", "euclid math two", "mt extra": break
+    case "euclid symbol", "euclid extra", "euclid math one", "euclid math two", "mt extra": break
     default: return nil
     }
     // Microsoft symbol cmaps use F000 + byte. Older fonts can expose raw

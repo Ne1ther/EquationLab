@@ -44,10 +44,11 @@
  function modelSummary(model){
   const atoms=model.atoms,previous=summaries.get(model);
   if(previous?.atoms===atoms&&previous.version===model.root?.changeCounter)return previous;
-  const summary={atoms,version:model.root?.changeCounter,hasRoot:false,macros:false,bold:[]};
+  const summary={atoms,version:model.root?.changeCounter,hasRoot:false,macros:false,bold:[],coloredSubsup:[]};
   for(const atom of atoms){
    if(atom.type==='surd')summary.hasRoot=true;
    if(atom.type==='macro'||atom.command==='\\htmlData')summary.macros=true;
+   if(atom.type==='subsup'&&(atom.style.color||atom.style.verbatimColor))summary.coloredSubsup.push(atom);
    if(atom.mode==='math'){
     const {variantStyle,fontSeries}=atom.style;
     if(variantStyle==='bold'||variantStyle==='bolditalic'||fontSeries==='b')summary.bold.push(atom);
@@ -100,6 +101,16 @@
  }
  function contiguousGroup(atoms){
   const selected=new Set(atoms),group=atoms.filter(a=>!selected.has(a.parent));
+  if(group.length===1&&group[0].type==='subsup'){
+   const inner=atoms.filter(a=>a.parent===group[0]&&a.type!=='first');
+   const branch=inner[0]?.parentBranch;
+   if(inner.length&&branch&&inner.every(a=>a.parentBranch===branch)){
+    const siblings=inner[0].siblings,start=siblings?.indexOf(inner[0])??-1;
+    return start>=0&&inner.every((a,i)=>siblings[start+i]===a)?inner:[];
+   }
+   return [];
+  }
+  if(group[0]?.type==='subsup')return [];
   const siblings=group[0]?.siblings;
   if(!siblings)return [];
   const start=siblings.indexOf(group[0]);
@@ -142,14 +153,14 @@
  function selectionState(atoms,chars,group){
   if(!atoms.length)return noSelection;
   const binding=chars.length?commonFont(chars):null;
-  const leaves=chars.length?chars:atoms;
-  const color=leaves[0].style.color?.toLowerCase();
+  const leaves=chars.length?chars:atoms.filter(a=>a.type!=='subsup');
+  const color=leaves[0]?.style.color?.toLowerCase();
   const first=chars.length?characterStyle(chars[0]):'default';
   const mixed=binding==='mixed'||chars.some(a=>characterStyle(a)!==first);
-  return {hasSelection:true,canStyleFont:chars.length>0,canStyleColor:true,canWrapSelection:group.length>0,
+  return {hasSelection:true,canStyleFont:chars.length>0,canStyleColor:leaves.length>0,canWrapSelection:group.length>0,
    selectionStyle:mixed?'mixed':fontStyles[binding?.bits]??first,
    selectionSlot:binding?.slot??null,selectionFontFamily:binding?.family??null,selectionFontBits:binding?.bits??null,
-   selectionColor:colorPattern.test(color)&&leaves.every(a=>a.style.color?.toLowerCase()===color)?color:null};
+   selectionColor:colorPattern.test(color)&&leaves.length>0&&leaves.every(a=>a.style.color?.toLowerCase()===color)?color:null};
  }
  function clearCharacterStyle(atom){
   const next={...atom.style};
@@ -164,18 +175,38 @@
   atom.verbatimLatex='\\'+style+'{'+(atom.command||atom.value)+'}';
  }
  const simpleBold=atom=>/^[a-zA-Z0-9]$/.test(atom.value);
+ function paintAtomColor(atom,value){
+  atom.isDirty=true;
+  const style={...atom.style};
+  if(value)style.color=style.verbatimColor=value.toLowerCase();
+  else{delete style.color;delete style.verbatimColor;}
+  atom.style=style;
+ }
+ function stripSubsupColor(atom){
+  const inherited=atom.style.verbatimColor||atom.style.color;
+  if(!inherited)return;
+  for(const child of atom.children){
+   if(child.type==='first'||child.type==='subsup')continue;
+   if(!child.style.color&&!child.style.verbatimColor)paintAtomColor(child,inherited);
+  }
+  paintAtomColor(atom,null);
+ }
  host.syncEquationEditorModel=function(mathfield){
   const model=mathfield._mathfield?.model;
   if(!model)return;
   const summary=modelSummary(model);
-  if(summary.bold.length)host.syncEquationSelectionStyles(mathfield);
+  if(summary.bold.length||summary.coloredSubsup.length)host.syncEquationSelectionStyles(mathfield);
   if(summary.macros)host.syncEquationMacros(mathfield);
  };
  // Reapply the same encoding after parsing LaTeX, pasting, or undoing.
  host.syncEquationSelectionStyles=function(mathfield){
   const model=mathfield._mathfield?.model;
   if(!model)return;
-  for(const atom of modelSummary(model).bold){
+  const summary=modelSummary(model);
+  // A color on a detached subsup container serializes as e\textcolor{#...}{^{...}},
+  // which separates the script from its base. Keep colors on the script children.
+  for(const atom of summary.coloredSubsup)stripSubsupColor(atom);
+  for(const atom of summary.bold){
    const {variantStyle,fontSeries}=atom.style;
    if(atom.mode!=='math'||(variantStyle!=='bold'&&variantStyle!=='bolditalic'&&fontSeries!=='b'))continue;
    if(!variantStyle&&atom.verbatimLatex)continue;
@@ -282,20 +313,25 @@
  host.applyEquationSelectionColor=function(mathfield,color){
   if(mathfield.readOnly||isComposing(mathfield)||color!==null&&(typeof color!=='string'||!colorPattern.test(color)))return false;
   const {atoms}=selectionInfo(mathfield);
-  if(!atoms.length)return false;
+  const paintable=atoms.filter(a=>a.type!=='subsup');
+  if(!paintable.length)return false;
   const selection=mathfield.selection,selected=new Set(atoms);
-  function paint(atom,value){
-   atom.isDirty=true;
-   const style={...atom.style};
-   if(value)style.color=style.verbatimColor=value.toLowerCase();
-   else{delete style.color;delete style.verbatimColor;}
-   atom.style=style;
-  }
   for(const atom of atoms){
+   if(atom.type==='subsup'){
+    // Never paint a subsup container directly; MathLive would wrap ^/_ inside
+    // \textcolor{...}{^{...}} whenever its base has a different color.
+    if(atom.style.color||atom.style.verbatimColor)paintAtomColor(atom,null);
+    continue;
+   }
    // A partial clear must also lift the inherited color off ancestors.
    // MathLive stores it on the untouched siblings as well.
-   for(let p=atom.parent;p&&!selected.has(p);p=p.parent)if(p.style.color)paint(p,null);
-   paint(atom,color);
+   for(let p=atom.parent;p;p=p.parent){
+    if((p.type==='subsup'||!selected.has(p))&&(p.style.color||p.style.verbatimColor))paintAtomColor(p,null);
+   }
+   if(atom.rightSibling?.type==='subsup'&&(atom.rightSibling.style.color||atom.rightSibling.style.verbatimColor)){
+    stripSubsupColor(atom.rightSibling);
+   }
+   paintAtomColor(atom,color);
   }
   mathfield.selection=selection;
   return true;
@@ -460,7 +496,31 @@
    bar.append(button);return button;
   });
   panel.prepend(bar);
-  let frame=null,retries=0,content=null,lastControls,dragPointer=null;
+  let frame=null,retries=0,content=null,lastControls,dragPointer=null,measureCtx=null;
+  function atomBounds(atom,offset){
+   const el=atom.id&&mathfield.shadowRoot?.querySelector(`[data-atom-id="${atom.id}"]`);
+   if(el){
+    const rect=el.getBoundingClientRect();
+    if(rect.width>0&&rect.height>0)return rect;
+   }
+   return mathfield.getElementInfo(offset)?.bounds;
+  }
+  function leafInkBounds(atom,rect){
+   if(atom.type==='placeholder'||!atom.id)return rect;
+   let el=mathfield.shadowRoot?.querySelector(`[data-atom-id="${atom.id}"]`);
+   while(el&&el.children.length===1)el=el.firstElementChild;
+   if(!el||el.children.length||!el.textContent)return rect;
+   if(!measureCtx)measureCtx=document.createElement('canvas').getContext('2d');
+   if(!measureCtx)return rect;
+   const cs=getComputedStyle(el);
+   measureCtx.font=`${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+   const m=measureCtx.measureText(el.textContent);
+   const fAsc=m.fontBoundingBoxAscent,fDesc=m.fontBoundingBoxDescent,asc=m.actualBoundingBoxAscent,desc=m.actualBoundingBoxDescent;
+   if(!(fAsc>0&&fAsc+fDesc>0&&asc+desc>0))return rect;
+   const baseline=rect.top+rect.height*(fAsc/(fAsc+fDesc));
+   const top=Math.max(rect.top,baseline-asc),bottom=Math.min(rect.bottom,baseline+desc);
+   return bottom>top?{left:rect.left,right:rect.right,top,bottom,width:rect.width,height:bottom-top}:rect;
+  }
   // A new row at narrow widths would move the centered equation under the
   // pointer and extend a one-letter drag into a neighbouring script. Keep
   // the panel's layout stable until release. The bridge stays live.
@@ -482,11 +542,13 @@
    // Branch members occupy consecutive subtrees in the flattened model.
    // Walk once, skipping descendants, instead of offsetOf() for each glyph.
    let offset=context.scopeRange?.[0]??model.offsetOf(region.atom);
+   const scriptBranch=region.branch==='superscript'||region.branch==='subscript';
    for(const [index,atom] of (branch||[]).entries()){
     if(index)offset+=atom.children.length+1;
     if(atom.type==='first')continue;
-    const rect=mathfield.getElementInfo(offset)?.bounds;
+    let rect=atomBounds(atom,offset);
     if(!rect||rect.width<=0||rect.height<=0)continue;
+    if(scriptBranch)rect=leafInkBounds(atom,rect);
     left=Math.min(left,rect.left);top=Math.min(top,rect.top);
     right=Math.max(right,rect.right);bottom=Math.max(bottom,rect.bottom);
    }
@@ -510,7 +572,9 @@
    if(lastControls?.length===controls.length&&controls.every((value,i)=>value===lastControls[i])&&
       picker.value===(context.operator?.placement||''))return context;
    lastControls=controls;
+   const barChanged=bar.hidden!==!context.hasSelection;
    bar.hidden=!context.hasSelection;
+   if(barChanged&&frame!==null){clearTimeout(frame);frame=setTimeout(paint,32);}
    if(context.hasSelection){
     bar.setAttribute('aria-label',text('选中字符样式','Selected Character Style'));
     caption.textContent=text('选中：','Selection');

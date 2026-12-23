@@ -125,6 +125,39 @@ final class WorkbenchTypingIsolationTests: XCTestCase {
         XCTAssertEqual(actionPublishes, 50, "Only lightweight action button store tracks valid/canExport flips")
     }
 
+    func testCustomPresetChangesAreInspectorOnlyAndTypingDoesNotRepublish() throws {
+        let bridge = try populatedBridge(rowCount: 150)
+        var root = 0, sidebar = 0, inspector = 0, shelf = 0
+        let observers = [
+            bridge.objectWillChange.sink { root += 1 },
+            bridge.sidebarStore.objectWillChange.sink { sidebar += 1 },
+            bridge.inspectorStore.objectWillChange.sink { inspector += 1 },
+            bridge.templateShelfStore.objectWillChange.sink { shelf += 1 }
+        ]
+        defer { observers.forEach { $0.cancel() } }
+        let catalog = ["style": [["name": "论文"]], "layout": [["name": "论文"]]]
+        let active = ["kind": "style", "name": "论文"]
+        try bridge.applyWorkbenchStatePayload(["userPresets": catalog])
+        XCTAssertEqual([root, sidebar, inspector, shelf], [0, 0, 1, 0])
+        try bridge.applyWorkbenchStatePayload(["activeCustomPreset": active])
+        let initial = bridge.inspectorStore.snapshot
+        XCTAssertEqual(initial.activeCustomPreset, initial.userPresets.style.first)
+        XCTAssertNotEqual(initial.activeCustomPreset, initial.userPresets.layout.first)
+        XCTAssertEqual([root, sidebar, inspector, shelf], [0, 0, 2, 0])
+        inspector = 0
+        for i in 1...100 {
+            try bridge.applyWorkbenchStatePayload(["latex": "x+\(i)", "selectionRevision": i, "valid": false])
+            try bridge.applyWorkbenchStatePayload(["valid": true, "canExport": true])
+        }
+        try bridge.applyWorkbenchStatePayload(["userPresets": catalog, "activeCustomPreset": active])
+        XCTAssertEqual([root, sidebar, inspector, shelf], [0, 0, 0, 0])
+        XCTAssertEqual(bridge.inspectorStore.snapshot, initial)
+        try bridge.applyWorkbenchStatePayload(["activeCustomPreset": NSNull()])
+        XCTAssertEqual([root, sidebar, inspector, shelf], [0, 0, 1, 0])
+        XCTAssertNil(bridge.inspectorStore.snapshot.activeCustomPreset)
+        XCTAssertEqual(bridge.inspectorStore.snapshot.userPresets, initial.userPresets)
+    }
+
     func testFavoriteMembershipTransitionsOnlyPublishToStarDuringTyping() throws {
         let bridge = try populatedBridge()
         try bridge.applyWorkbenchStatePayload(["favorites": sampleRows(count: 50), "latex": "a"])

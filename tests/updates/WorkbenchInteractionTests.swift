@@ -119,6 +119,30 @@ final class WorkbenchInteractionTests: XCTestCase {
         XCTAssertEqual(value, "Document Font From Another Workstation")
     }
 
+    func testFontFamilyFieldRejectsControlsAndOversizedUTF8BeforeTrimming() {
+        var value = "Georgia"
+        var invalid = false
+        let picker = FontFamilyPicker(value: Binding(get: { value }, set: { value = $0 }),
+                                      placeholder: "Font family", accessibilityLabel: "Font family",
+                                      invalidFamily: Binding(get: { invalid }, set: { invalid = $0 }))
+        let coordinator = picker.makeCoordinator()
+        let comboBox = NSComboBox()
+        let endEditing = Notification(name: NSControl.textDidEndEditingNotification, object: comboBox)
+        for raw in ["Arial\t", "Arial\u{85}", "Arial\u{200D}", String(repeating: "字", count: 43),
+                    String(repeating: " ", count: 125) + "Arial"] {
+            comboBox.stringValue = raw
+            coordinator.controlTextDidEndEditing(endEditing)
+            XCTAssertTrue(invalid)
+            XCTAssertEqual(value, "Georgia")
+            XCTAssertEqual(comboBox.stringValue, "Georgia")
+        }
+        comboBox.stringValue = "Avenir Next"
+        coordinator.controlTextDidEndEditing(endEditing)
+        XCTAssertFalse(invalid)
+        XCTAssertEqual(value, "Avenir Next")
+        XCTAssertTrue(SelectionStyleStore.validFamily(String(repeating: "字", count: 42) + "AB"))
+    }
+
     func testRulerDragPreservesOriginalPositionOnCollisionAndDeletesOutOfBounds() {
         let first = RulerTab(position: 640, type: 0)
         let second = RulerTab(position: 1280, type: 2)

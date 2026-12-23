@@ -25,6 +25,31 @@ function editor(version){
  return {context,frames};
 }
 
+test('Typing in a 150-equation document does not visit or republish the user preset collection',()=>{
+ const {context:c,frames}=editor(2);
+ const style=Array.from({length:100},(_,i)=>({name:'Style '+i}));
+ let reads=0;
+ c.window.desktopUserPresetsSnapshot=()=>{
+  reads++;
+  return {userPresets:{style,layout:[]},activeCustomPreset:{kind:'style',name:'Style 12'}};
+ };
+ c.window.markWorkbenchDirty('presets');
+ c.publishWorkbenchState();
+ assert.equal(frames.at(-1).payload.userPresets.style.length,100);
+ assert.equal(frames.at(-1).payload.activeCustomPreset.name,'Style 12');
+ for(let i=0;i<150;i++){
+  c.mf.value+='x';
+  c.publishWorkbenchState();
+  assert.deepEqual(Object.keys(frames.at(-1).payload),['latex']);
+ }
+ assert.equal(reads,1);
+ assert.equal(frames.length,152);
+ c.window.nativeResetSidebar();
+ c.publishWorkbenchState();
+ assert.equal(reads,2);
+ assert.equal(frames.at(-1).payload.activeCustomPreset.name,'Style 12');
+});
+
 test('Workbench v2 sends one changed favorite per thumbnail and replays independent collections after reset',t=>{
  const modern=editor(2),legacy=editor(undefined),c=modern.context;
  const initial=modern.frames[0].payload.collectionJSON;
@@ -72,4 +97,28 @@ test('Workbench v2 sends one changed favorite per thumbnail and replays independ
  assert.equal(JSON.parse(reset.favorites).length,50);
  assert.equal(JSON.parse(reset.objectsDelta).reset.length,150);
  assert.ok(reset.templates&&reset.fonts);
+});
+
+test('Retained Word selection keeps the saved equation numbering instead of falling back to equation 1',()=>{
+ const {context:c,frames}=editor(2);
+ const retainedDoc={
+  hasDocumentContext:true,documentTotal:4,retainedSelectedIndex:3,numberingRefreshNeeded:false,
+  objects:Array.from({length:4},(_,index)=>({
+   index,latex:'e_'+index,
+   layout:{mode:'numbered-right',numberFormat:'(#C1.#E1)',numberText:`(2.${index+1})`,chapter:2,section:1,equation:index+1,referenceCount:0}
+  }))
+ };
+ c.source=null;c.selected=null;
+ c.window.wordDocumentWorkspace={visibleSource:()=>retainedDoc,retainedSelectedIndex:3};
+ c.publishWorkbenchState();
+ const numbering=frames.at(-1).payload.numbering;
+ assert.equal(numbering?.actualNumber,'(2.4)');
+ assert.equal(numbering?.equation,4);
+ assert.equal(numbering?.position,4);
+ assert.equal(numbering?.total,4);
+ // Clearing retained selection (e.g. clicking New) drops document numbering cleanly.
+ retainedDoc.retainedSelectedIndex=null;
+ c.window.wordDocumentWorkspace.retainedSelectedIndex=null;
+ c.publishWorkbenchState();
+ assert.equal(frames.at(-1).payload.numbering,null);
 });

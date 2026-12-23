@@ -33,7 +33,7 @@ const engineFiles = [
   'native-spacing-tables.json', 'native-template-pieces.json', 'native-text-fonts.mjs', 'native.mjs',
   'new-formula.mjs', 'outline-clearance.mjs', 'ppt-document.mjs', 'preview-images.mjs', 'public-latex.mjs',
   'radical-contour.mjs', 'render-context.mjs', 'resources/ole-template.json', 'stix-fences.json', 'stix-integrals.json',
-  'template-catalog.json', 'typography-native.mjs', 'vector-eps.mjs', 'vector-pdf.mjs', 'version.mjs', 'word-preview.mjs'
+  'template-catalog.json', 'typography-native.mjs', 'user-presets.mjs', 'vector-eps.mjs', 'vector-pdf.mjs', 'version.mjs', 'word-preview.mjs'
 ];
 
 async function installHelper(stage) {
@@ -95,7 +95,7 @@ async function installSources(stage, portable) {
   for (const file of engineFiles) {
     const source = join(root, 'src', file);
     const target = join(stage, 'src', file);
-    if (portable && ['document.mjs', 'document-typography.mjs', 'headless-cli.mjs'].includes(file)) {
+    if (portable && ['document.mjs', 'document-typography.mjs', 'headless-cli.mjs', 'typography-native.mjs'].includes(file)) {
       const code = await readFile(source, 'utf8');
       assert.match(code, /['"]\.\/font-renderer\.mjs['"]/);
       await writeFile(target, code.replaceAll('./font-renderer.mjs', './portable-renderer.mjs'));
@@ -149,6 +149,20 @@ async function verify(dir, cwd, version, portable) {
   const edited = run(['edit', 'formatted.docx', '--index', '0', '--sha', nativeHash, '--latex', 'x+2', '--out', 'edited.docx']);
   assert.equal(run(['inspect', 'edited.docx']).equations[0].latex, 'x+2');
   const checks = ['doctor', 'validate', 'create', 'inspect', 'format', 'edit'];
+  // Exercise preset resolution in the extracted bundle across fresh processes.
+  // Portable builds cannot consult a Mac's CoreText catalogue.
+  env.EQUATIONLAB_USER_PRESETS_PATH = join(cwd, 'user-presets.json');
+  const family = portable ? 'Arial' : 'Georgia';
+  await writeJson(env.EQUATIONLAB_USER_PRESETS_PATH, {
+    schema: 'equationlab.user-presets.v1', layout: [],
+    style: [{ name: 'Bundle style', typography: { styles: { 3: { font: family, style: 1 } } } }]
+  });
+  assert.deepEqual(run(['format', '--list-presets']).customStyles, ['Bundle style']);
+  run(['format', 'sample.docx', '--preset', 'Bundle style', '--out', 'custom.docx']);
+  const custom = run(['inspect', 'custom.docx', '--index', '0']).equation.typography.styles[2];
+  assert.equal(custom.font, family);
+  assert.equal(custom.style, 1);
+  checks.push('format.customStyle');
   if (portable) {
     const plan = run(['format', 'sample.docx', '--preset', 'ieee', '--dry-run']);
     const {previewNotice} = validated;

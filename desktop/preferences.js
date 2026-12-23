@@ -97,8 +97,25 @@
  const styleLabels=['文本','函数','变量','小写希腊','大写希腊','符号','向量矩阵','数字','用户 1','用户 2','MT Extra','东亚文本'];
  const sizeLabels=['完整','上下标','次级上下标','符号','次级符号'];
  let cachedPatch,dirty;
+ let userPresets={style:[],layout:[]},activeCustomPreset=null;
+ function presetsChanged(){
+  window.markWorkbenchDirty?.('presets');
+  requestWorkbenchSync();
+ }
+ function clearActivePreset(kind){
+  if(!activeCustomPreset||kind&&activeCustomPreset.kind!==kind)return;
+  activeCustomPreset=null;
+  presetsChanged();
+ }
+ window.desktopUserPresetsSnapshot=()=>({
+  userPresets:{style:userPresets.style.map(({name})=>({name})),layout:userPresets.layout.map(({name})=>({name}))},
+  activeCustomPreset
+ });
  function invalidateTypography(){cachedPatch=undefined;dirty=undefined;}
- const typographyChanged=()=>{invalidateTypography();window.markWorkbenchDirty?.('typography');changed();};
+ const typographyChanged=event=>{
+  clearActivePreset(event.currentTarget.parentElement.dataset.kind==='spaces'?'layout':'style');
+  invalidateTypography();window.markWorkbenchDirty?.('typography');changed();
+ };
  function dimensionRows(container,values,labels,kind,preset){
   container.replaceChildren();
   labels.forEach((descriptor,index)=>{
@@ -119,6 +136,7 @@
   });
  }
  function render(profile,preset=null){
+  clearActivePreset();
   invalidateTypography();
   if(!profile)return;base=profile;window.markWorkbenchDirty?.('typography');$('desktop-fonts').replaceChildren();
   $('desktop-factory-fonts').disabled=!!selected;
@@ -141,7 +159,7 @@
  }
  function load(profile,preset=null){
   window.markWorkbenchDirty?.('typography');
-  if(!profile){base=null;original=null;return;}
+  if(!profile){clearActivePreset();base=null;original=null;return;}
   render(profile,preset);original=base?snapshot():null;dirty=false;
  }
  window.desktopTypographyLoad=profile=>load(profile);
@@ -186,6 +204,7 @@
  window.desktopPrepareFontPreview=svg=>swapPreview.prepare(previewUrl(svg));
  window.desktopStoredPreview=(url,stillCurrent)=>swapPreview(url,stillCurrent);
  window.desktopTypographyNew=(preset=defaults)=>{if(factory)load(factory,preset);};
+ window.desktopTypographyDetach=()=>{if(base&&factory)load(factory,snapshot());};
  $('desktop-reset-fonts').onclick=()=>{render(base,original);changed();};
  $('desktop-factory-fonts').onclick=()=>perform(async()=>{if(selected)throw Error('请先新建公式；已有公式可恢复其原始设置');if(!factory)throw Error('原厂偏好尚未载入');render(factory);changed();message('当前新公式已恢复原厂 Times+Symbol 12 偏好；已保存的自定义默认未改动。如需以后使用此设置，请再点“设为新公式默认”。');});
  $('desktop-default-fonts').onclick=()=>perform(async()=>{
@@ -194,4 +213,86 @@
   localStorage.setItem('equationlab.native-defaults',JSON.stringify(preset));defaults=preset;message('已保存新公式的默认字体、字号与已知间距。');
  });
  window.desktopTypographyReady=native('typography-default').then(result=>{factory=result.profile;descriptors=result;if(selected?.typography)load(selected.typography);else load(factory,defaults);changed();}).catch(error=>message(error.message,true));
+
+ // Keep the full patches outside the workbench snapshots. Listing only reads
+ // local data; the native engine verifies installed fonts when a preset is used.
+ const presetText=(zh,en)=>window.workbenchEnglish?en:zh;
+ const findPreset=({kind,name})=>userPresets[kind].find(item=>item.name===name);
+ function acceptPresets(result){
+  if(!Array.isArray(result?.style)||!Array.isArray(result?.layout))throw Error(presetText('无法读取预设列表。','Could not read the preset list.'));
+  const previous=activeCustomPreset&&findPreset(activeCustomPreset);
+  userPresets=result;
+  if(previous&&JSON.stringify(previous.typography)!==JSON.stringify(findPreset(activeCustomPreset)?.typography))activeCustomPreset=null;
+  presetsChanged();
+ }
+ const presetsReady=window.desktopTypographyReady.then(()=>factory&&updatePresets('userPresetsList',{})).catch(error=>message(error.message,true));
+ async function updatePresets(action,payload){
+  const result=await native(action,payload);
+  if(!result)return false;
+  acceptPresets(result);
+  return true;
+ }
+ function presetPatch(key){
+  const preset=findPreset(key);
+  if(!preset)throw Error(presetText('找不到该预设。','Preset not found.'));
+  return preset.typography;
+ }
+ async function loadPreset(typography){
+  const profile=base,owner=selected,current=snapshot();
+  // Overlay each field independently. Imported presets may omit entire rows
+  // or specify only the style bits of a font.
+  for(const [group,rows] of Object.entries(typography)){
+   for(const [id,patch] of Object.entries(rows)){
+    if(group!=='styles'&&!current[group][id])throw Error(presetText('此公式不支持预设中的某些设置。','This equation does not support all the preset settings.'));
+    current[group][id]={...current[group][id],...patch};
+   }
+  }
+  await native('validate',{latex:'x',typography});
+  if(base!==profile||selected!==owner)throw Error(presetText('公式已切换，请重新载入预设。','The equation changed. Load the preset again.'));
+  render(profile,current);
+  changed(true,{typing:false});
+ }
+ async function performPreset(action,{kind,name,overwrite,mode}){
+  await presetsReady;
+  if(action==='userPresetsImport')return updatePresets(action,{mode});
+  if(action==='userPresetsExport')return updatePresets(action,{});
+  if(!['style','layout'].includes(kind)||typeof name!=='string')throw Error(presetText('预设名称或类型无效。','Invalid preset name or type.'));
+  const key={kind,name:name.trim().normalize('NFC')};
+  if(action==='userPresetsDelete')return updatePresets(action,{kind,name});
+  if(action==='userPresetsPlan'){
+   if(!source||source.host==='powerpoint')throw Error(presetText('请先打开 Word 文档。','Open a Word document first.'));
+   return window.desktopUserPresetPlan(presetPatch(key),key);
+  }
+  if(!base||selected?.error)throw Error(presetText('请先选择可编辑的公式。','Select an editable equation first.'));
+  if(action==='userPresetsSave'){
+   const profile=base,owner=selected,{styles,sizes,extraSizes,spaces}=snapshot();
+   const typography=kind==='style'?{styles,sizes,extraSizes}:{spaces};
+   if(!await updatePresets(action,{kind,name,overwrite:overwrite===true,typography}))return false;
+   if(base!==profile||selected!==owner)return true;
+  }else if(action==='userPresetsLoad'){
+   await loadPreset(presetPatch(key));
+  }else throw Error(presetText('未知预设操作。','Unknown preset action.'));
+  activeCustomPreset=key;
+  presetsChanged();
+  return true;
+ }
+ window.desktopUserPresetAction=async(action,payload)=>{
+  const blocked={ok:false,error:presetText('请等待当前操作完成。','Wait for the current operation to finish.')};
+  if(busy||wordNavigating||window.wordDocumentWorkspace?.pending||window.pptWorkspace?.pending)return blocked;
+  if(action==='userPresetsClear'){
+   clearActivePreset(payload.kind);
+   return {ok:true};
+  }
+  let reply=blocked;
+  await perform(async()=>{
+   try{
+    reply=await performPreset(action,payload)?{ok:true}:{cancelled:true};
+    message('');
+   }catch(error){
+    reply={ok:false,error:error.message};
+    message(error.message,true);
+   }
+  });
+  return reply;
+ };
 })();

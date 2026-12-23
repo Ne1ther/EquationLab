@@ -338,6 +338,106 @@ final class WorkbenchBatch1UITests: XCTestCase {
         XCTAssertEqual(InterfaceLanguage.english.text("已自动去除首尾 LaTeX 定界符"), "Trimmed outer LaTeX delimiters on paste")
     }
 
+    func testSceneRequiresEveryEnabledTargetAndSuppressesCustomStyles() {
+        for preset in SceneSizePreset.allCases {
+            let valid = standardSizes(full: preset.fullSizeValue)
+            for index in valid.indices {
+                var fields = valid
+                fields[index].value = " \t" + fields[index].value + " "
+                fields[index].unit += "\n"
+                XCTAssertEqual(SceneSizePreset.matching(sizes: fields), preset)
+                fields[index].value += "0"
+                XCTAssertNil(SceneSizePreset.matching(sizes: fields))
+                fields = valid
+                fields[index].unit = index == 0 ? "%" : "pt"
+                XCTAssertNil(SceneSizePreset.matching(sizes: fields))
+                fields = valid
+                fields[index].disabled = true
+                XCTAssertNil(SceneSizePreset.matching(sizes: fields))
+                fields.remove(at: index)
+                XCTAssertNil(SceneSizePreset.matching(sizes: fields))
+            }
+            XCTAssertNil(SceneSizePreset.matching(sizes: valid, activeCustomPreset: .init(kind: .style, name: "期刊")))
+            XCTAssertEqual(SceneSizePreset.matching(sizes: valid, activeCustomPreset: .init(kind: .layout, name: "期刊")), preset)
+        }
+        XCTAssertNil(SceneSizePreset.matching(sizes: standardSizes(full: "12.01")))
+        XCTAssertNil(SceneSizePreset.matching(sizes: standardSizes(full: "12.0")))
+        XCTAssertNil(SceneSizePreset.matching(sizes: standardSizes(full: "12", subValue: "57")))
+    }
+
+    func testPresetNamesRespectCategoryCollisionAndExplicitOverwrite() throws {
+        var state = WorkbenchState()
+        try state.apply(["userPresets": ["style": [["name": "Café"]], "layout": []]])
+        let catalog = state.userPresets
+        let check = UserPresetNameCheck(input: " Cafe\u{301} ", kind: .style, catalog: catalog)
+        XCTAssertTrue(check.existing)
+        XCTAssertFalse(check.canSave(overwrite: false))
+        XCTAssertTrue(check.canSave(overwrite: true))
+        XCTAssertFalse(UserPresetNameCheck(input: "Café", kind: .layout, catalog: catalog).existing)
+        for invalid in [" ", "x\n", "x\u{7f}y", "a\u{2028}b", "a\u{202e}b", " gb-thesis ", "cjk-5", "IEEE", "PPT", String(repeating: "数", count: 81)] +
+            SceneSizePreset.allCases.flatMap({ [$0.titleKey, $0.title(english: true).uppercased()] }) {
+            let name = UserPresetNameCheck(input: invalid, kind: .layout, catalog: catalog)
+            XCTAssertFalse(name.canSave(overwrite: true))
+            XCTAssertNotNil(name.issue)
+        }
+        XCTAssertTrue(UserPresetNameCheck(input: String(repeating: "数", count: 80), kind: .style, catalog: catalog).canSave(overwrite: false))
+        XCTAssertEqual(InterfaceLanguage.english.text(UserPresetKind.style.menuTitle), "Custom style presets")
+        XCTAssertEqual(InterfaceLanguage.english.text(UserPresetKind.layout.menuTitle), "Custom layout presets")
+        XCTAssertEqual(InterfaceLanguage.english.text("保存当前设置为预设…"), "Save current settings as a preset…")
+    }
+
+    func testPresetSheetsFitBothAppearancesAndLanguagesWithFullLists() throws {
+        let bridge = DesktopBridge()
+        let rows = (0..<100).map { ["name": String(repeating: "文", count: 78) + String($0)] }
+        try bridge.applyWorkbenchStatePayload(["userPresets": ["style": rows, "layout": rows]])
+        for language in [InterfaceLanguage.simplifiedChinese, .english] {
+            var snapshot = bridge.inspectorStore.snapshot
+            snapshot.language = language
+            bridge.inspectorStore.updateIfNeeded(snapshot)
+            for mode in [UserPresetsSheet.Mode.save, .manage] {
+                var sizes = [CGSize]()
+                for scheme in [ColorScheme.light, .dark] {
+                    let sheet = UserPresetsSheet(bridge: bridge, store: bridge.inspectorStore, mode: mode,
+                                                 kind: .style, requestPlan: { _ in XCTFail("Layout should be read-only") })
+                        .environment(\.colorScheme, scheme)
+                        .environment(\.locale, language.locale)
+                    let host = NSHostingView(rootView: sheet)
+                    host.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+                    let size = host.fittingSize
+                    XCTAssertGreaterThan(size.width, 350)
+                    XCTAssertLessThan(size.width, 600)
+                    XCTAssertGreaterThan(size.height, mode == .save ? 100 : 280)
+                    XCTAssertLessThan(size.height, 600, "Long lists must scroll inside the sheet")
+                    sizes.append(size)
+                }
+                XCTAssertEqual(sizes[0].width, sizes[1].width, accuracy: 1)
+                XCTAssertEqual(sizes[0].height, sizes[1].height, accuracy: 1)
+            }
+        }
+    }
+
+    func testRebindAdviceChangesWithFailureReasonWithoutReplacingDraft() throws {
+        let bridge = DesktopBridge()
+        try bridge.applyWorkbenchStatePayload(["latex": "x+y", "wordDocumentContextMissing": true, "wordDocumentRebindFailed": true])
+        for (reason, zh, en) in [
+            ("mismatch", "切回原文档", "original document"),
+            ("missing-anchor", "位置信息", "location"),
+            ("timeout", "超时", "timed out"),
+            ("capture-failed", "对话框", "dialogs")
+        ] {
+            try bridge.applyWorkbenchStatePayload(["wordDocumentRebindFailureReason": reason])
+            let snapshot = bridge.sidebarStore.snapshot
+            XCTAssertEqual(snapshot.wordDocumentRebindFailureReason, reason)
+            let chinese = InterfaceLanguage.simplifiedChinese.rebindFailureMessage(snapshot.wordDocumentRebindFailureReason)
+            let english = InterfaceLanguage.english.rebindFailureMessage(snapshot.wordDocumentRebindFailureReason)
+            XCTAssertTrue(chinese.contains(zh) && chinese.contains("保留当前草稿"))
+            XCTAssertTrue(english.contains(en) && english.contains("draft is preserved"))
+            XCTAssertEqual(bridge.state.latex, "x+y")
+        }
+        try bridge.applyWorkbenchStatePayload(["wordDocumentRebindFailureReason": NSNull()])
+        XCTAssertNil(bridge.sidebarStore.snapshot.wordDocumentRebindFailureReason)
+    }
+
     func testAIClientBadgeSpecsUnifyGeometryAndRenderingModes() {
         for scheme in [ColorScheme.light, ColorScheme.dark] {
             for kind in AIClientBadgeKind.allCases {

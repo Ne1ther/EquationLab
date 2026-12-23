@@ -10,7 +10,7 @@ import { inspectOle, nativeLatex, nativePreviewLatex, characters,patchRuler,nati
 import {assertEditableFormula,formulaIssue} from './formula-diagnostics.mjs';
 import {makeNewOle} from './new-formula.mjs';
 import {equationLayout, equationReference, chapterBreak, standaloneNumber,previewNumberFormat} from './layout.mjs';
-import {readTypography,patchTypography,editFormulaOle} from './typography-native.mjs';
+import {readTypography,patchTypography,editFormulaOle,prepareTypographyFonts} from './typography-native.mjs';
 import {asciiLower,docxPartLookup,docxPartName,docxRelationshipsPart,docxStories,resolveDocxPart,scanWordNumberingPart} from './document-audit.mjs';
 import {documentGeometry} from './document-geometry.mjs';
 import {equationPartCleanup} from './document-relations.mjs';
@@ -125,6 +125,7 @@ export async function createDocx(equations,{fragment=false,references=[],initial
   let count=0,context=null;
   for(let i=0;i<equations.length;i++) {
     const n=i+1,e=equations[i];
+    if(e.typography?.styles)await prepareTypographyFonts(e.typography);
     let ole;
     if(e.ole)ole=e.typography?patchTypography(e.ole,e.typography):e.ole;
     else if(!e.typography&&typeof e.latex==='string'){
@@ -840,11 +841,13 @@ export async function assertDocxCopyWritable(zip,mainPart) {
 
 export async function editDocx(buffer,index,replacements,{typography,ruler,compactInline}={}) {
   if(replacements==null)throw Error('Invalid character replacement');
+  if(typography?.styles)await prepareTypographyFonts(typography);
   return updateDocx(buffer,index,ole=>editFormulaOle(ole,{replacements,typography}),ruler,compactInline);
 }
 
 export async function replaceDocxEquation(buffer,index,latex,{typography,ruler,compactInline}={}) {
   if(typeof latex!=='string')throw Error('Formula must be LaTeX text');
+  if(typography?.styles)await prepareTypographyFonts(typography);
   return updateDocx(buffer,index,ole=>editFormulaOle(ole,{latex,typography}),ruler,compactInline);
 }
 
@@ -884,6 +887,7 @@ export async function editDocxBatch(buffer,edits,{compactInline}={}) {
     };
     return {object,transform,ruler,compactInline:edit.compactInline??compactInline};
   });
+  for(const {typography} of edits)if(typography?.styles)await prepareTypographyFonts(typography);
   return updateDocxObjects(buffer,document,updates);
 }
 

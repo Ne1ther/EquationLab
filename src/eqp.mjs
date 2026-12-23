@@ -1,3 +1,5 @@
+import {validTypographyFontName} from './native-text-fonts.mjs';
+
 /** MathType INI v1 preferences, anchored to all 12 shipped .eqp samples in
  * evidence/rea/command-parity-eqp.json. This module handles text only and never
  * executes software. Import returns 11 styles and 5 sizes as a native patch;
@@ -20,7 +22,7 @@ function dimension(raw){
 }
 function style(raw){
  const parts=raw.split(',').map(x=>x.trim());
- if(parts.length>2||!parts[0]||parts[0].length>128||/[\x00-\x1f;\[\]=]/.test(parts[0]))throw Error('Unrecognized EQP font/style syntax');
+ if(parts.length>2||!validTypographyFontName(parts[0])||/[;\[\]=]/.test(parts[0]))throw Error('Unrecognized EQP font/style syntax');
  const flag=parts[1]??'';if(!['','B','I'].includes(flag))throw Error('Unverified EQP character-style flag; preserved without applying it');
  return {font:parts[0],style:flag==='B'?1:flag==='I'?2:0};
 }
@@ -118,7 +120,7 @@ function fontValue(edit,old){
  const allowed=['font','style','id','label','fontIndex','encoding'];for(const key of Object.keys(edit))if(!allowed.includes(key))throw Error(`Unknown EQP style field ${key}`);
  if(edit.font===undefined&&edit.style===undefined)throw Error('EQP style patch is empty');
  const font=edit.font!==undefined?edit.font:old?.font,bits=edit.style!==undefined?edit.style:old?.style;
- if(typeof font!=='string'||!font.trim()||font.length>128||/[\x00-\x1f,;\[\]=]/.test(font))throw Error('EQP style requires a valid font name');
+ if(!validTypographyFontName(font)||/[,;\[\]=]/.test(font))throw Error('EQP style requires a valid font name');
  if(!Number.isInteger(bits)||bits<0||bits>3)throw Error('EQP style requires a character-style value');
  if(bits===3)throw Error('Bold-italic EQP flag syntax is not verified; cannot export it by guessing');
  return {value:font.trim()+(bits===1?',B':bits===2?',I':''),parsed:{font:font.trim(),style:bits}};
@@ -222,7 +224,7 @@ export function normalizeTypographyPatch(value){
   for(const [id,edit]of Object.entries(value.styles)){
    if(!/^(?:[1-9]|1[0-2])$/.test(id))throw Error('Invalid typography style index');
    requireTypographyKeys(edit,['font','style'],'style');if(!Object.keys(edit).length)throw Error('Empty style edit');
-   if(edit.font!==undefined&&(typeof edit.font!=='string'||edit.font.length<1||edit.font.length>128||/[\x00-\x1f]/.test(edit.font)))throw Error('Invalid typography font');
+   if(edit.font!==undefined&&!validTypographyFontName(edit.font))throw Error('Invalid typography font');
    if(edit.style!==undefined&&(!Number.isInteger(edit.style)||edit.style<0||edit.style>3))throw Error('Invalid typography style');
    styles[id]={...edit};
   }if(Object.keys(styles).length)result.styles=styles;

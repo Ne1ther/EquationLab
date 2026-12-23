@@ -128,9 +128,15 @@ enum SceneSizePreset: String, CaseIterable, Identifiable {
         return value
     }
 
-    static func matching(sizes: [EditorField]) -> SceneSizePreset? {
-        guard let current = currentFullPointSize(in: sizes) else { return nil }
-        return allCases.first { abs($0.fullPointSize - current) < 0.05 }
+    static func matching(sizes: [EditorField], activeCustomPreset: UserPresetReference? = nil) -> SceneSizePreset? {
+        guard activeCustomPreset?.kind != .style, let current = currentFullPointSize(in: sizes) else { return nil }
+        return allCases.first { preset in
+            preset.fullPointSize == current && preset.targetFields.allSatisfy { target in
+                guard let field = sizes.first(where: { $0.id == target.fieldID }), !field.disabled else { return false }
+                return field.unit.trimmingCharacters(in: .whitespacesAndNewlines) == target.unit &&
+                    field.value.trimmingCharacters(in: .whitespacesAndNewlines) == target.value
+            }
+        }
     }
 
     func plannedActions(for currentSizes: [EditorField]) -> [SceneSizeBridgeAction] {
@@ -296,7 +302,7 @@ struct FormatInspector: View {
                         .fixedSize()
                         .help(t("文档检查与批量处理"))
 
-                        InspectorPresetMenuView(bridge: bridge)
+                        InspectorPresetMenuView(bridge: bridge, kind: navigation.selectedTab == .spacing ? .layout : .style)
                     }
                     .font(.system(size: 11.5, weight: .medium))
                     .padding(.horizontal, 14)
@@ -343,6 +349,10 @@ struct FormatInspector: View {
 
     private func applySizePreset(_ preset: SceneSizePreset) {
         guard !sizePresetsDisabled else { return }
+        if snapshot.activeCustomPreset?.kind == .style {
+            // A custom style may already have the target sizes, leaving no field actions.
+            bridge.action("userPresetsClear", ["kind": UserPresetKind.style.rawValue])
+        }
         let actions = preset.plannedActions(for: snapshot.sizes)
         for step in actions {
             if let index = bridge.state.sizes.firstIndex(where: { $0.id == step.id }) {
@@ -357,8 +367,32 @@ struct FormatInspector: View {
     }
 
     @ViewBuilder
+    private func activePresetBadge(_ kind: UserPresetKind) -> some View {
+        if let preset = snapshot.activeCustomPreset, preset.kind == kind {
+            HStack(spacing: 5) {
+                Image(systemName: "bookmark.fill").foregroundStyle(Color.accentColor)
+                Text(verbatim: preset.name).lineLimit(1).truncationMode(.middle)
+                Button {
+                    bridge.action("userPresetsClear", ["kind": kind.rawValue])
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(t("清除标记，保留当前设置"))
+                .help(t("清除标记，保留当前设置"))
+                .disabled(snapshot.busy)
+            }
+            .font(.caption.weight(.medium))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.accentColor.opacity(0.12), in: Capsule())
+            .help(preset.name)
+        }
+    }
+
+    @ViewBuilder
     private var sceneSizePresetSection: some View {
-        let matchedPreset = SceneSizePreset.matching(sizes: snapshot.sizes)
+        let matchedPreset = SceneSizePreset.matching(sizes: snapshot.sizes, activeCustomPreset: snapshot.activeCustomPreset)
         let showPowerPointHint = SceneSizePreset.shouldShowPowerPointSizeHint(
             effectiveHost: snapshot.effectiveOfficeHost,
             sizes: snapshot.sizes,
@@ -367,6 +401,7 @@ struct FormatInspector: View {
         let coralTint = WorkbenchIconPalette.color(for: .presetSlide, colorScheme: colorScheme)
 
         InspectorSection("场景字号预设", icon: "textformat.size.larger", tint: .accentColor, language: snapshot.language) {
+            activePresetBadge(.style)
             if showPowerPointHint {
                 let bannerShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
                 HStack(spacing: 8) {
@@ -554,6 +589,7 @@ struct FormatInspector: View {
     private var spacingSections: some View {
         Group {
             InspectorSection("原生间距", icon: "arrow.left.and.right", tint: .teal, lazy: true, language: snapshot.language) {
+                activePresetBadge(.layout)
                 Text(t("30 项原版间距可分别定义；预览尚未完全复现所有间距。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -790,23 +826,60 @@ struct FormatInspector: View {
     }
 }
 
+// Only the original default commands depend on per-edit validation. Keep
+// their subscription out of the menu that renders up to 100 custom names.
+private struct InspectorDefaultCommands: View {
+    let bridge: DesktopBridge
+    @ObservedObject var store: EditorActionStore
+
+    var body: some View {
+        let snapshot = store.snapshot
+        Button(snapshot.language.text("恢复 MathType 默认")) { bridge.action("click", ["id": "desktop-factory-fonts"]) }
+            .disabled(!snapshot.canFactoryReset)
+        Button(snapshot.language.text("恢复此公式原始设置")) { bridge.action("click", ["id": "desktop-reset-fonts"]) }
+        Button(snapshot.language.text("设为新公式默认")) { bridge.action("click", ["id": "desktop-default-fonts"]) }
+            .disabled(!snapshot.valid)
+    }
+}
+
 private struct InspectorPresetMenuView: View {
     let bridge: DesktopBridge
-    @ObservedObject private var store: EditorActionStore
+    let kind: UserPresetKind
+    @ObservedObject private var inspector: InspectorRenderStore
+    @State private var sheet: UserPresetsSheet.Mode?
+    @State private var pendingPlan: UserPresetReference?
 
-    init(bridge: DesktopBridge) {
+    init(bridge: DesktopBridge, kind: UserPresetKind) {
         self.bridge = bridge
-        _store = ObservedObject(wrappedValue: bridge.editorActionStore)
+        self.kind = kind
+        _inspector = ObservedObject(wrappedValue: bridge.inspectorStore)
     }
 
-    private var snapshot: EditorActionSnapshot { store.snapshot }
+    private var snapshot: InspectorRenderSnapshot { inspector.snapshot }
     private func t(_ source: String) -> String { snapshot.language.text(source) }
 
     var body: some View {
         Menu {
-            Button(t("恢复 MathType 默认")) { bridge.action("click", ["id": "desktop-factory-fonts"]) }.disabled(!snapshot.canFactoryReset)
-            Button(t("恢复此公式原始设置")) { bridge.action("click", ["id": "desktop-reset-fonts"]) }
-            Button(t("设为新公式默认")) { bridge.action("click", ["id": "desktop-default-fonts"]) }.disabled(!snapshot.valid)
+            InspectorDefaultCommands(bridge: bridge, store: bridge.editorActionStore)
+            Divider()
+            Menu(t(kind.menuTitle)) {
+                ForEach(snapshot.userPresets[kind]) { preset in
+                    Button {
+                        bridge.action("userPresetsLoad", preset.payload)
+                    } label: {
+                        if preset == snapshot.activeCustomPreset {
+                            Label(preset.name, systemImage: "checkmark")
+                        } else {
+                            Text(verbatim: preset.name)
+                        }
+                    }
+                    .disabled(snapshot.readOnly)
+                }
+                if !snapshot.userPresets[kind].isEmpty { Divider() }
+                Button(t("保存当前设置为预设…")) { sheet = .save }
+                    .disabled(snapshot.readOnly || snapshot.sizes.isEmpty)
+                Button(t("管理自定义预设…")) { sheet = .manage }
+            }
         } label: {
             Label(t("原版默认与预设"), systemImage: "slider.horizontal.3")
                 .lineLimit(1)
@@ -817,6 +890,14 @@ private struct InspectorPresetMenuView: View {
         .controlSize(.small)
         .disabled(snapshot.busy)
         .modifier(WorkbenchMenuSurface())
+        .sheet(item: $sheet, onDismiss: {
+            // Document tools own their own sheet. Wait until this one has closed.
+            guard let preset = pendingPlan else { return }
+            pendingPlan = nil
+            bridge.action("userPresetsPlan", preset.payload)
+        }) { mode in
+            UserPresetsSheet(bridge: bridge, store: inspector, mode: mode, kind: kind) { pendingPlan = $0 }
+        }
     }
 }
 
@@ -1319,6 +1400,7 @@ private struct SelectionDialog: View {
     let dialog: SelectionStyleStore.Dialog
     @Environment(\.dismiss) private var dismiss
     @State private var family: String
+    @State private var invalidFamily = false
     @State private var bits: Int
     @State private var color: Color
 
@@ -1346,7 +1428,7 @@ private struct SelectionDialog: View {
         if dialog == .font {
             // Commit a typed family even when Return invokes the default button.
             NSApp.keyWindow?.makeFirstResponder(nil)
-            guard SelectionStyleStore.validFamily(family) else { return }
+            guard !invalidFamily, SelectionStyleStore.validFamily(family) else { return }
             bridge.applySelectionFont(family: family, bits: bits)
         } else if let hex = EquationSelectionColor.hex(color) {
             bridge.applySelectionColor(hex)
@@ -1359,7 +1441,7 @@ private struct SelectionDialog: View {
             if dialog == .font {
                 Text(bridge.t("选中字符样式")).font(.headline)
                 FontFamilyPicker(value: $family, placeholder: bridge.t("选择字体或输入名称搜索"),
-                                 accessibilityLabel: bridge.t("字体名称")).frame(height: 28)
+                                 accessibilityLabel: bridge.t("字体名称"), invalidFamily: $invalidFamily).frame(height: 28)
                 Picker(bridge.t("样式"), selection: $bits) {
                     ForEach(EquationSelectionStyle.faces.indices, id: \.self) { index in
                         Text(bridge.t(EquationSelectionStyle.faces[index].titleKey)).tag(index)
@@ -1367,13 +1449,13 @@ private struct SelectionDialog: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                if SelectionStyleStore.validFamily(family) {
+                if !invalidFamily, SelectionStyleStore.validFamily(family) {
                     Text("Aa Bb  αβ  123")
                         .font(FontEditorRow.sampleFont(family: family, style: bits))
                         .frame(maxWidth: .infinity, minHeight: 36)
                         .accessibilityLabel(bridge.t("字体预览"))
                 } else {
-                    Text(bridge.t("请输入不含控制字符且不超过 128 个字符的字体名称。"))
+                    Text(bridge.t("字体名称不能包含控制字符，且不能超过 128 个 UTF-8 字节。"))
                         .font(.caption).foregroundStyle(.red)
                 }
             } else {
@@ -1400,6 +1482,7 @@ private struct FontEditorRow: View, Equatable {
     let field: EditorField
     let language: InterfaceLanguage
     var showLabel: Bool
+    @State private var invalidFamily = false
     @Environment(\.colorScheme) private var colorScheme
 
     static func == (lhs: FontEditorRow, rhs: FontEditorRow) -> Bool {
@@ -1432,9 +1515,15 @@ private struct FontEditorRow: View, Equatable {
             FontFamilyPicker(
                 value: bridge.fieldBinding(field.id, fallback: field.value),
                 placeholder: language.text("选择字体或输入名称搜索"),
-                accessibilityLabel: language.text(field.label) + " · " + language.text("字体名称")
+                accessibilityLabel: language.text(field.label) + " · " + language.text("字体名称"),
+                invalidFamily: $invalidFamily
             )
             .frame(height: 28)
+            .onChange(of: field) { _, _ in invalidFamily = false }
+            if invalidFamily {
+                Text(language.text("字体名称不能包含控制字符，且不能超过 128 个 UTF-8 字节。"))
+                    .font(.caption).foregroundStyle(.red)
+            }
 
             Picker(language.text("样式"), selection: Binding(get: { field.style }, set: { bridge.action("fontStyle", ["id": field.id, "value": $0]) })) {
                 ForEach([("0", "正体"), ("1", "粗体"), ("2", "斜体"), ("3", "粗斜体")], id: \.0) { value, title in

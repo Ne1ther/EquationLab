@@ -84,6 +84,23 @@ test('RPC validation failures keep the session editable and its original native 
  await desktopRequest({action:'wordSessionCancel',payload:{ticket:source.ticket}});assert.equal((await sessionOperation('native-poll',{ticket:source.ticket})).state,'cancelled');await assert.rejects(access(source.path),error=>error.code==='ENOENT');live.delete(source.ticket);
 });
 
+test('Invalid font bytes and missing families leave the owner editable for a subsequent installed-font save',async()=>{
+ const source=await open(),bytes=await readFile(source.path);
+ for(const font of ['Unverified Font','Georgia\n','Georgia\u007f','Georgia\u0085','宋'.repeat(43)]){
+  await assert.rejects(save(source,{typography:{styles:{3:{font}}}}),/font|mapping/i);
+  await assertEditing(source);
+  assert.deepEqual(await readFile(source.path),bytes);
+  assert.equal(calls.some(call=>call.operation==='native-complete'),false);
+ }
+ await save(source,{typography:{styles:{3:{font:'Avenir Next'}}}});
+ const result=await sessionOperation('native-poll',{ticket:source.ticket});
+ const ole=wrapNative(Buffer.from(result.native,'base64'));
+ const {readTypography}=await import('../src/typography-native.mjs');
+ assert.equal(readTypography(ole).styles[2].font,'Avenir Next');
+ assert.equal(calls.filter(call=>call.operation==='native-complete').length,1);
+ live.delete(source.ticket);
+});
+
 test('A live document snapshot exposes every equation and its actual layout while save remains bound to the activated duplicate',async()=>{
  const ole=makeOle('x^3'),document=await createDocx([{ole,layout:{mode:'numbered-right',chapter:2,numberFormat:'(#C1.#E1)'}},{latex:'y^9'},{ole,layout:{mode:'numbered-left',chapter:3,section:2,numberFormat:'(#C1.#S1.#E1)'}}]);
  const activated=inspectOle(ole).native.toString('base64'),opened=await sessionOperation('native-open',{session:String(next++),native:activated,document:{ooxml:await flatOpc(document),index:2,name:'未保存的中文文档.docx'}});live.add(opened.ticket);

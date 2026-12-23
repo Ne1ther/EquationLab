@@ -13,6 +13,16 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
     }
     var locale: Locale { Locale(identifier: usesEnglish ? "en" : "zh-Hans") }
     var shortLabel: String { usesEnglish ? "EN" : "中文" }
+    func rebindFailureMessage(_ reason: String?) -> String {
+        let advice: String = switch reason {
+        case "mismatch": "当前文档或公式与打开时不一致。请切回原文档，选中原公式后重试。"
+        case "missing-anchor": "缺少原公式的位置信息。请先保留改动，再从 Word 重新打开原公式。"
+        case "timeout": "读取 Word 文档超时。请等待 Word 响应后重试。"
+        default: "未能读取 Word 文档。请确认原文档仍打开，关闭 Word 对话框后重试。"
+        }
+        return text(advice) + (usesEnglish ? " " : "") + text("已保持单公式编辑模式并保留当前草稿。")
+    }
+
     func mathFontStatus(_ families: [String]) -> String {
         guard !families.isEmpty else {
             return text("当前使用开源 STIX Two Math 与系统字体排版。安装原版 Euclid 或 MT Extra 后将自动启用。")
@@ -224,7 +234,7 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "黑色":"Black", "深蓝":"Dark Blue", "红色":"Red", "绿色":"Green", "橙色":"Orange", "紫色":"Purple", "白色":"White",
         "标注":"Annotate", "标注选中内容":"Annotate Selection",
         "方框高亮":"Box", "斜删除线":"Diagonal Strikeout", "向量箭头":"Vector Arrow",
-        "应用":"Apply", "请输入不含控制字符且不超过 128 个字符的字体名称。":"Enter a font family with up to 128 characters and no control characters.",
+        "应用":"Apply", "字体名称不能包含控制字符，且不能超过 128 个 UTF-8 字节。":"Use a font name of up to 128 UTF-8 bytes with no control characters.",
         "请先在画布中选中字符":"Select characters on the canvas first",
         "定义字号…":"Define type sizes…",
         "没有匹配的现有命令":"No matching commands",
@@ -409,6 +419,47 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "文档或幻灯片中的 MathType 公式会显示在这里。":"MathType equations from Word or PowerPoint appear here.",
         "切换文档":"Switch document",
         "场景字号预设":"Size presets",
+        "当前文档或公式与打开时不一致。请切回原文档，选中原公式后重试。":"The document or equation no longer matches. Return to the original document, select the original equation and retry.",
+        "缺少原公式的位置信息。请先保留改动，再从 Word 重新打开原公式。":"The original equation’s location is unavailable. Save your changes before reopening the equation from Word.",
+        "读取 Word 文档超时。请等待 Word 响应后重试。":"Reading the document timed out. Wait for Word to respond and retry.",
+        "未能读取 Word 文档。请确认原文档仍打开，关闭 Word 对话框后重试。":"The document could not be read. Check that it is still open and dismiss any Word dialogs before retrying.",
+        "已保持单公式编辑模式并保留当前草稿。":"Single-equation mode is active and your draft is preserved.",
+        "自定义样式预设":"Custom style presets",
+        "自定义排版预设":"Custom layout presets",
+        "保存当前设置为预设…":"Save current settings as a preset…",
+        "管理自定义预设…":"Manage custom presets…",
+        "管理自定义预设":"Manage custom presets",
+        "保存样式预设":"Save style preset",
+        "保存排版预设":"Save layout preset",
+        "保存预设":"Save preset",
+        "预设名称":"Preset name",
+        "保存当前公式的字体、字形与字号。":"Save this equation’s font families, styles and sizes.",
+        "只保存当前公式的原生间距设置。":"Save this equation’s spacing settings only.",
+        "覆盖已有同名预设":"Replace the existing preset with this name",
+        "名称限 1–80 个字符，不能含控制字符。":"Use 1–80 characters without control characters.",
+        "此名称已用于内置预设，请换一个名称。":"A built-in preset already uses this name. Choose another.",
+        "每类最多保存 100 个预设。":"Each category can hold up to 100 presets.",
+        "清除标记，保留当前设置":"Clear the preset label and keep the current settings",
+        "尚无自定义预设":"No custom presets yet",
+        "载入当前公式":"Load into current equation",
+        "预检并应用到全文副本…":"Preview and apply to a document copy…",
+        "请先打开 Word 文档。":"Open a Word document first.",
+        "将样式预设“%@”应用到副本中预检通过的公式。跳过的公式保持原样。":"Use the style preset “%@” for ready equations in the copy. Skipped equations stay unchanged.",
+        "按排版预设“%@”更新副本中预检通过的公式间距。字体、字号和跳过的公式保持原样。":"Use the layout preset “%@” to update spacing for ready equations in the copy. Fonts, sizes and skipped equations stay unchanged.",
+        "仅更改副本，原文档保持不变。":"Changes apply only to a copy. The original document stays unchanged.",
+        "删除预设":"Delete preset",
+        "删除预设“%@”？":"Delete the preset “%@”?",
+        "已应用此预设的公式不会改变。":"Equations using this preset will keep their settings.",
+        "导入预设包":"Import preset file",
+        "导出预设包":"Export preset file",
+        "导入预设包…":"Import presets…",
+        "导出预设包…":"Export presets…",
+        "合并，保留本机同名预设…":"Merge and keep local presets with matching names…",
+        "覆盖本机同名预设…":"Replace local presets with matching names…",
+        "已导入预设包。":"Presets imported.",
+        "已导出预设包。":"Presets exported.",
+        "预设操作未完成，请稍后重试。":"Could not complete the preset operation. Try again.",
+        "预设请求必须来自本机编辑器。":"Preset requests must come from the local editor.",
         "国标论文":"Standard Paper",
         "中文五号":"Compact 10.5",
         "IEEE 双栏":"IEEE Two-Col",

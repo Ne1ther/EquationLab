@@ -16,6 +16,14 @@ const inspectDocx=async(...args)=>(await import('./document.mjs')).inspectDocx(.
 const createDocx=async(...args)=>(await import('./document.mjs')).createDocx(...args);
 const renderNative=async(...args)=>(await import('./font-renderer.mjs')).renderNative(...args);
 const nativePdf=async(...args)=>(await import('./font-renderer.mjs')).nativePdf(...args);
+// The inspector and control requests must not initialize the font helper.
+async function prepareFonts(patch){
+ if(patch?.styles)await (await import('./typography-native.mjs')).prepareTypographyFonts(patch);
+}
+function desktopError(error,action){
+ if(error.presetMessages)return {error:error.presetMessages.zh,formulaMessages:error.presetMessages};
+ return formulaRPCError(error,action);
+}
 const thumbnailSize={maxWidth:640,maxHeight:240};
 // The desktop worker's frame limit is 48 MB including catalogue metadata.
 // Count final data URLs per row, including repeated package parts.
@@ -305,6 +313,7 @@ async function insertWordEquation(payload){
  const expected=Buffer.from(session.native,'base64');let original,same;
  try{original=inspectOle(objects[0].ole).native;same=expected.length>0&&expected.toString('base64')===session.native&&original.equals(expected);}finally{original?.fill(0);expected.fill(0);objects[0].ole.fill(0);}
  if(!same)throw Error('Word 插入会话源公式已变化，已阻止提交');
+ await prepareFonts(payload.typography);
  const base=makeNewOle(payload.latex,payload.typography);let ole=base,native,docx;
  try{
   ole=applyRuler(base,{ruler:payload.ruler});if(ole!==base)base.fill(0);
@@ -332,6 +341,9 @@ export async function desktopRequest(request,execution={}) {
   return {ok:true,warmed:true};
  }
  if(action==='cancelRender')return {cancelled:execution.cancel?.(payload.requestId)??false};
+ if(['userPresetsList','userPresetsSave','userPresetsDelete','userPresetsImport','userPresetsExport'].includes(action)){
+  return (await import('./user-presets.mjs')).userPresetsRequest(action,payload);
+ }
  const drafts=['draftStatus','draftClear','draftSave','draftRestore'].includes(action)
   ?await (draftStore??=import('./draft-store.mjs').then(m=>m.createDraftStore())):null;
  if(action==='draftStatus')return drafts.status(payload.clientId);
@@ -404,6 +416,7 @@ export async function desktopRequest(request,execution={}) {
   const {readEqp}=await import('./eqp.mjs');
   const {makeNewOle,readTypography}=await import('./desktop-formula.mjs');
   const text=await readFile(payload.path,'utf8'),parsed=readEqp(text);
+  await prepareFonts(parsed.typography);
   const profile=readTypography(makeNewOle('x',{...parsed.typography,spaces:parsed.spaces,extraSizes:parsed.extraSizes}));
   return {profile,originalText:text,unsupported:parsed.unsupported};
  }
@@ -412,6 +425,7 @@ export async function desktopRequest(request,execution={}) {
   const text=writeEqp(payload.typography,payload.originalText);await writeFile(payload.output,text);return {path:payload.output};
  }
  if(action==='exportGraphic'||action==='exportGraphicPreview'){
+  await prepareFonts(payload.typography);
   const {makeNewOle,editExistingFormula,applyRuler}=await import('./desktop-formula.mjs');
   const {exportNativeGraphic}=await import('./font-renderer.mjs');
   const isPreview=action==='exportGraphicPreview';
@@ -589,6 +603,7 @@ export async function desktopRequest(request,execution={}) {
    if(!o||o.mainDocument!==true||o.parseError||o.nativeSha256!==target.expectedNativeSha256)throw Error('Word 保存目标已变化，已阻止写回');
   }
   assertEditableFormula(o);
+  await prepareFonts(payload.typography);
   const ole=applyRuler(editExistingFormula(o.ole,payload),payload);
   const editedNative=inspectOle(ole).native;
   let submittedNative,nativeSha256;
@@ -637,6 +652,7 @@ export async function desktopRequest(request,execution={}) {
   return {...result,...session.host==='powerpoint'?{host:'powerpoint',nativeSha256,...pptThumb}:{},...session.acknowledgement?{acknowledgement:true}:{}};
  }
  if(action==='validate') {
+  await prepareFonts(payload.typography);
   const {applyRuler,makeNewOle,inspectOle,nativeLatex,characters}=await import('./desktop-formula.mjs');
   const ole=applyRuler(makeNewOle(payload.latex,payload.typography),payload),o=inspectOle(ole),latex=nativeLatex(o.parsed);
   const p=await renderFormulaPreview(()=>renderNative(ole,{raster:false}));
@@ -735,6 +751,7 @@ export async function desktopRequest(request,execution={}) {
    if(!o)throw Error('原公式不存在');
    assertEditableFormula(o);
    const {typography,...first}=equations[0];
+   await prepareFonts(typography);
    equations[0]={...first,ole:editExistingFormula(o.ole,{...payload.source,latex:first.latex,typography})};
   }
   const bytes=await createDocx(equations,{fragment:payload.fragment??true,numberingFamily:'mathtype',compactInline:payload.compactInline===true});
@@ -743,6 +760,7 @@ export async function desktopRequest(request,execution={}) {
   return {path:payload.output,bytes:bytes.length};
  }
  if(action==='editPreview') {
+  await prepareFonts(payload.typography);
   const {applyRuler,editExistingFormula,inspectOle,nativeLatex}=await import('./desktop-formula.mjs');
   const {objects}=await readDocument(payload.input,payload.sourceSha256),o=objects[payload.index];
   if(!o)throw Error('公式不存在');
@@ -750,7 +768,7 @@ export async function desktopRequest(request,execution={}) {
   const updated=applyRuler(editExistingFormula(o.ole,{...payload,mode:payload.mode==='rebuild'?'rebuild':'characters'}),payload),inspected=inspectOle(updated),latex=nativeLatex(inspected.parsed),p=await renderFormulaPreview(()=>renderNative(updated,{raster:false}));
   return {latex,nativeSha256:hash(inspected.native),svg:p.svg,warnings:p.warnings};
  }
- if(action==='edit'||action==='save'||action==='saveBatch') {
+ if(action==='edit'||action==='save'||action==='saveEdit'||action==='saveBatch') {
   const {editDocx,editDocxBatch,replaceDocxEquation}=await import('./document.mjs');
   const input=await realpath(payload.input),output=await documentCopyPath(input,payload.output);
   const buffer=await readDocumentBytes(input,payload.sourceSha256);
@@ -775,6 +793,7 @@ export async function desktopRequest(request,execution={}) {
   await writeDocumentCopy(input,output,bytes);return {path:output,bytes:bytes.length};
  }
  if(action==='preview') {
+  await prepareFonts(payload.typography);
   const {applyRuler,makeNewOle,inspectOle,editExistingFormula}=await import('./desktop-formula.mjs');
   let ole;
   if(payload.source){const {objects}=await readDocument(payload.source.path,payload.source.sourceSha256),o=objects[payload.source.index];if(!o)throw Error('原公式不存在');assertEditableFormula(o);ole=editExistingFormula(o.ole,{...payload.source,latex:payload.latex,typography:payload.typography});}
@@ -807,7 +826,7 @@ if(await isMainModule(import.meta.url)){
    let id,request;const start=performance.now();
    try{if(Buffer.byteLength(line)>5_000_000)throw Error('请求过大');request=JSON.parse(line);id=request.id;if(typeof id!=='string'||id.length>100)throw Error('无效的请求标识');}
    catch(error){process.stdout.write(JSON.stringify({id,ok:false,error:error.message,elapsedMs:performance.now()-start})+'\n');continue;}
-   const run=async context=>{try{return {ok:true,data:await desktopRequest(request,context)};}catch(error){return {ok:false,...formulaRPCError(error,request.action),...['wordSessionInsert','wordSessionSave'].includes(request.action)?{submissionState:error.submissionState??'not-submitted'}:{}};}};
+   const run=async context=>{try{return {ok:true,data:await desktopRequest(request,context)};}catch(error){return {ok:false,...desktopError(error,request.action),...['wordSessionInsert','wordSessionSave'].includes(request.action)?{submissionState:error.submissionState??'not-submitted'}:{}};}};
    // Status/cancel/open must not wait behind font warmup or thumbnail drawing.
    // Keep writes FIFO while independent editor work can pass a long batch.
    const warm=request.action==='warmRenderer';
@@ -843,6 +862,6 @@ if(await isMainModule(import.meta.url)){
  }else {
   let request;
   try{let s='';for await(const c of process.stdin){s+=c;if(s.length>5_000_000)throw Error('请求过大');}request=JSON.parse(s);const data=await desktopRequest(request);process.stdout.write(JSON.stringify({ok:true,data}));}
-  catch(error){process.stdout.write(JSON.stringify({ok:false,...formulaRPCError(error,request?.action)}));process.exitCode=1;}
+  catch(error){process.stdout.write(JSON.stringify({ok:false,...desktopError(error,request?.action)}));process.exitCode=1;}
  }
 }

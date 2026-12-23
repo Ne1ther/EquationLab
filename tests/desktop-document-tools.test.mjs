@@ -28,6 +28,35 @@ test('Full-document numbering rejects a saved file with a different formula desp
  const same=fixture();await same.c.window.nativeDocumentNumberingPlan('all');
  assert.equal(same.calls.some(call=>call.action==='documentToolsResult'),true);
 });
+test('A custom preset preflights all Word equations and applies only the reviewed patch to a copy',async()=>{
+ const {c,calls,doc}=fixture(),native=c.native;
+ const typography={spaces:{0:{value:'99',unit:'%'}}},key={kind:'layout',name:'Tight'};
+ doc.objects.push({index:1,nativeSha256:'second'});
+ c.window.getCompactInlineBox=()=>true;
+ c.window.desktopTypographySnapshot=()=>assert.fail('never read unrelated draft settings');
+ const plan={schema:'plan',summary:{ready:2},targets:doc.objects.map(({index,nativeSha256})=>({index,beforeNativeSha256:nativeSha256}))};
+ c.native=async(action,payload)=>{
+  const result=await native(action,payload);
+  return action==='documentTypographyPreflight'?plan:result;
+ };
+ assert.equal(await c.window.desktopUserPresetPlan(typography,key),true);
+ const before=calls.find(item=>item.action==='documentTypographyPreflight').payload;
+ assert.equal(before.input,'saved.docx');
+ assert.deepEqual(structuredClone(before.options),{indices:[0,1],typography});
+ assert.equal(calls.at(-1).action,'documentToolsResult');
+ assert.deepEqual(calls.at(-1).payload.result.userPreset,key);
+ assert.equal(calls.some(item=>item.action==='documentTypographyApply'),false);
+ await c.window.nativeApplyDocumentTool();
+ const after=calls.find(item=>item.action==='documentTypographyApply').payload;
+ assert.equal(after.input,'saved.docx');
+ assert.equal(after.plan,plan);
+ assert.equal(after.plan.userPreset,undefined);
+ assert.equal(after.plan.sourceName,undefined);
+ assert.equal(after.ticket,undefined);
+ const mismatch=fixture({savedHash:'foreign'});
+ await assert.rejects(mismatch.c.window.desktopUserPresetPlan(typography,key),/公式不一致/);
+ assert.equal(mismatch.calls.some(item=>item.action==='documentToolsResult'),false);
+});
 test('audit formula selection is bound to its source and Native hash, and future presets do not target existing objects',async()=>{
  const {c,calls,selected}=fixture();await c.window.nativeDocumentAudit();await c.window.nativeSelectAuditedEquation(0);assert.deepEqual(selected,[0]);
  c.source.objects[0].nativeSha256='changed';await c.window.nativeSelectAuditedEquation(0);assert.deepEqual(selected,[0]);

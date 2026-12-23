@@ -91,6 +91,36 @@ enum InspectorTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum UserPresetKind: String, Decodable {
+    case style, layout
+
+    var menuTitle: String { self == .style ? "自定义样式预设" : "自定义排版预设" }
+}
+
+struct UserPresetReference: Decodable, Hashable, Identifiable {
+    let kind: UserPresetKind
+    let name: String
+    var id: Self { self }
+    var payload: [String: Any] { ["kind": kind.rawValue, "name": name] }
+}
+
+// Only names cross the workbench state boundary. Typography stays in the engine.
+struct UserPresetCatalog: Decodable, Equatable {
+    private struct Entry: Decodable { let name: String }
+    let style, layout: [UserPresetReference]
+    private enum CodingKeys: CodingKey { case style, layout }
+
+    init() { style = []; layout = [] }
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        style = try values.decode([Entry].self, forKey: .style).map { UserPresetReference(kind: .style, name: $0.name) }
+        layout = try values.decode([Entry].self, forKey: .layout).map { UserPresetReference(kind: .layout, name: $0.name) }
+    }
+
+    subscript(kind: UserPresetKind) -> [UserPresetReference] { kind == .style ? style : layout }
+    var isEmpty: Bool { style.isEmpty && layout.isEmpty }
+}
+
 enum EquationSelectionStyle: String, Decodable {
     case mathrm, mathbf, mathit, boldsymbol, mathsf, mathtt, `default`, mixed
 
@@ -633,6 +663,8 @@ struct WorkbenchState: Decodable {
     var templates: [FormulaTemplate] = []
     var activeCategory = "常用结构"
     var editorFieldsBusy = false
+    var userPresets = UserPresetCatalog()
+    var activeCustomPreset: UserPresetReference?
     var fonts: [EditorField] = []
     var sizes: [EditorField] = []
     var extraSizes: [EditorField] = []
@@ -658,6 +690,7 @@ struct WorkbenchState: Decodable {
     var wordDocumentContextMissing = false
     var wordDocumentRebinding = false
     var wordDocumentRebindFailed = false
+    var wordDocumentRebindFailureReason: String?
     var wordDocumentReadState: WordDocumentReadState? = nil
     var wordCatalogAvailable = false
     var wordDocumentTotal = 0
@@ -770,6 +803,8 @@ struct WorkbenchState: Decodable {
         if let v = try value("wordDocumentContextMissing", Bool.self) { wordDocumentContextMissing = v }
         if let v = try value("wordDocumentRebinding", Bool.self) { wordDocumentRebinding = v }
         if let v = try value("wordDocumentRebindFailed", Bool.self) { wordDocumentRebindFailed = v }
+        if payload["wordDocumentRebindFailureReason"] is NSNull { wordDocumentRebindFailureReason = nil }
+        else if let v = try value("wordDocumentRebindFailureReason", String.self) { wordDocumentRebindFailureReason = v }
         if payload["wordDocumentReadState"] is NSNull { wordDocumentReadState = nil }
         else if let v = try value("wordDocumentReadState", WordDocumentReadState.self) { wordDocumentReadState = v }
         if let v = try value("wordCatalogAvailable", Bool.self) { wordCatalogAvailable = v }
@@ -794,6 +829,9 @@ struct WorkbenchState: Decodable {
         if let v = try value("templates", [FormulaTemplate].self) { templates = v }
         if let v = try value("activeCategory", String.self) { activeCategory = v }
         if let v = try value("editorFieldsBusy", Bool.self) { editorFieldsBusy = v }
+        if let v = try value("userPresets", UserPresetCatalog.self) { userPresets = v }
+        if payload["activeCustomPreset"] is NSNull { activeCustomPreset = nil }
+        else if let v = try value("activeCustomPreset", UserPresetReference.self) { activeCustomPreset = v }
         if let v = try value("fonts", [EditorField].self) { fonts = v }
         if let v = try value("sizes", [EditorField].self) { sizes = v }
         if let v = try value("extraSizes", [EditorField].self) { extraSizes = v }

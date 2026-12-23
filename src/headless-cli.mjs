@@ -17,16 +17,11 @@ import { chapterBreak, previewNumberFormat } from './layout.mjs';
 import { inspectOle, oleLatex, wrapNative } from './native.mjs';
 import { makeNewOle } from './new-formula.mjs';
 import { inspectPptx, MAX_PPTX_BYTES } from './ppt-document.mjs';
-import { TYPOGRAPHY_SPACES, TYPOGRAPHY_EXTRA_SIZES, TYPOGRAPHY_FONTS } from './typography-native.mjs';
+import { TYPOGRAPHY_SPACES, TYPOGRAPHY_EXTRA_SIZES, TYPOGRAPHY_FONTS, prepareTypographyFonts } from './typography-native.mjs';
+import { scenePresets as presets, scenePresetID, userStylePreset, listUserPresets } from './user-presets.mjs';
 
 export const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version;
 const modes = ['inline', 'display', 'numbered-right', 'numbered-left'];
-const presets = {
-  'gb-thesis': { name: '国标论文', size: 12, font: 'Times New Roman' },
-  'cjk-5': { name: '中文五号', size: 10.5, font: 'Times New Roman' },
-  ieee: { name: 'IEEE 双栏', size: 10, font: 'Times New Roman' },
-  ppt: { name: 'PPT 演示', size: 20, font: 'Arial' },
-};
 
 function usageError(message) { throw Object.assign(Error(message), { exitCode: 2 }); }
 function conflict(message) { throw Object.assign(Error(message), { exitCode: 3 }); }
@@ -42,20 +37,31 @@ function checkBoolean(value, key) {
   if (value !== undefined && typeof value !== 'boolean') usageError('Invalid ' + key + ' flag');
 }
 
-function typography({ preset, size, font }) {
-  if (preset !== undefined && !Object.hasOwn(presets, preset)) usageError('Unknown preset. Run equationlab presets.');
-  const base = presets[preset];
+async function typography({ preset, size, font }) {
+  const base = presets[scenePresetID(preset)];
+  let patch = {};
+  if (preset !== undefined && !base) {
+    if (typeof preset !== 'string') usageError('Supply a preset name');
+    patch = await userStylePreset(preset);
+    if (!patch) usageError('Unknown style preset. Run equationlab format --list-presets.');
+  }
   const fullSize = size ?? base?.size;
   const family = font ?? base?.font;
-  if (fullSize === undefined && family === undefined) return undefined;
+  if (fullSize === undefined && family === undefined && preset === undefined) return undefined;
   if (fullSize !== undefined && (!Number.isFinite(fullSize) || fullSize < 4 || fullSize > 96)) usageError('Use a size of 4–96 pt');
   if (family !== undefined && (typeof family !== 'string' || !family.trim())) usageError('Supply a font family');
   // Text, Function, Variable, Vector-Matrix and Number. Keep the Greek, Symbol,
   // user and MT Extra encodings, and all inherited italic / bold settings.
-  return {
-    ...(fullSize !== undefined && { fullSize }),
-    ...(family && { styles: Object.fromEntries([1, 2, 3, 7, 8].map(id => [id, { font: family }])) }),
-  };
+  if (fullSize !== undefined) {
+    if (patch.sizes) patch.sizes[0] = { unit: 'pt', value: fullSize };
+    else patch.fullSize = fullSize;
+  }
+  if (family) {
+    patch.styles ??= {};
+    for (const id of [1, 2, 3, 7, 8]) patch.styles[id] = { ...patch.styles[id], font: family };
+  }
+  await prepareTypographyFonts(patch);
+  return patch;
 }
 
 async function doctor() {
@@ -84,7 +90,7 @@ function formulaInfo(ole, rendered) {
 }
 
 async function validate(latex, options) {
-  const patch = typography(options);
+  const patch = await typography(options);
   try {
     if (typeof latex !== 'string' || !latex.trim()) throw Error('Supply nonempty LaTeX');
     const ole = makeNewOle(latex, patch);
@@ -133,7 +139,7 @@ async function convert(options) {
   const { input, latex, to, out } = options;
   if (latex !== undefined) {
     if (!latex.trim() || input || !out || !['ole', 'mtef'].includes(to)) usageError('Use --latex TEXT --to mtef|ole --out FILE');
-    const ole = makeNewOle(latex, typography(options));
+    const ole = makeNewOle(latex, await typography(options));
     const { native, data } = inspectOle(ole);
     const bytes = to === 'ole' ? ole : data;
     await saveCopy(out, bytes);
@@ -339,14 +345,14 @@ async function inspect({ input, summary, index, slide, query, errorsOnly, offset
 }
 
 async function create(options) {
-  keys(options, ['out', 'formulas', 'equations', 'mode', 'preset', 'compactInline', 'references', 'numberingFamily'], 'document spec');
+  keys(options, ['out', 'formulas', 'equations', 'mode', 'preset', 'font', 'compactInline', 'references', 'numberingFamily'], 'document spec');
   const { out, mode, references = [], numberingFamily = 'mathtype', compactInline = true } = options;
   await assertDistinctOutputPath(null, out);
   checkBoolean(compactInline, 'compactInline');
   if (options.formulas && options.equations) usageError('Choose either formulas or equations');
   const items = options.formulas ?? options.equations;
   if (!Array.isArray(items) || !items.length || items.length > 500) usageError('Supply 1–500 equations');
-  const defaults = typography(options);
+  const defaults = await typography(options);
   const equations = items.map(value => {
     const item = typeof value === 'string' ? { latex: value } : value;
     keys(item, ['latex', 'mode', 'label', 'layout', 'typography', 'ruler', 'compactInline'], 'new equation');
@@ -400,8 +406,9 @@ async function arrange(bytes, { indices, layout }) {
   return { buffer, report: { equations: indices.map(index => row(result.objects[index])) } };
 }
 
-async function edit(bytes, { edits, compactInline }) {
+async function edit(bytes, { edits, compactInline, font }) {
   if (!Array.isArray(edits) || !edits.length) usageError('Supply at least one edit');
+  const defaults = await typography({ font });
   const seen = new Set();
   const changes = edits.map(item => {
     keys(item, ['index', 'nativeSha256', 'expectedNativeSha256', 'latex', 'replacements', 'typography', 'ruler', 'compactInline'], 'edit');
@@ -411,6 +418,7 @@ async function edit(bytes, { edits, compactInline }) {
     if (!expectedNativeSha256 || (nativeSha256 !== undefined && nativeSha256 !== expectedNativeSha256)) {
       usageError('Supply the nativeSha256 from inspect for every edit');
     }
+    if (defaults && patch.typography === undefined) patch.typography = defaults;
     return { index, expectedNativeSha256, ...patch };
   });
   const result = await editDocxBatch(bytes, changes, { compactInline });
@@ -484,7 +492,8 @@ async function transaction(bytes, command, opts) {
     try { previewNumberFormat(options.numberFormat, { chapter, section }); }
     catch (error) { usageError(error.message); }
   } else if (typeof options.preset === 'string' || size !== undefined || font !== undefined) {
-    options.typography = typography(opts);
+    if (options.typography !== undefined) usageError('Choose a typography patch or preset, size and font options');
+    options.typography = await typography(opts);
     delete options.preset;
   } else if (!options.compactInline && options.typography === undefined && options.preset === undefined) {
     usageError('Choose a preset, size, font or --compact-inline');
@@ -529,8 +538,12 @@ export async function execute(command, options = {}) {
   try {
     switch (command) {
       case 'doctor': return await doctor();
-      case 'presets': return { presets: Object.entries(presets).map(([id, item]) =>
-        ({ id, ...item, typography: typography({ preset: id }) })) };
+      case 'presets': {
+        const builtins = await Promise.all(Object.entries(presets).map(async ([id, item]) =>
+          ({ id, ...item, typography: await typography({ preset: id }) })));
+        const { style } = await listUserPresets();
+        return { presets: builtins, customStyles: style.map(item => item.name) };
+      }
       case 'catalog': return { spaces: TYPOGRAPHY_SPACES, extraSizes: TYPOGRAPHY_EXTRA_SIZES, candidateFonts: TYPOGRAPHY_FONTS };
       case 'validate': {
         if (!Array.isArray(options.latex)) return await validate(options.latex, options);
@@ -538,7 +551,7 @@ export async function execute(command, options = {}) {
         for (const item of options.latex) rows.push(await validate(item, options));
         return rows;
       }
-      case 'render': return await render(makeNewOle(options.latex, typography(options)), options);
+      case 'render': return await render(makeNewOle(options.latex, await typography(options)), options);
       case 'convert': return await convert(options);
       case 'inspect-pptx':
       case 'inspect': return await inspect(options, command === 'inspect-pptx' || extname(options.input).toLowerCase() === '.pptx');
@@ -570,10 +583,11 @@ const help = [
   '  convert INPUT.bin --to latex|pdf|svg|eps|png|tiff|jpeg [--out FILE]',
   '  inspect FILE.docx|FILE.pptx [--summary | --index N | --query TEXT] [--slide N]',
   '    [--offset N] [--limit N] [--errors-only]       (also inspect-pptx FILE.pptx)',
-  '  create --out NEW.docx (--stdin | --latex TEX) [--mode ' + modes.join('|') + ']',
-  '  edit INPUT.docx --out NEW.docx (--stdin | --index N --sha NATIVE_SHA256 --latex TEX)',
+  '  create --out NEW.docx (--stdin | --latex TEX) [--mode ' + modes.join('|') + '] [--font NAME]',
+  '  edit INPUT.docx --out NEW.docx (--stdin | --index N --sha NATIVE_SHA256 [--latex TEX]) [--font NAME]',
   '    edit/edit-batch: include sourceSha256 in a batch object or use --source-sha256 HASH with an array',
-  '  format INPUT.docx [--out NEW.docx] [--preset ID] [--size PT] [--font NAME] [--compact-inline]',
+  '  format --list-presets                          (built-ins and custom style names)',
+  '  format INPUT.docx [--out NEW.docx] [--preset NAME] [--size PT] [--font NAME] [--compact-inline]',
   '  number INPUT.docx [--out NEW.docx] [--format "(#C1.#E1)"] [--chapter N] [--section N]',
   '    format/number: --dry-run (no output required), --allow-skipped, --source-sha256 HASH',
   '  audit INPUT.docx | references INPUT.docx [QUERY]',
@@ -592,13 +606,13 @@ const accepted = {
   render: 'latex out stdout format dpi background quality ' + display,
   convert: 'latex out to dpi background quality ' + display,
   inspect: inspection, 'inspect-pptx': inspection,
-  create: 'latex out stdin mode preset compact-inline no-compact-inline',
-  edit: 'out stdin index sha latex source-sha256 compact-inline no-compact-inline',
-  format: transactions + ' preset size font compact-inline',
+  create: 'latex out stdin mode preset font compact-inline no-compact-inline',
+  edit: 'out stdin index sha latex font source-sha256 compact-inline no-compact-inline',
+  format: transactions + ' preset size font compact-inline list-presets',
   number: transactions + ' format chapter section',
   'edit-batch': 'source-sha256', typography: '', numbering: '', 'arrange-copy': '',
 };
-const switches = new Set(['stdin', 'stdout', 'summary', 'errors-only', 'compact-inline', 'no-compact-inline', 'allow-skipped', 'dry-run']);
+const switches = new Set(['stdin', 'stdout', 'summary', 'errors-only', 'compact-inline', 'no-compact-inline', 'allow-skipped', 'dry-run', 'list-presets']);
 const integers = new Set(['slide', 'chapter', 'section', 'index', 'offset', 'limit', 'dpi']);
 
 function parseFlags(command, args) {
@@ -682,6 +696,10 @@ function checkSpec(command, spec, sourceSha256) {
 
 async function parseCommand(command, args) {
   const { flags, paths } = parseFlags(command, args);
+  if (flags.listPresets) {
+    if (args.length !== 1) usageError('Use format --list-presets alone');
+    return { command: 'presets' };
+  }
   const [input, second, third] = paths;
   const arity = count => {
     if (paths.length !== count || paths.some(p => !p.trim())) usageError('Wrong arguments for ' + command + '. Run equationlab --help.');
@@ -760,7 +778,7 @@ async function parseCommand(command, args) {
         const spec = checkSpec('edit', json(await stdin()), overrides.sourceSha256);
         options = { ...spec, ...overrides, input, out };
       } else {
-        if (index === undefined || !sha || !latex) usageError('Use --stdin or --index N --sha NATIVE_SHA256 --latex TEX');
+        if (index === undefined || !sha || (!latex && !overrides.font)) usageError('Use --stdin or --index N --sha NATIVE_SHA256 with --latex or --font');
         options = { ...overrides, input, out, edits: [{ index, nativeSha256: sha, latex }] };
       }
       break;

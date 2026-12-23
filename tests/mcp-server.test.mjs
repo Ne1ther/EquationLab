@@ -218,3 +218,32 @@ test('the tools validate, render, inspect, preflight, audit and edit a hash-boun
   assert.equal(data(numbered).changed, true);
   assert.deepEqual(await readFile(input), source);
 });
+
+test('MCP verifies macOS families for create, edit and format, including individual native style slots', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'el-fonts-mcp-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const first = join(dir, 'first.docx'), second = join(dir, 'second.docx'), third = join(dir, 'third.docx');
+  const [created, firstRead] = await calls(
+    call(1, 'create_docx', { out: first, formulas: ['x+1'], font: 'Avenir Next' }),
+    call(2, 'inspect_document', { input: first, index: 0 }),
+  );
+  assert.equal(data(firstRead).equation.typography.styles[2].font, 'Avenir Next');
+  const edit = { index: 0, nativeSha256: data(firstRead).equation.nativeSha256,
+    typography: { styles: { 3: { font: 'Georgia' }, 12: { font: 'PingFang SC' } } } };
+  const [edited, secondRead] = await calls(
+    call(3, 'edit_docx', { input: first, out: second, sourceSha256: data(created).outputSha256, edits: [edit] }),
+    call(4, 'inspect_document', { input: second, index: 0 }),
+  );
+  const styles = data(secondRead).equation.typography.styles;
+  assert.equal(styles[2].font, 'Georgia');
+  assert.equal(styles[11].font, 'PingFang SC');
+  const opts = { input: second, out: third, sourceSha256: data(edited).outputSha256 };
+  const [unsafe, formatted, lastRead] = await calls(
+    call(5, 'format_docx', { ...opts, font: 'Unverified Font' }),
+    call(6, 'format_docx', { ...opts, font: 'Avenir Next' }),
+    call(7, 'inspect_document', { input: third, index: 0 }),
+  );
+  assert.equal(unsafe.result.isError, true);
+  assert.equal(data(formatted).summary.ready, 1);
+  assert.equal(data(lastRead).equation.typography.styles[2].font, 'Avenir Next');
+});

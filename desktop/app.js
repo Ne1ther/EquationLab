@@ -1033,7 +1033,7 @@ async function rebindWordDocument({automatic=false}={}){
  const interrupted=()=>automatic&&(busy||wordSaveQueued||wordCommitRunning||window.wordDocumentWorkspace?.pending||wordSessionChanged());
  if(automatic&&(initial.documentRebindAttempted||!original||original.error||!/^[a-f0-9]{64}$/.test(original.nativeSha256??'')||interrupted()))return false;
  initial.documentRebindAttempted=true;
- initial.documentRebinding=true;initial.documentRebindFailed=false;requestWorkbenchSync();
+ initial.documentRebinding=true;initial.documentRebindFailed=false;initial.documentRebindFailureReason=null;requestWorkbenchSync();
  if(!automatic)message(english?'Reading the Word document for this equation… Your current draft will be kept.':'正在重新读取此公式所属文档… 当前编辑草稿会全程保留。');
  let failureReason='timeout';
  try{
@@ -1044,7 +1044,7 @@ async function rebindWordDocument({automatic=false}={}){
    started=true;
    if(!current()||interrupted())return false;
    if(result?.state==='failed'){
-    failureReason=result.reason||'capture-failed';
+    failureReason=['mismatch','missing-anchor','timeout'].includes(result.reason)?result.reason:'capture-failed';
     break;
    }
    if(result?.state==='available'){
@@ -1095,17 +1095,22 @@ async function rebindWordDocument({automatic=false}={}){
    pollDelay=Math.min(200,pollDelay*2);
   }
  }catch{
-  failureReason='error';
+  failureReason='capture-failed';
  }finally{
   if(source===initial){initial.documentRebinding=false;requestWorkbenchSync();}
  }
- if(automatic)return false;
  if(current()){
-  initial.documentRebinding=false;initial.documentRebindFailed=true;requestWorkbenchSync();
-  const detail=failureReason==='mismatch'
-   ?(english?'Could not verify this equation against the active Word document. Kept single-equation mode and preserved your draft.':'未能校验此公式与 Word 当前文档的匹配关系，已保持单公式编辑模式并保留当前草稿。')
-   :(english?'Could not read this equation\'s Word document. Kept single-equation mode and preserved your draft. Select the equation in Word and try again.':'未能读取此公式所属文档，已保持单公式编辑模式并保留当前草稿。请在 Word 中选中该公式后重试。');
-  message(detail,true);
+  initial.documentRebindFailureReason=failureReason;
+  // A background retry records the reason without interrupting the editor.
+  if(automatic)return false;
+  initial.documentRebindFailed=true;requestWorkbenchSync();
+  const guidance={
+   mismatch:['当前文档或公式与打开时不一致。请切回原文档，选中原公式后重试。','The document or equation no longer matches. Return to the original document, select the original equation and retry.'],
+   'missing-anchor':['缺少原公式的位置信息。请先保留改动，再从 Word 重新打开原公式。','The original equation’s location is unavailable. Save your changes before reopening the equation from Word.'],
+   timeout:['读取 Word 文档超时。请等待 Word 响应后重试。','Reading the document timed out. Wait for Word to respond and retry.'],
+   'capture-failed':['未能读取 Word 文档。请确认原文档仍打开，关闭 Word 对话框后重试。','The document could not be read. Check that it is still open and dismiss any Word dialogs before retrying.'],
+  }[failureReason];
+  message(english?guidance[1]+' Single-equation mode is active and your draft is preserved.':guidance[0]+'已保持单公式编辑模式并保留当前草稿。',true);
  }
  return false;
 }
@@ -1652,6 +1657,7 @@ async function finishWordSave(timing,confirmation,numbering,saveResult=null){
  if(retainedWordIndex!==null||retainedPptIndex!==null){
   window.draftOutcomeUnknown=false;
   source=retainedPptIndex!==null?updatedPptDeck:null;selected=null;mode='rebuild';editingRuler=savedRuler;
+  window.desktopTypographyDetach?.();
   mf.value=savedLatex;mf.readOnly=false;$('latex').value=savedLatex;$('latex').readOnly=false;
   if(typeof loadObjectLayout==='function'){
    const layout=wordLayout(),counter=n=>Number.isSafeInteger(n)&&n>0&&n<=32767?n:1;
@@ -1863,11 +1869,11 @@ window.setCompactInlineBox=value=>{
  requestWorkbenchSync();
  return compactInlineBox;
 };
-const workbenchDirty={typography:true,layout:true,sidebar:true,favorites:true};
+const workbenchDirty={typography:true,layout:true,sidebar:true,favorites:true,presets:true};
 let workbenchFavoriteCache={};
 let workbenchCachedSidebar=null,workbenchCachedRawBusy=null,workbenchCachedRulerRef,workbenchCachedRulerSelected=null,workbenchCachedRulerChanged=false;
 window.markWorkbenchDirty=(scope='all')=>{
- if(scope==='all'){workbenchDirty.typography=workbenchDirty.layout=workbenchDirty.sidebar=workbenchDirty.favorites=true;return;}
+ if(scope==='all'){for(const key of Object.keys(workbenchDirty))workbenchDirty[key]=true;return;}
  if(Array.isArray(scope)){for(const item of scope)if(Object.hasOwn(workbenchDirty,item))workbenchDirty[item]=true;return;}
  if(Object.hasOwn(workbenchDirty,scope))workbenchDirty[scope]=true;
 };
@@ -1891,6 +1897,9 @@ function publishWorkbenchState(){
  const isPowerPointActive=source?.host==='powerpoint'||documentSource?.host==='powerpoint';
  const rawRetained=!wordTicket&&!selected&&documentSource?(documentSource.retainedSelectedIndex??(isPowerPointActive?window.pptWorkspace?.retainedSelectedIndex:window.wordDocumentWorkspace?.retainedSelectedIndex)??null):null;
  const retainedSelected=Number.isInteger(rawRetained)&&rawRetained>=0&&rawRetained<sidebar.objects.length?rawRetained:null;
+ const retainedNumberingObject=!selected&&retainedSelected!==null&&!isPowerPointActive&&!documentSource?.numberingRefreshNeeded?documentSource?.objects?.[retainedSelected]??null:null;
+ const numberingOwner=selected??retainedNumberingObject;
+ const numberingSource=selected?source:documentSource;
  if(fullRefresh||editingRuler!==workbenchCachedRulerRef||selected!==workbenchCachedRulerSelected){
   workbenchCachedRulerRef=editingRuler;
   workbenchCachedRulerSelected=selected;
@@ -1913,17 +1922,22 @@ function publishWorkbenchState(){
   wordDocumentContextMissing:!isPowerPointActive&&!!wordTicket&&!!source&&!source.insertion&&!source.hasDocumentContext,
   wordDocumentRebinding:!isPowerPointActive&&!!source?.documentRebinding,
   wordDocumentRebindFailed:!isPowerPointActive&&!!source?.documentRebindFailed,
+  wordDocumentRebindFailureReason:isPowerPointActive?null:(source?.documentRebindFailureReason??null),
   wordDocumentReadState:isPowerPointActive?null:(window.wordDocumentWorkspace?.documentReadState??null),
   wordCatalogAvailable:!!(source?.catalogProof||source?.savedCatalogue),
 
   activeCategory:window.workbenchCategory||[...$('categories').children].find(b=>b.classList.contains('selected'))?.textContent||'常用结构',
-  numbering:selected?{hasDocumentContext:!!source.hasDocumentContext||!wordTicket,actualNumber:selected.layout?.numberText||null,chapter:selected.layout?.chapter??null,section:selected.layout?.section??null,equation:selected.layout?.equation??null,bookmark:selected.layout?.bookmarkName??null,referenceCount:selected.layout?.referenceCount??null,position:(source.documentPosition??selected.index)+1,total:source.documentTotal??source.objects.length,format:selected.layout?.numberFormat??null,mode:selected.layout?.mode??'unknown'}:null,
+  numbering:numberingOwner?{hasDocumentContext:!!numberingSource?.hasDocumentContext||!wordTicket,actualNumber:(numberingOwner.layout?.numberText??numberingOwner.numberText)||null,chapter:numberingOwner.layout?.chapter??null,section:numberingOwner.layout?.section??null,equation:numberingOwner.layout?.equation??null,bookmark:numberingOwner.layout?.bookmarkName??null,referenceCount:numberingOwner.layout?.referenceCount??null,position:(selected?source.documentPosition??selected.index:retainedSelected)+1,total:numberingSource?.documentTotal??numberingSource?.objects?.length??sidebar.objects.length,format:numberingOwner.layout?.numberFormat??null,mode:numberingOwner.layout?.mode??'unknown'}:null,
   statusTitle:$('status-title').textContent,statusDetail:$('status-detail').textContent,statusError:!!selected?.error||$('native-status').classList.contains('error'),statusWarning:$('native-status').classList.contains('warning'),matrix:matrixContext(),
   draftRecovery:window.draftRecoveryState??{available:false},message:$('message').textContent,messageError:$('message').classList.contains('error'),valid,canExport:!wordNavigating&&!window.wordNumberingSaveWaiting&&exportAvailable(),wordOutcomeUnknown,busy:busy||wordNavigating||!!window.wordDocumentWorkspace?.pending||!!window.pptWorkspace?.pending,mode:selected?mode:'rebuild',readOnly:!!mf.readOnly||busy&&!window.documentPreflightEditing||wordNavigating,
   canSaveEdit:!$('save-edit').hidden,canArrange:!$('arrange-source').hidden,canFactoryReset:!$('desktop-factory-fonts').disabled,arrangeAll:$('arrange-all').checked,zoom:workbenchZoom,effectiveZoom:editorViewport.effectiveZoom,keyboardVisible:!!window.mathVirtualKeyboard?.visible,ruler:editingRuler??[],rulerChanged:workbenchCachedRulerChanged,canUndo:canMoveEditorHistory(),canRedo:canMoveEditorHistory(true)
  };
  Object.assign(state,window.syncFavoriteButton?.(state.latex));
  if(incremental)state.editorFieldsBusy=busy;
+ if(fullRefresh||workbenchDirty.presets){
+  Object.assign(state,window.desktopUserPresetsSnapshot?.());
+  workbenchDirty.presets=false;
+ }
  if(needTypography){
   state.fonts=workbenchFields('desktop-fonts','font',disable);
   state.sizes=workbenchFields('desktop-sizes','sizes',disable);
@@ -2061,6 +2075,7 @@ function workbenchField(id){
  return document.querySelector(kind==='font'?`.preference-font[data-id="${index}"]`:`.preference-dimension[data-kind="${kind}"][data-id="${index}"]`);
 }
 window.workbenchAction=async(action,payload={})=>{
+ if(action.startsWith('userPresets'))return window.desktopUserPresetAction(action,payload);
  const passive=['language','category','zoom'].includes(action),editing=window.documentPreflightEditing&&(['template','insertCatalog','matrixInsert','editorCommand','operatorLimits','editorStructure','insertLetter'].includes(action)||action==='click'&&['undo','redo','keyboard'].includes(payload.id));
  if((wordNavigating||busy&&!editing)&&!passive)return false;
  if(action==='toggleFavorite'||action==='click'&&payload.id==='add-favorite')return toggleFavorite(payload);
@@ -2133,7 +2148,15 @@ window.workbenchAction=async(action,payload={})=>{
   if(selected?.error)return false;
   const row=workbenchField(payload.id);if(!row)throw Error('此原生设置尚未载入');
   const el=payload.id.startsWith('layout-')?row:row.querySelector(action==='field'?'input':'select');
-  if(!el||el.disabled)return false;el.value=String(payload.value);
+  if(!el||el.disabled)return false;
+  // A single-line input strips CR/LF. Reject invalid family names before
+  // WebKit can turn them into a different, valid name.
+  if(payload.id.startsWith('font-')&&action==='field'&&(typeof payload.value!=='string'||/[\p{Cc}\p{Cf}\p{Cs}]/u.test(payload.value)||new TextEncoder().encode(payload.value).length>128)){
+   workbenchLastFields.delete('fonts');
+   message(window.workbenchEnglish?'Use a font name of at most 128 UTF-8 bytes without control characters.':'字体名不能包含控制字符，且不能超过 128 个 UTF-8 字节。',true);
+   return false;
+  }
+  el.value=String(payload.value);
   window.markWorkbenchDirty?.(payload.id.startsWith('layout-')?'layout':'typography');
   el.dispatchEvent(new Event(el.tagName==='SELECT'||action==='fontStyle'?'change':'input',{bubbles:true}));
   if(payload.id.startsWith('font-')&&action==='field')el.dispatchEvent(new Event('change',{bubbles:true}));
