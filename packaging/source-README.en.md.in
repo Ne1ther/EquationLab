@@ -78,8 +78,8 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
 ## Side-by-side layout comparison (Word OMML vs MathType vs Equation Lab)
 
 <p align="center">
-  <a href="docs/preview/word-comparison-0.8.3.png"><img src="docs/preview/word-comparison-0.8.3.png" alt="Same-document 12 pt comparison: Word native OMML (Cambria Math) vs Windows MathType 7.8 (WMF+OLE) vs Equation Lab v0.8.3" width="100%"></a><br>
-  <sub>Same-document 12 pt capture (Word native PDF at 300 DPI): Word native OMML (Cambria Math) on the left, Windows MathType 7.8 (WMF+OLE) in the middle, and Equation Lab v0.8.3 on the right</sub>
+  <a href="docs/preview/word-comparison-0.9.3.png"><img src="docs/preview/word-comparison-0.9.3.png" alt="Same-document 12 pt comparison: Word native OMML (Cambria Math) vs Windows MathType 7.8 (WMF+OLE) vs Equation Lab v0.9.3" width="100%"></a><br>
+  <sub>Same-document 12 pt capture (Word native PDF at 300 DPI): Word native OMML (Cambria Math) on the left, Windows MathType 7.8 (WMF+OLE) in the middle, and Equation Lab v0.9.3 on the right</sub>
 </p>
 
 - Word’s built-in equations use **Cambria Math** (heavier, more modern strokes), while original MathType and Equation Lab follow classic **Times New Roman + Symbol / STIX Two Math** proportions. Both write standard `Equation.DSMT4` native OLE objects, tested for two-way open and edit round-trips with Windows MathType 7.8.

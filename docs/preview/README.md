@@ -34,16 +34,24 @@ Export Equation Graphic (`⌥⌘E`): vector PDF / SVG / EPS and up to 1200 DPI P
 
 ## 同文档 12 pt 真机三方实拍对比 · Same-document 12 pt layout comparison
 
-![同文档 12 pt 真机三方实拍对比（0.8.3）](word-comparison-0.8.3.png)
+![同文档 12 pt 真机三方实拍对比（0.9.3）](word-comparison-0.9.3.png)
 
-同文档 12 pt Word 原生 PDF（300 DPI）实拍对比：左为 Word 原生公式（OMML · Cambria Math），中为 Windows 原版 MathType 7.8（WMF+OLE），右为 Equation Lab（内置开源 STIXTwoMath 直立光学大号积分号，底层标准 `Equation.DSMT4` 原生对象，可发给 Windows MathType 双击继续编辑）。
+同文档 12 pt Word 原生 PDF（300 DPI）实拍对比（`v0.9.3`）：左为 Word 原生公式（OMML · Cambria Math），中为 Windows 原版 MathType 7.8（WMF+OLE），右为 Equation Lab v0.9.3（对齐 MathType 7.8 间距表、对称等号间距与 STIXTwoMath 直立光学积分号，底层标准 `Equation.DSMT4` 原生对象，可发给 Windows MathType 双击继续编辑）。
 
-Same-document 12 pt Word native PDF (300 DPI) comparison: Word native OMML (Cambria Math) on the left, Windows MathType 7.8 (WMF+OLE) in the middle, and Equation Lab on the right (bundled STIXTwoMath upright optical integrals; standard `Equation.DSMT4` native objects editable in Windows MathType).
+Same-document 12 pt Word native PDF (300 DPI) comparison (`v0.9.3`): Word native OMML (Cambria Math) on the left, Windows MathType 7.8 (WMF+OLE) in the middle, and Equation Lab v0.9.3 on the right (aligned MathType 7.8 spacing tables, symmetric equals spacing, and bundled STIXTwoMath upright optical integrals; standard `Equation.DSMT4` native objects editable in Windows MathType).
 
 [下载演示所用的 30 公式 Word 文档](../examples/equation-lab-30-formulas.docx) · [PDF](../examples/equation-lab-30-formulas.pdf)
 
 <details>
 <summary>旧版截图与视频 · Earlier screenshots and video</summary>
+
+## Equation Lab 0.8.3 · build 121
+
+![同文档 12 pt 真机三方实拍对比（0.8.3）](word-comparison-0.8.3.png)
+
+同文档 12 pt 实拍对比（v0.8.3）：左为 Word 原生公式（OMML · Cambria Math），中为 Windows 原版 MathType 7.8（WMF+OLE），右为 Equation Lab v0.8.3。
+
+Same-document 12 pt comparison (v0.8.3): Word native OMML (Cambria Math) on the left, Windows MathType 7.8 (WMF+OLE) in the middle, and Equation Lab v0.8.3 on the right.
 
 ## Equation Lab 0.8.2 · build 120
 

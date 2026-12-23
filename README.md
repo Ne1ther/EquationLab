@@ -78,8 +78,8 @@
 ## 排版效果实拍对比（Word 原生公式 vs 原版 MathType vs Equation Lab）
 
 <p align="center">
-  <a href="docs/preview/word-comparison-0.8.3.png"><img src="docs/preview/word-comparison-0.8.3.png" alt="同文档 12 pt 真机三方对比：Word 原生公式 OMML (Cambria Math) vs Windows 原版 MathType 7.8 (WMF+OLE) vs Equation Lab v0.8.3" width="100%"></a><br>
-  <sub>同文档 12 pt 实拍（Word 原生 PDF 300 DPI）：左为 Word 原生公式（OMML · Cambria Math），中为 Windows 原版 MathType 7.8（WMF+OLE），右为 Equation Lab v0.8.3</sub>
+  <a href="docs/preview/word-comparison-0.9.3.png"><img src="docs/preview/word-comparison-0.9.3.png" alt="同文档 12 pt 真机三方对比：Word 原生公式 OMML (Cambria Math) vs Windows 原版 MathType 7.8 (WMF+OLE) vs Equation Lab v0.9.3" width="100%"></a><br>
+  <sub>同文档 12 pt 实拍（Word 原生 PDF 300 DPI）：左为 Word 原生公式（OMML · Cambria Math），中为 Windows 原版 MathType 7.8（WMF+OLE），右为 Equation Lab v0.9.3</sub>
 </p>
 
 - Word 自带公式走 **Cambria Math**，字重更粗、偏现代风格；原版 MathType 与 Equation Lab 遵循传统论文常见的 **Times New Roman + Symbol / STIX Two Math** 比例，底层写入的都是标准 `Equation.DSMT4` 原生对象，发给 Windows MathType 7.8 实测可正常双向打开并继续编辑。
