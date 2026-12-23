@@ -181,8 +181,8 @@ struct OfficePluginSheet: View {
             }
             .disabled(bridge.installationRunning || bridge.powerPointPluginChecking)
 
-            if bridge.wordOfficeAccessRequired {
-                Button(skillText("允许访问 Office 文件夹…", "Allow access to Office folder…")) { bridge.chooseWordOfficeDirectory() }
+            if bridge.powerPointOfficeAccessRequired {
+                Button(skillText("允许访问 Office 文件夹…", "Allow access to Office folder…")) { bridge.chooseOfficeDirectory(for: .powerpoint) }
                     .disabled(bridge.installationRunning || bridge.powerPointPluginChecking)
             }
 
@@ -257,7 +257,7 @@ struct OfficePluginSheet: View {
             .disabled(bridge.installationRunning)
 
             if bridge.wordOfficeAccessRequired {
-                Button(bridge.t("允许访问 Word 文件夹…")) { bridge.chooseWordOfficeDirectory() }
+                Button(bridge.t("允许访问 Word 文件夹…")) { bridge.chooseOfficeDirectory(for: .word) }
                     .disabled(bridge.installationRunning)
             }
 

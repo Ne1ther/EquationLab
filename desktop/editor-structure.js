@@ -12,7 +12,8 @@
   mathrm:['正体','Regular'],mathbf:['粗体','Bold'],mathit:['斜体','Italic'],
   boldsymbol:['粗斜体','Bold italic'],default:['恢复','Reset']
  };
- const noSelection={hasSelection:false,selectionStyle:'default',selectionSlot:null,
+ const noSelection={hasSelection:false,canStyleFont:false,canStyleColor:false,canWrapSelection:false,
+  selectionStyle:'default',selectionSlot:null,
   selectionFontFamily:null,selectionFontBits:null,selectionColor:null};
  const fontStyles=['mathrm','mathbf','mathit','boldsymbol'];
  const colorPattern=/^#[0-9a-f]{6}$/i;
@@ -36,14 +37,91 @@
   if(variantStyle==='up'||atom.mode==='text')return 'mathrm';
   return 'default';
  }
- function selectedAtoms(mathfield){
+ // MathLive invalidates the flattened atom array and advances the root's
+ // changeCounter on edits, but neither changes when moving the caret.
+ const summaries=new WeakMap(),selections=new WeakMap();
+ let selectionRevision=0;
+ function modelSummary(model){
+  const atoms=model.atoms,previous=summaries.get(model);
+  if(previous?.atoms===atoms&&previous.version===model.root?.changeCounter)return previous;
+  const summary={atoms,version:model.root?.changeCounter,hasRoot:false,macros:false,bold:[]};
+  for(const atom of atoms){
+   if(atom.type==='surd')summary.hasRoot=true;
+   if(atom.type==='macro'||atom.command==='\\htmlData')summary.macros=true;
+   if(atom.mode==='math'){
+    const {variantStyle,fontSeries}=atom.style;
+    if(variantStyle==='bold'||variantStyle==='bolditalic'||fontSeries==='b')summary.bold.push(atom);
+   }
+  }
+  summaries.set(model,summary);
+  return summary;
+ }
+ // MathLive itself calls getAtoms() for drag painting and the keyboard
+ // sink. Its 0.111.1 offsetOf is exactly atoms.indexOf(atom). Index only
+ // large ranges on this editor instance, leaving other versions untouched.
+ function indexLongSelections(model){
+  if(host.MathfieldElement?.version!=='0.111.1'||typeof model?.offsetOf!=='function'||
+     !Object.isExtensible(model)||Object.hasOwn(model,'offsetOf'))return;
+  const original=model.offsetOf;
+  model.offsetOf=function(atom){
+   if(Math.abs(this.position-this.anchor)<128)return original.call(this,atom);
+   const summary=modelSummary(this);
+   if(!summary.offsets){
+    const offsets=new Map();
+    for(const [i,item] of summary.atoms.entries())if(!offsets.has(item))offsets.set(item,i);
+    summary.offsets=offsets;
+   }
+   return summary.offsets.get(atom)??-1;
+  };
+ }
+ host.resetEquationSelection=function(mathfield){
+  selections.delete(mathfield);
+  mathfield.selection=mathfield.lastOffset??0;
+  mathfield._mathfield?.flushInlineShortcutBuffer?.();
+  mathfield.resetUndo?.();
+  mathfield._mathfield?.undoManager?.snapshot('set-value');
+ };
+ // Equivalent to getAtoms(includeChildren) without its per-atom indexOf.
+ // Children precede their container contiguously. Include a container only
+ // when all its non-sentinel children are also inside this range.
+ function atomsInRanges(atoms,ranges){
+  const result=[];
+  for(const [anchor,focus] of ranges){
+   const first=Math.min(anchor,focus)+1,last=Math.max(anchor,focus);
+   let start=first;
+   while(start>0&&atoms[start-1]?.type==='first')start--;
+   for(let i=first;i<=last;i++){
+    const atom=atoms[i];
+    if(!atom||atom.type==='first'||atom.hasChildren&&i-atom.children.length<start)continue;
+    result.push(atom);
+   }
+  }
+  return result;
+ }
+ function contiguousGroup(atoms){
+  const selected=new Set(atoms),group=atoms.filter(a=>!selected.has(a.parent));
+  const siblings=group[0]?.siblings;
+  if(!siblings)return [];
+  const start=siblings.indexOf(group[0]);
+  return start>=0&&group.every((a,i)=>siblings[start+i]===a)?group:[];
+ }
+ function selectionInfo(mathfield){
   const model=mathfield?._mathfield?.model;
-  if(!model?.getAtoms||model.selectionIsCollapsed||model.selectionIsPlaceholder)return [];
-  const active=mathfield.ownerDocument?.activeElement;
-  if(active!==mathfield&&active?.matches('textarea,input,[contenteditable="true"]'))return [];
-  // getValue(range, 'latex') conflates \boldsymbol{w} with \mathbf{w}
-  // and emits \bm for either Greek style. Read the original atoms instead.
-  return model.getAtoms(mathfield.selection,{includeChildren:true}).filter(a=>a.type!=='first');
+  if(!model)return {atoms:[],chars:[],group:[],state:noSelection};
+  const summary=modelSummary(model),active=mathfield.ownerDocument?.activeElement;
+  const ignored=active!==mathfield&&!!active?.matches?.('textarea,input,[contenteditable="true"]');
+  const {ranges,direction}=mathfield.selection;
+  const previous=selections.get(mathfield),key=JSON.stringify([ranges,direction,ignored]);
+  if(previous?.summary===summary&&previous.key===key)return previous;
+  const atoms=ignored||model.selectionIsCollapsed||model.selectionIsPlaceholder?[]:atomsInRanges(summary.atoms,ranges);
+  const chars=atoms.filter(styleCharacter),group=atoms.length&&ranges.length===1?contiguousGroup(atoms):[];
+  // A color write dirties the tree while preserving the target leaves.
+  // Let a pending second color survive the first write's bridge reply.
+  const sameTarget=previous?.key===key&&previous.atoms.length===atoms.length&&atoms.every((atom,i)=>previous.atoms[i]===atom);
+  const state={...selectionState(atoms,chars,group),selectionRevision:sameTarget?previous.state.selectionRevision:++selectionRevision};
+  const info={summary,key,atoms,chars,group,state};
+  selections.set(mathfield,info);
+  return info;
  }
  function fontOf(atom){
   for(let p=atom.parent;p;p=p.parent){
@@ -60,18 +138,19 @@
   }
   return first;
  }
- host.equationSelectionState=function(mathfield){
-  const atoms=selectedAtoms(mathfield);
+ host.equationSelectionState=mathfield=>selectionInfo(mathfield).state;
+ function selectionState(atoms,chars,group){
   if(!atoms.length)return noSelection;
-  const chars=atoms.filter(styleCharacter),binding=chars.length?commonFont(chars):null;
+  const binding=chars.length?commonFont(chars):null;
   const leaves=chars.length?chars:atoms;
   const color=leaves[0].style.color?.toLowerCase();
   const first=chars.length?characterStyle(chars[0]):'default';
   const mixed=binding==='mixed'||chars.some(a=>characterStyle(a)!==first);
-  return {hasSelection:true,selectionStyle:mixed?'mixed':fontStyles[binding?.bits]??first,
+  return {hasSelection:true,canStyleFont:chars.length>0,canStyleColor:true,canWrapSelection:group.length>0,
+   selectionStyle:mixed?'mixed':fontStyles[binding?.bits]??first,
    selectionSlot:binding?.slot??null,selectionFontFamily:binding?.family??null,selectionFontBits:binding?.bits??null,
    selectionColor:colorPattern.test(color)&&leaves.every(a=>a.style.color?.toLowerCase()===color)?color:null};
- };
+ }
  function clearCharacterStyle(atom){
   const next={...atom.style};
   for(const key of ['variant','variantStyle','fontFamily','fontSeries','fontShape'])delete next[key];
@@ -85,11 +164,18 @@
   atom.verbatimLatex='\\'+style+'{'+(atom.command||atom.value)+'}';
  }
  const simpleBold=atom=>/^[a-zA-Z0-9]$/.test(atom.value);
+ host.syncEquationEditorModel=function(mathfield){
+  const model=mathfield._mathfield?.model;
+  if(!model)return;
+  const summary=modelSummary(model);
+  if(summary.bold.length)host.syncEquationSelectionStyles(mathfield);
+  if(summary.macros)host.syncEquationMacros(mathfield);
+ };
  // Reapply the same encoding after parsing LaTeX, pasting, or undoing.
  host.syncEquationSelectionStyles=function(mathfield){
   const model=mathfield._mathfield?.model;
   if(!model)return;
-  for(const atom of model.atoms){
+  for(const atom of modelSummary(model).bold){
    const {variantStyle,fontSeries}=atom.style;
    if(atom.mode!=='math'||(variantStyle!=='bold'&&variantStyle!=='bolditalic'&&fontSeries!=='b'))continue;
    if(!variantStyle&&atom.verbatimLatex)continue;
@@ -150,7 +236,7 @@
  }
  function setCharacterFont(mathfield,style,binding){
   if(mathfield.readOnly||isComposing(mathfield))return false;
-  const atoms=selectedAtoms(mathfield),chars=atoms.filter(styleCharacter);
+  const {atoms,chars}=selectionInfo(mathfield);
   if(!chars.length)return false;
   const selection=mathfield.selection;
   if(fontStyles.includes(style)){
@@ -195,7 +281,7 @@
  };
  host.applyEquationSelectionColor=function(mathfield,color){
   if(mathfield.readOnly||isComposing(mathfield)||color!==null&&(typeof color!=='string'||!colorPattern.test(color)))return false;
-  const atoms=selectedAtoms(mathfield);
+  const {atoms}=selectionInfo(mathfield);
   if(!atoms.length)return false;
   const selection=mathfield.selection,selected=new Set(atoms);
   function paint(atom,value){
@@ -231,8 +317,8 @@
  host.wrapEquationSelection=function(mathfield,command){
   if(typeof command!=='string'||!Object.hasOwn(annotations,command)||mathfield.readOnly||isComposing(mathfield))return false;
   const selection=mathfield.selection;
-  const atoms=new Set(selectedAtoms(mathfield)),group=[...atoms].filter(a=>!atoms.has(a.parent));
-  if(selection.ranges.length!==1||!group.length||group.some((a,i)=>i&&a.leftSibling!==group[i-1]))return false;
+  const {group}=selectionInfo(mathfield);
+  if(!group.length)return false;
   const model=mathfield._mathfield.model;
   const wrapper=host.makeEquationWrapper(model,{...annotations[command],command:'\\'+command,body:[]});
   wrapSiblings(group,wrapper,wrapper);
@@ -290,6 +376,8 @@
  function inspect(mathfield,english=false) {
   const model=mathfield?._mathfield?.model;
   if(!model||typeof model.at!=='function'||typeof model.offsetOf!=='function')return {context:{...noSelection,path:[],canExit:false,canSelect:false,operator:null},model:null};
+  const selection=selectionInfo(mathfield);
+  if(selection.inspected?.english===english)return selection.inspected;
   const atom=model.at(model.position);if(!atom)return {context:{...noSelection,path:[],canExit:false,canSelect:false,operator:null},model};
   const path=[],ancestors=[];let cursor=atom,region=null,operator=null,insideRoot=false;
   while(cursor?.parent){
@@ -316,11 +404,11 @@
   // Native-preserving integral macros encode placement in hidden template
   // fields. Editing only their rendered operator would be lost on save.
   const preservedIntegral=ancestors.some(candidate=>candidate.type==='macro'&&/^\\mt(?:int[A-Z]|bigop)$/.test(candidate.command));
-  const context={...host.equationSelectionState(mathfield),path:[english?'Equation':'整条公式',...path],rootScope:model.atoms.some(a=>a.type==='surd')?(insideRoot?'inside':'outside'):null,
+  const context={...selection.state,path:[english?'Equation':'整条公式',...path],rootScope:selection.summary.hasRoot?(insideRoot?'inside':'outside'):null,
    placeholder:!!model.selectionIsPlaceholder||atom.type==='placeholder',selectedStructure:!!selectedStructure,structureType:target?.type||null,structureLabel:target?(structures[target.type]||operators.get(target.command)||['上下标结构','Scripted expression'])[english?1:0]:null,
    canExit:!!target,canSelect:!!target&&!!atomRange(model,target),scopeRange,matrixScope,preservedIntegral,
    operator:operatorRange?{command:operator.command,label:operators.get(operator.command)[english?1:0],canSetPlacement:!preservedIntegral,placement:operator.explicitSubsupPlacement?(operator.subsupPlacement==='over-under'?'above-below':operator.subsupPlacement==='adjacent'?'adjacent':null):null}:null};
-  return {context,model,region,operator,operatorRange,collapsed};
+  return selection.inspected={context,model,region,operator,operatorRange,collapsed,english};
  }
  host.equationEditorContext=(mathfield,english=false)=>inspect(mathfield,english).context;
  host.setEquationOperatorLimits=function(mathfield,placement) {
@@ -354,6 +442,7 @@
  };
  host.installEquationStructureControls=function(mathfield,{onChange=()=>{},onSelection=()=>{},applySelectionStyle}={}) {
   const panel=document.getElementById('editor-structure');if(!panel)return null;
+  indexLongSelections(mathfield._mathfield?.model);
   const path=panel.querySelector('.editor-structure-path'),hint=panel.querySelector('.editor-structure-hint'),exit=panel.querySelector('[data-structure="exit"]'),select=panel.querySelector('[data-structure="select"]'),picker=panel.querySelector('select'),label=panel.querySelector('.editor-structure-placement-label');
   const viewport=mathfield.closest('.math-viewport'),boundary=document.createElement('div');boundary.className='editor-structure-boundary';boundary.hidden=true;viewport?.append(boundary);
   const bar=document.createElement('div'),caption=document.createElement('span');
@@ -390,9 +479,13 @@
    // Measure the rendered branch before changing the outline's display/style.
    const branch=region.branch?region.atom.branch(region.branch):[region.atom];
    let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity;
-   for(const atom of branch||[]){
+   // Branch members occupy consecutive subtrees in the flattened model.
+   // Walk once, skipping descendants, instead of offsetOf() for each glyph.
+   let offset=context.scopeRange?.[0]??model.offsetOf(region.atom);
+   for(const [index,atom] of (branch||[]).entries()){
+    if(index)offset+=atom.children.length+1;
     if(atom.type==='first')continue;
-    const rect=mathfield.getElementInfo(model.offsetOf(atom))?.bounds;
+    const rect=mathfield.getElementInfo(offset)?.bounds;
     if(!rect||rect.width<=0||rect.height<=0)continue;
     left=Math.min(left,rect.left);top=Math.min(top,rect.top);
     right=Math.max(right,rect.right);bottom=Math.max(bottom,rect.bottom);
@@ -410,7 +503,7 @@
    const english=!!host.workbenchEnglish,text=(zh,en)=>english?en:zh,{context}=inspect(mathfield,english);
    // Geometry can change without the path, buttons or operator options changing.
    if(frame===null)frame=setTimeout(paint,32);
-   const controls=[english,mathfield.readOnly,isComposing(mathfield),context.hasSelection,context.selectionStyle,context.selectionSlot,context.placeholder,context.selectedStructure,
+   const controls=[english,mathfield.readOnly,isComposing(mathfield),context.hasSelection,context.canStyleFont,context.selectionStyle,context.selectionSlot,context.placeholder,context.selectedStructure,
     context.structureType,context.structureLabel,context.matrixScope,context.rootScope,!!context.scopeRange,
     context.canExit,context.canSelect,context.preservedIntegral,context.operator?.label,
     context.operator?.canSetPlacement,context.operator?.placement,...context.path];
@@ -425,7 +518,7 @@
      const style=button.dataset.selectionStyle;
      button.textContent=selectionStyles[style][english?1:0];
      button.setAttribute('aria-pressed',String(!context.selectionSlot&&context.selectionStyle===style));
-     button.disabled=mathfield.readOnly||isComposing(mathfield);
+     button.disabled=!context.canStyleFont||mathfield.readOnly||isComposing(mathfield);
     }
    }
    path.textContent=context.path.join(' › ')||text('编辑范围','Editing scope');

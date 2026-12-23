@@ -17,12 +17,19 @@ struct FormulaThumbnailVisibility: NSViewRepresentable {
         view.onHidden = onHidden
         view.scheduleCheck()
     }
-    static func dismantleNSView(_ view: FormulaThumbnailVisibilityView, coordinator: ()) { view.release() }
+    static func dismantleNSView(_ view: FormulaThumbnailVisibilityView, coordinator: ()) { view.enabled = false }
 }
 
 final class FormulaThumbnailVisibilityView: NSView {
     var key = ""
-    var enabled = false
+    var enabled = false {
+        didSet {
+            if !enabled {
+                release()
+                stopObserving()
+            }
+        }
+    }
     var requested = false
     var onVisible: (() -> Void)?
     var onHidden: (() -> Void)?
@@ -36,21 +43,26 @@ final class FormulaThumbnailVisibilityView: NSView {
     override func layout() { super.layout(); scheduleCheck() }
 
     func scheduleCheck() {
-        guard !scheduled else { return }
+        guard enabled, !scheduled else { return }
         scheduled = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.scheduled = false
+            guard self.enabled else { return }
             self.observeClip()
             self.checkVisibility()
         }
     }
+    private func stopObserving() {
+        if let observation { NotificationCenter.default.removeObserver(observation) }
+        observation = nil
+        clip = nil
+    }
     private func observeClip() {
         let current = enclosingScrollView?.contentView
         guard current !== clip else { return }
-        if let observation { NotificationCenter.default.removeObserver(observation) }
+        stopObserving()
         clip = current
-        observation = nil
         if let current {
             current.postsBoundsChangedNotifications = true
             observation = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: current, queue: .main) { [weak self] _ in self?.checkVisibility() }

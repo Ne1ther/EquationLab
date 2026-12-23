@@ -2,7 +2,7 @@ import {open,unlink,realpath} from 'node:fs/promises';
 import {resolve,posix} from 'node:path';
 import {createHash} from 'node:crypto';
 import {XMLSerializer} from '@xmldom/xmldom';
-import {assertDocxCopyWritable,docxPartWriter,inspectDocx,isInlineEquationObject,previewBoxMatchesStored,NS} from './document.mjs';
+import {assertDocxCopyWritable,docxEquationSafetyReason,docxPartWriter,inspectDocx,isInlineEquationObject,storedWordPreviewMatches,verifyDocxOutput,NS} from './document.mjs';
 import {patchTypography,patchTypographyForPlan} from './typography-native.mjs';
 import {ByteCache} from './preview-images.mjs';
 import {makeNewOle} from './new-formula.mjs';
@@ -49,15 +49,6 @@ export async function readTypographyPreset(input){
 }
 export async function readTypographyPresetFromPackage({zip,mainPart}){return decodePreset((await settingsInfo(zip,mainPart)).node);}
 
-function safetyReason(object){
- if(object.parseError)return object.parseError;
- if(!object.shape||!object.image||!object.imagePath||object.wordPreview?.unresolvedWidth)return 'The object has no supported internal preview layout';
- const container=object.element.parentNode,run=container.parentNode;
- if(container.namespaceURI!==NS.w||container.localName!=='object'||run.namespaceURI!==NS.w||run.localName!=='r'||container.getElementsByTagNameNS(NS.o,'OLEObject').length!==1||container.getElementsByTagNameNS(NS.v,'shape').length!==1)return 'The object has an ambiguous or unsupported wrapper';
- if(Array.from(run.childNodes).some(node=>node.nodeType===1&&node!==container&&!(node.namespaceURI===NS.w&&node.localName==='rPr')))return 'The equation shares a text run with other content; its baseline requires a Word host operation';
- for(let n=container;n;n=n.parentNode)if(n.namespaceURI===NS.w&&['ins','del','moveFrom','moveTo','sdt'].includes(n.localName))return 'Tracked or content-controlled equations require a Word host operation';
- return null;
-}
 const safeTargetReasons=new Map([
  ['The object has no supported internal preview layout','此公式没有可用于批量排版的内嵌预览。'],
  ['The object has an ambiguous or unsupported wrapper','此公式的 Word 对象结构不支持批量排版。'],
@@ -76,7 +67,7 @@ function targetReason(error,object,rendering){
  return zh?{zh,en:error.message}:formulaMessages({code:rendering?'native-preview':'native-typography'});
 }
 function projection(plan){const {planSha256,...body}=plan;return body;}
-// Only raw PNGs survive preflight. Keep the FIFO payload limit independent
+// Only raw PNGs survive a standalone preflight. Keep the FIFO payload limit independent
 // of the bounded metadata (at most 500 keys of <200 characters each).
 const maxPreviewPlanBytes=8*1024*1024;
 let recentPreviews,renderer;
@@ -109,10 +100,10 @@ async function rawPreview(ole,nativeSha256,compactInline,cache,previous){
  const prior=previous?.entries.peek(key);
  if(prior){cache.add(key,prior);return prior;}
  const {renderNative}=await (renderer??=import('./font-renderer.mjs'));
- const {png,width,height,depth,warnings}=await renderNative(ole,options);
+ const {png,width,height,depth,warnings,previewNotice}=await renderNative(ole,options);
  if(warnings?.length)throw Error('Preview has unresolved glyphs');
  if(!png?.length||![width,height,depth].every(Number.isFinite)||width<=0||height<=0)throw Error('Invalid regenerated equation preview');
- const raw={png,pngSha256:hash(png),width,height,depth};
+ const raw={png,pngSha256:hash(png),width,height,depth,previewNotice};
  cache.add(key,raw);
  return raw;
 }
@@ -122,7 +113,7 @@ function unchanged(target,reason){
  target.reasonMessages={en:reason,zh:safeTargetReasons.get(reason)};
 }
 
-async function makePlan(bytes,options,{checkpoint}={},{prepared,previousPreviews,sourceSha256=hash(bytes)}={}){
+async function makePlan(bytes,options,{checkpoint,reuseDocument}={},{prepared,previousPreviews,sourceSha256=hash(bytes)}={}){
  keys(options,['indices','typography','preset','compactInline'],'batch typography options');
  if(options.compactInline!==undefined&&typeof options.compactInline!=='boolean')throw Error('Invalid compactInline option');
  const compactInline=options.compactInline===true;
@@ -140,8 +131,8 @@ async function makePlan(bytes,options,{checkpoint}={},{prepared,previousPreviews
  const normalizedOptions={indices:[...indices].sort((a,b)=>a-b),...(patch?{typography:patch}:{}),...(preset!==undefined?{preset}:{}),...(compactInline?{compactInline:true}:{})};
  // Repeating the same preflight still validates every object and fits
  // every box. Apply requires the exact plan hash, not just the request.
- const requestKey=prepared?null:hash(sourceSha256+stable(normalizedOptions));
- if(!prepared&&recentPreviews?.requestKey===requestKey)previousPreviews=recentPreviews.cache;
+ const requestKey=prepared&&!reuseDocument?null:hash(sourceSha256+stable(normalizedOptions));
+ if(requestKey&&recentPreviews?.requestKey===requestKey)previousPreviews=recentPreviews.cache;
  // Never evict a prior entry before a later target gets to use it.
  const targets=[],cache=new PreviewCache(),patches=new ByteCache(500,4*1024*1024);
  if(checkpoint)await checkpoint();
@@ -149,7 +140,7 @@ async function makePlan(bytes,options,{checkpoint}={},{prepared,previousPreviews
   const object=document.objects[index],target={index,part:object.part,olePart:object.path,beforeNativeSha256:object.nativeSha256??null,afterNativeSha256:null,status:'skipped',reason:null};
   let rendering=false;
   try{
-   const reason=safetyReason(object);if(reason)throw Error(reason);
+   const reason=docxEquationSafetyReason(object);if(reason)throw Error(reason);
    const inline=compactInline&&isInlineEquationObject(object);
    let ole=object.ole,oleSame=true;
    target.afterNativeSha256=object.nativeSha256;
@@ -179,11 +170,12 @@ async function makePlan(bytes,options,{checkpoint}={},{prepared,previousPreviews
     // preference record. Preserve its per-container validation in that case.
     const identity=object.typographyError?target.afterNativeSha256+':'+hash(ole):target.afterNativeSha256;
     const raw=await rawPreview(ole,identity,inline,cache,previousPreviews);
+    if(raw.previewNotice)target.previewNotice=raw.previewNotice;
     // Both dimensions and baseline depth depend on THIS occurrence.
     const {widthTwips,heightTwips}=object.wordPreview??{};
     const box=wordPreviewBox(raw,{widthTwips,heightTwips});
     if(![box.width,box.height,box.depth].every(Number.isFinite)||box.width<=0||box.height<=0)throw Error('Invalid regenerated equation preview');
-    if(oleSame&&previewBoxMatchesStored(object,box)){
+    if(oleSame&&await storedWordPreviewMatches(document.zip,object,box,raw.pngSha256,raw.png.length)){
      unchanged(target,patch?'Requested preferences already match':'Inline spacing is already compact');
     }else{
      target.status='ready';target.preview={pngSha256:raw.pngSha256,...box};
@@ -203,9 +195,15 @@ async function makePlan(bytes,options,{checkpoint}={},{prepared,previousPreviews
  plan.planSha256=hash(stable(plan));return {plan,document,cache,requestKey,settings};
 }
 
+// Opt in only for an immediate in-process apply. The plan remains plain JSON,
+// and serializing it cannot confer access to mutable ZIP state.
+const transactions=new WeakMap();
+
 /** Validates every selected object and its regenerated preview without writing. */
 export async function preflightTypography(input,options={},hooks){
- const {plan,cache,requestKey}=await makePlan(await readDocxInput(input),options,hooks);
+ const prepared=hooks?.reuseDocument===true?new Map():undefined;
+ const {plan,cache,requestKey,document,settings}=await makePlan(await readDocxInput(input),options,hooks,{prepared});
+ if(prepared)transactions.set(plan,{key:plan.planSha256,document,settings,prepared});
  recentPreviews={key:plan.planSha256,requestKey,cache};
  return plan;
 }
@@ -246,38 +244,42 @@ function writePreset(document,preset,writer,serializer,info,changedRels){
  * link or symlink is replaced. Without output the caller receives copy bytes.
  */
 export async function applyTypography(input,plan,{output}={}){
+ const transaction=transactions.get(plan);
+ transactions.delete(plan);
+ plan=structuredClone(plan);
  plain(plan,'typography plan');if(plan.schema!==PLAN_SCHEMA||typeof plan.planSha256!=='string'||hash(stable(projection(plan)))!==plan.planSha256)throw Error('Typography plan has been modified');
  const bytes=await readDocxInput(input),sourceSha256=hash(bytes);if(sourceSha256!==plan.sourceSha256)throw Error('DOCX changed since typography preflight; inspect it again');
- const cached=recentPreviews?.key===plan.planSha256?recentPreviews.cache:null,prepared=new Map();
- const fresh=await makePlan(bytes,plan.options,{},{prepared,previousPreviews:cached,sourceSha256});if(fresh.plan.planSha256!==plan.planSha256)throw Error('Typography preflight no longer matches; no output was written');
+ const prepared=transaction?.prepared??new Map();
+ const cached=recentPreviews?.key===plan.planSha256?recentPreviews.cache:null;
+ const fresh=transaction??await makePlan(bytes,plan.options,{},{prepared,previousPreviews:cached,sourceSha256});
+ if((transaction?.key??fresh.plan.planSha256)!==plan.planSha256)throw Error('Typography preflight no longer matches; no output was written');
  const {document}=fresh,serializer=new XMLSerializer(),changedParts=new Map(),changedRels=new Map();
  let buffer=bytes;
  if(plan.summary.ready||plan.presetChanged){
   const typeEntry=document.zip.file('[Content_Types].xml');if(!typeEntry)throw Error('DOCX content types are missing');
-  const types=parseDocxXml(await typeEntry.async('string')),writer=docxPartWriter(document.zip,types);
+  const types=parseDocxXml(await typeEntry.async('string')),writer=docxPartWriter(document.zip,types),expected=new Map();
   for(const target of plan.targets.filter(t=>t.status==='ready')){
    const object=document.objects[target.index],{ole,preview,oleUnchanged}=prepared.get(target.index);
    const {imagePart,olePart}=writer.nextEquationParts('elTypography');
    writer.writeBinary(imagePart,preview.png);
    if(!changedRels.has(object.relPart))changedRels.set(object.relPart,{rels:object.rels,relation:relationshipWriter(object.rels)});
    const {relation}=changedRels.get(object.relPart),dir=posix.dirname(object.part);
-   object.image.setAttributeNS(NS.r,'r:id',relation('image',posix.relative(dir,imagePart)));
+   writer.replaceRelation(object,object.image,'image',relation('image',posix.relative(dir,imagePart)));
    if(!oleUnchanged){
     writer.writeBinary(olePart,ole);
-    object.element.setAttributeNS(NS.r,'r:id',relation('oleObject',posix.relative(dir,olePart)));
+    writer.replaceRelation(object,object.element,'oleObject',relation('oleObject',posix.relative(dir,olePart)));
     writer.contentType(olePart,'application/vnd.openxmlformats-officedocument.oleObject');
    }
    updateWordObjectPreview(object.shape,object.element.parentNode,preview);
+   expected.set(target.index,{path:oleUnchanged?object.path:olePart,oleSha256:hash(ole),
+    nativeSha256:target.afterNativeSha256,imagePath:imagePart,pngSha256:target.preview.pngSha256,box:target.preview});
    writer.contentType(imagePart,'image/png');changedParts.set(object.part,object.partDoc);
   }
   for(const [part,doc]of changedParts)writer.writeXml(part,serializer.serializeToString(doc));
   if(plan.presetChanged)writePreset(document,plan.options.preset,writer,serializer,fresh.settings,changedRels);
-  for(const [part,{rels}]of changedRels)writer.writeXml(part,serializer.serializeToString(rels));
-  if(writer.typesChanged)writer.writeXml('[Content_Types].xml',serializer.serializeToString(types));
+  await writer.finishRelationships(changedRels);
   buffer=await document.zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
-  const checked=await inspectDocx(buffer,{nativeIndexOnly:true});if(checked.objects.length!==document.objects.length)throw Error('Typography output changed the equation count');
-  const targets=new Map(plan.targets.map(target=>[target.index,target]));
-  for(const [index,object] of checked.objects.entries()){const target=targets.get(index),expected=target?.status==='ready'?target.afterNativeSha256:document.objects[index].nativeSha256;if(object.nativeSha256!==expected)throw Error('Typography output failed native identity verification');}
+  await verifyDocxOutput(buffer,document,expected);
  }
  let path=null;
  if(output!==undefined){
@@ -288,7 +290,7 @@ export async function applyTypography(input,plan,{output}={}){
   try{await file.writeFile(buffer);await file.sync();}catch(error){await file.close();await unlink(path).catch(()=>{});throw error;}
   await file.close();
  }
- return {buffer,report:{schema:'equationlab.document-typography-result.v1',sourceSha256:plan.sourceSha256,outputSha256:hash(buffer),planSha256:plan.planSha256,...plan.summary,targets:plan.targets.map(({index,status,reason,reasonMessages,beforeNativeSha256,afterNativeSha256})=>({index,status,reason,...reasonMessages?{reasonMessages}:{},beforeNativeSha256,afterNativeSha256})),presetChanged:plan.presetChanged,changed:!buffer.equals(bytes),path,hostVerified:false}};
+ return {buffer,report:{schema:'equationlab.document-typography-result.v1',sourceSha256:plan.sourceSha256,outputSha256:hash(buffer),planSha256:plan.planSha256,...plan.summary,targets:plan.targets.map(({index,status,reason,reasonMessages,previewNotice,beforeNativeSha256,afterNativeSha256})=>({index,status,reason,...reasonMessages?{reasonMessages}:{},...previewNotice?{previewNotice}:{},beforeNativeSha256,afterNativeSha256})),presetChanged:plan.presetChanged,changed:!buffer.equals(bytes),path,hostVerified:false}};
 }
 
 export const batchTypography={preflight:preflightTypography,apply:applyTypography};

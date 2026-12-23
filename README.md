@@ -9,14 +9,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.1"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.2"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-2f3437?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Office-Word%20%2B%20Optional%20PowerPoint-1f6feb?style=flat-square" alt="Word and optional PowerPoint for Mac">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.1/Equation-Lab-0.9.1.pkg"><strong>⬇ 下载 v0.9.1 安装包（build 128）</strong></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.2/Equation-Lab-0.9.2.pkg"><strong>⬇ 下载 v0.9.2 安装包（build 129）</strong></a>
   &nbsp;·&nbsp;
   <a href="#搭配无头-climcp-server-与本地-ai-skill-使用">⌨ 无头 CLI / MCP</a>
   &nbsp;·&nbsp;
@@ -80,7 +80,7 @@
 </p>
 
 - Word 自带公式走 **Cambria Math**，字重更粗、偏现代风格；原版 MathType 与 Equation Lab 遵循传统论文常见的 **Times New Roman + Symbol / STIX Two Math** 比例，底层写入的都是标准 `Equation.DSMT4` 原生对象，发给 Windows MathType 7.8 实测可正常双向打开并继续编辑。
-- **关于字体的实话实说**：想让 Mac 端字体跟原版 MathType **100% 完全一致是不太现实的**——原版 MathType 依赖的 Euclid、MT Extra 以及 Windows 商业字库受版权限制，开源项目没法直接打包分发。Equation Lab 会尽量把底层 MTEF 字体语义、字号与间距参数贴齐 Windows MathType 7.8，在 Mac 上则用内置开源 **STIX Two Math** 与系统字体渲染，细微字形和间距仍会有差别；另外 Word for Mac 本地「另存为 PDF」会对 OLE 对象做光栅化，如果终稿需要纯矢量 PDF，建议改用微软云端导出或在 Windows Word 里导出（单条公式也可以直接用 App 里的 `⌥⌘E` 导出纯矢量 PDF / SVG / EPS）。
+- **关于字体的实话实说**：想让 Mac 端字体跟原版 MathType **100% 完全一致是不太现实的**——原版 MathType 依赖的 Euclid、MT Extra 以及 Windows 商业字库受版权限制，开源项目没法直接打包分发。Equation Lab 会尽量把底层 MTEF 字体语义、字号与间距参数贴齐 Windows MathType 7.8，在 Mac 上默认用内置开源 **STIX Two Math** 与系统字体渲染（若你本机自行安装了原版 Euclid / MT Extra 字体，软件会自动识别并优先启用原厂字位直出），细微字形和间距仍会有差别；另外 Word for Mac 本地「另存为 PDF」会对 OLE 对象做光栅化，如果终稿需要纯矢量 PDF，建议改用微软云端导出或在 Windows Word 里导出（单条公式也可以直接用 App 里的 `⌥⌘E` 导出纯矢量 PDF / SVG / EPS）。
 
 ---
 
@@ -123,7 +123,7 @@
 ## 快速上手
 
 1. 保存正在写的文档，完全退出 **Word** 和 **Equation Lab**。
-2. 从 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) 下载 `Equation-Lab-0.9.1.pkg`（可对照同版本 `SHA256SUMS.txt` 核对校验和）并双击安装。如只需命令行批处理或接 AI / MCP，也可以在同页面下载独立的无头版压缩包。
+2. 从 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) 下载 `Equation-Lab-0.9.2.pkg`（可对照同版本 `SHA256SUMS.txt` 核对校验和）并双击安装。如只需命令行批处理或接 AI / MCP，也可以在同页面下载独立的无头版压缩包。
 3. 先打开 **Equation Lab**，按提示授予 Office 文件夹访问权限并完成 **安装 / 更新 Word 插件**。
 4. 重新打开 **Word**，顶部即出现 **Equation Lab** 功能区，可直接插入或双击编辑已有 MathType 公式。如需搭配 **PowerPoint**，可在右上角 **Office 插件** 面板阅读权限与风险说明后按需单独开启（详见 [安装与排查](docs/install.md)）。
 
@@ -134,17 +134,17 @@
 
 ## 搭配无头 CLI、MCP Server 与本地 AI Skill 使用
 
-无头命令行 `equationlab` 与标准 `stdio` **MCP Server** 随桌面 App 内置，也同步托管在 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.1) 的独立压缩包里，无需打开桌面窗口即可批量处理已保存的 `.docx` / `.pptx` 或导出 6 种格式公式图片：
+无头命令行 `equationlab` 与标准 `stdio` **MCP Server** 随桌面 App 内置，也同步托管在 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.2) 的独立压缩包里，无需打开桌面窗口即可批量处理已保存的 `.docx` / `.pptx` 或导出 6 种格式公式图片：
 
 - **已装桌面版（最省事）**：在工具栏打开 **AI → AI 与 Agent 接入中心…**，一键安装 `~/.local/bin/equationlab`、同步共享 Skill（`~/.agents/skills/equation-lab`）并复制各客户端 MCP 配置。
 - **免装 GUI 独立下载（托管于 GitHub Releases，需 Node.js 24+）**：
-  - [⬇ macOS Apple Silicon 原生无头包（含原生渲染与 6 格式导出）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.1/equation-lab-headless-0.9.1-darwin-arm64.tar.gz)
-  - [⬇ 跨平台便携无头包（Linux / Windows / CI 检查与批改）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.1/equation-lab-headless-0.9.1-portable.tar.gz)
+  - [⬇ macOS Apple Silicon 原生无头包（含原生渲染与 6 格式导出）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.2/equation-lab-headless-0.9.2-darwin-arm64.tar.gz)
+  - [⬇ 跨平台便携无头包（Linux / Windows / CI 检查与批改）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.2/equation-lab-headless-0.9.2-portable.tar.gz)
 
 ```sh
 # 1. 下载并解压 macOS 原生无头包（跨平台请换成 portable.tar.gz）
 mkdir -p ~/.local/share/equationlab ~/.local/bin
-curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.1/equation-lab-headless-0.9.1-darwin-arm64.tar.gz \
+curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.2/equation-lab-headless-0.9.2-darwin-arm64.tar.gz \
   | tar -xz --strip-components=1 -C ~/.local/share/equationlab
 ln -sf ~/.local/share/equationlab/bin/equationlab ~/.local/bin/equationlab
 

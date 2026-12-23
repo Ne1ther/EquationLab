@@ -574,17 +574,20 @@ export function createPptWorkspace({
    let image=obj.nativeSha256?thumbnailCache.get(obj.nativeSha256):null;
    let retryable=false;
    if(!image){
+    if(deckCache.get(identity)!==deck)return {ok:true,stale:true,images:[]};
+    // Refresh/eviction wipes the deck immediately. Own the bytes until
+    // this render settles and never publish a superseded thumbnail.
+    const ole=Buffer.from(obj.oleBytes);
     try{
-     const rendered=await render(obj.oleBytes,THUMBNAIL_SIZE);
-     if(rendered?.png){
-      image=cacheThumbnail(obj.nativeSha256,previewDataUrl(rendered.png));
-     }else{
-      retryable=true;
-     }
+     const rendered=await render(ole,THUMBNAIL_SIZE);
+     if(deckCache.get(identity)!==deck)return {ok:true,stale:true,images:[]};
+     if(rendered?.png)image=cacheThumbnail(obj.nativeSha256,previewDataUrl(rendered.png));
+     else retryable=true;
     }catch{
-     image=null;
+     if(deckCache.get(identity)!==deck)return {ok:true,stale:true,images:[]};
      retryable=true;
     }
+    finally{ole.fill(0);}
    }
    images.push({index,image:image??null,...retryable?{retryable:true}:{}});
   }

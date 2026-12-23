@@ -50,24 +50,46 @@
    }catch{/* The image is still valid when pixel sampling is unavailable. */}
    return {paper:'#fff',darkInk:true,inkMode:'dark'};
   }
-  return async (url,stillCurrent=()=>true)=>{
-   if(!stillCurrent())return false;
-   const current=++generation;
-   if(!url){displayed='';image.removeAttribute('src');if(image.parentElement?.dataset){delete image.parentElement.dataset.darkInk;delete image.parentElement.dataset.inkMode;}visibility(false);return false;}
-   if(url===displayed){visibility(true);return true;}
+  function clear(){
+   displayed='';
+   image.removeAttribute('src');
+   if(image.parentElement?.dataset){delete image.parentElement.dataset.darkInk;delete image.parentElement.dataset.inkMode;}
+   visibility(false);return false;
+  }
+  // A tentative Word capture does not own the visible preview yet. Decode
+  // and sample offscreen, even on failure leaving the old image untouched.
+  async function prepare(url,stillCurrent=()=>true){
+   if(!url)return clear;
    const next=makeImage();next.decoding='async';next.src=url;
    try{await next.decode();if(next.naturalWidth===0||next.naturalHeight===0)throw Error('Invalid image dimensions');}
-   catch{if(current===generation&&stillCurrent()){displayed='';image.removeAttribute('src');if(image.parentElement?.dataset){delete image.parentElement.dataset.darkInk;delete image.parentElement.dataset.inkMode;}visibility(false);}return false;}
-   if(current!==generation||!stillCurrent())return false;
+   catch{return clear;}
+   if(!stillCurrent())return null;
    const {paper,darkInk,inkMode}=analyzePreviewInk(next);
-   image.style.setProperty('--word-preview-natural-width',next.naturalWidth+'px');
-   if(image.parentElement?.dataset){
-    image.parentElement.dataset.darkInk=darkInk?'true':'false';
-    image.parentElement.dataset.inkMode=inkMode;
-   }
-   if(!image.parentElement?.dataset?.backdrop)image.parentElement?.style.setProperty('--word-preview-paper',paper);
-   image.src=url;displayed=url;visibility(true);return true;
+   return ()=>{
+    image.style.setProperty('--word-preview-natural-width',next.naturalWidth+'px');
+    if(image.parentElement?.dataset){
+     image.parentElement.dataset.darkInk=darkInk?'true':'false';
+     image.parentElement.dataset.inkMode=inkMode;
+    }
+    if(!image.parentElement?.dataset?.backdrop)image.parentElement?.style.setProperty('--word-preview-paper',paper);
+    image.src=url;displayed=url;visibility(true);return true;
+   };
+  }
+  async function swap(url,stillCurrent=()=>true){
+   if(!stillCurrent())return false;
+   const current=++generation;
+   if(!url)return clear();
+   if(url===displayed){visibility(true);return true;}
+   const active=()=>current===generation&&stillCurrent();
+   const commit=await prepare(url,active);
+   return !!commit&&active()&&commit();
+  }
+  swap.prepare=async url=>{
+   const commit=await prepare(url);
+   // Only the accepted foreground owner invalidates earlier image decodes.
+   return ()=>{generation++;return commit();};
   };
+  return swap;
  }
  let base=null,defaults=null,descriptors=null,factory=null,original=null;
  let importedText;
@@ -159,7 +181,9 @@
   }
   requestWorkbenchSync();
  });
- window.desktopFontPreview=(svg,stillCurrent)=>swapPreview(svg?'data:image/svg+xml;base64,'+btoa(unescape(encodeURIComponent(svg))):null,stillCurrent);
+ const previewUrl=svg=>svg?'data:image/svg+xml;base64,'+btoa(unescape(encodeURIComponent(svg))):null;
+ window.desktopFontPreview=(svg,stillCurrent)=>swapPreview(previewUrl(svg),stillCurrent);
+ window.desktopPrepareFontPreview=svg=>swapPreview.prepare(previewUrl(svg));
  window.desktopStoredPreview=(url,stillCurrent)=>swapPreview(url,stillCurrent);
  window.desktopTypographyNew=(preset=defaults)=>{if(factory)load(factory,preset);};
  $('desktop-reset-fonts').onclick=()=>{render(base,original);changed();};

@@ -60,13 +60,21 @@ private let encoder = JSONEncoder()
 
 // Process-local CoreText glyph extraction. No font installation, system writes,
 // or browser font substitution. Geometry is returned in a 1000-unit em square.
-struct Face: Decodable { let font: String; let style: Int; let characters: [Int]; let fallbackFonts: [String]? }
+struct Face: Decodable {
+    let font: String
+    let style: Int
+    let characters: [Int]
+    let fallbackFonts: [String]?
+    // A MathType ANSI position is only meaningful in the source family.
+    // The dictionary key remains the semantic Unicode scalar for fallback.
+    let fontPositions: [String: Int]?
+}
 struct OutlineCommand: Decodable { let op: String; let values: [Double] }
 struct VectorClip: Decodable { let matrix: [Double]; let rect: [Double] }
 struct VectorGlyph: Decodable { let postscript: String; let glyphId: Int; let code: Int; let syntheticItalic: Bool? }
 struct VectorOutline: Decodable { let matrix: [Double]; let commands: [OutlineCommand]?; let commandIndex: Int?; let fill: String; let stroke: String; let strokeWidth: Double; let clips: [VectorClip]?; let lineCap: String?; let lineJoin: String?; let glyph: VectorGlyph? }
 struct Thumbnail: Decodable { let width: Double; let height: Double; let viewBox: [Double]; let scale: Double }
-struct Request: Decodable { let faces: [Face]?; let vector: [VectorOutline]?; let packedCommands: PackedCommands?; let viewBox: [Double]?; let png: String?; let width: Double?; let height: Double?; let format: String?; let scale: Double?; let dpi: Double?; let background: String?; let quality: Double?; let storedPreview: String?; let compactStoredPreview: Bool?; let thumbnail: Thumbnail? }
+struct Request: Decodable { let faces: [Face]?; let probeMathFonts: Bool?; let vector: [VectorOutline]?; let packedCommands: PackedCommands?; let viewBox: [Double]?; let png: String?; let width: Double?; let height: Double?; let format: String?; let scale: Double?; let dpi: Double?; let background: String?; let quality: Double?; let storedPreview: String?; let compactStoredPreview: Bool?; let thumbnail: Thumbnail? }
 
 // Each base64 entry contains little-endian Float64 values: an ASCII opcode
 // followed by exactly 0, 2, 4 or 6 coordinates. Paths are local to the request
@@ -511,6 +519,7 @@ private struct FaceKey: Hashable {
 private struct GlyphKey: Hashable {
     let face: FaceKey
     let code: Int
+    let position: Int?
 }
 
 private struct GlyphResult: Encodable {
@@ -530,9 +539,17 @@ private struct FaceResult: Encodable {
     var glyphs: [String: GlyphResult] = [:]
 }
 
+private struct IntegralOverlay: Encodable {
+    let path: String
+    let bounds: [CGFloat]
+    let advance, axis: CGFloat
+}
+
 private struct MetricsResponse: Encodable {
     let faces: [FaceResult]
     let packedCommands = true
+    let mathFonts: [String]?
+    let integralOverlays: [String: IntegralOverlay]?
 }
 
 private struct ResolvedFace {
@@ -637,7 +654,21 @@ func process(_ bytes: Data) throws -> Data {
         }
         for code in Set(face.characters).sorted() {
             guard code > 0, let scalar = UnicodeScalar(code) else { throw NSError(domain: "EquationFont", code: 5) }
-            let glyphKey = GlyphKey(face: key, code: code)
+            // Function/Symbol probes and generated primes are requested
+            // separately from CHAR nodes and have no explicit wire slot.
+            var position = face.fontPositions?[String(code)]
+            if position == nil, face.font.caseInsensitiveCompare("Euclid Symbol") == .orderedSame ||
+                (face.font.caseInsensitiveCompare("Symbol") == .orderedSame && windowsSymbol != nil) {
+                switch code {
+                case 0x20, 0x3d: position = code
+                case 0x2032: position = 0xa2
+                default: break
+                }
+            }
+            if let position, !(0x20...0xff).contains(position) {
+                throw NSError(domain: "EquationFont", code: 5, userInfo: [NSLocalizedDescriptionKey: "Invalid font position"])
+            }
+            let glyphKey = GlyphKey(face: key, code: code, position: position)
             if keyBytes <= 2048, let cached = glyphCache[glyphKey] {
                 output.glyphs[String(code)] = cached
                 continue
@@ -647,7 +678,8 @@ func process(_ bytes: Data) throws -> Data {
             var match: (CTFont, CGGlyph, CGPath?)?
             var nonOutlineMatch: (CTFont, CGGlyph)?
             func tryCandidate(_ font: CTFont) -> Bool {
-                guard let glyph = glyphForText(text, font) else { return false }
+                let encoded = position.flatMap { glyphForPosition($0, family: face.font, font: font) }
+                guard let glyph = encoded ?? glyphForText(text, font) else { return false }
                 if !requireOutline || !isColorFont(font) {
                     let italic = face.style & 2 != 0 && !CTFontGetSymbolicTraits(font).contains(.traitItalic)
                     var transform = CGAffineTransform(a: 1, b: 0, c: italic ? 0.2 : 0, d: 1, tx: 0, ty: 0)
@@ -722,7 +754,9 @@ func process(_ bytes: Data) throws -> Data {
         }
         result.append(output)
     }
-    return try encoder.encode(MetricsResponse(faces: result))
+    let probe = request.probeMathFonts == true
+    return try encoder.encode(MetricsResponse(faces: result, mathFonts: probe ? installedMathFonts : nil,
+                                              integralOverlays: probe ? installedOverlays : nil))
 }
 private func isWhitespaceScalar(_ scalar: UnicodeScalar) -> Bool {
     scalar.properties.isWhitespace || scalar.properties.isDefaultIgnorableCodePoint
@@ -745,7 +779,59 @@ private let cachedPlaceholderOutline: (path: String, advance: Double, rect: CGRe
 private func missingOutlinePlaceholder() -> (path: String, advance: Double, rect: CGRect) {
     cachedPlaceholderOutline
 }
+// Prefer a user-installed byte-encoded Symbol if CoreText exposes it beside
+// Apple's Unicode face. Require real Symbol slots instead of trusting a name
+// that CTFontCreateWithName might silently substitute.
+private let windowsSymbol: CTFont? = {
+    let descriptor = CTFontDescriptorCreateWithAttributes([kCTFontFamilyNameAttribute: "Symbol"] as CFDictionary)
+    let matches = CTFontDescriptorCreateMatchingFontDescriptors(descriptor, nil) as? [CTFontDescriptor] ?? []
+    for match in matches {
+        let font = CTFontCreateWithFontDescriptor(match, 1000, nil)
+        if (CTFontCopyFamilyName(font) as String).caseInsensitiveCompare("Symbol") == .orderedSame,
+           glyphForText("\u{f061}", font) != nil, glyphForText("\u{f0f2}", font) != nil { return font }
+    }
+    return nil
+}()
+private let installedMathFonts: [String] = {
+    var names = ["Euclid", "Euclid Symbol", "Euclid Math One", "Euclid Math Two", "MT Extra", "Times New Roman"].filter {
+        (CTFontCopyFamilyName(namedFont($0)) as String).caseInsensitiveCompare($0) == .orderedSame
+    }
+    if windowsSymbol != nil { names.append("Symbol") }
+    return names
+}()
+private func glyphForPosition(_ position: Int, family: String, font: CTFont) -> CGGlyph? {
+    guard (CTFontCopyFamilyName(font) as String).caseInsensitiveCompare(family) == .orderedSame else { return nil }
+    switch family.lowercased() {
+    case "symbol":
+        guard windowsSymbol != nil else { return nil }
+    case "euclid symbol", "euclid math one", "euclid math two", "mt extra": break
+    default: return nil
+    }
+    // Microsoft symbol cmaps use F000 + byte. Older fonts can expose raw
+    // byte slots instead. Never use an ANSI byte as a CGGlyph index or let
+    // it reach a fallback font (MT Extra 4C must not become a Latin L).
+    return glyphForText(String(UnicodeScalar(0xf000 + position)!), font)
+        ?? glyphForText(String(UnicodeScalar(position)!), font)
+}
+// These marks are drawn independently of the integral strokes. Only
+// use verified MT Extra slots, never a fallback font for a private code.
+private let installedOverlays: [String: IntegralOverlay] = {
+    guard installedMathFonts.contains("MT Extra") else { return [:] }
+    let font = namedFont("MT Extra")
+    var marks: [String: IntegralOverlay] = [:]
+    for (code, slot) in [(0xee00, 0x69), (0xee01, 0x6a), (0xee11, 0xd1), (0xee12, 0xd2), (0xee13, 0xd3)] {
+        guard var glyph = glyphForPosition(slot, family: "MT Extra", font: font),
+              let path = CTFontCreatePathForGlyph(font, glyph, nil), !path.isEmpty else { continue }
+        var advance = CGSize.zero
+        CTFontGetAdvancesForGlyphs(font, .horizontal, &glyph, &advance, 1)
+        let rect = path.boundingBoxOfPath
+        marks[String(code)] = IntegralOverlay(path: pathData(path),
+            bounds: [rect.minX, rect.minY, rect.maxX, rect.maxY], advance: advance.width, axis: rect.midY)
+    }
+    return marks
+}()
 private func namedFont(_ family: String) -> CTFont {
+    if family.caseInsensitiveCompare("Symbol") == .orderedSame, let windowsSymbol { return windowsSymbol }
     if family.caseInsensitiveCompare("STIX Two Math") == .orderedSame, let descriptor = shippedMathDescriptor {
         return CTFontCreateWithFontDescriptor(descriptor, 1000, nil)
     }

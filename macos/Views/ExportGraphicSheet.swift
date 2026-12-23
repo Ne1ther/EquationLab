@@ -216,7 +216,26 @@ final class ExportGraphicState: ObservableObject {
 
     private var activePreviewRequestID: String?
 
+    private(set) var activeExportRequestID: String?
+
+    private func clearPreview() {
+        activePreviewRequestID = nil
+        isLoadingPreview = false
+        previewImage = nil
+        widthPt = nil
+        heightPt = nil
+        previewError = nil
+    }
+
+    func close() {
+        clearPreview()
+        finishExportCancelled()
+        resetTransientFeedback()
+    }
+
     func beginPreview() -> String {
+        clearPreview()
+        resetTransientFeedback()
         let id = UUID().uuidString
         activePreviewRequestID = id
         isLoadingPreview = true
@@ -225,7 +244,8 @@ final class ExportGraphicState: ObservableObject {
     }
 
     func applyPreviewResult(requestID: String?, result: [String: Any]) {
-        guard requestID == nil || requestID == activePreviewRequestID else { return }
+        guard let requestID, requestID == activePreviewRequestID else { return }
+        activePreviewRequestID = nil
         isLoadingPreview = false
         guard result["ok"] as? Bool == true,
               let data = result["data"] as? [String: Any],
@@ -234,7 +254,7 @@ final class ExportGraphicState: ObservableObject {
               let pngBase64 = data["png"] as? String,
               let pngData = Data(base64Encoded: pngBase64),
               let image = NSImage(data: pngData) else {
-            previewError = result["error"] as? String
+            previewError = result["error"] as? String ?? "预览失败"
             return
         }
         widthPt = width
@@ -243,17 +263,24 @@ final class ExportGraphicState: ObservableObject {
         previewError = nil
     }
 
-    func beginExport() {
+    @discardableResult
+    func beginExport() -> String {
+        clearPreview()
+        resetTransientFeedback()
+        let id = UUID().uuidString
+        activeExportRequestID = id
         isExporting = true
-        exportError = nil
+        return id
     }
 
     func finishExportCancelled() {
+        activeExportRequestID = nil
         isExporting = false
     }
 
-    func finishExport(result: [String: Any]) {
-        isExporting = false
+    func finishExport(requestID: String? = nil, result: [String: Any]) {
+        guard isExporting, requestID == nil || requestID == activeExportRequestID else { return }
+        finishExportCancelled()
         if result["cancelled"] as? Bool == true { return }
         guard result["ok"] as? Bool == true,
               let data = result["data"] as? [String: Any],
@@ -427,6 +454,7 @@ private struct ExportFormatCard: View {
 struct ExportGraphicSheet: View {
     @ObservedObject var bridge: DesktopBridge
     @ObservedObject var exportState: ExportGraphicState
+    @ObservedObject private var actions: EditorActionStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -437,6 +465,7 @@ struct ExportGraphicSheet: View {
     init(bridge: DesktopBridge) {
         self.bridge = bridge
         _exportState = ObservedObject(wrappedValue: bridge.exportGraphicState)
+        _actions = ObservedObject(wrappedValue: bridge.editorActionStore)
     }
 
     private var english: Bool { bridge.language.usesEnglish }
@@ -483,12 +512,16 @@ struct ExportGraphicSheet: View {
         .frame(width: 564)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: settings.format)
         .onAppear {
-            exportState.resetTransientFeedback()
+            bridge.requestExportGraphicPreview(compactInline: settings.compactBounds)
+        }
+        .onDisappear { exportState.close() }
+        .onReceive(bridge.$state.map(DesktopBridge.ExportSource.init).removeDuplicates().dropFirst()) { _ in
+            exportState.close()
             bridge.requestExportGraphicPreview(compactInline: settings.compactBounds)
         }
         .onChange(of: settings) { oldValue, newValue in
             newValue.save()
-            if oldValue.compactBounds != newValue.compactBounds {
+            if !exportState.isExporting && oldValue.compactBounds != newValue.compactBounds {
                 bridge.requestExportGraphicPreview(compactInline: newValue.compactBounds)
             }
         }
@@ -579,7 +612,12 @@ struct ExportGraphicSheet: View {
                     paperFill
                 }
 
-                if let image = exportState.previewImage {
+                if let previewError = exportState.previewError {
+                    Label(previewError, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 16)
+                } else if let image = exportState.previewImage {
                     Image(nsImage: image)
                         .resizable()
                         .interpolation(.high)
@@ -588,16 +626,12 @@ struct ExportGraphicSheet: View {
                         .padding(.top, 14)
                         .padding(.bottom, 30)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .opacity(exportState.isLoadingPreview ? 0.55 : 1)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: exportState.isLoadingPreview)
-                } else if exportState.isLoadingPreview {
-                    ProgressView()
-                        .controlSize(.small)
-                } else if let previewError = exportState.previewError {
-                    Label(previewError, systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 16)
+                } else if exportState.isLoadingPreview || exportState.isExporting {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button(label("刷新预览", "Refresh Preview")) {
+                        bridge.requestExportGraphicPreview(compactInline: settings.compactBounds)
+                    }
                 }
 
                 VStack {
@@ -884,7 +918,7 @@ struct ExportGraphicSheet: View {
     @ViewBuilder
     private var feedbackBanner: some View {
         let bannerShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cardCornerRadius, style: .continuous)
-        if let outcome = exportState.lastOutcome {
+        if exportState.exportError == nil, exportState.previewError == nil, let outcome = exportState.lastOutcome {
             let byteText = ByteCountFormatStyle(style: .file, spellsOutZero: false)
                 .locale(bridge.language.locale)
                 .format(Int64(outcome.bytes))
@@ -971,7 +1005,7 @@ struct ExportGraphicSheet: View {
             }
             .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 10))
             .workbenchConfirmationFlash(trigger: copyFlash, tint: .green)
-            .disabled(exportState.isExporting || bridge.state.busy || !bridge.state.canExport)
+            .disabled(exportState.isExporting || actions.snapshot.busy || !actions.snapshot.canExport)
 
             Spacer()
 
@@ -981,8 +1015,7 @@ struct ExportGraphicSheet: View {
             .keyboardShortcut(.cancelAction)
 
             Button {
-                exportState.beginExport()
-                bridge.action("exportGraphic", settings.rpcPayload())
+                bridge.requestExportGraphic(settings.rpcPayload())
             } label: {
                 HStack(spacing: 6) {
                     if exportState.isExporting {
@@ -998,7 +1031,7 @@ struct ExportGraphicSheet: View {
             }
             .buttonStyle(.borderedProminent)
             .keyboardShortcut(.defaultAction)
-            .disabled(exportState.isExporting || bridge.state.busy || !bridge.state.canExport)
+            .disabled(exportState.isExporting || actions.snapshot.busy || !actions.snapshot.canExport)
         }
     }
 }

@@ -135,6 +135,19 @@ globalThis.ready=(async()=>{
  const wrap=command=>workbenchAction('wrapSelection',{command});
  const history=command=>workbenchAction('editorCommand',{command});
  check(!await slot(7)&&!await font('Arial',1)&&!await color('#334455')&&!await wrap('boxed'),'no range');
+ load('x'.repeat(512));
+ const live=f._mathfield.model,flat=live.atoms;
+ let searches=0;
+ flat.indexOf=function(...args){searches++;return Array.prototype.indexOf.apply(this,args);};
+ try{
+  f.selection={ranges:[[7,499]]};
+  flushEquationMathfieldRender(f);
+  check(live.getAtoms(f.selection,{includeChildren:true}).length===492,'long partial selection');
+  check(searches<16,'avoid a whole-array indexOf for each selected glyph');
+  check(live.offsetOf(flat[17])===17&&live.offsetOf(live.root)===-1,'offset and missing atom semantics');
+ }finally{delete flat.indexOf;}
+ load('y'.repeat(512));f.select();
+ check(live.offsetOf(flat[17])===-1&&live.offsetOf(live.atoms[17])===17,'long selection index follows replacement');
  document.getElementById('latex').blur();
  // The native typography RPC is stubbed. Supply its Vector-Matrix row and
  // drive the same field and fontStyle actions that the inspector sends.
@@ -210,6 +223,45 @@ globalThis.ready=(async()=>{
   check(await history('redo')&&f.value===out.annotations.at(-1)&&equationSelectionState(f).selectionColor==='#001188','restore wrapper');
   check(await color(null)&&!f.value.includes('textcolor')&&f.value.includes('\\boldsymbol{\\beta}'),'clear after wrap');
  }
+ load('\\sum');f.select();editorStructure.refresh();
+ const sum=equationSelectionState(f);
+ check(sum.hasSelection&&!sum.canStyleFont&&sum.canStyleColor&&sum.canWrapSelection,'operator capabilities');
+ check(button('mathbf').disabled&&!await command('mathbf'),'do not offer a font action for a bare operator');
+ await until(()=>bridge().hasSelection&&bridge().canStyleFont===false&&bridge().canWrapSelection);
+
+ // The pinned MathLive setter ignores an identical value. Leave both a
+ // selected range and redo history in A before selecting another object.
+ const pair=[0,1].map(index=>({index,latex:'x+w',progId:'Equation.DSMT4',characters:[{offset:4,char:'x',editable:true}]}));
+ source={path:'selection-fixture.docx',objects:pair};
+ await selectObject(0,{scheduleValidation:false});
+ f.focus();selectLast('w');
+ check(await command('mathbf')&&await history('undo'),'prepare prior formula undo state');
+ clearTimeout(timer);
+ await until(()=>!validationRunning);
+ check(f.value===pair[1].latex&&!f.selectionIsCollapsed&&canMoveEditorHistory(true),'restored A selection');
+ const previous=equationSelectionState(f).selectionRevision;
+ await selectObject(1,{scheduleValidation:false});
+ check(f.selectionIsCollapsed&&!equationSelectionState(f).hasSelection&&bar.hidden,'same LaTeX resets selection');
+ check(!canMoveEditorHistory()&&!canMoveEditorHistory(true)&&!f._mathfield.canUndo()&&!f._mathfield.canRedo(),'both editor histories reset');
+ check(!await command('mathbf')&&equationSelectionState(f).selectionRevision!==previous,'no inherited formatting target');
+ await until(()=>!bridge().hasSelection&&bridge().selectionRevision!==previous);
+
+ // Inject only the decoded native reply. validateEditor still publishes the
+ // character changes and paints real macro glyphs in the production field.
+ row.querySelector('input').value='Times New Roman';
+ row.querySelector('select').value='3';
+ document.getElementById('desktop-fonts').append(row);
+ mode='characters';renderModes();
+ for(const [latex,family,weight,style] of [
+  ['\\mtfont{Helvetica Neue}{1}{w}','Helvetica Neue','700','normal'],
+  ['\\mtslot{7}{w}','Times New Roman','700','italic']
+ ]){
+  document.querySelector('#character-editor input').value='w';
+  await validateEditor({result:{latex,nativeBytes:1},displayed:true});
+  check(valid&&f.value===latex&&document.getElementById('latex').value===latex,'publish decoded character replacement');
+  await until(()=>glyphMatches(family,weight,style));
+ }
+ row.remove();
 })().catch(e=>{out.error=String(e);out.stack=e.stack;});
 globalThis.readout=()=>out;`;
 

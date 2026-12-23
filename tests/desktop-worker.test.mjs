@@ -92,6 +92,21 @@ async function mockWorker(t,dir,preload){
  };
 }
 
+test('The optional renderer warmup and a rejected action both leave the worker ready for editing',async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'equationlab-worker-warm-'));
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const worker=await mockWorker(t,dir,'');
+ const warmed=await worker.send({id:'cold-renderer',action:'warmRenderer',payload:{}});
+ assert.equal(warmed.ok,true,warmed.error);
+ assert.equal(warmed.data.warmed,true);
+ const unsupported=await worker.send({id:'unknown',action:'unsupportedWarmup',payload:{}});
+ assert.equal(unsupported.ok,false);
+ const preview=await worker.send({id:'after-warmup',action:'validate',payload:{latex:'x+1',previewOnly:true}});
+ assert.equal(preview.ok,true,preview.error);
+ assert.match(preview.data.svg,/<svg/);
+ await worker.finish();
+});
+
 test('an oversized UTF-8 reply fails only its own request and keeps the worker usable',async t=>{
  const dir=await mkdtemp(join(tmpdir(),'equationlab-worker-frame-'));t.after(()=>rm(dir,{recursive:true,force:true}));
  const worker=await mockWorker(t,dir,`globalThis.fetch=async url=>{
@@ -162,7 +177,7 @@ test('production worker serves a preview inside readonly preflight while copy wr
  assert.deepEqual(await readFile(join(dir,'first.eqp')),await readFile(join(dir,'last.eqp')));
 });
 
-test('sidebar and favorite thumbnails yield to two FIFO writes and a live preview without concurrent renders',async t=>{
+test('a live preview bypasses blocked thumbnails while batch renders and writes stay serialized',async t=>{
  const dir=await mkdtemp(join(tmpdir(),'equationlab-worker-thumb-yield-'));t.after(()=>rm(dir,{recursive:true,force:true}));
  const file=join(dir,'snapshot.docx'),bytes=await createDocx([{latex:'a^2+b^2=c^2'},{latex:'\\frac{x+1}{y+2}'},{latex:'\\sqrt{z^3+1}'}],{fragment:true});
  await writeFile(file,bytes);
@@ -170,17 +185,22 @@ test('sidebar and favorite thumbnails yield to two FIFO writes and a live previe
  const session={ticket,session:'91',native,path:file,document:{path:file,index:0,name:'yield.docx',identity:'test:yield',snapshot:7}};
  const preload=`
   import {registerHooks} from 'node:module';
-  let active=0,maxActive=0,rasterCount=0;
+  import {inBatchRender} from '${new URL('../src/render-context.mjs',import.meta.url).href}';
+  import {existsSync} from 'node:fs';
+  let active=0,maxActive=0,rasterCount=0,batchActive=0;
   globalThis.__wrapRenderNative=async(real,ole,options)=>{
+   const batch=inBatchRender();
+   if(batch&&++batchActive>1)process.stderr.write('OVERLAPPING_BATCH\\n');
    active++;maxActive=Math.max(maxActive,active);
    const isThumb=options?.maxWidth===640&&options?.maxHeight===240;
    const tag=isThumb?'thumb-'+(rasterCount++):'preview';
    process.stderr.write('EVENT:'+tag+':start:active='+active+'\\n');
    try{
-    if(tag==='thumb-0')await new Promise(r=>setTimeout(r,350));
+    if(tag==='thumb-0')while(!existsSync(${JSON.stringify(join(dir,'release'))}))await new Promise(r=>setTimeout(r,5));
     return await real(ole,options);
    }finally{
     process.stderr.write('EVENT:'+tag+':end:maxActive='+maxActive+'\\n');
+    if(batch)batchActive--;
     active--;
    }
   };
@@ -207,7 +227,11 @@ test('sidebar and favorite thumbnails yield to two FIFO writes and a live previe
  const write1=worker.send({id:'write-1',action:'preferencesExport',payload:{output:join(dir,'w1.eqp'),typography:factoryTypography()}});
  const preview=worker.send({id:'live-preview',action:'validate',coalescePreview:true,payload:{previewOnly:true,latex:'\\alpha+\\beta'}});
  const write2=worker.send({id:'write-2',action:'preferencesExport',payload:{output:join(dir,'w2.eqp'),typography:factoryTypography()}});
- const [w1,p,w2,th,fav]=await Promise.all([write1,preview,write2,thumbs,favorite]);
+ // Hold the batch renderer until the interactive renderer has actually returned.
+ const p=await preview;
+ assert.deepEqual(worker.order,['warm','live-preview']);
+ await writeFile(join(dir,'release'),'');
+ const [w1,w2,th,fav]=await Promise.all([write1,write2,thumbs,favorite]);
  for(const reply of [w1,p,w2,th,fav])assert.equal(reply.ok,true,reply.error);
  assert.equal(th.data.images.length,3);
  assert.ok(th.data.images.every(item=>typeof item.image==='string'&&item.image.startsWith('data:image/png;base64,')));
@@ -215,17 +239,18 @@ test('sidebar and favorite thumbnails yield to two FIFO writes and a live previe
  assert.ok(fav.data.png);
  // Writes stay FIFO and both writes + live preview finish before the thumbnail batch finishes.
  assert.ok(worker.order.indexOf('write-1')<worker.order.indexOf('write-2'),worker.order.join(','));
- assert.ok(worker.order.indexOf('write-2')<worker.order.indexOf('live-preview'),worker.order.join(','));
+ assert.ok(worker.order.indexOf('write-2')<worker.order.indexOf('favorite'),worker.order.join(','));
+ assert.ok(worker.order.indexOf('write-2')<worker.order.indexOf('thumbs'),worker.order.join(','));
  assert.ok(worker.order.indexOf('live-preview')<worker.order.indexOf('favorite'),worker.order.join(','));
  assert.ok(worker.order.indexOf('live-preview')<worker.order.indexOf('thumbs'),worker.order.join(','));
- // Verify preview ran strictly between thumb-0 and thumb-1, with max concurrency 1.
- await worker.marker('EVENT:thumb-2:end:maxActive=1');
+ // One interactive and one batch operation may overlap, never two batch renders.
+ await worker.marker('EVENT:thumb-2:end:maxActive=2');
  const lines=worker.stderr.trim().split('\n').filter(line=>line.startsWith('EVENT:'));
+ const thumb0Start=lines.findIndex(line=>line.startsWith('EVENT:thumb-0:start:'));
+ const previewEnd=lines.findIndex((line,i)=>i>thumb0Start&&line.startsWith('EVENT:preview:end:maxActive=2'));
  const thumb0End=lines.findIndex(line=>line.startsWith('EVENT:thumb-0:end:'));
- const previewStart=lines.findIndex((line,i)=>i>thumb0End&&line.startsWith('EVENT:preview:start:'));
- const thumb1Start=lines.findIndex(line=>line.startsWith('EVENT:thumb-1:start:'));
- assert.ok(thumb0End>=0&&previewStart>thumb0End&&thumb1Start>previewStart,lines.join('\n'));
- assert.ok(lines.every(line=>!line.includes('active=2')&&!line.includes('maxActive=2')),lines.join('\n'));
+ assert.ok(thumb0Start>=0&&previewEnd>thumb0Start&&thumb0End>previewEnd,lines.join('\n'));
+ assert.doesNotMatch(worker.stderr,/OVERLAPPING_BATCH|maxActive=3/);
  await worker.finish();
 });
 
@@ -238,13 +263,14 @@ test('thumbnail batch discards stale results and skips remaining renders when a 
  const session={ticket,session:'92',native,path:single,document:{path:file,index:0,name:'stale.docx',identity:'test:stale',snapshot:10}};
  const preload=`
   import {registerHooks} from 'node:module';
+  import {existsSync} from 'node:fs';
   let rasterCount=0,completed=false;
   globalThis.__wrapRenderNative=async(real,ole,options)=>{
    const isThumb=options?.maxWidth===640&&options?.maxHeight===240;
    if(isThumb){
     const idx=rasterCount++;
     process.stderr.write('THUMB_RENDER:'+idx+'\\n');
-    if(idx===0)await new Promise(r=>setTimeout(r,300));
+    if(idx===0)while(!existsSync(${JSON.stringify(join(dir,'release'))}))await new Promise(r=>setTimeout(r,5));
    }
    return real(ole,options);
   };
@@ -274,13 +300,16 @@ test('thumbnail batch discards stale results and skips remaining renders when a 
  await worker.marker('THUMB_RENDER:0');
  const save=worker.send({id:'word-save',action:'wordSessionSave',payload:{ticket,input:single,mode:'rebuild',latex:'m_1+99'}});
  const preview=worker.send({id:'preview',action:'validate',coalescePreview:true,payload:{previewOnly:true,latex:'p+q'}});
- const [s,p,th]=await Promise.all([save,preview,thumbs]);
+ const p=await preview;
+ assert.deepEqual(worker.order,['warm','preview']);
+ await writeFile(join(dir,'release'),'');
+ const [s,th]=await Promise.all([save,thumbs]);
  assert.equal(s.ok,true,s.error);
  assert.equal(p.ok,true,p.error);
  assert.equal(th.ok,false,'stale thumbnail batch must be rejected after Word save');
  assert.match(th.error,/snapshot is no longer current|no longer editing/);
  assert.equal(worker.stderr.includes('THUMB_RENDER:1'),false,'remaining stale thumbnails must not render after save');
- assert.ok(worker.order.indexOf('word-save')<worker.order.indexOf('preview'),worker.order.join(','));
+ assert.ok(worker.order.indexOf('word-save')<worker.order.indexOf('thumbs'),worker.order.join(','));
  await worker.finish();
 });
 

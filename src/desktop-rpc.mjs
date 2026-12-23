@@ -118,7 +118,7 @@ const documentCache=createDocumentSnapshotCache({
   const {default:JSZip}=await import('jszip');
   const zip=await JSZip.loadAsync(bytes),images=Object.create(null);
   let remaining=maxResponseImageBytes;
-  for(const imagePath of paths){
+  for(const imagePath of new Set(paths)){
    if(remaining<=0)break;
    const type=storedPreviewType(imagePath),entry=type&&zip.file(imagePath);
    const image=entry?await storedImage(entry,type):null;
@@ -155,14 +155,37 @@ function markWordTicketEnded(ticket){
 function abortedThumbnailError(message='Word thumbnail snapshot is no longer current'){
  return Object.assign(Error(message),{thumbnailAborted:true});
 }
+async function verifyWordTicket(ticket){
+ try{
+  const live=await wordSession('native-read',{ticket,verifyOnly:true});
+  if(live.ticket!==ticket)throw Error('Word 会话源数据无效');
+  if(live.verified===true&&live.documentContext)return live;
+  // Some old hosts ignore the flag and return a full read.
+  checkedWordSource(live,ticket);
+  return live;
+ }catch(error){
+  if(error.message!=='Invalid native session request fields')throw error;
+  const live=await wordSession('native-read',{ticket});
+  checkedWordSource(live,ticket);
+  return live;
+ }
+}
 async function verifyWordThumbnailSession(payload,expected=null){
- if(endedWordTickets.has(payload.ticket))throw abortedThumbnailError();
+ const {ticket}=payload;
+ if(endedWordTickets.has(ticket))throw abortedThumbnailError();
  let session;
- try{session=await wordSession('native-read',{ticket:payload.ticket});}
- catch(error){throw expected?abortedThumbnailError(error.message):error;}
- const identity=session.document?.identity??null,snapshot=session.document?.snapshot??null,path=session.document?.path??session.path;
+ try{
+  session=expected?await verifyWordTicket(ticket):await wordSession('native-read',{ticket});
+  if(!expected)checkedWordSource(session,ticket);
+ }catch(error){throw expected?abortedThumbnailError(error.message):error;}
+ if(endedWordTickets.has(ticket))throw abortedThumbnailError();
+ const light=session.verified===true;
+ // PowerPoint has presentation metadata but no Word document context.
+ const doc=light?(expected?.session.host==='powerpoint'?expected.session.document:session.documentContext):session.document;
+ const identity=doc?.identity??null,snapshot=doc?.snapshot??null,path=session.document?.path??session.path;
  if(payload.documentIdentity!==undefined&&payload.documentIdentity!==identity||payload.documentSnapshot!==undefined&&payload.documentSnapshot!==snapshot)throw abortedThumbnailError();
- if(expected&&(identity!==expected.identity||snapshot!==expected.snapshot||path!==expected.path))throw abortedThumbnailError();
+ if(expected&&(identity!==expected.identity||snapshot!==expected.snapshot||!light&&path!==expected.path||
+    session.stageGeneration!==expected.session.stageGeneration))throw abortedThumbnailError();
  return {session,identity,snapshot,path};
 }
 
@@ -302,6 +325,13 @@ async function insertWordEquation(payload){
 
 export async function desktopRequest(request,execution={}) {
  const {action,payload={}}=request;
+ if(action==='warmRenderer'){
+  execution.signal?.throwIfAborted();
+  const {warmNativeRenderer}=await import('./font-renderer.mjs');
+  await warmNativeRenderer({signal:execution.signal});
+  return {ok:true,warmed:true};
+ }
+ if(action==='cancelRender')return {cancelled:execution.cancel?.(payload.requestId)??false};
  const drafts=['draftStatus','draftClear','draftSave','draftRestore'].includes(action)
   ?await (draftStore??=import('./draft-store.mjs').then(m=>m.createDraftStore())):null;
  if(action==='draftStatus')return drafts.status(payload.clientId);
@@ -418,18 +448,9 @@ export async function desktopRequest(request,execution={}) {
  if(action==='wordSessionRead'){
   if(payload.verifyOnly!==true)return readWordSession(payload.ticket,execution,true);
   const {ticket,documentIdentity,documentSnapshot}=payload;
-  let live;
-  try{live=await wordSession('native-read',{ticket,verifyOnly:true});}
-  catch(error){
-   if(error.message!=='Invalid native session request fields')throw error;
-   // A still-running older service only supports a regular native read.
-   live=await wordSession('native-read',{ticket});
-   checkedWordSource(live,ticket);
-   live={...live,verified:true};
-  }
-  const context=live.documentContext;
-  if(live.ticket!==ticket||live.verified!==true||
-     documentIdentity!==undefined&&documentIdentity!==context?.identity||
+  const live=await verifyWordTicket(ticket);
+  const context=live.documentContext??live.document;
+  if(documentIdentity!==undefined&&documentIdentity!==context?.identity||
      documentSnapshot!==undefined&&documentSnapshot!==context?.snapshot)throw Error('Word 文档快照已变化，请重新打开文档');
   return {verified:true,wordTicket:ticket};
  }
@@ -475,7 +496,7 @@ export async function desktopRequest(request,execution={}) {
    return execution.scheduleThumbnail?execution.scheduleThumbnail(run):run();
   };
   const result=await desktopRequest({action:'inspect',payload:{path:initial.path,thumbnailIndices:payload.indices,onlyIndices:payload.indices}},{wordMainStoryOnly:true,wordBinding:initial.session.document,snapshotCheckpoint:execution.snapshotCheckpoint,renderThumbnail});
-  if(scheduled>0)await verifyWordThumbnailSession(payload,initial);
+  await verifyWordThumbnailSession(payload,initial);
   return {images:result.objects.map(o=>({index:o.index,image:o.image}))};
  }
  if(action==='wordSessionCancel'){const result=await wordSession('native-cancel',{ticket:payload.ticket});markWordTicketEnded(payload.ticket);return result;}
@@ -735,8 +756,6 @@ export async function desktopRequest(request,execution={}) {
   const buffer=await readDocumentBytes(input,payload.sourceSha256);
   if(action==='saveBatch'){
    const {bytes,results}=await editDocxBatch(buffer,payload.edits,{compactInline:payload.compactInline});
-   const {objects}=await inspectDocx(bytes,{nativeIndexOnly:true});
-   if(results.some(row=>objects[row.index]?.nativeSha256!==row.afterNativeSha256))throw Error('原生公式写回校验失败，未保存');
    await writeDocumentCopy(input,output,bytes);
    return {path:output,bytes:bytes.length,results};
   }
@@ -779,7 +798,7 @@ function writeWorkerReply(reply){
 if(await isMainModule(import.meta.url)){
  if(process.argv.includes('--stdio-worker')){
   const rendering=createRenderScheduler();
-  const control=new Set(['wordSessionRead','wordSessionVerifyInsertion','wordSessionDocument','wordSessionRebind','wordSessionObject','wordSessionCancel','wordSessionStatus','wordSessionNavigate','wordDocumentOpen','wordDocumentStatus','wordDocumentCancel','wordDocumentThumbnailCancel','wordWorkspaceStatus','pptWorkspaceStatus','pptDocumentOpen','pptDocumentThumbnails','pptEquationActivate','typography-default','numberingPreview','draftStatus','draftSave','draftClear']),inflight=new Set();
+  const control=new Set(['cancelRender','wordSessionRead','wordSessionVerifyInsertion','wordSessionDocument','wordSessionRebind','wordSessionObject','wordSessionCancel','wordSessionStatus','wordSessionNavigate','wordDocumentOpen','wordDocumentStatus','wordDocumentCancel','wordDocumentThumbnailCancel','wordWorkspaceStatus','pptWorkspaceStatus','pptDocumentOpen','pptDocumentThumbnails','pptEquationActivate','typography-default','numberingPreview','draftStatus','draftSave','draftClear']),inflight=new Set();
   // One app-owned process, no socket/listener. Preserve the existing one-shot
   // protocol for installers and tooling. A rejected request never poisons the
   // next request, and all writes/exports retain the same validation path.
@@ -790,8 +809,11 @@ if(await isMainModule(import.meta.url)){
    catch(error){process.stdout.write(JSON.stringify({id,ok:false,error:error.message,elapsedMs:performance.now()-start})+'\n');continue;}
    const run=async context=>{try{return {ok:true,data:await desktopRequest(request,context)};}catch(error){return {ok:false,...formulaRPCError(error,request.action),...['wordSessionInsert','wordSessionSave'].includes(request.action)?{submissionState:error.submissionState??'not-submitted'}:{}};}};
    // Status/cancel/open must not wait behind font warmup or thumbnail drawing.
-   // Rendering and filesystem mutations retain their original serial order.
-   const isPreview=['validate','editPreview'].includes(request.action);
+   // Keep writes FIFO while independent editor work can pass a long batch.
+   const warm=request.action==='warmRenderer';
+   const isPreview=['validate','editPreview','exportGraphicPreview'].includes(request.action)||
+    request.action==='preview'&&request.payload?.favoriteThumbnail!==true;
+   const interactive=isPreview||warm;
    const isCachedThumbnail=request.action==='wordDocumentThumbnail';
    const isThumbnailBatch=isCachedThumbnail||request.action==='wordSessionThumbnails'||request.action==='fileCopyThumbnails';
    const isFavoriteThumbnail=request.action==='preview'&&request.payload?.favoriteThumbnail===true;
@@ -802,12 +824,19 @@ if(await isMainModule(import.meta.url)){
     const checkpoint=async()=>{if(performance.now()-lastYield>=8){await new Promise(resolve=>setImmediate(resolve));lastYield=performance.now();}};
     const scheduleThumbnail=isThumbnailBatch?task=>rendering.enqueue(task,{priority:isCachedThumbnail&&!request.payload?.visible?3:2,onTiming:value=>{queuedMs+=value.queuedMs;}}):undefined;
     const context=(request.action==='wordSessionDocument'||request.action==='wordSessionRebind')?{snapshotCheckpoint:checkpoint}:isThumbnailBatch?{snapshotCheckpoint:checkpoint,scheduleThumbnail}:undefined;
-    const result=await run(context);
+    const result=await run(request.action==='cancelRender'?{cancel:rendering.cancel}:context);
     const totalMs=performance.now()-before;
     timing={queuedMs,executionMs:Math.max(0,totalMs-queuedMs),elapsedMs:performance.now()-start,outcome:result.ok?'fulfilled':'rejected'};
     return result;
-   })():rendering.enqueue(run,{priority:isFavoriteThumbnail?2:isPreview?1:0,key,checkpointPreview:isPreview,onTiming:value=>{timing=value;}});
-   const task=execution.then(result=>{if(result.superseded)result={ok:false,cancelled:true,superseded:true};writeWorkerReply({id,...result,elapsedMs:performance.now()-start,timing});});
+   })():rendering.enqueue(run,{
+    lane:interactive?'interactive':'batch',id:interactive?id:undefined,
+    priority:warm?4:isFavoriteThumbnail?2:isPreview?1:0,key:warm?'renderer-warmup':key,
+    onTiming:value=>{timing=value;}
+   });
+   const task=execution.catch(error=>({ok:false,...formulaRPCError(error,request.action)})).then(result=>{
+    if(result.superseded||result.cancelled)result={ok:false,cancelled:true,...result};
+    writeWorkerReply({id,...result,elapsedMs:performance.now()-start,timing});
+   });
    inflight.add(task);task.finally(()=>inflight.delete(task));
   }
   await Promise.all(inflight);

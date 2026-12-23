@@ -24,6 +24,10 @@ struct WordHostInstallation {
     }
 }
 
+enum OfficeDirectoryHost {
+    case word, powerpoint
+}
+
 extension DesktopBridge {
     func restoreWordOfficeAccess() {
         guard wordOfficeAccessURL == nil,
@@ -35,12 +39,22 @@ extension DesktopBridge {
         wordOfficeAccessURL = url
     }
 
-    func chooseWordOfficeDirectory() {
+    // Both hosts use the same security-scoped directory and existing bookmark.
+    // Keep the requesting host explicit across the nested open-panel event loop.
+    func chooseOfficeDirectory(for host: OfficeDirectoryHost) {
         let expected = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Group Containers/UBF8T346G9.Office", isDirectory: true)
         let panel = NSOpenPanel()
-        panel.title = t("允许访问 Word 文件夹")
-        panel.message = t("请选择已定位的 UBF8T346G9.Office 文件夹，用于读取启动位置和管理 Equation Lab 插件。不会修改 Word 设置或其他插件。")
+        switch host {
+        case .word:
+            panel.title = t("允许访问 Word 文件夹")
+            panel.message = t("请选择已定位的 UBF8T346G9.Office 文件夹，用于读取启动位置和管理 Equation Lab 插件。不会修改 Word 设置或其他插件。")
+        case .powerpoint:
+            panel.title = language.usesEnglish ? "Allow access to the PowerPoint folder" : "允许访问 PowerPoint 文件夹"
+            panel.message = language.usesEnglish
+                ? "Select the UBF8T346G9.Office folder shown here to check the PowerPoint add-in."
+                : "请选择已定位的 UBF8T346G9.Office 文件夹，用于检查 PowerPoint 插件。"
+        }
         panel.prompt = t("允许访问此文件夹")
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -49,7 +63,7 @@ extension DesktopBridge {
         panel.directoryURL = expected
         guard panel.runModal() == .OK, let url = panel.url else { return }
         guard url.resolvingSymlinksInPath().standardizedFileURL == expected.resolvingSymlinksInPath().standardizedFileURL else {
-            installationMessage = "请选择已定位的 UBF8T346G9.Office 文件夹，用于读取启动位置和管理 Equation Lab 插件。不会修改 Word 设置或其他插件。"
+            installationMessage = panel.message
             return
         }
         wordOfficeAccessURL?.stopAccessingSecurityScopedResource()
@@ -59,8 +73,17 @@ extension DesktopBridge {
                                             includingResourceValuesForKeys: nil, relativeTo: nil) {
             UserDefaults.standard.set(data, forKey: "EquationLab.WordOfficeBookmark")
         }
-        wordOfficeAccessRequired = false
-        continueWordPluginInstallationAfterOfficeAccess()
+        didGrantOfficeAccess(for: host)
+    }
+
+    func didGrantOfficeAccess(for host: OfficeDirectoryHost) {
+        switch host {
+        case .word:
+            wordOfficeAccessRequired = false
+            continueWordPluginInstallationAfterOfficeAccess()
+        case .powerpoint:
+            continuePowerPointAfterOfficeAccess()
+        }
     }
 
     func restoreWordOfficeAccessAsync(completion: @escaping @MainActor () -> Void) {

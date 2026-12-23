@@ -267,7 +267,7 @@ HResult registerFactoryInternal(bool allowOutsidePowerPoint) {
     auto hr = loadOfficeApi();
     if (hr != Ok) { lastRegistrationResult = hr; return hr; }
     const auto image = ownImagePath();
-    hr = ppt_bridge::installPowerPointTransport(image.c_str(), "0.1.0");
+    hr = ppt_bridge::installPowerPointTransport(image.c_str(), "0.1.1");
     if (hr != Ok) { lastRegistrationResult = hr; return hr; }
 
     ClassFactory* existing = nullptr;

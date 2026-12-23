@@ -125,3 +125,12 @@ export function outlineRightBelow(glyph,maxY){
  }
  return Number.isFinite(right)?right:glyph.right;
 }
+
+// Horizontal ink width at a single ordinate, in the glyph's 1000-unit em.
+// For a single upright integral the centre band contains only its stem.
+export function outlineWidthAt(glyph,y){
+ const strip=Math.floor(y/band),page=Math.floor(strip/stripsPerPage);
+ const edges=inkProfile(glyph)?.get(page),at=2*(strip-page*stripsPerPage);
+ const width=edges?.[at+1]-edges?.[at];
+ return Number.isFinite(width)?width:0;
+}

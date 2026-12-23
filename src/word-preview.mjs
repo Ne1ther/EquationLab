@@ -35,6 +35,10 @@ const child=(node,name)=>Array.from(node?.childNodes??[]).find(n=>isWord(n,name)
 const children=(node,name)=>Array.from(node?.childNodes??[]).filter(n=>isWord(n,name));
 const attr=(node,name)=>node?.getAttributeNS(wordNamespace,name);
 const positionNode=container=>child(child(container?.parentNode,'rPr'),'position');
+export function hasExclusiveWordRun(container){
+ const run=container?.parentNode;
+ return isWord(run,'r')&&Array.from(run.childNodes).every(node=>node.nodeType!==1||node===container||isWord(node,'rPr'));
+}
 const objectShape=container=>Array.from(container?.childNodes??[]).find(node=>node.namespaceURI===vmlNamespace&&node.localName==='shape');
 function shapeDimension(shape,name){
  return Number(new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*(\\d+(?:\\.\\d+)?)pt\\s*(?:;|$)`,'i').exec(shape?.getAttribute('style')??'')?.[1]);
@@ -47,6 +51,9 @@ const runPosition=container=>{
  const value=attr(positionNode(container),'val');
  return /^[-+]?\d+$/.test(value)&&Number.isSafeInteger(Number(value))?Number(value)/2:0;
 };
+export function storedWordGeometry(container,shape){
+ return {oldFrame:storedFrame(shape),retainedPosition:runPosition(container)};
+}
 
 const defaultCellMargin=115; // OOXML's default leading and trailing margin, in twips.
 function nonnegativeInteger(value){
@@ -176,9 +183,11 @@ export function updateWordObjectPreview(shape,container,{width,height,depth}){
  shape.setAttribute('style',[...properties,`width:${width.toFixed(3)}pt`,`height:${height.toFixed(3)}pt`].join(';'));
  container.setAttributeNS(wordNamespace,'w:dxaOrig',String(Math.round(width*20)));
  container.setAttributeNS(wordNamespace,'w:dyaOrig',String(Math.round(height*20)));
+ // w:position affects the entire run, including any neighboring prose.
+ if(!hasExclusiveWordRun(container))return;
  const position=positionNode(container),halfPoints=-Math.round(depth*2);
  if(position)position.setAttributeNS(wordNamespace,'w:val',String(halfPoints));
- else if(halfPoints&&isWord(container.parentNode,'r')&&Array.from(container.parentNode.childNodes).every(node=>node.nodeType!==1||node===container||isWord(node,'rPr'))){
+ else if(halfPoints){
   const run=container.parentNode,doc=run.ownerDocument;
   let properties=child(run,'rPr');
   if(!properties){properties=doc.createElementNS(wordNamespace,'w:rPr');run.insertBefore(properties,run.firstChild);}

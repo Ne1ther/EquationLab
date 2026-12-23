@@ -17,6 +17,7 @@ final class EquationEngine: @unchecked Sendable {
     }
     private let decoder = JSONDecoder()
     private var pending: [String: (completion: ([String: Any]) -> Void, forwardJSON: ((String) -> Void)?, timeout: DispatchWorkItem, start: UInt64, action: String)] = [:]
+    private var timedOutIDs = Set<String>()
 
     /// Start the same private worker while WebKit loads its local editor.
     /// A later request retries normally if this speculative start fails.
@@ -28,30 +29,44 @@ final class EquationEngine: @unchecked Sendable {
     }
 
     func request(id: String, action: String, payload: [String: Any], node: URL, root: URL,
+                 timeoutInterval: TimeInterval = 60,
                  forwardJSON: ((String) -> Void)? = nil,
                  completion: @escaping ([String: Any]) -> Void) {
         queue.async { [self] in
+            var bytes: Data
             do {
-                try start(node: node, root: root)
-                var bytes = try JSONSerialization.data(withJSONObject: ["id": id, "action": action, "payload": payload, "coalescePreview": ["validate", "editPreview"].contains(action) && payload["previewOnly"] as? Bool == true])
+                guard id.utf16.count <= 100 else { throw failure("无效的请求标识") }
+                bytes = try JSONSerialization.data(withJSONObject: ["id": id, "action": action, "payload": payload, "coalescePreview": ["validate", "editPreview"].contains(action) && payload["previewOnly"] as? Bool == true])
                 guard bytes.count <= 5_000_000 else { throw failure("请求过大") }
                 bytes.append(10)
-                let timeout = DispatchWorkItem { [weak self] in self?.failAll("公式引擎处理超时，请重试") }
-                pending[id] = (completion, forwardJSON, timeout, DispatchTime.now().uptimeNanoseconds, action)
-                queue.asyncAfter(deadline: .now() + 60, execute: timeout)
-                try input?.write(contentsOf: bytes)
+                try start(node: node, root: root)
+                guard pending[id] == nil, !timedOutIDs.contains(id) else { throw failure("请求标识重复") }
+            } catch {
+                completion(["ok": false, "error": error.localizedDescription])
+                return
+            }
+            let timeout = DispatchWorkItem { [weak self] in
+                guard let self, let request = self.pending.removeValue(forKey: id) else { return }
+                // The worker can still finish. Reserve this id until its late
+                // reply arrives so it cannot complete a subsequent request.
+                self.timedOutIDs.insert(id)
+                request.completion(["ok": false, "error": "公式引擎处理超时，请重试"])
+            }
+            pending[id] = (completion, forwardJSON, timeout, DispatchTime.now().uptimeNanoseconds, action)
+            queue.asyncAfter(deadline: .now() + timeoutInterval, execute: timeout)
+            do {
+                guard let input else { throw failure("公式引擎已退出，请重试") }
+                try input.write(contentsOf: bytes)
                 logger.info("request sent action=\(action, privacy: .public) bytes=\(bytes.count)")
             } catch {
-                let registered = pending[id] != nil
                 failAll(error.localizedDescription)
-                if !registered { completion(["ok": false, "error": error.localizedDescription]) }
             }
         }
     }
 
     private func start(node: URL, root: URL) throws {
         if process?.isRunning == true { return }
-        guard pending.isEmpty else { throw failure("公式引擎已退出，请重试") }
+        if process != nil { failAll("公式引擎已退出，请重试") }
         let child = Process(), stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
         let token = UUID(); generation = token; buffer.removeAll(keepingCapacity: true)
         child.executableURL = node
@@ -91,8 +106,11 @@ final class EquationEngine: @unchecked Sendable {
             let line = buffer[lineStart..<end]
             lineStart = buffer.index(after: end)
             searchStart = lineStart
-            guard let header = try? decoder.decode(Header.self, from: line),
-                  let request = pending.removeValue(forKey: header.id) else { continue }
+            guard let header = try? decoder.decode(Header.self, from: line) else {
+                failAll("公式引擎返回的数据无效"); return
+            }
+            if timedOutIDs.remove(header.id) != nil { continue }
+            guard let request = pending.removeValue(forKey: header.id) else { continue }
             request.timeout.cancel()
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - request.start) / 1_000_000
             logger.info("request action=\(request.action, privacy: .public) wall_ms=\(elapsed, format: .fixed(precision: 2)) worker_ms=\(header.elapsedMs ?? 0, format: .fixed(precision: 2))")
@@ -120,6 +138,7 @@ final class EquationEngine: @unchecked Sendable {
         try? input?.close(); input = nil
         if child?.isRunning == true { child?.terminate() }
         buffer.removeAll(keepingCapacity: false)
+        timedOutIDs.removeAll()
         let failed = pending; pending.removeAll()
         for item in failed.values { item.timeout.cancel(); item.completion(["ok": false, "error": message]) }
     }

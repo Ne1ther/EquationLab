@@ -141,6 +141,13 @@ enum PowerPointPluginStatusClassifier {
 }
 
 extension DesktopBridge {
+    func updatePowerPointOfficeAccess(from result: [String: Any]) {
+        let code = (result["error"] as? [String: Any])?["code"] as? String
+        let denied = ["PPT_STARTUP_ACCESS_DENIED", "EACCES", "EPERM"].contains(code ?? "")
+        guard denied || result["ok"] as? Bool == true else { return }
+        if powerPointOfficeAccessRequired != denied { powerPointOfficeAccessRequired = denied }
+    }
+
     private var pptNativeInstallerURL: URL? {
         Bundle.main.resourceURL?.appendingPathComponent("installer/ppt-native-installer/installer.mjs")
     }
@@ -350,10 +357,7 @@ extension DesktopBridge {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.completePowerPointPluginVerification(capturedGeneration: capturedGeneration, readOnlyVerify: readOnlyVerify, showResult: showResult) {
-                    let errorCode = (completed["error"] as? [String: Any])?["code"] as? String
-                    if ["PPT_STARTUP_ACCESS_DENIED", "EACCES", "EPERM"].contains(errorCode ?? ""), !self.wordOfficeAccessRequired {
-                        self.wordOfficeAccessRequired = true
-                    }
+                    self.updatePowerPointOfficeAccess(from: completed)
                     let classified = PowerPointPluginStatusClassifier.statusMessage(for: completed)
                     let ok = completed["ok"] as? Bool == true
                     let phase = ok ? (completed["phase"] as? String ?? "") : ""

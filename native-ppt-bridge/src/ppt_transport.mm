@@ -33,7 +33,7 @@ constexpr HResult Conflict = static_cast<HResult>(0x800401fbu);
 std::string baseURL = "http://127.0.0.1:37952";
 std::string receiptDirectoryOverride;
 std::string ownBinaryPath;
-std::string ownHelperVersion = "0.1.0";
+std::string ownHelperVersion = "0.1.1";
 std::uint64_t nextPumpGeneration = 0;
 void (*testLaunchHook)(const char*) = nullptr;
 void (*testPumpHook)(const char*) = nullptr;
@@ -371,6 +371,7 @@ didReceiveResponse:(NSURLResponse*)response
 @property(nonatomic, strong) NSDate* expiresAt;
 @property(nonatomic) NSUInteger wakeRetries;
 @property(nonatomic) NSUInteger pollFailures;
+@property(nonatomic) BOOL legacyPoll;
 @property(nonatomic) BOOL wokeApp;
 @property(nonatomic) BOOL terminal;
 @end
@@ -651,14 +652,22 @@ void pollSession(ELPptSessionController* ctrl) {
         if (!isInsert) completeEdit(sid, nullptr, 0, false);
         return;
     }
-    NSDictionary* body = @{
+    NSMutableDictionary* body = [@{
         @"ticket": ctrl.ticket,
         @"session": [NSString stringWithFormat:@"%llu", ctrl.sessionId]
-    };
-    ctrl.activeRequest = [[ELPptJsonRequest alloc] initWithPath:@"/api/native-poll" body:body completion:^(NSDictionary* json, NSError* error) {
+    } mutableCopy];
+    if (!ctrl.legacyPoll) body[@"waitMs"] = @5000;
+    const auto started = NSProcessInfo.processInfo.systemUptime;
+    ctrl.activeRequest = [[ELPptJsonRequest alloc] initWithPath:@"/api/native-poll" body:body longPoll:!ctrl.legacyPoll completion:^(NSDictionary* json, NSError* error) {
         ctrl.activeRequest = nil;
         if (ctrl.terminal || activeSession != ctrl) return;
         if (error) {
+            if (!ctrl.legacyPoll && [error.domain isEqual:@"PptTransportHTTP"] && error.code == 400) {
+                // Older strict servers reject waitMs before consuming a result.
+                ctrl.legacyPoll = YES;
+                schedulePoll(ctrl);
+                return;
+            }
             if (++ctrl.pollFailures >= 5) {
                 const auto sid = ctrl.sessionId;
                 const bool isInsert = ctrl.isInsert;
@@ -672,7 +681,10 @@ void pollSession(ELPptSessionController* ctrl) {
         ctrl.pollFailures = 0;
         NSString* state = [json[@"state"] isKindOfClass:NSString.class] ? json[@"state"] : nil;
         if ([state isEqualToString:@"editing"]) {
-            schedulePoll(ctrl);
+            // A server ignoring waitMs must not turn this into a busy loop.
+            if (!ctrl.legacyPoll && NSProcessInfo.processInfo.systemUptime - started >= PollInterval)
+                pollSession(ctrl);
+            else schedulePoll(ctrl);
         } else if ([state isEqualToString:@"complete"]) {
             handleComplete(ctrl, json);
         } else {

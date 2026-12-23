@@ -1,4 +1,4 @@
-import {readFile} from 'node:fs/promises';
+import {readFile,stat} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {posix} from 'node:path';
 import JSZip from 'jszip';
@@ -16,12 +16,22 @@ const enabled=value=>value!==null&&!['false','0','off'].includes(value.toLowerCa
 // Keys only. Unicode lowercasing would also map e.g. the Kelvin sign to k.
 export const asciiLower=value=>value.replace(/[A-Z]+/g,letters=>letters.toLowerCase());
 
+export async function readOfficeFile(path,maxBytes,limitMessage){
+ const info=await stat(path);
+ if(!info.isFile())throw Error('Office input must be a regular file');
+ if(info.size>maxBytes)throw Error(limitMessage);
+ const bytes=await readFile(path);
+ if(bytes.length>maxBytes)throw Error(limitMessage);
+ return bytes;
+}
+
 /** Shared byte reader: no mutation, host activation or network access. */
 export async function readDocxInput(input){
- const bytes=typeof input==='string'?await readFile(input):Buffer.isBuffer(input)||input instanceof Uint8Array?Buffer.from(input):null;
- if(!bytes)throw Error('DOCX input must be a file path or byte buffer');
- if(bytes.length>128*1024*1024)throw Error('DOCX input exceeds 128 MiB');
- return bytes;
+ const maxBytes=128*1024*1024,message='DOCX input exceeds 128 MiB';
+ if(typeof input==='string')return readOfficeFile(input,maxBytes,message);
+ if(!(input instanceof Uint8Array))throw Error('DOCX input must be a file path or byte buffer');
+ if(input.byteLength>maxBytes)throw Error(message);
+ return Buffer.from(input);
 }
 export function parseDocxXml(text){
  if(/<!DOCTYPE|<!ENTITY/i.test(text))throw Error('DOCX XML declarations are not supported');

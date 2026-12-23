@@ -89,6 +89,7 @@ async function makePayload(latex) {
   };
 }
 
+let legacyTicket, rejectedWait = false, legacyRetried = false, modernWait = false;
 const server = http.createServer(async (req, res) => {
   const chunks = [];
   for await (const c of req) chunks.push(c);
@@ -97,8 +98,19 @@ const server = http.createServer(async (req, res) => {
   let code = 200;
   try {
     if (req.url === '/api/native-insert-open') result = await nativeSessionOperation('native-insert-open', body);
-    else if (req.url === '/api/native-open') result = await nativeSessionOperation('native-open', body);
-    else if (req.url === '/api/native-poll') result = await nativeSessionOperation('native-poll', body);
+    else if (req.url === '/api/native-open') {
+      result = await nativeSessionOperation('native-open', body);
+      legacyTicket ??= result.ticket;
+    } else if (req.url === '/api/native-poll') {
+      if (body.ticket === legacyTicket) {
+        if (body.waitMs !== undefined) {
+          rejectedWait = true;
+          throw Error('Invalid native session request fields');
+        }
+        legacyRetried = rejectedWait;
+      } else if (legacyTicket && body.waitMs > 0 && body.waitMs <= 5000) modernWait = true;
+      result = await nativeSessionOperation('native-poll', body);
+    } else if (req.url === '/test-poll') result = { legacyRetried, modernWait };
     else if (req.url === '/api/native-read') result = await nativeSessionOperation('native-read', body);
     else if (req.url === '/api/native-ack') result = await nativeSessionOperation('native-ack', body);
     else if (req.url === '/api/native-cancel') result = await nativeSessionOperation('native-cancel', body);

@@ -191,14 +191,21 @@ final class EquationWKWebView: WKWebView {
 }
 
 struct EquationWebView: NSViewRepresentable {
-    @ObservedObject var bridge: DesktopBridge
+    let bridge: DesktopBridge
+    @ObservedObject private var appearance: InterfaceAppearanceState
+
+    init(bridge: DesktopBridge) {
+        self.bridge = bridge
+        _appearance = ObservedObject(wrappedValue: bridge.appearanceState)
+    }
+
     func makeNSView(context: Context) -> WKWebView {
         // Loading the local WebKit editor and starting its private engine are
         // independent; overlap them without submitting an editor request.
         bridge.prewarmEngine()
         let configuration = WKWebViewConfiguration(); configuration.userContentController.add(bridge, name: "native")
         let web = EquationWKWebView(frame: .zero, configuration: configuration)
-        web.appearance = bridge.appearance.nsAppearance
+        web.appearance = appearance.selection.nsAppearance
         web.recordLifecycle("created")
         web.navigationDelegate = bridge; web.setValue(false, forKey: "drawsBackground"); bridge.webView = web
         if let root = Bundle.main.resourceURL?.appendingPathComponent("web"), let file = Bundle.main.resourceURL?.appendingPathComponent("web/index.html") {
@@ -207,7 +214,7 @@ struct EquationWebView: NSViewRepresentable {
         return web
     }
     func updateNSView(_ nsView: WKWebView, context: Context) {
-        let target = bridge.appearance.nsAppearance
+        let target = appearance.selection.nsAppearance
         if nsView.appearance?.name != target?.name {
             nsView.appearance = target
             (nsView as? EquationWKWebView)?.syncAppearance(override: target)

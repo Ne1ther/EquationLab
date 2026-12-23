@@ -110,3 +110,26 @@ for(const route of ['save-edit','copy-png'])test(`${route} also waits for the la
  await p.reply(p.requests.at(-1));const output=p.requests.at(-1);assert.equal(output.action,route==='save-edit'?'edit':'copyPNG');assert.equal(output.payload.typography.styles[3].style,3);
  await p.reply(output);assert.equal(await pending,true);
 });
+
+test('Graphic preflight, native failure and cancellation release the editor before a retry',async()=>{
+ const p=editor();
+ p.run(source.slice(source.indexOf('window.workbenchAction=async'),source.indexOf("document.body.classList.add('workbench-canvas')")));
+ const exportPNG=()=>p.run("window.workbenchAction('exportGraphic',{format:'png',requestId:'sheet-2'})");
+ const preflight=exportPNG();
+ assert.equal(p.requests.at(-1).action,'validate');
+ await p.reply(p.requests.at(-1),false);
+ assert.equal(await preflight,false);
+ assert.equal(p.run('busy'),false);
+ assert.equal(p.requests.some(item=>item.action==='exportGraphic'),false);
+ await p.ready();
+ for(const outcome of ['cancel','reject','success']){
+  const task=exportPNG();await p.flush();
+  const request=p.requests.at(-1);
+  assert.equal(request.action,'exportGraphic');
+  assert.equal(request.payload.requestId,'sheet-2');
+  if(outcome==='cancel')p.run('window.nativeReply('+JSON.stringify({id:request.id,result:{ok:false,cancelled:true}})+')');
+  else await p.reply(request,outcome==='success');
+  assert.equal(await task,outcome==='success');
+  assert.equal(p.run('busy'),false);
+ }
+});

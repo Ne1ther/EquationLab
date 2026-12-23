@@ -9,12 +9,33 @@ const bmpCapitals=new Map();
 for(const [base,exceptions] of [[0xf080,doubleStruckExceptions],[0xf100,scriptExceptions]]){
  for(const [offset,code] of Object.entries(exceptions))bmpCapitals.set(code,base+Number(offset));
 }
-const extraPositions=new Map([
- [0x211d,0xa1],[0x2124,0xa2],[0x2102,0xa3],[0x211a,0xa4],[0x2115,0xa5],
- [0x2026,0x4b],[0x22ef,0x4c],[0x22ee,0x4d],[0x22f1,0x4f],
- [0x210f,0x68],[0x2113,0x6c]
-]);
-export const mtExtraPosition=code=>extraPositions.get(code);
+// MathType 7.8 byte encoders at 944A60 and 944C20. These are character
+// positions, never glyph IDs. In particular Symbol 0x61 denotes alpha.
+const symbolSlots=new Map(),extraSlots=new Map();
+function slots(table,start,characters){
+ for(const [i,ch] of [...characters].entries())table.set(ch.codePointAt(0),start+i);
+}
+slots(symbolSlots,0x20,' !∀#∃%&∍()∗+,−./0123456789:;<=>?');
+slots(symbolSlots,0x40,'≅ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ[∴]⊥_');
+slots(symbolSlots,0x61,'αβχδεϕγηιφκλμνοπθρστυϖωξψζ{|}∼');
+slots(symbolSlots,0xa1,'ϒ′≤⁄∞ƒ♣♦♥♠↔←↑→↓°±″≥×∝∂•÷≠≡≈…');
+slots(symbolSlots,0xbf,'↵ℵℑℜ℘⊗⊕∅∩∪⊃⊇⊄⊂⊆∈∉∠∇®©™∏√⋅¬∧∨⇔⇐⇑⇒⇓⋄〈');
+slots(symbolSlots,0xe5,'∑');
+slots(symbolSlots,0xf1,'〉∫⌠');
+slots(symbolSlots,0xf5,'⌡');
+slots(extraSlots,0x3a,'∼≃⊲≪⊳≫≜≙≐∐ƛ');
+slots(extraSlots,0x49,'∩℧…⋯⋮⋰⋱∥∵∡∢');
+slots(extraSlots,0x55,'∪△□▭▱↗↙');
+slots(extraSlots,0x60,'‵↦↕⇕○⊙≻\ue98fℏ');
+slots(extraSlots,0x6c,'ℓ∓');
+slots(extraSlots,0x6f,'∘≺');
+slots(extraSlots,0xa7,'〚〛');
+slots(extraSlots,0xa1,'ℝℤℂℚℕ');
+export const mathFontPosition=(family,code)=>(family==='Symbol'?symbolSlots:family==='MT Extra'?extraSlots:null)?.get(code);
+// Author only symbols with an unambiguous MT Extra binding. Other slots
+// (for example the set operators) also occur in user-selected Symbol.
+const authoredExtra=new Set([...'ℝℤℂℚℕ…⋯⋮⋱ℏℓ∓≃≪≫⊙∘∥△□∵↦↕'].map(c=>c.codePointAt(0)));
+export const mtExtraPosition=code=>authoredExtra.has(code)?extraSlots.get(code):undefined;
 export function legacyGlyph(code){
  code=bmpCapitals.get(code)??code;
  if(code===0xe98f)return {unicode:0x22c5,latex:'\\centerdot ',font:'MT Extra',encoding:'MTExtra',position:103};
@@ -26,7 +47,7 @@ export function legacyOutline(code,font){
  const legacyFont=/^(Euclid Math (One|Two)|MT Extra)$/i.test(font);
  if(bmpCapitals.has(code))return legacyFont?code:null;
  const privateGlyph=legacyGlyph(code);if(privateGlyph)return privateGlyph.unicode;
- if(legacyFont&&(extraPositions.has(code)||[0x223c,0x2299].includes(code)))return code;
+ if(legacyFont&&(authoredExtra.has(code)||[0x223c,0x2299].includes(code)))return code;
  if(code===0x2016&&/^SimSun$/i.test(font))return code;
  if(code===0xfffd&&/^MT Extra$/i.test(font))return 0x25a1;
  return null;

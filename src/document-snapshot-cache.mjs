@@ -75,7 +75,7 @@ export function estimateSnapshotBytes(value){
 export function createDocumentSnapshotCache({inspect,readTypographyPreset=async()=>null,extractPreviews,maxBytes=64*1024*1024,maxEntries=4,maxFiles=32,maxPreviewBytes=8*1024*1024,maxPreviewEntries=128}={}){
  if(typeof inspect!=='function')throw TypeError('inspect is required');
  if([maxBytes,maxEntries,maxFiles,maxPreviewBytes,maxPreviewEntries].some(value=>!Number.isSafeInteger(value)||value<0))throw TypeError('Invalid cache limits');
- const entries=new Map(),files=new Map(),pendingPaths=new Map(),pendingContent=new Map(),previews=new Map();
+ const entries=new Map(),files=new Map(),pendingPaths=new Map(),pendingContent=new Map(),previews=new Map(),pendingPreviews=new Map();
  let retainedBytes=0,hits=0,misses=0,previewRetainedBytes=0,previewHits=0,previewMisses=0;
  const touch=(key,entry)=>{entries.delete(key);entries.set(key,entry);};
  const rememberFile=(path,id,key,wordBound)=>{
@@ -178,17 +178,39 @@ export function createDocumentSnapshotCache({inspect,readTypographyPreset=async(
   const wordBound=Boolean(binding),id=await fileIdentity(path,wordBound),key=previewKey(contentHash,paths),known=files.get(path);
   // Cached results are usable only when this exact path identity was already
   // bound to the content hash by a stable, hashed read.
-  if(known?.id===id&&known.key===contentHash){const cached=previewHit(key);if(cached)return cached.value;}
-  const bytes=await readStable(path,id,wordBound);
-  if(digest(bytes)!==contentHash)throw Error('Document changed before reading previews');
-  rememberFile(path,id,contentHash,wordBound);
-  // A new path may contain identical bytes and safely reuse an existing batch.
+  async function verifiedBytes(){
+   const bytes=await readStable(path,id,wordBound);
+   if(digest(bytes)!==contentHash)throw Error('Document changed before reading previews');
+   rememberFile(path,id,contentHash,wordBound);
+   return bytes;
+  }
+  // Only previously verified identities can skip the read when joining work.
+  const bytes=known?.id===id&&known.key===contentHash?null:await verifiedBytes();
   const cached=previewHit(key);if(cached)return cached.value;
-  previewMisses++;
-  const result=await extractPreviews(bytes,paths);
-  if(await fileIdentity(path,wordBound)!==id)throw Error('Document changed while reading previews');
-  rememberPreview(key,result);
-  return result;
+  const verify=async()=>{
+   if(await fileIdentity(path,wordBound)!==id)throw Error('Document changed while reading previews');
+  };
+  const extract=async()=>{
+   previewMisses++;
+   const result=await extractPreviews(bytes??await verifiedBytes(),paths);
+   await verify();
+   rememberPreview(key,result);
+   return result;
+  };
+  if(key===null)return extract();
+  const pending=pendingPreviews.get(key);
+  if(pending){
+   const result=await pending;
+   // Clone before yielding to file I/O, while the producer cannot mutate it.
+   let copy;
+   try{copy=copyData(result);}catch{return extract();}
+   await verify();
+   return copy;
+  }
+  const work=extract();
+  pendingPreviews.set(key,work);
+  try{return await work;}
+  finally{pendingPreviews.delete(key);}
  }
  async function getStoredPreviewsForContent(contentHash,imagePaths){
   // The background job has a bound digest, not an arbitrary path. An
@@ -200,5 +222,5 @@ export function createDocumentSnapshotCache({inspect,readTypographyPreset=async(
   }
   return null;
  }
- return {get,getContent,getStoredPreviews,getStoredPreviewsForContent,hasContent:key=>entries.has(key),stats:()=>({entries:entries.size,files:files.size,retainedBytes,hits,misses,pendingPaths:pendingPaths.size,pendingContent:pendingContent.size,previewEntries:previews.size,previewRetainedBytes,previewHits,previewMisses})};
+ return {get,getContent,getStoredPreviews,getStoredPreviewsForContent,hasContent:key=>entries.has(key),stats:()=>({entries:entries.size,files:files.size,retainedBytes,hits,misses,pendingPaths:pendingPaths.size,pendingContent:pendingContent.size,pendingPreviews:pendingPreviews.size,previewEntries:previews.size,previewRetainedBytes,previewHits,previewMisses})};
 }

@@ -1496,6 +1496,12 @@ window.createPowerPointWorkspace = api => {
    if(!matches(editor)||!connected||captureHost!==hostGeneration||result?.identity!==identity||result.ok===false||
       result.hostGeneration!=null&&result.hostGeneration!==captureHost||
       !presentations.some(p=>p.identity===identity&&p.openGeneration===openGeneration&&p.slideCount===target.slideCount)||background&&api.isTypingActive?.())return false;
+   // The last on-disk version cannot confirm a just-saved live equation.
+   if((result.captureFallback||result.snapshotSource==='disk-fallback')&&cachedDeck?.documentIdentity===identity&&
+      cachedDeck.objects.some(row=>row.needsRefresh)){
+    if(!background)api.message(english?'Could not read the live presentation. Refresh the list again.':'未能读取当前演示文稿，请重新刷新目录。',true);
+    return false;
+   }
    const deck={
     host:'powerpoint',
     pptCatalog:true,
@@ -1607,6 +1613,10 @@ window.createPowerPointWorkspace = api => {
   const deck=cachedDeck;
   const obj=deck?.objects?.[index];
   if(!deck||!obj||state.busy||state.outcomeUnknown||pending||capturing())return false;
+  if(obj.needsRefresh){
+   api.message(english?'Refresh the presentation before reopening this equation.':'请刷新演示文稿后再打开这条公式。',true);
+   return false;
+  }
   if(state.wordTicket&&state.draftChanged){
    api.message(english?'Save or cancel your changes to the current PowerPoint equation first.':'当前公式有修改，请先保存回 PowerPoint，再打开其他公式。',true);
    return false;
@@ -1768,15 +1778,24 @@ window.createPowerPointWorkspace = api => {
   if(savedSource.pptDeckSnapshotRevision!==undefined&&savedSource.pptDeckSnapshotRevision!==cachedDeck.snapshotRevision)return null;
   const row=cachedDeck.objects[idx];
   if(savedSource.pptOwnerNativeSha256!==undefined&&row.nativeSha256!==savedSource.pptOwnerNativeSha256)return null;
-  const nextSha=savedNativeSha256||row.nativeSha256;
-  const confirmedImage=thumbnail?.image?.startsWith('data:image/png;base64,')&&(!thumbnail.nativeSha256||thumbnail.nativeSha256===nextSha);
-  const nextImage=confirmedImage?thumbnail.image:nextSha===row.nativeSha256?row.image:null;
+  // The owner hash identifies the pre-save snapshot only. A recovered
+  // acknowledgement without a new hash must not revive its thumbnail.
+  const nextSha=typeof savedNativeSha256==='string'&&/^[0-9a-f]{64}$/.test(savedNativeSha256)?savedNativeSha256:null;
+  const confirmedImage=nextSha&&thumbnail?.image?.startsWith('data:image/png;base64,')&&thumbnail.nativeSha256===nextSha;
+  const nextImage=confirmedImage?thumbnail.image:nextSha&&nextSha===row.nativeSha256?row.image:null;
   if(nextSha&&nextImage)setCachedThumbnail(nextSha,nextImage);
+  if(!nextSha){
+   cachedDeck.stale=true;
+   resetRefresh(cachedDeck);
+   cachedDeck.thumbnailQueue.delete(idx);
+   cachedDeck.thumbnailUpdates.delete(idx);
+  }
   cachedDeck.objects[idx]={
    ...row,
    latex:savedLatex??row.latex,
    nativeSha256:nextSha,
-   savedAfterCapture:row.savedAfterCapture||nextSha!==row.nativeSha256,
+   needsRefresh:!nextSha,
+   savedAfterCapture:!nextSha||row.savedAfterCapture||nextSha!==row.nativeSha256,
    image:nextImage,
   };
   cachedDeck.retainedSelectedIndex=idx;

@@ -10,9 +10,9 @@
   const wrap=field.closest('.math-wrap'),rail=wrap.parentElement.querySelector('.equation-scrollbar');let effectiveZoom=maximum,frame=null,content=null,lastRailHidden=null,lastRailWidth='';
   const emptyHint=wrap.parentElement.querySelector('.editor-empty-hint');
   const verticalPadding=style=>parseFloat(style.paddingTop)+parseFloat(style.paddingBottom);
-  function apply(zoom){
-   if(zoom===effectiveZoom)return;
-   effectiveZoom=zoom;field.style.setProperty('--formula-size',zoom*pixelsPerPercent+'px');onScaleChange();
+  let railFrame=null;
+  function scheduleRail(){
+   if(railFrame===null)railFrame=requestAnimationFrame(()=>{railFrame=null;syncRail();});
   }
   function mirrorScroll(){
    if(content&&!rail.hidden&&Math.abs(rail.scrollLeft-content.scrollLeft)>.5)rail.scrollLeft=content.scrollLeft;
@@ -21,11 +21,18 @@
    if(!content)return;
    const overflow=Math.max(0,content.scrollWidth-content.clientWidth);
    const hide=overflow<2;
+   const revealing=rail.hidden&&!hide,railWidth=hide?0:rail.clientWidth;
+   const scrollLeft=content.scrollLeft,previousLeft=rail.scrollLeft;
    if(hide!==lastRailHidden){rail.hidden=hide;lastRailHidden=hide;}
    if(!hide){
-    const width=(rail.clientWidth+overflow)+'px';
+    if(!railWidth){
+     // A hidden scrollbar has no layout box until the next frame.
+     if(revealing)scheduleRail();
+     return;
+    }
+    const width=(railWidth+overflow)+'px';
     if(width!==lastRailWidth){rail.firstElementChild.style.width=width;lastRailWidth=width;}
-    mirrorScroll();
+    if(Math.abs(previousLeft-scrollLeft)>.5)rail.scrollLeft=scrollLeft;
    }
   }
   rail.addEventListener('scroll',()=>{if(content&&Math.abs(content.scrollLeft-rail.scrollLeft)>.5)content.scrollLeft=rail.scrollLeft;},{passive:true});
@@ -36,39 +43,33 @@
   },{passive:false});
   function measure(){
     const hasFormula=!!field.value.trim();
-    if(emptyHint&&emptyHint.hidden!==(field.readOnly||hasFormula))emptyHint.hidden=field.readOnly||hasFormula;
     const nextContent=field.shadowRoot?.querySelector('[part=content]');
     if(nextContent!==content){
      content?.removeEventListener?.('scroll',mirrorScroll);
      content=nextContent;content?.addEventListener('scroll',mirrorScroll,{passive:true});
     }
-    const selected=getZoom();if(selected){apply(selected);syncRail();return;}
-    const base=content?.querySelector('.ML__base');
-    if(!content||!base||!hasFormula){apply(maximum);syncRail();return;}
-    // Measure at a fixed font size so em padding and subpixel rounding
-    // cannot feed the last applied zoom back into the next fit.
-    const adjusted=effectiveZoom!==maximum,property='--formula-size';
-    const previous=adjusted?field.style.getPropertyValue(property):'';
-    if(adjusted)field.style.setProperty(property,maximum*pixelsPerPercent+'px');
-    let zoom,measured=false;
-    try{
+    const selected=getZoom(),base=!selected&&hasFormula&&content?.querySelector('.ML__base');
+    let zoom=selected||maximum;
+    if(base){
+     // The base and content padding scale together. Read them at the
+     // actual rendered size and keep the fixed viewport padding separate.
      const box=base.getBoundingClientRect();
+     const fieldStyle=getComputedStyle(field),style=getComputedStyle(content);
+     const current=parseFloat(fieldStyle.fontSize)/pixelsPerPercent||effectiveZoom;
      const width=Math.max(1,content.clientWidth-12);
-     const height=Math.max(1,wrap.clientHeight-verticalPadding(getComputedStyle(wrap))-verticalPadding(getComputedStyle(field))-12);
-     const style=getComputedStyle(content);
-     zoom=fittedZoom(width,height,box.width+parseFloat(style.paddingLeft)+parseFloat(style.paddingRight),box.height+verticalPadding(style),maximum);
-     measured=true;
-    }finally{
-     // Restore before the frame is drawn if measurement failed or zoom is unchanged.
-     if(adjusted&&(!measured||zoom===effectiveZoom)){
-      if(previous)field.style.setProperty(property,previous);
-      else field.style.removeProperty(property);
-     }
+     const height=Math.max(1,wrap.clientHeight-verticalPadding(getComputedStyle(wrap))-verticalPadding(fieldStyle)-12);
+     const contentWidth=box.width+parseFloat(style.paddingLeft)+parseFloat(style.paddingRight);
+     const contentHeight=box.height+verticalPadding(style);
+     zoom=fittedZoom(width,height,contentWidth,contentHeight,current);
+     // A fractional-pixel rounding change at the exact fit boundary
+     // should not oscillate the font and ruler by one percent.
+     if(effectiveZoom<=maximum&&zoom===effectiveZoom-1&&contentWidth<=width+.5&&contentHeight<=height+.5)zoom=effectiveZoom;
     }
-    if(adjusted&&zoom===maximum&&effectiveZoom!==maximum){
-     effectiveZoom=maximum;onScaleChange();
-    }else apply(zoom);
-    syncRail();
+    if(zoom!==effectiveZoom){
+     effectiveZoom=zoom;field.style.setProperty('--formula-size',zoom*pixelsPerPercent+'px');
+     onScaleChange();scheduleRail();
+    }else syncRail();
+    if(emptyHint&&emptyHint.hidden!==(field.readOnly||hasFormula))emptyHint.hidden=field.readOnly||hasFormula;
   }
   function refresh(){
    if(frame!==null)return;
@@ -77,7 +78,8 @@
   function reveal(){
    if(!window.editorIsComposing?.())window.flushEquationMathfieldRender?.(field);
    if(frame!==null)cancelAnimationFrame(frame);
-   frame=null;
+   if(railFrame!==null)cancelAnimationFrame(railFrame);
+   frame=railFrame=null;
    measure();
   }
   // WebKit can pause its process while the retained native window is hidden.

@@ -25,7 +25,7 @@ const transaction = {
 const formula = object({ latex, mode, compactInline }, ['latex']);
 const edit = object({
   index, nativeSha256: hash('Native hash for this index from the same inspection.'), latex, compactInline,
-}, ['index', 'nativeSha256', 'latex']);
+}, ['index', 'nativeSha256']);
 const counter = { type: 'integer', minimum: 1, maximum: 32767 };
 
 function tool(command, suffix, description, properties, required) {
@@ -54,7 +54,7 @@ const tools = [
     out, mode, preset, compactInline,
     formulas: { type: 'array', minItems: 1, maxItems: 500, items: { oneOf: [latex, formula] } },
   }, ['out', 'formulas']),
-  tool('edit', 'edit_docx', 'Replace formulas in a new DOCX. Bind the source and every edit to one inspection.', {
+  tool('edit', 'edit_docx', 'Replace formulas or change compactInline in a new DOCX. Bind the source and every edit to one inspection.', {
     input, out, sourceSha256, edits: { type: 'array', minItems: 1, items: edit },
   }, ['input', 'out', 'sourceSha256', 'edits']),
   tool('format', 'format_docx', 'Preflight or write typography and inline padding changes. Choose at least one change.', {
@@ -119,7 +119,39 @@ function toolResult(protocol, data) {
   };
 }
 
-function session() {
+// A single writer preserves publication order even with case or symlink
+// aliases. File reads see preceding writes. Formula checks need no file fence.
+function toolQueue() {
+  let writing = Promise.resolve(), readers = 0, pending = 0;
+  const waiting = [];
+  async function read(task) {
+    if (readers < 3) readers++;
+    else await new Promise(resolve => waiting.push(resolve));
+    try { return await task(); }
+    finally {
+      if (waiting.length) waiting.shift()();
+      else readers--;
+    }
+  }
+  return {
+    get pending() { return pending; },
+    run(command, args) {
+      pending++;
+      const task = () => execute(command, args);
+      let work;
+      if (command === 'validate' || command === 'doctor') work = read(task);
+      else if (command === 'inspect' || command === 'audit' || args.dryRun) {
+        work = writing.then(() => read(task));
+      } else {
+        work = writing.then(task);
+        writing = work.then(() => {}, () => {});
+      }
+      return work.finally(() => pending--);
+    },
+  };
+}
+
+function session(queue) {
   let protocol;
   async function request(message) {
     if (!isObject(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
@@ -161,8 +193,11 @@ function session() {
     if (['format', 'number'].includes(selected.command) && !args.dryRun && !args.out) {
       return invalid('Give an unused out path or set dryRun to true.');
     }
+    if (selected.command === 'edit' && args.edits.some(item => item.latex === undefined && item.compactInline === undefined)) {
+      return invalid('Each edit needs latex or compactInline.');
+    }
     try {
-      return result(toolResult(protocol, await execute(selected.command, args)));
+      return result(toolResult(protocol, await queue.run(selected.command, args)));
     } catch (cause) {
       const problem = { ok: false, error: cause.message, exitCode: cause.exitCode ?? 1 };
       if (/Native hash|Source changed/i.test(cause.message)) {
@@ -236,9 +271,22 @@ async function* frames(input) {
 }
 
 export async function startMcpServer({ input = process.stdin, output = process.stdout } = {}) {
-  const dispatch = session();
+  const queue = toolQueue(), dispatch = session(queue);
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  // Serialize calls so later inspections see all preceding writes on the same connection.
+  // Keep normal tool replies in request order for line-oriented clients.
+  // A ping or tools/list can bypass unfinished calls. Serialize whole frames
+  // at the stream boundary, including Content-Length and drain handling.
+  let outputTail = Promise.resolve(), ordered = Promise.resolve();
+  const outstanding = new Set();
+  function publish(reply, framed) {
+    if (!reply) return;
+    outputTail = outputTail.then(async () => {
+      const body = JSON.stringify(reply);
+      const line = framed ? 'Content-Length: ' + Buffer.byteLength(body) + '\r\n\r\n' + body : body + '\n';
+      if (!output.write(line)) await once(output, 'drain');
+    });
+    return outputTail;
+  }
   for await (const { bytes, framed, error } of frames(input)) {
     let message, reply;
     if (error) reply = failure(null, -32700, error);
@@ -249,12 +297,22 @@ export async function startMcpServer({ input = process.stdin, output = process.s
         reply = failure(null, -32700, 'Parse error. Supply valid UTF-8 JSON.');
       }
     }
-    if (!reply) reply = await dispatch(message);
-    if (!reply) continue;
-    const body = JSON.stringify(reply);
-    const line = framed ? 'Content-Length: ' + Buffer.byteLength(body) + '\r\n\r\n' + body : body + '\n';
-    if (!output.write(line)) await once(output, 'drain');
+    const control = ['initialize', 'ping', 'tools/list'].includes(message?.method);
+    // Bound queued frames and results without making a control request wait
+    // behind a full set of ordinary calls.
+    if (!control && outstanding.size >= 16) await Promise.race(outstanding);
+    const response = reply ?? dispatch(message);
+    if (control || (!queue.pending && !outstanding.size)) {
+      await publish(await response, framed);
+      continue;
+    }
+    const sent = ordered = ordered.then(() => response).then(value => publish(value, framed));
+    outstanding.add(sent);
+    sent.then(() => outstanding.delete(sent), () => outstanding.delete(sent));
+    if (Array.isArray(message)) await sent;
   }
+  await ordered;
+  await outputTail;
 }
 
 if (await isMainModule(import.meta.url)) await startMcpServer();

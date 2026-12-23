@@ -28,11 +28,11 @@ if (values.help) {
 const engineFiles = [
   'cli-entry.mjs', 'cli.mjs', 'headless-cli.mjs', 'mcp-server.mjs', 'connection-diagnostics.mjs',
   'compound-storage.mjs', 'document-audit.mjs', 'document-geometry.mjs', 'document-numbering-plan.mjs',
-  'document-typography.mjs', 'document.mjs', 'eqp.mjs', 'font-renderer.mjs', 'formula-diagnostics.mjs',
+  'document-relations.mjs', 'document-typography.mjs', 'document.mjs', 'eqp.mjs', 'font-renderer.mjs', 'formula-diagnostics.mjs',
   'integral-templates.mjs', 'layout.mjs', 'legacy-glyphs.mjs', 'native-dimensions.mjs', 'native-layout.mjs',
   'native-spacing-tables.json', 'native-template-pieces.json', 'native-text-fonts.mjs', 'native.mjs',
   'new-formula.mjs', 'outline-clearance.mjs', 'ppt-document.mjs', 'preview-images.mjs', 'public-latex.mjs',
-  'radical-contour.mjs', 'resources/ole-template.json', 'stix-fences.json', 'stix-integrals.json',
+  'radical-contour.mjs', 'render-context.mjs', 'resources/ole-template.json', 'stix-fences.json', 'stix-integrals.json',
   'template-catalog.json', 'typography-native.mjs', 'vector-eps.mjs', 'vector-pdf.mjs', 'version.mjs', 'word-preview.mjs'
 ];
 
@@ -108,7 +108,7 @@ async function installSources(stage, portable) {
       await copyFile(source, target);
     }
   }
-  if (portable) await writeFile(join(stage, 'src/portable-renderer.mjs'), portableSource);
+  if (portable) await copyFile(join(root, 'packaging/portable-renderer.mjs'), join(stage, 'src/portable-renderer.mjs'));
   for (const path of ['assets/fonts', 'assets/licenses', 'skills/equation-lab', 'LICENSE', 'THIRD_PARTY_NOTICES.md']) {
     await cp(join(root, path), join(stage, path), {recursive: true, filter: file => !/[\\/]\.[^\\/]*$/.test(file)});
   }
@@ -121,7 +121,7 @@ async function installSources(stage, portable) {
 
 // Test the extracted archive, with no checkout working directory, user Skill,
 // NODE_PATH, NODE_OPTIONS, or inherited path to an installed Equation Lab.
-async function verify(dir, cwd, version) {
+async function verify(dir, cwd, version, portable) {
   const entry = join(dir, 'bin/equationlab');
   const env = {HOME: cwd, USERPROFILE: cwd, PATH: dirname(process.execPath)};
   if (windows) env.SystemRoot = process.env.SystemRoot;
@@ -136,22 +136,71 @@ async function verify(dir, cwd, version) {
   const formula = 'x+1';
   const validated = run(['validate', '--latex', formula]);
   assert.ok(validated.ok && validated.widthPt > 0 && validated.heightPt > 0 && /^[a-f0-9]{64}$/.test(validated.nativeSha256));
-  run(['create', '--latex', formula, '--out', 'sample.docx']);
+  const created = run(['create', '--latex', formula, '--out', 'sample.docx']);
   const inspected = run(['inspect', 'sample.docx']);
   assert.equal(inspected.equationCount, 1);
   assert.equal(inspected.equations[0].latex, formula);
   assert.equal(inspected.equations[0].nativeSha256, validated.nativeSha256);
   // Preview warnings must not turn every portable typography target into a skip.
-  run(['format', 'sample.docx', '--preset', 'ieee', '--out', 'formatted.docx']);
+  const format = run(['format', 'sample.docx', '--preset', 'ieee', '--out', 'formatted.docx']);
   const formatted = run(['inspect', 'formatted.docx']);
   const nativeHash = formatted.equations[0].nativeSha256;
   assert.notEqual(nativeHash, validated.nativeSha256);
-  run(['edit', 'formatted.docx', '--index', '0', '--sha', nativeHash, '--latex', 'x+2', '--out', 'edited.docx']);
+  const edited = run(['edit', 'formatted.docx', '--index', '0', '--sha', nativeHash, '--latex', 'x+2', '--out', 'edited.docx']);
   assert.equal(run(['inspect', 'edited.docx']).equations[0].latex, 'x+2');
+  const checks = ['doctor', 'validate', 'create', 'inspect', 'format', 'edit'];
+  if (portable) {
+    const plan = run(['format', 'sample.docx', '--preset', 'ieee', '--dry-run']);
+    const {previewNotice} = validated;
+    assert.match(previewNotice, /Portable MathJax/);
+    for (const result of [created, format, plan]) {
+      assert.deepEqual(result.previewNotices, [{index:0, previewNotice}]);
+    }
+    assert.equal(edited.results[0].previewNotice, previewNotice);
+    assert.equal(plan.targets[0].previewNotice, previewNotice);
+    assert.equal(plan.targets[0].status, 'ready');
+    checks.push('previewNotices');
+  }
   for (const [type, prefix] of [['png', '89504e470d0a1a0a'], ['pdf', '255044462d'], ['svg', '3c737667'], ['eps', '252150532d41646f6265']]) {
     const file = 'equation.' + type;
-    run(['render', '--latex', formula, '--out', file]);
-    assert.ok((await readFile(join(cwd, file))).toString('hex').startsWith(prefix), 'Bad ' + type + ' signature');
+    const result = run(['render', '--latex', formula, '--out', file]);
+    const bytes = await readFile(join(cwd, file));
+    assert.ok(bytes.toString('hex', 0, prefix.length/2) === prefix, 'Bad ' + type + ' signature');
+    if (type === 'png') {
+      assert.equal(result.pixelWidth, bytes.readUInt32BE(16));
+      assert.equal(result.pixelHeight, bytes.readUInt32BE(20));
+      assert.equal(result.dpi, 300);
+    }
+    checks.push('render.' + type);
+  }
+  const styled = '\\mtfont{Helvetica}{1}{\\sin x}+\\mtslot{10}{\\operatorname{rank}y}+\\mtslot{2}{\\sin x}' +
+    '+\\mathsf{\\text{abc}}+\\mathtt{\\text{abc}}';
+  const styledValidation = run(['validate', '--latex', styled]);
+  assert.equal(styledValidation.roundtripLatex, styled);
+  checks.push('validate.localStyles');
+  const painted = '\\textcolor{#ff0000}{\\boxed{\\cancel{x}}}';
+  const paint = run(['render', '--latex', painted, '--background', '#00ff00', '--out', 'paint.pdf']);
+  assert.equal(paint.background, '#00ff00');
+  if (portable) {
+    const pdf = await readFile(join(cwd, 'paint.pdf'), 'ascii');
+    assert.match(pdf, /0\.000000 1\.000000 0\.000000 rg\n0 0 [\d.]+ [\d.]+ re f/);
+    assert.match(pdf, /1\.000000 0\.000000 0\.000000 rg/);
+    assert.equal(pdf.match(/1\.000000 0\.000000 0\.000000 RG/g)?.length, 2);
+    assert.doesNotMatch(pdf, /\/Subtype\s*\/Image/);
+  }
+  checks.push('render.pdf.colorBoxCancelBackground');
+  if (portable) {
+    // Exceed 32 MP at the requested scale and compare the report to IHDR.
+    const large = '\\frac{' + 'x'.repeat(34) + '}{x}';
+    const png = run(['render', '--latex', large, '--size', '96', '--dpi', '1200', '--out', 'large.png']);
+    const bytes = await readFile(join(cwd, 'large.png'));
+    assert.equal(png.pixelWidth, bytes.readUInt32BE(16));
+    assert.equal(png.pixelHeight, bytes.readUInt32BE(20));
+    assert.ok(png.pixelWidth * png.pixelHeight <= 32000000);
+    assert.ok(png.dpi > 0 && png.dpi < 1200);
+    assert.equal(png.scale, Math.sqrt(31000000 / (png.widthPt * png.heightPt)));
+    assert.equal(png.dpi, Math.round(72 * png.scale));
+    checks.push('render.png.downsample');
   }
   const request = {jsonrpc: '2.0', id: 1, method: 'initialize', params: {
     protocolVersion: '2025-06-18', capabilities: {}, clientInfo: {name: 'bundle-check', version}
@@ -161,7 +210,7 @@ async function verify(dir, cwd, version) {
   assert.equal(reply.id, 1);
   assert.equal(reply.result.protocolVersion, request.params.protocolVersion);
   assert.ok(reply.result.capabilities.tools);
-  return ['doctor', 'validate', 'create', 'inspect', 'format', 'edit', 'render.svg', 'render.png', 'render.pdf', 'mcp.initialize'];
+  return [...checks, 'mcp.initialize'];
 }
 
 async function build() {
@@ -183,7 +232,7 @@ async function build() {
       version, node: '>=20 (external runtime)', platform: process.platform, arch: process.arch,
       renderer: portable ? 'mathjax-fallback' : 'EquationFontMetrics',
       preview: portable
-        ? 'MathJax outlines, resvg WebAssembly PNG and monochrome vector PDF. Approximate typography and spacing. Glyphs requiring system fonts and some MathType extensions are unsupported.'
+        ? 'MathJax outlines, resvg WebAssembly PNG and RGB vector PDF. Approximate typography and spacing. Glyphs requiring system fonts and some MathType extensions are unsupported.'
         : 'Requires compatible macOS and installed fonts. Build with --portable for other platforms.',
       scope: 'Saved DOCX copies and read-only PPTX inspection. No live Office integration or GUI. No Office round-trip guarantee.'
     };
@@ -193,7 +242,7 @@ async function build() {
     const check = join(scratch, 'verify');
     await mkdir(check);
     execFileSync('tar', ['-xzf', join(scratch, archive)], {cwd: check});
-    const checks = await verify(join(check, name), check, version);
+    const checks = await verify(join(check, name), check, version, portable);
     const report = {...support, testedNode: process.version, checks, directory: name, archive,
       sha256: createHash('sha256').update(await readFile(join(scratch, archive))).digest('hex')};
     await cp(stage, join(output, name), {recursive: true, errorOnExist: true, force: false});
@@ -204,150 +253,5 @@ async function build() {
     await rm(scratch, {recursive: true, force: true});
   }
 }
-
-// This small adapter exists only in portable packages. The native renderer is
-// kept byte-for-byte intact. Its baseline helper is pure and starts no process.
-const portableSource = String.raw`import {readFile} from 'node:fs/promises';
-import {createRequire} from 'node:module';
-import {mathjax} from 'mathjax-full/js/mathjax.js';
-import {TeX} from 'mathjax-full/js/input/tex.js';
-import {SVG} from 'mathjax-full/js/output/svg.js';
-import {liteAdaptor} from 'mathjax-full/js/adaptors/liteAdaptor.js';
-import {RegisterHTMLHandler} from 'mathjax-full/js/handlers/html.js';
-import {AllPackages} from 'mathjax-full/js/input/tex/AllPackages.js';
-import {initWasm, Resvg} from '@resvg/resvg-wasm';
-import {inspectOle, nativePreviewLatex} from './native.mjs';
-import {publicEquationLatex} from './public-latex.mjs';
-import {nativeDimension32} from './native-dimensions.mjs';
-import {readTypography} from './typography-native.mjs';
-import {parseVectorSvg, vectorInkBounds, vectorPdfRequest} from './vector-pdf.mjs';
-import {renderVectorEps} from './vector-eps.mjs';
-export {alignWordPreviewBaseline, GRAPHIC_FORMATS, normalizeGraphicFormat, normalizeGraphicBackground, applySvgBackground} from './font-renderer.mjs';
-
-const adaptor = liteAdaptor();
-RegisterHTMLHandler(adaptor);
-const packages = AllPackages.filter(p => !['noerrors', 'noundefined', 'html', 'require', 'autoload'].includes(p));
-const math = mathjax.document('', {InputJax: new TeX({packages}), OutputJax: new SVG({fontCache: 'none'})});
-let wasm;
-export async function rasterizeNativeSvg(svg, width, height, {scale = 8, maxWidth, maxHeight} = {}) {
-  if (!(scale > 0 && scale <= 8)) throw Error('Invalid raster scale');
-  scale = Math.min(scale, (maxWidth ?? Infinity) / width, (maxHeight ?? Infinity) / height);
-  if (Math.ceil(width * scale) * Math.ceil(height * scale) > 32000000) scale = Math.sqrt(31000000 / (width * height));
-  const w = Math.ceil(width * scale), h = Math.ceil(height * scale);
-  if (!(w > 0 && h > 0 && w * h <= 32000000)) throw Error('Invalid raster dimensions');
-  await (wasm ??= initWasm(readFile(createRequire(import.meta.url).resolve('@resvg/resvg-wasm/index_bg.wasm'))));
-  const source = svg.replace(/width="[^"]+"/, 'width="' + w + '"').replace(/height="[^"]+"/, 'height="' + h + '"');
-  const renderer = new Resvg(source, {font: {loadSystemFonts: false}});
-  let image;
-  try {
-    image = renderer.render();
-    if (image.width !== w || image.height !== h) throw Error('Incorrect portable raster dimensions');
-    return Buffer.from(image.asPng());
-  } finally {
-    image?.free();
-    renderer.free();
-  }
-}
-
-export async function renderNative(ole, {raster = true, compactInline = false, ...options} = {}) {
-  const record = inspectOle(ole);
-  const raw = nativePreviewLatex(record.parsed);
-  if (raw.includes('\\mtmissing')) throw Error('Unmapped MathType glyph. Preserve the original file.');
-  const latex = publicEquationLatex(raw);
-  const fullSize = nativeDimension32(readTypography(ole, record).sizes[0]) / 32;
-  if (fullSize < 2 || fullSize > 127 || latex.length > 20000) throw Error('Unsupported size or formula length');
-  const wrapper = adaptor.outerHTML(math.convert(latex, {display: false}));
-  if (/data-mjx-error|<text\b/.test(wrapper)) {
-    throw Error('Missing portable MathJax outline or unsupported formula. Try the macOS renderer.');
-  }
-  let svg = wrapper.slice(wrapper.indexOf('<svg'), wrapper.indexOf('</svg>') + 6);
-  const parsed = parseVectorSvg(svg);
-  const [x, y, w, h] = parsed.viewBox;
-  const [l, t, r, b] = vectorInkBounds(parsed) ?? [x, y, x + w, y + h];
-  const unit = fullSize / 1000, padX = compactInline ? 1 : 2, padY = compactInline ? 0.5 : 2;
-  const left = (compactInline ? l : Math.min(l, x)) * unit - padX;
-  const right = (compactInline ? r : Math.max(r, x + w)) * unit + padX;
-  const ascent = Math.max(0, -(compactInline ? t : Math.min(t, y)) * unit) + padY;
-  const depth = Math.max(0, (compactInline ? b : Math.max(b, y + h)) * unit) + padY;
-  const width = Math.max(2, right - left), height = Math.max(2, ascent + depth);
-  if (!(width <= 10000 && height <= 10000 && width * height * 16 <= 32000000)) throw Error('Formula preview too large');
-  const box = [left, -ascent, width, height].map(n => n / unit).join(' ');
-  svg = svg.replace(/viewBox="[^"]+"/, 'viewBox="' + box + '"')
-    .replace(/width="[^"]+"/, 'width="' + width + 'pt"').replace(/height="[^"]+"/, 'height="' + height + 'pt"')
-    .replace(/style="vertical-align:[^"]+"/, 'style="vertical-align: -' + depth + 'pt"');
-  const png = raster ? await rasterizeNativeSvg(svg, width, height, options) : undefined;
-  return {svg, png, width, height, depth, fullSize, faces: [], sizeSource: 'native', warnings: [],
-    previewNotice: 'Portable MathJax preview approximates native fonts, spacing and local formatting.'};
-}
-
-// MathJax emits monochrome closed outlines. Translate the same bounded paths
-// to a one-page vector PDF. Reject unsupported paint instead of losing strokes.
-export async function nativePdf(ole, options = {}) {
-  const {svg, width, height} = await renderNative(ole, {...options, raster: false});
-  const {vector, viewBox: [x, y, w, h]} = vectorPdfRequest(svg, width, height);
-  const nums = values => values.map(n => n.toFixed(6)).join(' ');
-  let stream = nums([width/w, 0, 0, -height/h, -x*width/w, height+y*height/h]) + ' cm\n';
-  for (const {matrix, commands, fill, stroke, strokeWidth, clips} of vector) {
-    if (fill !== '#000000' || (stroke !== 'none' && strokeWidth > 0) || clips.length) {
-      throw Error('Unsupported portable PDF paint. Export SVG or PNG instead.');
-    }
-    stream += 'q ' + nums(matrix) + ' cm\n';
-    let px = 0, py = 0;
-    for (const {op, values} of commands) {
-      if (op === 'Z') { stream += 'h\n'; continue; }
-      const [a, b, c, d] = values;
-      if (op === 'Q') {
-        stream += nums([(px+2*a)/3, (py+2*b)/3, (c+2*a)/3, (d+2*b)/3, c, d]) + ' c\n';
-      } else stream += nums(values) + ' ' + op.toLowerCase() + '\n';
-      [px, py] = values.slice(-2);
-    }
-    stream += 'f Q\n';
-  }
-  const objects = [
-    '<< /Type /Catalog /Pages 2 0 R >>',
-    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-    '<< /Type /Page /Parent 2 0 R /Resources << >> /Contents 4 0 R /MediaBox [0 0 ' + nums([width, height]) + '] >>',
-    '<< /Length ' + stream.length + ' >>\nstream\n' + stream + 'endstream'
-  ];
-  // All tokens are ASCII, so string lengths equal byte offsets.
-  let file = '%PDF-1.4\n', index = 'xref\n0 5\n0000000000 65535 f \n';
-  for (const [id, object] of objects.entries()) {
-    index += String(file.length).padStart(10, '0') + ' 00000 n \n';
-    file += (id + 1) + ' 0 obj\n' + object + '\nendobj\n';
-  }
-  file += index + 'trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n' + file.length + '\n%%EOF\n';
-  return {pdf: Buffer.from(file).toString('base64'), width: Math.round(width*2540/72), height: Math.round(height*2540/72)};
-}
-
-export async function exportNativeGraphic(ole, {format = 'svg', dpi = 300, background, quality = 0.95, compactInline = false} = {}) {
-  const {normalizeGraphicFormat, normalizeGraphicBackground, applySvgBackground} = await import('./font-renderer.mjs');
-  const normalizedFormat = normalizeGraphicFormat(format);
-  if (!normalizedFormat) throw Error('未知图像格式');
-  const effectiveBackground = normalizeGraphicBackground(background, normalizedFormat);
-  if (normalizedFormat === 'tiff' || normalizedFormat === 'jpeg') {
-    throw Error(normalizedFormat.toUpperCase() + ' export requires the macOS EquationFontMetrics renderer. Use svg, eps, pdf or png in portable mode.');
-  }
-  const rendered = await renderNative(ole, {raster: false, compactInline});
-  const {width, height, depth, warnings, previewNotice} = rendered;
-  if (normalizedFormat === 'svg') {
-    const svg = applySvgBackground(rendered.svg, effectiveBackground);
-    return {format: 'svg', bytes: Buffer.from(svg, 'utf8'), svg, width, height, depth, warnings, previewNotice, background: effectiveBackground};
-  }
-  if (normalizedFormat === 'eps') {
-    const req = vectorPdfRequest(rendered.svg, width, height);
-    const eps = renderVectorEps(req, {background: effectiveBackground});
-    return {format: 'eps', bytes: Buffer.from(eps, 'ascii'), eps, width, height, depth, warnings, previewNotice, background: effectiveBackground};
-  }
-  if (normalizedFormat === 'pdf') {
-    const pdf = Buffer.from((await nativePdf(ole, {compactInline})).pdf, 'base64');
-    return {format: 'pdf', bytes: pdf, width, height, depth, warnings, previewNotice, background: effectiveBackground};
-  }
-  if (!Number.isInteger(dpi) || dpi < 1 || dpi > 576) throw Error('Use an integer DPI between 1 and 576 in portable mode');
-  const svg = applySvgBackground(rendered.svg, effectiveBackground);
-  const scale = dpi / 72;
-  const png = await rasterizeNativeSvg(svg, width, height, {scale});
-  return {format: 'png', bytes: png, width, height, depth, warnings, previewNotice, pixelWidth: Math.ceil(width * scale), pixelHeight: Math.ceil(height * scale), dpi, background: effectiveBackground};
-}
-`;
 
 await build();

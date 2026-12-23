@@ -24,6 +24,20 @@ struct HorizontalStripEdgeFade: Equatable {
     }
 }
 
+struct HorizontalStripIndicators: Equatable {
+    static let controlsWidth: CGFloat = 58
+    let overflow: Bool
+    let edgeFade: HorizontalStripEdgeFade
+
+    init(content: CGRect = .zero, availableWidth: CGFloat = 0) {
+        overflow = content.width > availableWidth + 1
+        edgeFade = overflow
+            ? .resolve(contentMinX: content.minX, contentMaxX: content.maxX,
+                       viewportWidth: availableWidth - Self.controlsWidth)
+            : HorizontalStripEdgeFade(leadingWidth: 0, trailingWidth: 0)
+    }
+}
+
 enum HorizontalWheelDecision: Equatable {
     case ignore
     case passThroughToNative
@@ -206,23 +220,20 @@ struct HorizontalToolStrip<Item: Identifiable, Content: View>: View {
     @ViewBuilder let content: (Item) -> Content
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var scrollHandle = HorizontalScrollHandle()
-    @State private var bounds = CGRect.zero
+    @State private var indicators = HorizontalStripIndicators()
     @State private var space = UUID()
 
     var body: some View {
         GeometryReader { geometry in
-            let overflow = bounds.width > geometry.size.width + 1
-            let viewport = geometry.size.width - (overflow ? 58 : 0)
-            let edgeFade = HorizontalStripEdgeFade.resolve(
-                contentMinX: bounds.minX,
-                contentMaxX: bounds.maxX,
-                viewportWidth: viewport
-            )
+            let availableWidth = geometry.size.width
+            let overflow = indicators.overflow
+            let viewport = availableWidth - (overflow ? HorizontalStripIndicators.controlsWidth : 0)
+            let edgeFade = indicators.edgeFade
             ScrollViewReader { proxy in
                 HStack(spacing: 5) {
                     if overflow {
                         pageButton(-1, viewport: viewport)
-                            .disabled(bounds.minX >= -1)
+                            .disabled(edgeFade.leadingWidth == 0)
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: spacing) {
@@ -233,9 +244,13 @@ struct HorizontalToolStrip<Item: Identifiable, Content: View>: View {
                             ZStack {
                                 HorizontalWheelBridge(handle: scrollHandle)
                                 GeometryReader { contentGeometry in
-                                    let rect = contentGeometry.frame(in: .named(space))
-                                    Color.clear.onAppear { updateBounds(rect) }
-                                        .onChange(of: rect) { _, value in updateBounds(value) }
+                                    let next = HorizontalStripIndicators(
+                                        content: contentGeometry.frame(in: .named(space)),
+                                        availableWidth: availableWidth
+                                    )
+                                    Color.clear.onChange(of: next, initial: true) { _, value in
+                                        if indicators != value { indicators = value }
+                                    }
                                 }
                             }
                         }
@@ -261,7 +276,7 @@ struct HorizontalToolStrip<Item: Identifiable, Content: View>: View {
                     }
                     if overflow {
                         pageButton(1, viewport: viewport)
-                            .disabled(bounds.maxX <= viewport + 1)
+                            .disabled(edgeFade.trailingWidth == 0)
                     }
                 }
                 .onChange(of: items.map(\.id)) { _, ids in
@@ -273,20 +288,14 @@ struct HorizontalToolStrip<Item: Identifiable, Content: View>: View {
                     // already visible category must not shift the entire row.
                     if let id { proxy.scrollTo(id) }
                 }
-                .onChange(of: geometry.size.width) { _, _ in
-                    if !overflow, let first = items.first?.id {
+                .onChange(of: overflow) { _, overflowing in
+                    if !overflowing, let first = items.first?.id {
                         scrollHandle.resetToLeading()
                         proxy.scrollTo(first, anchor: .leading)
                     }
                 }
             }
         }.frame(height: height)
-    }
-
-    private func updateBounds(_ next: CGRect) {
-        if abs(bounds.minX - next.minX) > 0.5 || abs(bounds.width - next.width) > 0.5 {
-            bounds = next
-        }
     }
 
     private func pageButton(_ direction: Int, viewport: CGFloat) -> some View {

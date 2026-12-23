@@ -68,6 +68,27 @@ final class WorkbenchInteractionTests: XCTestCase {
         XCTAssertNil(results.firstEnabledMatch(commandAvailable: { _ in true }, letterAvailable: { _ in true }, canInsertTemplates: true))
     }
 
+    func testMathFontStatusIgnoresSubstitutionAndReusesDetectedNamesAcrossLanguages() {
+        let fallback = MathFontStatus { _ in "Symbol" }
+        XCTAssertTrue(fallback.families.isEmpty)
+        XCTAssertTrue(InterfaceLanguage.simplifiedChinese.mathFontStatus(fallback.families).contains("开源 STIX Two Math"))
+        XCTAssertTrue(InterfaceLanguage.english.mathFontStatus(fallback.families).contains("system fonts"))
+
+        var requests: [String] = []
+        let installed = MathFontStatus { name in
+            requests.append(name)
+            return name == "Euclid" ? "Times New Roman" : name.lowercased()
+        }
+        XCTAssertEqual(installed.families, ["Euclid Symbol", "Euclid Math One", "Euclid Math Two", "MT Extra"])
+        let zh = InterfaceLanguage.simplifiedChinese.mathFontStatus(installed.families)
+        let en = InterfaceLanguage.english.mathFontStatus(installed.families)
+        XCTAssertTrue(zh.contains("已自动启用本机原版字体渲染"))
+        XCTAssertTrue(zh.contains("Euclid Math Two、MT Extra"))
+        XCTAssertTrue(en.contains("enabled automatically"))
+        XCTAssertTrue(en.contains("Euclid Math Two, MT Extra"))
+        XCTAssertEqual(requests, ["Euclid", "Euclid Symbol", "Euclid Math One", "Euclid Math Two", "MT Extra"])
+    }
+
     func testFontFamilyFieldRestoresBlankAndCommitsCanonicalFamilyOnce() throws {
         let family = try XCTUnwrap(NSFontManager.shared.availableFontFamilies.first { $0 != $0.lowercased() })
         var value = "Existing Word Font"

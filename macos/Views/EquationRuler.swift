@@ -2,7 +2,13 @@ import SwiftUI
 import AppKit
 
 struct EquationRuler: View {
-    @ObservedObject var bridge: DesktopBridge
+    let bridge: DesktopBridge
+    @ObservedObject private var store: RenderStore<RulerSnapshot>
+
+    init(bridge: DesktopBridge) {
+        self.bridge = bridge
+        _store = ObservedObject(wrappedValue: bridge.rulerStore)
+    }
     @State private var tabType = 0
     @State private var dragging: Int?
     @State private var dragX: CGFloat = 0
@@ -17,9 +23,9 @@ struct EquationRuler: View {
         x.isFinite && canvasWidth.isFinite && x >= 0 && x + trailingLabelClearance <= canvasWidth
     }
     private var scale: CGFloat {
-        let full = Double(bridge.state.sizes.first?.value ?? "12") ?? 12
+        let full = Double(store.snapshot.fullSize ?? "12") ?? 12
         let points = full.isFinite ? max(2, full) : 12
-        return CGFloat(Double(max(1, bridge.state.effectiveZoom)) * 0.29 / points)
+        return CGFloat(Double(max(1, store.snapshot.effectiveZoom)) * 0.29 / points)
     }
     private func save(_ tabs: [RulerTab]) {
         bridge.action("ruler", ["tabs": tabs.sorted { $0.position < $1.position }.map { ["position": $0.position, "type": $0.type] }])
@@ -77,8 +83,8 @@ struct EquationRuler: View {
                 Button(bridge.t("插入制表符")) { bridge.action("editorCommand", ["command": "insertTab"]) }
                 Button(bridge.language.usesEnglish ? "Revert Tab Stop Changes" : "还原制表位") {
                     bridge.action("restoreRuler", [:])
-                }.disabled(!bridge.state.rulerChanged)
-                Button(bridge.t("清除制表位")) { save([]) }.disabled(bridge.state.ruler.isEmpty)
+                }.disabled(!store.snapshot.rulerChanged)
+                Button(bridge.t("清除制表位")) { save([]) }.disabled(store.snapshot.ruler.isEmpty)
             } label: {
                 Text(marks[tabType])
                     .font(.system(size: 15, weight: .semibold, design: .rounded))
@@ -114,10 +120,10 @@ struct EquationRuler: View {
                         }
                     }.contentShape(Rectangle()).onTapGesture { location in
                         guard let position = Self.tabPosition(at: location.x, scale: scale),
-                              !bridge.state.ruler.contains(where: { $0.position == position }) else { return }
-                        save(bridge.state.ruler + [RulerTab(position: position, type: tabType)])
+                              !store.snapshot.ruler.contains(where: { $0.position == position }) else { return }
+                        save(store.snapshot.ruler + [RulerTab(position: position, type: tabType)])
                     }
-                    ForEach(bridge.state.ruler) { tab in
+                    ForEach(store.snapshot.ruler) { tab in
                         Text(marks[min(4, max(0, tab.type))]).font(.system(size: 17, weight: .semibold)).foregroundStyle(.blue)
                             .frame(width: 20, height: 24)
                             .position(x: dragging == tab.id ? dragX : Self.markerX(for: tab, scale: scale), y: 25)
@@ -129,7 +135,7 @@ struct EquationRuler: View {
                                 }
                                 .onEnded { value in
                                     let updated = Self.tabsAfterDrag(
-                                        bridge.state.ruler,
+                                        store.snapshot.ruler,
                                         dragging: tab,
                                         location: value.location,
                                         horizontalTranslation: value.translation.width,
@@ -139,7 +145,7 @@ struct EquationRuler: View {
                                     dragging = nil
                                     if let updated { save(updated) }
                                 })
-                            .contextMenu { Button(bridge.t("删除制表位")) { save(bridge.state.ruler.filter { $0.id != tab.id }) } }
+                            .contextMenu { Button(bridge.t("删除制表位")) { save(store.snapshot.ruler.filter { $0.id != tab.id }) } }
                     }
                 }.coordinateSpace(name: "ruler")
             }
@@ -150,7 +156,7 @@ struct EquationRuler: View {
                 .popover(isPresented: $showingHelp) {
                     Text(helpText).font(.callout).frame(width: 240, alignment: .leading).padding(12)
                 }
-        }.disabled(bridge.state.readOnly || bridge.state.busy)
+        }.disabled(store.snapshot.disabled)
             .padding(.horizontal, 8)
             .background(
                 WorkbenchSurface.recessedFill(colorScheme),

@@ -155,8 +155,16 @@ enum SelectionCommand: Identifiable {
         }
     }
 
+    func isAvailable(in state: WorkbenchState) -> Bool {
+        switch self {
+        case .dialog(.color), .color: state.canStyleColor
+        case .wrap: state.canWrapSelection
+        default: state.canStyleFont
+        }
+    }
+
     @MainActor func perform(on bridge: DesktopBridge, fromSearch: Bool = false) {
-        guard bridge.state.canStyleSelection else { return }
+        guard isAvailable(in: bridge.state) else { return }
         switch self {
         case .slot(let slot): bridge.applySelectionSlot(slot)
         case .style(let style): bridge.applySelectionStyle(style)
@@ -174,12 +182,18 @@ struct WorkbenchCommands: Commands {
     @ObservedObject var bridge: DesktopBridge
     @ObservedObject var updater: AppUpdater
     @ObservedObject private var appearanceState: InterfaceAppearanceState
+    @ObservedObject private var actions: EditorActionStore
+    @ObservedObject private var availability: RenderStore<MenuAvailability>
+    @ObservedObject private var favorites: FavoriteToggleRenderStore
     @ObservedObject private var textFocus = NativeTextInputMonitor.shared
 
     init(bridge: DesktopBridge, updater: AppUpdater) {
         self.bridge = bridge
         self.updater = updater
         _appearanceState = ObservedObject(wrappedValue: bridge.appearanceState)
+        _actions = ObservedObject(wrappedValue: bridge.editorActionStore)
+        _availability = ObservedObject(wrappedValue: bridge.menuAvailability)
+        _favorites = ObservedObject(wrappedValue: bridge.favoriteToggleStore)
     }
     private var wordSessionSaveLabel: String {
         bridge.wordSessionIsInsertion ? "完成并插入" : "更新公式"
@@ -205,28 +219,28 @@ struct WorkbenchCommands: Commands {
                 if bridge.wordSessionActive { bridge.invoke("nativeCommitWordSession") }
                 else if bridge.state.canSaveEdit { bridge.action("click", ["id": "save-edit"]) }
                 else { bridge.invoke("nativeExport") }
-            }.keyboardShortcut("s").disabled(!bridge.state.canExport || bridge.state.busy || bridge.wordSessionActive && bridge.state.wordOutcomeUnknown)
+            }.keyboardShortcut("s").disabled(!actions.snapshot.canExport || bridge.state.busy || bridge.wordSessionActive && bridge.state.wordOutcomeUnknown)
             Button(bridge.t("导出 MathType Word…")) { bridge.invoke("nativeExport") }
-                .keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!bridge.state.canExport || bridge.state.busy || bridge.wordSessionActive)
+                .keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!actions.snapshot.canExport || bridge.state.busy || bridge.wordSessionActive)
         }
         CommandGroup(after: .saveItem) {
             Menu(bridge.t("导出公式图像")) {
                 Button(bridge.t("导出公式图像…")) { bridge.showExportGraphic = true }
                     .keyboardShortcut("e", modifiers: [.command, .option])
-                    .disabled(!bridge.state.canExport || bridge.state.busy)
+                    .disabled(!actions.snapshot.canExport || bridge.state.busy)
                 Divider()
                 ForEach(ExportGraphicFormat.vectorFormats) { format in
                     Button(format.displayName + "…") {
                         bridge.action("exportGraphic", ["format": format.rpcFormat, "fileExtension": format.defaultFileExtension])
                     }
-                    .disabled(!bridge.state.canExport || bridge.state.busy)
+                    .disabled(!actions.snapshot.canExport || bridge.state.busy)
                 }
                 Divider()
                 ForEach(ExportGraphicFormat.rasterFormats) { format in
                     Button(format.displayName + "…") {
                         bridge.action("exportGraphic", ["format": format.rpcFormat, "fileExtension": format.defaultFileExtension, "dpi": 600])
                     }
-                    .disabled(!bridge.state.canExport || bridge.state.busy)
+                    .disabled(!actions.snapshot.canExport || bridge.state.busy)
                 }
             }
             Divider()
@@ -240,7 +254,7 @@ struct WorkbenchCommands: Commands {
     private func performUndoRedo(redo: Bool) {
         guard !bridge.updateInstallInputSuspended else { return }
         let responder = NSApp?.keyWindow?.firstResponder
-        let canPerform = redo ? bridge.state.canRedo : bridge.state.canUndo
+        let canPerform = redo ? availability.snapshot.redo : availability.snapshot.undo
         switch NativeTextInputMonitor.routeUndoRedo(
             responder: responder,
             busy: bridge.state.busy,
@@ -264,23 +278,23 @@ struct WorkbenchCommands: Commands {
                 performUndoRedo(redo: false)
             }
             .keyboardShortcut("z")
-            .disabled(!textFocus.isNativeTextFocused && (bridge.state.busy || !bridge.state.canUndo))
+            .disabled(!textFocus.isNativeTextFocused && (bridge.state.busy || !availability.snapshot.undo))
             Button(bridge.t(textFocus.isNativeTextFocused ? "重做" : "重做公式编辑")) {
                 performUndoRedo(redo: true)
             }
             .keyboardShortcut("z", modifiers: [.command, .shift])
-            .disabled(!textFocus.isNativeTextFocused && (bridge.state.busy || !bridge.state.canRedo))
+            .disabled(!textFocus.isNativeTextFocused && (bridge.state.busy || !availability.snapshot.redo))
         }
         CommandGroup(after: .pasteboard) {
             Divider()
             Button(bridge.t("复制 LaTeX")) { bridge.action("click", ["id": "copy-latex"]) }
-                .disabled(bridge.state.busy || bridge.state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            Button(bridge.t("复制公式图片")) { bridge.action("click", ["id": "copy-png"]) }.disabled(bridge.state.busy || !bridge.state.canExport)
+                .disabled(bridge.state.busy || !actions.snapshot.hasLatex)
+            Button(bridge.t("复制公式图片")) { bridge.action("click", ["id": "copy-png"]) }.disabled(bridge.state.busy || !actions.snapshot.canExport)
         }
         CommandGroup(after: .sidebar) {
             Button(bridge.t(bridge.showRuler ? "隐藏标尺" : "显示标尺")) { bridge.showRuler.toggle() }
                 .keyboardShortcut(Self.rulerShortcut)
-            Button(bridge.t(bridge.showInspector ? "隐藏检查器" : "显示检查器")) { bridge.showInspector.toggle() }
+            Button(bridge.t(bridge.showInspector ? "隐藏检查器" : "显示检查器")) { bridge.toggleInspector() }
                 .keyboardShortcut("i", modifiers: [.command, .option])
             Button(bridge.t("数学键盘")) { bridge.action("click", ["id": "keyboard"]) }.disabled(bridge.state.busy)
             Menu(bridge.t("画布缩放")) {
@@ -324,7 +338,7 @@ struct WorkbenchCommands: Commands {
             }
             Button(bridge.t("全部字母…")) { bridge.showLetterLibrary = true }
             Divider()
-            let favorite = bridge.favoriteToggleStore.snapshot
+            let favorite = favorites.snapshot
             Button(bridge.t(favorite.favoriteActionTitle)) { bridge.toggleCurrentFavorite(favorite) }
                 .disabled(!favorite.canToggleFavorite)
         }
@@ -337,7 +351,7 @@ struct WorkbenchCommands: Commands {
                 command.perform(on: bridge)
             }
             .keyboardShortcut(command.shortcut)
-            .disabled(!bridge.state.canStyleSelection || textFocus.isNativeTextFocused)
+            .disabled(!command.isAvailable(in: bridge.state) || textFocus.isNativeTextFocused)
         }
     }
 
@@ -351,11 +365,11 @@ struct WorkbenchCommands: Commands {
                     }
                 }
             }
-            .disabled(!bridge.state.canStyleSelection || textFocus.isNativeTextFocused)
+            .disabled(!bridge.state.canStyleFont || textFocus.isNativeTextFocused)
             Menu(bridge.t("选中字符颜色")) { selectionButtons(SelectionCommand.colors) }
-                .disabled(!bridge.state.canStyleSelection || textFocus.isNativeTextFocused)
+                .disabled(!bridge.state.canStyleColor || textFocus.isNativeTextFocused)
             Menu(bridge.t("标注选中内容")) { selectionButtons(SelectionCommand.annotations) }
-                .disabled(!bridge.state.canStyleSelection || textFocus.isNativeTextFocused)
+                .disabled(!bridge.state.canWrapSelection || textFocus.isNativeTextFocused)
             Divider()
             Button(bridge.t("字体与样式…")) { bridge.inspectorTab = .style; bridge.showInspector = true }
             Button(bridge.t("定义字号…")) { bridge.inspectorTab = .style; bridge.showInspector = true }
@@ -370,7 +384,7 @@ struct WorkbenchCommands: Commands {
         CommandMenu(bridge.t("预置")) {
             Button(bridge.t("恢复 MathType 默认")) { bridge.action("click", ["id": "desktop-factory-fonts"]) }.disabled(!bridge.state.canFactoryReset || bridge.state.busy)
             Button(bridge.t("恢复此公式原始设置")) { bridge.action("click", ["id": "desktop-reset-fonts"]) }.disabled(bridge.state.busy)
-            Button(bridge.t("设为新公式默认")) { bridge.action("click", ["id": "desktop-default-fonts"]) }.disabled(!bridge.state.valid || bridge.state.busy)
+            Button(bridge.t("设为新公式默认")) { bridge.action("click", ["id": "desktop-default-fonts"]) }.disabled(!actions.snapshot.valid || bridge.state.busy)
         }
         CommandMenu(bridge.t("样式")) {
             selectionButtons(SelectionCommand.fontChoices)
@@ -404,7 +418,7 @@ struct WorkbenchCommands: Commands {
                 Divider()
                 Button(bridge.t(wordSessionSaveLabel)) {
                     bridge.invoke("nativeCommitWordSession")
-                }.disabled(!bridge.state.canExport || bridge.state.busy || bridge.state.wordOutcomeUnknown)
+                }.disabled(!actions.snapshot.canExport || bridge.state.busy || bridge.state.wordOutcomeUnknown)
                 Button(bridge.t(bridge.activeNativeHost == "powerpoint" ? "取消当前 PowerPoint 编辑" : "取消当前 Word 编辑")) { bridge.invoke("nativeCancelWordSession") }.disabled(bridge.state.busy)
             }
         }
@@ -477,6 +491,17 @@ struct CommandSearchResults {
 
 struct CommandSearch: View {
     @ObservedObject var bridge: DesktopBridge
+    @ObservedObject private var actions: EditorActionStore
+    @ObservedObject private var availability: RenderStore<MenuAvailability>
+    @ObservedObject private var favorites: FavoriteToggleRenderStore
+
+    init(bridge: DesktopBridge) {
+        self.bridge = bridge
+        _actions = ObservedObject(wrappedValue: bridge.editorActionStore)
+        _availability = ObservedObject(wrappedValue: bridge.menuAvailability)
+        _favorites = ObservedObject(wrappedValue: bridge.favoriteToggleStore)
+    }
+
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @FocusState private var focused: Bool
@@ -485,7 +510,7 @@ struct CommandSearch: View {
         return bridge.wordSessionIsInsertion ? "完成并插入" : "更新公式"
     }
     private var commands: [CommandSearchResults.Command] {
-        let favorite = bridge.favoriteToggleStore.snapshot
+        let favorite = favorites.snapshot
         let general: [CommandSearchResults.Command] = [
             ("new", "新建公式", "plus.circle"), ("open", "打开 Word 文档", "folder"),
             ("save", saveCommandLabel, "square.and.arrow.down"),
@@ -506,13 +531,13 @@ struct CommandSearch: View {
         !bridge.state.readOnly && item.isAvailable(lowercaseGreekFont: bridge.state.fonts.first { $0.id == "font-4" }?.value ?? "Symbol")
     }
     private func commandAvailable(_ id: String) -> Bool {
-        if SelectionCommand.byID[id] != nil { return bridge.state.canStyleSelection }
+        if let command = SelectionCommand.byID[id] { return command.isAvailable(in: bridge.state) }
         if bridge.state.busy && !["fonts", "spacing", "document", "letters", "compatibility", "office-plugins"].contains(id) { return false }
         return switch id {
         case "new", "open": !bridge.wordSessionActive
-        case "save", "copyPNG", "exportGraphic": bridge.state.canExport && !bridge.state.busy
-        case "favorite": bridge.favoriteToggleStore.snapshot.canToggleFavorite
-        case "copyLatex": !bridge.state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case "save", "copyPNG", "exportGraphic": actions.snapshot.canExport && !bridge.state.busy
+        case "favorite": favorites.snapshot.canToggleFavorite
+        case "copyLatex": actions.snapshot.hasLatex
         case "install": !bridge.installationRunning
         default: true
         }
@@ -624,7 +649,7 @@ struct CommandSearch: View {
         case "document": bridge.inspectorTab = .document; bridge.showInspector = true
         case "keyboard": bridge.action("click", ["id": "keyboard"])
         case "letters": DispatchQueue.main.async { bridge.showLetterLibrary = true }
-        case "favorite": bridge.toggleCurrentFavorite(bridge.favoriteToggleStore.snapshot)
+        case "favorite": bridge.toggleCurrentFavorite(favorites.snapshot)
         case "copyLatex": bridge.action("click", ["id": "copy-latex"])
         case "copyPNG": bridge.action("click", ["id": "copy-png"])
         case "exportGraphic": bridge.exportGraphicPending = true

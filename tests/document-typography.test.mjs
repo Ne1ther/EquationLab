@@ -55,7 +55,11 @@ test('batch typography patches only selected preferences, preserving native stru
  assert.deepEqual(after.objects.map(o=>o.layout),before.objects.map(o=>o.layout));
  const auditBefore=await auditDocx(bytes),auditAfter=await auditDocx(buffer);
  assert.deepEqual(auditAfter.targets.map(t=>[t.bookmark,t.cachedText,t.referenceIds.length]),auditBefore.targets.map(t=>[t.bookmark,t.cachedText,t.referenceIds.length]));
- for(const part of Object.keys(before.zip.files).filter(p=>!before.zip.files[p].dir&&!['word/document.xml','word/_rels/document.xml.rels','[Content_Types].xml'].includes(p)))assert.deepEqual(await after.zip.file(part).async('nodebuffer'),await before.zip.file(part).async('nodebuffer'),part);
+ const superseded=new Set([0,2].flatMap(i=>[before.objects[i].path,before.objects[i].imagePath]));
+ for(const part of Object.keys(before.zip.files).filter(p=>!before.zip.files[p].dir&&!['word/document.xml','word/_rels/document.xml.rels','[Content_Types].xml'].includes(p))){
+  if(superseded.has(part))assert.equal(after.zip.file(part),null,part);
+  else assert.deepEqual(await after.zip.file(part).async('nodebuffer'),await before.zip.file(part).async('nodebuffer'),part);
+ }
 });
 
 test('a new preflight after application is byte-idempotent and stale plans cannot be replayed',async()=>{

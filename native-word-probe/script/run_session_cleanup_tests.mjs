@@ -94,6 +94,12 @@ async function liveRequest(operation,body,res,race){
   if(operation==='native-ack'){
     race.acks++;
     race.after=(await nativeSessionOperation('native-status',edit.key)).state;
+    if(race.dropAck){
+      if(body.ok!==true||body.ticket!==edit.key.ticket||body.session!==edit.key.session||Object.keys(body).length!==3)
+        throw Error('Retry must contain only the same committed receipt');
+      if(race.acks===1){res.destroy();return;}
+      if(race.acks!==2)throw Error('Unexpected extra retry after acknowledgement');
+    }
   }
   if(operation==='native-open'){
     const owner={key:{ticket:result.ticket,session:body.session},native:Buffer.from(body.native,'base64')};
@@ -154,7 +160,8 @@ const controlServer=http.createServer(async(req,res)=>{
       reply(res,200,race.cancelElapsedMs);
     }else if(command==='cancel-first'||command==='cancel-second'){
       reply(res,200,await nativeSessionOperation('native-cancel',command==='cancel-first'?race.first.key:race.second.key));
-    }else if(command==='save-first'||command==='drop-first'){
+    }else if(command==='save-first'||command==='drop-first'||command==='drop-ack'){
+      race.dropAck=command==='drop-ack';
       const edit=race.first;edit.drop=command==='drop-first';
       const edited=Buffer.from(edit.native);edited[27]=29;
       reply(res,200,await nativeSessionOperation('native-complete',{...edit.key,native:edited.toString('base64'),pdf:pdf64,width:2540,height:1270}));

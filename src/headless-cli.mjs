@@ -5,17 +5,18 @@ import { homedir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { XMLSerializer } from '@xmldom/xmldom';
+import { withBatchRender } from './render-context.mjs';
 import { isMainModule } from './cli-entry.mjs';
 import { collectConnectionDiagnostics } from './connection-diagnostics.mjs';
 import { arrangeDocx, assertDocxCopyWritable, createDocx, editDocxBatch, hash, inspectDocx, NS } from './document.mjs';
-import { auditDocx, getReferenceTargets, readDocxInput } from './document-audit.mjs';
+import { auditDocx, getReferenceTargets, readDocxInput, readOfficeFile } from './document-audit.mjs';
 import { preflightNumbering, applyNumbering } from './document-numbering-plan.mjs';
 import { preflightTypography, applyTypography } from './document-typography.mjs';
 import { renderNative, exportNativeGraphic, normalizeGraphicFormat } from './font-renderer.mjs';
 import { chapterBreak, previewNumberFormat } from './layout.mjs';
 import { inspectOle, oleLatex, wrapNative } from './native.mjs';
 import { makeNewOle } from './new-formula.mjs';
-import { inspectPptx } from './ppt-document.mjs';
+import { inspectPptx, MAX_PPTX_BYTES } from './ppt-document.mjs';
 import { TYPOGRAPHY_SPACES, TYPOGRAPHY_EXTRA_SIZES, TYPOGRAPHY_FONTS } from './typography-native.mjs';
 
 export const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version;
@@ -78,6 +79,7 @@ function formulaInfo(ole, rendered) {
     roundtripLatex: oleLatex(ole), nativeSha256: hash(native), nativeBytes: native.length,
     widthPt: rendered.width, heightPt: rendered.height, baselinePt: rendered.height - rendered.depth,
     warnings: rendered.previewNotice ? [...rendered.warnings, rendered.previewNotice] : rendered.warnings,
+    ...(rendered.previewNotice && { previewNotice: rendered.previewNotice }),
   };
 }
 
@@ -114,7 +116,8 @@ async function render(ole, { out, format, compactInline = false, dpi = 300, back
     ...formulaInfo(ole, exported),
     bytes: bytes.length,
     background: exported.background,
-    ...(exported.pixelWidth !== undefined ? { pixelWidth: exported.pixelWidth, pixelHeight: exported.pixelHeight, dpi: exported.dpi } : {}),
+    ...(exported.pixelWidth !== undefined ? { pixelWidth: exported.pixelWidth, pixelHeight: exported.pixelHeight, dpi: exported.dpi,
+      ...(exported.scale !== undefined && { scale: exported.scale }) } : {}),
   };
   if (!out) {
     return {
@@ -285,13 +288,14 @@ function assertAllowedSkipped(skipped, allowSkipped) {
 }
 
 async function inspect({ input, summary, index, slide, query, errorsOnly, offset, limit }, pptx) {
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) usageError('Invalid --limit');
   if (!pptx && slide !== undefined) usageError('--slide requires a PPTX file');
   const paged = offset !== undefined || limit !== undefined || errorsOnly;
   if (summary && paged) usageError('--summary cannot be combined with --offset, --limit, or --errors-only');
   if (index !== undefined && (paged || summary || slide !== undefined || query !== undefined)) {
     usageError('--index cannot be combined with summary or filters');
   }
-  const bytes = pptx ? await readFile(input) : await readDocxInput(input);
+  const bytes = pptx ? await readOfficeFile(input, MAX_PPTX_BYTES, 'PowerPoint file exceeds size limit') : await readDocxInput(input);
   const doc = await (pptx ? inspectPptx(bytes) : inspectDocx(bytes));
   const meta = { sourceSha256: hash(bytes), ...(pptx ? { slideCount: doc.slideCount } : {}) };
   if (index !== undefined) {
@@ -360,7 +364,9 @@ async function create(options) {
     if (!Number.isSafeInteger(ref.target) || !equations[ref.target]
       || (ref.prefix !== undefined && typeof ref.prefix !== 'string')) usageError('Invalid cross-reference');
   }
-  const bytes = await createDocx(equations, { fragment: true, numberingFamily, references, compactInline });
+  const previewNotices = [];
+  const bytes = await createDocx(equations, { fragment: true, numberingFamily, references, compactInline,
+    onPreviewNotice: (previewNotice, index) => previewNotices.push({ index, previewNotice }) });
   const { objects } = await inspectDocx(bytes);
   if (objects.length !== items.length || objects.some(item => !item.nativeSha256 || item.previewError || item.parseError)) {
     conflict('Generated equations did not round-trip in the native parser');
@@ -373,7 +379,8 @@ async function create(options) {
     }
   }
   await saveCopy(out, bytes);
-  return { output: out, outputSha256: hash(bytes), equations: objects.map(row) };
+  return { output: out, outputSha256: hash(bytes), equations: objects.map(row),
+    ...(previewNotices.length && { previewNotices }) };
 }
 
 async function arrange(bytes, { indices, layout }) {
@@ -482,11 +489,14 @@ async function transaction(bytes, command, opts) {
   } else if (!options.compactInline && options.typography === undefined && options.preset === undefined) {
     usageError('Choose a preset, size, font or --compact-inline');
   }
-  const plan = await (numbering ? preflightNumbering : preflightTypography)(bytes, options);
+  const plan = numbering ? await preflightNumbering(bytes, options)
+    : await preflightTypography(bytes, options, { reuseDocument: !dryRun });
   const skipped = formatSkippedTargets(plan);
   const hasCounters = chapter !== undefined || section !== undefined;
   const planSha256 = hasCounters ? hash(JSON.stringify([plan.planSha256, chapter, section])) : plan.planSha256;
   const report = { planSha256, summary: plan.summary, skipped };
+  const notices = plan.targets.filter(target => target.previewNotice).map(({ index, previewNotice }) => ({ index, previewNotice }));
+  if (notices.length) report.previewNotices = notices;
   if (!dryRun) assertAllowedSkipped(skipped, allowSkipped);
   if (dryRun && !hasCounters) return { report: { ...report, dryRun, targets: plan.targets } };
   const result = await (numbering ? applyNumbering : applyTypography)(bytes, plan);
@@ -534,11 +544,11 @@ export async function execute(command, options = {}) {
       case 'inspect': return await inspect(options, command === 'inspect-pptx' || extname(options.input).toLowerCase() === '.pptx');
       case 'audit': return await auditDocx(options.input);
       case 'references': return getReferenceTargets(await auditDocx(options.input), { query: options.query });
-      case 'create': return await create(options);
+      case 'create': return await withBatchRender(() => create(options));
       case 'edit':
       case 'format':
       case 'number':
-      case 'arrange-copy': return await changeDocument(command, options);
+      case 'arrange-copy': return await withBatchRender(() => changeDocument(command, options));
       default: usageError('Unknown command. Run equationlab --help.');
     }
   } catch (error) {
@@ -611,7 +621,7 @@ function parseFlags(command, args) {
     const raw = inline ?? args[++i];
     if (raw === undefined || (inline === undefined && raw.startsWith('--')) || !raw.trim()) usageError('Missing value for --' + name);
     if (integers.has(name)) {
-      const min = ['index', 'offset', 'limit'].includes(name) ? 0 : 1;
+      const min = ['index', 'offset'].includes(name) ? 0 : 1;
       if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) < min) usageError('Invalid --' + name);
       flags[key] = Number(raw);
     } else flags[key] = (name === 'size' || name === 'quality') ? Number(raw) : raw;

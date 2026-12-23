@@ -13,7 +13,7 @@ const NS={
  rels:'http://schemas.openxmlformats.org/package/2006/relationships',
 };
 
-const MAX_PPTX_BYTES=128_000_000;
+export const MAX_PPTX_BYTES=128_000_000;
 const MAX_PPTX_ENTRIES=4096;
 const MAX_XML_BYTES=32_000_000;
 const MAX_TOTAL_XML_BYTES=64_000_000;

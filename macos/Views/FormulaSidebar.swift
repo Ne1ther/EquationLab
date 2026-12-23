@@ -459,8 +459,10 @@ struct FormulaSidebar: View {
                             item.latex.isEmpty && item.image == nil && item.numberText == nil &&
                             item.numberStatus == "pending" && !item.readOnly
                         let isSelected = selectedID == item.id
+                        let alreadyOpen = !showingFavorites && isSelected && snapshot.wordSessionActive && !snapshot.wordSessionIsInsertion
                         Button {
-                            if !showingFavorites,
+                            guard !alreadyOpen else { return }
+                            if !showingFavorites, !item.needsRefresh,
                                (snapshot.selected != item.id || !snapshot.wordSessionActive),
                                let document = currentSelectionDocumentKey {
                                 pendingSelection = PendingRowSelection(id: item.id, document: document)
@@ -468,6 +470,7 @@ struct FormulaSidebar: View {
                             bridge.invoke(showingFavorites ? "nativeFavorite" : "nativeSelectObject", argument: item.id)
                         } label: {
                             SidebarFormulaRowView(
+                                thumbnailIdentity: ObjectIdentifier(item.thumbnailStore),
                                 item: item,
                                 showingFavorites: showingFavorites,
                                 isPowerPointDocument: isPowerPointDocument,
@@ -486,7 +489,7 @@ struct FormulaSidebar: View {
                         .disabled(selectionUnavailable)
                         .accessibilityLabel(rowAccessibilityLabel(item, selected: isSelected))
                         .accessibilityValue(item.latex)
-                        .accessibilityHint(item.readOnly ? rowDetail(item) : "")
+                        .accessibilityHint(item.readOnly || item.needsRefresh ? rowDetail(item) : "")
                         .accessibilityAddTraits(isSelected ? .isSelected : [])
                         .background {
                             let thumbnailDocument = snapshot.documentPath
@@ -494,15 +497,18 @@ struct FormulaSidebar: View {
                             let documentIdentity = fileCopyGeneration == nil ? (isPowerPointDocument ? snapshot.powerPointDocumentIdentity : snapshot.wordDocumentIdentity) : nil
                             let deckRevision = isPowerPointDocument ? snapshot.powerPointSnapshotRevision : nil
                             let canRequest = fileCopyGeneration != nil || snapshot.wordSessionActive || documentIdentity != nil
-                            FormulaThumbnailVisibility(key: "\(thumbnailDocument):\(documentIdentity ?? ""):\(fileCopyGeneration ?? 0):\(deckRevision ?? 0):\(item.id)", enabled: canRequest && !showingFavorites && !snapshot.wordCatalogAvailable && item.image == nil && (item.imageDeferred || !item.readOnly || !item.latex.isEmpty)) {
-                                thumbnailVisibility(item.id, document: thumbnailDocument, documentIdentity: documentIdentity, fileCopyGeneration: fileCopyGeneration, deckRevision: deckRevision, visible: true)
-                            } onHidden: {
-                                thumbnailVisibility(item.id, document: thumbnailDocument, documentIdentity: documentIdentity, fileCopyGeneration: fileCopyGeneration, deckRevision: deckRevision, visible: false)
+                            SidebarThumbnailObserver(store: item.thumbnailStore) {
+                                FormulaThumbnailVisibility(key: "\(thumbnailDocument):\(documentIdentity ?? ""):\(fileCopyGeneration ?? 0):\(deckRevision ?? 0):\(item.id)", enabled: canRequest && !item.needsRefresh && !showingFavorites && !snapshot.wordCatalogAvailable && item.image == nil && (item.imageDeferred || !item.readOnly || !item.latex.isEmpty)) {
+                                    thumbnailVisibility(item.id, document: thumbnailDocument, documentIdentity: documentIdentity, fileCopyGeneration: fileCopyGeneration, deckRevision: deckRevision, visible: true)
+                                } onHidden: {
+                                    thumbnailVisibility(item.id, document: thumbnailDocument, documentIdentity: documentIdentity, fileCopyGeneration: fileCopyGeneration, deckRevision: deckRevision, visible: false)
+                                }
                             }
                         }
                         .listRowBackground(rowSelectionBackground(for: item.id))
                         .contextMenu {
                             Button(t(showingFavorites ? "使用此收藏" : item.readOnly ? "查看公式" : "编辑公式")) {
+                                guard !alreadyOpen else { return }
                                 bridge.invoke(showingFavorites ? "nativeFavorite" : "nativeSelectObject", argument: item.id)
                             }.disabled(selectionUnavailable)
                             Button(t("复制 LaTeX")) {
@@ -517,7 +523,11 @@ struct FormulaSidebar: View {
                                     }
                                     .disabled(!snapshot.canRevealWordFormula)
                                 }
-                                Button(t("查看原生设置")) { bridge.invoke("nativeSelectObject", argument: item.id); bridge.inspectorTab = .style; bridge.showInspector = true }.disabled(selectionUnavailable)
+                                Button(t("查看原生设置")) {
+                                    if !alreadyOpen { bridge.invoke("nativeSelectObject", argument: item.id) }
+                                    bridge.inspectorTab = .style
+                                    bridge.showInspector = true
+                                }.disabled(selectionUnavailable)
                             }
                         }
                         .help(rowDetail(item))
@@ -876,7 +886,7 @@ struct FormulaSidebar: View {
         } else {
             parts.append(numberText(for: item))
         }
-        if item.numberStatus == "stale" { parts.append(t("待刷新")) }
+        if item.needsRefresh || item.numberStatus == "stale" { parts.append(t("待刷新")) }
         if item.readOnly { parts.append(t("只读")) }
         if selected { parts.append(label("已选中", "Selected")) }
         return parts.joined(separator: label("，", ", "))
@@ -1048,17 +1058,20 @@ struct FormulaSidebar: View {
         }
     }
     private func thumbnailVisibility(_ index: Int, document: String, documentIdentity: String?, fileCopyGeneration: Int?, deckRevision: Int?, visible: Bool) {
-        var payload: [String: Any] = ["index": index, "path": document, "visible": visible]
-        if let documentIdentity { payload["documentIdentity"] = documentIdentity }
-        if let deckRevision { payload["powerPointSnapshotRevision"] = deckRevision }
-        if let fileCopyGeneration { payload["fileCopyGeneration"] = fileCopyGeneration }
-        guard let data = try? JSONSerialization.data(withJSONObject: payload),
-              let argument = String(data: data, encoding: .utf8) else { return }
-        bridge.invoke("nativeWordThumbnailVisibility", argument: argument)
+        let target = DesktopBridge.ThumbnailTarget(index: index, path: document, identity: documentIdentity,
+                                                   generation: fileCopyGeneration, deckRevision: deckRevision)
+        bridge.reportThumbnail(target, visible: visible)
     }
 }
 
+private struct SidebarThumbnailObserver<Content: View>: View {
+    @ObservedObject var store: SidebarThumbnailStore
+    @ViewBuilder let content: () -> Content
+    var body: some View { content() }
+}
+
 private struct SidebarFormulaRowView: View, Equatable {
+    let thumbnailIdentity: ObjectIdentifier
     let item: SidebarFormula
     let showingFavorites: Bool
     let isPowerPointDocument: Bool
@@ -1114,7 +1127,7 @@ private struct SidebarFormulaRowView: View, Equatable {
                     }
                     if !showingFavorites {
                         HStack(spacing: 5) {
-                            let isStale = !isPowerPointDocument && item.numberStatus == "stale"
+                            let isStale = item.needsRefresh || (!isPowerPointDocument && item.numberStatus == "stale")
                             let badgeText = SidebarFormulaPresentation.rowBadgeText(for: item, isPowerPoint: isPowerPointDocument, localize: t, english: english)
                             if hasStructuredBadge {
                                 Text(badgeText)
@@ -1168,7 +1181,7 @@ private struct SidebarFormulaRowView: View, Equatable {
                             }
                         }
                     }
-                    Group {
+                    SidebarThumbnailObserver(store: item.thumbnailStore) {
                         if let imageDataURI = item.image, let cacheKey = item.resolvedImageCacheKey {
                             FormulaThumbnailAsyncView(
                                 dataURI: imageDataURI,
@@ -1211,7 +1224,6 @@ private struct SidebarFormulaRowView: View, Equatable {
                             }
                         }
                     }
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: item.image != nil)
                 }
             }
         }

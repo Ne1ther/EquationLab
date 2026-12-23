@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import AppKit
 import CryptoKit
 import ImageIO
@@ -174,6 +175,26 @@ struct DraftRecoveryState: Decodable, Equatable {
     var error: String? = nil
 }
 
+// Images can change without replacing the metadata array shared by search and List.
+final class SidebarThumbnailStore: ObservableObject {
+    struct Asset {
+        let image: String?
+        let key: NSString?
+        let deferred: Bool
+    }
+
+    @Published private(set) var asset: Asset
+
+    init(_ image: String?, deferred: Bool) {
+        asset = Asset(image: image, key: image.map(FormulaImageCache.cacheKey(for:)), deferred: deferred)
+    }
+
+    func update(_ next: Asset) {
+        guard asset.key != next.key || asset.deferred != next.deferred else { return }
+        asset = next
+    }
+}
+
 struct SidebarFormula: Identifiable, Decodable, Equatable {
     let id: Int
     var title: String? = nil
@@ -181,11 +202,14 @@ struct SidebarFormula: Identifiable, Decodable, Equatable {
     var detail: String = ""
     var detailEnglish: String? = nil
     var latex: String = ""
-    var image: String? = nil {
-        didSet { imageCacheKey = image.map(FormulaImageCache.cacheKey(for:)) }
+    private(set) var thumbnailStore: SidebarThumbnailStore
+    var image: String? {
+        get { thumbnailStore.asset.image }
+        set { thumbnailStore = SidebarThumbnailStore(newValue, deferred: imageDeferred) }
     }
     var readOnly: Bool = false
-    var imageDeferred: Bool = false
+    var imageDeferred: Bool { thumbnailStore.asset.deferred }
+    var needsRefresh: Bool = false
     var position: Int? = nil
     var numberText: String? = nil
     var numberStatus: String? = nil
@@ -193,10 +217,10 @@ struct SidebarFormula: Identifiable, Decodable, Equatable {
     var slideOrdinal: Int? = nil
     var slideEquationCount: Int? = nil
     var revealToken: String? = nil
-    private var imageCacheKey: NSString? = nil
+    private var imageCacheKey: NSString? { thumbnailStore.asset.key }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, label, detail, detailEnglish, latex, image, imageDeferred, readOnly, position, numberText, numberStatus, slideIndex, slideOrdinal, slideEquationCount, revealToken
+        case id, title, label, detail, detailEnglish, latex, image, imageDeferred, needsRefresh, readOnly, position, numberText, numberStatus, slideIndex, slideOrdinal, slideEquationCount, revealToken
     }
 
     init(from decoder: Decoder) throws {
@@ -208,9 +232,8 @@ struct SidebarFormula: Identifiable, Decodable, Equatable {
         detailEnglish = try values.decodeIfPresent(String.self, forKey: .detailEnglish)
         latex = try values.decodeIfPresent(String.self, forKey: .latex) ?? ""
         let decodedImage = try values.decodeIfPresent(String.self, forKey: .image)
-        image = decodedImage
-        imageCacheKey = decodedImage.map(FormulaImageCache.cacheKey(for:))
-        imageDeferred = try values.decodeIfPresent(Bool.self, forKey: .imageDeferred) ?? false
+        thumbnailStore = SidebarThumbnailStore(decodedImage, deferred: try values.decodeIfPresent(Bool.self, forKey: .imageDeferred) ?? false)
+        needsRefresh = try values.decodeIfPresent(Bool.self, forKey: .needsRefresh) ?? false
         readOnly = try values.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
         position = try values.decodeIfPresent(Int.self, forKey: .position)
         numberText = try values.decodeIfPresent(String.self, forKey: .numberText)
@@ -250,16 +273,19 @@ struct SidebarFormula: Identifiable, Decodable, Equatable {
         return imageCacheKey ?? FormulaImageCache.cacheKey(for: image)
     }
     static func == (lhs: SidebarFormula, rhs: SidebarFormula) -> Bool {
+        lhs.imageCacheKey == rhs.imageCacheKey &&
+        lhs.imageDeferred == rhs.imageDeferred && sameMetadata(lhs, rhs)
+    }
+
+    static func sameMetadata(_ lhs: SidebarFormula, _ rhs: SidebarFormula) -> Bool {
         lhs.id == rhs.id &&
         lhs.title == rhs.title &&
         lhs.label == rhs.label &&
         lhs.detail == rhs.detail &&
         lhs.detailEnglish == rhs.detailEnglish &&
         lhs.latex == rhs.latex &&
-        (lhs.image == nil) == (rhs.image == nil) &&
-        lhs.imageCacheKey == rhs.imageCacheKey &&
         lhs.readOnly == rhs.readOnly &&
-        lhs.imageDeferred == rhs.imageDeferred &&
+        lhs.needsRefresh == rhs.needsRefresh &&
         lhs.position == rhs.position &&
         lhs.numberText == rhs.numberText &&
         lhs.numberStatus == rhs.numberStatus &&
@@ -581,13 +607,22 @@ struct WorkbenchState: Decodable {
     var latex = ""
     var hasSelection = false
     var selectionStyle: EquationSelectionStyle = .default
-    var canStyleSelection: Bool { hasSelection && !readOnly && !busy && mode == "rebuild" }
+    // Older editors publish only hasSelection.
+    private var fontAllowed = true
+    private var colorAllowed = true
+    private var wrapAllowed = true
+    private var editableSelection: Bool { hasSelection && !readOnly && !busy && mode == "rebuild" }
+    var canStyleFont: Bool { editableSelection && fontAllowed }
+    var canStyleColor: Bool { editableSelection && colorAllowed }
+    var canWrapSelection: Bool { editableSelection && wrapAllowed }
+    var canStyleSelection: Bool { canStyleFont || canStyleColor || canWrapSelection }
     var selected: Int? = nil
     var wordInsertionEquation: Int? = nil
     var objects: [SidebarFormula] = [] {
         didSet { hasStaleNumbers = objects.contains(where: { $0.numberStatus == "stale" }) }
     }
     var hasStaleNumbers = false
+    private var sidebarOffsets: [Int: Int] = [:]
     private var sidebarGeneration = ""
     private var sidebarRevision = 0
     var favorites: [SidebarFormula] = []
@@ -676,13 +711,18 @@ struct WorkbenchState: Decodable {
         if payload["fileCopyGeneration"] is NSNull { fileCopyGeneration = nil } else if let v = try value("fileCopyGeneration", Int.self) { fileCopyGeneration = v }
         if let v = try value("latex", String.self) { latex = v }
         if let v = try value("hasSelection", Bool.self) { hasSelection = v }
+        if let v = try value("canStyleFont", Bool.self) { fontAllowed = v }
+        if let v = try value("canStyleColor", Bool.self) { colorAllowed = v }
+        if let v = try value("canWrapSelection", Bool.self) { wrapAllowed = v }
         if let v = try value("selectionStyle", String.self) {
             guard let style = EquationSelectionStyle(rawValue: v) else { throw CocoaError(.coderInvalidValue) }
             selectionStyle = style
         }
         if payload["selected"] is NSNull { selected = nil } else if let v = try value("selected", Int.self) { selected = v }
         if payload["wordInsertionEquation"] is NSNull { wordInsertionEquation = nil } else if let v = try value("wordInsertionEquation", Int.self) { wordInsertionEquation = v }
+        var thumbnailUpdates: [(SidebarThumbnailStore, SidebarThumbnailStore.Asset)] = []
         if let v = try value("objects", [SidebarFormula].self) {
+            sidebarOffsets = [:]
             objects = v
             sidebarGeneration = ""
             sidebarRevision = 0
@@ -692,21 +732,25 @@ struct WorkbenchState: Decodable {
                 if change.generation != sidebarGeneration || change.revision > sidebarRevision {
                     guard change.baseRevision == 0, change.revision > 0,
                           Set(reset.map(\.id)).count == reset.count else { throw CocoaError(.coderInvalidValue) }
+                    sidebarOffsets = Dictionary(uniqueKeysWithValues: reset.enumerated().compactMap { offset, row in
+                        row.id == offset ? nil : (row.id, offset)
+                    })
                     objects = reset; sidebarGeneration = change.generation; sidebarRevision = change.revision
                 }
             } else if change.generation == sidebarGeneration && change.revision > sidebarRevision {
                 guard change.baseRevision == sidebarRevision, change.revision == sidebarRevision + 1 else { throw CocoaError(.coderInvalidValue) }
                 let upserts = change.upserts ?? []
-                // One COW mutation and one stale-number scan for the whole batch.
-                // Sparse Word catalogues can have IDs different from their offsets.
+                // Stage image changes until the entire patch has passed validation.
                 var rows = objects
+                var metadataChanged = false
                 for row in upserts {
-                    if rows.indices.contains(row.id), rows[row.id].id == row.id {
-                        rows[row.id] = row
-                    } else if let index = rows.firstIndex(where: { $0.id == row.id }) {
-                        rows[index] = row
+                    let index = sidebarOffsets[row.id] ?? row.id
+                    guard rows.indices.contains(index), rows[index].id == row.id else { throw CocoaError(.coderInvalidValue) }
+                    if SidebarFormula.sameMetadata(rows[index], row) {
+                        thumbnailUpdates.append((rows[index].thumbnailStore, row.thumbnailStore.asset))
                     } else {
-                        throw CocoaError(.coderInvalidValue)
+                        rows[index] = row
+                        metadataChanged = true
                     }
                 }
                 if let freshness = change.numberFreshness {
@@ -717,7 +761,7 @@ struct WorkbenchState: Decodable {
                         }
                     }
                 }
-                objects = rows
+                if metadataChanged || change.numberFreshness != nil { objects = rows }
                 sidebarRevision = change.revision
             }
         }
@@ -786,5 +830,6 @@ struct WorkbenchState: Decodable {
         if let v = try value("canUndo", Bool.self) { canUndo = v }
         if let v = try value("canRedo", Bool.self) { canRedo = v }
         if payload["matrix"] is NSNull { matrix = nil } else if let v = try value("matrix", MatrixContext.self) { matrix = v }
+        for (store, asset) in thumbnailUpdates { store.update(asset) }
     }
 }

@@ -13,3 +13,18 @@ test('Native sidebar publication builds no hidden DOM and preserves the Word ack
 test('The WebKit document no longer contains a second sidebar',async()=>{
  const html=await readFile(new URL('../desktop/index.html',import.meta.url),'utf8');assert.doesNotMatch(html,/<aside\b|id="(?:objects|favorites|nav-new|nav-open)"/);assert.match(html,/id="add-favorite"/);
 });
+
+test('PowerPoint missing hash publishes a refresh hint and removes the stale image',async()=>{
+ const context=vm.createContext({window:{}});
+ vm.runInContext(await readFile(new URL('../desktop/sidebar-state.js',import.meta.url),'utf8'),context);
+ const publisher=context.window.createSidebarPublisher();
+ const deck={host:'powerpoint',pptCatalog:true,objects:[{index:0,image:'old',latex:'x'}]};
+ assert.equal(publisher.snapshot(deck).objects[0].image,'old');
+ deck.objects[0]={index:0,image:null,needsRefresh:true,latex:'x+1'};
+ publisher.invalidate(deck,[0]);
+ const [row]=publisher.snapshot(deck).delta.upserts;
+ assert.equal(row.image,null);
+ assert.equal(row.needsRefresh,true);
+ assert.match(row.detail,/待刷新/);
+ assert.match(row.detailEnglish,/Refresh/);
+});

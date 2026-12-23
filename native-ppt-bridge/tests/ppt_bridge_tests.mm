@@ -475,6 +475,9 @@ int main(int argc, char** argv) {
                 NSDictionary* st = postJsonSync(watchedBaseUrl + "/test-status", @{@"ticket": [NSString stringWithUTF8String:watchedTicket.c_str()]});
                 return [st[@"state"] isEqualToString:@"committed"];
             }, 5.0), "Server observed edit native-ack committed");
+            NSDictionary* polls = postJsonSync(baseUrl + "/test-poll", @{});
+            require([polls[@"legacyRetried"] boolValue], "Retry rejected waitMs with a legacy short poll");
+            require([polls[@"modernWait"] boolValue], "Use bounded waitMs again on the next edit");
 
             loaded->Close(1);
             site.persist->Release();

@@ -1,4 +1,5 @@
 import Combine
+import WebKit
 import Foundation
 import XCTest
 @testable import EquationLab
@@ -171,7 +172,14 @@ final class WorkbenchTypingIsolationTests: XCTestCase {
         ]
         defer { subs.forEach { $0.cancel() } }
 
-        // 1. Sidebar thumbnail arrival updates only SidebarRenderStore.
+        // 1. Only the addressed row should be notified. Retain both arrays
+        // across the mutation so a hidden copy cannot reuse the address.
+        let before = bridge.state.objects
+        var changedRows: [Int] = []
+        let observers = before.map { row in
+            row.thumbnailStore.objectWillChange.sink { _ in changedRows.append(row.id) }
+        }
+        defer { observers.forEach { $0.cancel() } }
         try bridge.applyWorkbenchStatePayload([
             "objectsDelta": [
                 "generation": "doc-150",
@@ -190,23 +198,30 @@ final class WorkbenchTypingIsolationTests: XCTestCase {
                 ]]
             ]
         ])
-        XCTAssertEqual(sidebarPublishes, 1)
+        XCTAssertEqual(sidebarPublishes, 0)
         XCTAssertEqual(inspectorPublishes, 0)
         XCTAssertEqual(templateShelfPublishes, 0)
         XCTAssertEqual(bridge.sidebarStore.snapshot.objects[42].image, "data:image/png;base64,iVBORw0KGgo=")
+
+        XCTAssertEqual(changedRows, [42])
+        before.withUnsafeBufferPointer { original in
+            bridge.state.objects.withUnsafeBufferPointer { updated in
+                XCTAssertEqual(original.baseAddress, updated.baseAddress)
+            }
+        }
 
         // 2. Changing a size field updates only InspectorRenderStore.
         var updatedSizes = sampleFields(prefix: "sizes", count: 5)
         updatedSizes[0]["value"] = "20"
         try bridge.applyWorkbenchStatePayload(["sizes": updatedSizes])
-        XCTAssertEqual(sidebarPublishes, 1)
+        XCTAssertEqual(sidebarPublishes, 0)
         XCTAssertEqual(inspectorPublishes, 1)
         XCTAssertEqual(templateShelfPublishes, 0)
         XCTAssertEqual(bridge.inspectorStore.snapshot.sizes[0].value, "20")
 
         // 3. Clearing the formula disables the star without redrawing the shelf.
         try bridge.applyWorkbenchStatePayload(["latex": ""])
-        XCTAssertEqual(sidebarPublishes, 1)
+        XCTAssertEqual(sidebarPublishes, 0)
         XCTAssertEqual(inspectorPublishes, 1)
         XCTAssertEqual(templateShelfPublishes, 0)
         XCTAssertFalse(bridge.favoriteToggleStore.snapshot.canToggleFavorite)
@@ -214,7 +229,7 @@ final class WorkbenchTypingIsolationTests: XCTestCase {
         // 4. Changing activeCategory and showRuler updates only TemplateShelfRenderStore.
         try bridge.applyWorkbenchStatePayload(["activeCategory": "矩阵"])
         bridge.showRuler.toggle()
-        XCTAssertEqual(sidebarPublishes, 1)
+        XCTAssertEqual(sidebarPublishes, 0)
         XCTAssertEqual(inspectorPublishes, 1)
         XCTAssertEqual(templateShelfPublishes, 2)
         XCTAssertEqual(bridge.templateShelfStore.snapshot.activeCategory, "矩阵")
@@ -284,5 +299,82 @@ final class WorkbenchTypingIsolationTests: XCTestCase {
         // Localization strings exist for English
         XCTAssertEqual(InterfaceLanguage.english.text("行内紧凑防撑行"), "Compact inline box")
         XCTAssertEqual(InterfaceLanguage.english.text("瘦身全文行内公式（防撑行 · 另存副本）"), "Compact all inline equations (copy)")
+    }
+
+    func testTypingDoesNotInvalidateRootCommandsRulerOrStatus() throws {
+        let bridge = try populatedBridge()
+        var root = 0, ruler = 0, menu = 0, status = 0
+        let subs = [
+            bridge.objectWillChange.sink { root += 1 },
+            bridge.rulerStore.objectWillChange.sink { ruler += 1 },
+            bridge.menuAvailability.objectWillChange.sink { menu += 1 },
+            bridge.statusStore.objectWillChange.sink { status += 1 }
+        ]
+        defer { subs.forEach { $0.cancel() } }
+        for i in 0..<100 {
+            try bridge.applyWorkbenchStatePayload(["latex": "x+\(i)", "selectionRevision": i])
+        }
+        XCTAssertTrue(bridge.editorActionStore.snapshot.hasLatex)
+        XCTAssertEqual([root, ruler, menu, status], [0, 0, 0, 0])
+        try bridge.applyWorkbenchStatePayload(["effectiveZoom": 75, "canRedo": true, "statusTitle": "changed"])
+        XCTAssertEqual([root, ruler, menu, status], [0, 1, 1, 1])
+        try bridge.applyWorkbenchStatePayload(["documentPath": "another.docx"])
+        XCTAssertEqual(root, 1)
+    }
+
+    func testRendererWarmupIsDeferredAndRequestedOnce() async {
+        let bridge = DesktopBridge()
+        var count = 0
+        let sent = expectation(description: "Deferred renderer warmup")
+        for _ in 0..<3 {
+            bridge.scheduleRendererWarmup { count += 1; sent.fulfill() }
+        }
+        XCTAssertEqual(count, 0)
+        await fulfillment(of: [sent], timeout: 2)
+        XCTAssertEqual(count, 1)
+    }
+
+    func testSparseImagesRemainAtomicWithMalformedSiblingField() throws {
+        let bridge = DesktopBridge()
+        try bridge.applyWorkbenchStatePayload(["objectsDelta": [
+            "generation": "sparse", "baseRevision": 0, "revision": 1, "reset": [["id": 1042, "latex": "x"]]
+        ]])
+        let delta: [String: Any] = [
+            "generation": "sparse", "baseRevision": 1, "revision": 2,
+            "upserts": [["id": 1042, "latex": "x", "image": "changed"]]
+        ]
+        XCTAssertThrowsError(try bridge.applyWorkbenchStatePayload(["objectsDelta": delta, "canRedo": "invalid"]))
+        XCTAssertNil(bridge.sidebarStore.snapshot.objects.first?.image)
+        let encoded = try JSONSerialization.data(withJSONObject: delta)
+        try bridge.applyWorkbenchStatePayload(["collectionJSON": ["objectsDelta": String(decoding: encoded, as: UTF8.self)]])
+        XCTAssertEqual(bridge.sidebarStore.snapshot.objects.first?.image, "changed")
+    }
+
+    func testVisibilityCrossesWebKitOncePerFrameAndUsesLastEventForEachRow() async throws {
+        let bridge = DesktopBridge()
+        let web = WKWebView()
+        bridge.webView = web
+        _ = try await web.evaluateJavaScript("""
+            window.framesReceived = [];
+            window.nativeWordThumbnailVisibility = json => window.framesReceived.push(JSON.parse(json));
+            true
+            """)
+        for id in 0..<24 {
+            let target = DesktopBridge.ThumbnailTarget(index: id, path: "/copy", identity: nil, generation: 7, deckRevision: nil)
+            bridge.reportThumbnail(target, visible: true)
+            if id == 0 { bridge.reportThumbnail(target, visible: false) }
+        }
+        var frames: [[[String: Any]]] = []
+        for _ in 0..<100 {
+            let raw = try await web.evaluateJavaScript("window.framesReceived")
+            frames = try XCTUnwrap(raw as? [[[String: Any]]])
+            if !frames.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(frames.count, 1)
+        let rows = try XCTUnwrap(frames.first)
+        XCTAssertEqual(rows.count, 24)
+        XCTAssertTrue(rows.allSatisfy { $0["fileCopyGeneration"] as? Int == 7 })
+        XCTAssertEqual(rows.first { $0["index"] as? Int == 0 }?["visible"] as? Bool, false)
     }
 }

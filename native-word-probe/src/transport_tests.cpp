@@ -16,7 +16,8 @@
 #include <unistd.h>
 using namespace bridge_probe;
 namespace {
-void check(bool value,const char* message){if(!value)throw std::runtime_error(message);}
+std::size_t transportChecks=0;
+void check(bool value,const char* message){if(!value)throw std::runtime_error(message);++transportChecks;}
 template<class F> F resolve(void* bundle,const char* name){auto f=reinterpret_cast<F>(dlsym(bundle,name));if(!f)throw std::runtime_error(name);return f;}
 std::uint32_t(*transportActive)()=nullptr;std::uint32_t(*documentCaptureAllowed)()=nullptr;
 struct Site final:OleClientSite {
@@ -305,6 +306,18 @@ void runTransportTests(void* bundle,const InteropHooks& api,const std::vector<st
             std::cout<<",\"interrupted_poll\":"<<result;
         }
         {
+            control("start-race");check(install(port,launch,nullptr,150)==Ok,"install lost acknowledgement test");
+            TestObject a(getClass,api,native,27);a.begin();
+            spin([&]{return control("race-status").find("\"longPolls\":1")!=std::string::npos;});
+            control("drop-ack");spin([&]{return active()==0;});
+            std::string result;
+            spin([&]{result=control("race-status");return result.find("\"acks\":2")!=std::string::npos;});
+            auto expected=a.original;expected[27]=29;
+            check(a.site.saves==1&&a.saved()==expected&&result.find("\"after\":\"committed\"")!=std::string::npos,
+                  "lost acknowledgement repeated the OLE save or lost the committed state");
+            std::cout<<",\"lost_ack\":"<<result;
+        }
+        {
             control("start-race");check(install(port,launch,nullptr,150)==Ok,"install lost delivery test");
             TestObject a(getClass,api,native,27);a.begin();
             spin([&]{return control("race-status").find("\"longPolls\":1")!=std::string::npos;});
@@ -316,6 +329,7 @@ void runTransportTests(void* bundle,const InteropHooks& api,const std::vector<st
                   !a.site.saves&&a.saved()==a.original,"dropped complete did not converge to failed with zero writes");
             std::cout<<",\"lost_complete\":"<<result;
         }
+        std::cout<<",\"native_http_transport_checks\":"<<transportChecks;
         return;
     }
     if(const char* documentPath=std::getenv("PROBE_NO_EVENT_DOCUMENT")){
@@ -578,6 +592,7 @@ void runTransportTests(void* bundle,const InteropHooks& api,const std::vector<st
         std::cout<<",\"native_http_connection_refused_wakes_once\":true,\"native_http_wake_close_preserves_original\":true,\"native_http_wake_retry_bounded\":true,\"native_http_4xx_does_not_wake\":true";
     }
     check(count()==0&&active()==0,"transport sessions/objects leak");
+    std::cout<<",\"native_http_transport_checks\":"<<transportChecks;
     std::cout<<",\"native_http_owner_address_reuse_observed\":"<<(ownerAddressReuseObserved?"true":"false");
     std::cout<<",\"native_http_rejected_incoming_cancel_reopen_retains_verified_context\":true,\"native_http_owner_context_rejects_other_owner_same_native_same_name\":true,\"native_http_owner_context_clear_and_write_invalidate\":true,\"native_http_owner_identity_not_an_address\":true,\"native_http_latest_activation_rejects_late_old_open\":true,\"native_http_late_document_capture_replaces_stale_selection\":true,\"native_http_background_target_save_no_editor_relaunch\":true,\"native_http_background_target_hash_guard\":true,\"native_http_background_cross_document_rejected\":true,\"native_http_edit_save_on_owner_thread\":true,\"native_http_reopen_same_ticket_cycles\":30,\"native_http_cancel_then_immediate_reopen_fresh_ticket\":true,\"native_http_cancel_preserves_original\":true,\"native_http_malformed_reply_rejected\":true,\"native_http_duplicate_ticket_isolated\":true,\"native_http_close_cancels_requests\":true,\"native_http_transient_poll_retry\":true,\"native_http_tests_use_mock_url_launcher\":true";
 }

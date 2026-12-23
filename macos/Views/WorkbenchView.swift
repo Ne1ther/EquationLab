@@ -93,30 +93,9 @@ struct WorkbenchView: View {
                 InterfaceLanguageMenu(bridge: bridge)
                 InterfaceAppearanceMenu(appearanceState: bridge.appearanceState, language: bridge.language)
                 if !bridge.wordSessionActive {
-                    let exportReady = bridge.state.canExport && !bridge.state.busy
-                    Button {
-                        if bridge.state.canSaveEdit { bridge.action("click", ["id": "save-edit"]) }
-                        else { bridge.invoke("nativeExport") }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.system(size: 12, weight: .medium))
-                            Text(bridge.t(bridge.state.canSaveEdit ? "另存副本" : "导出 Word"))
-                                .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(exportReady ? Color.white : Color.secondary)
-                    }
-                    .buttonStyle(WorkbenchButtonStyle(
-                        tint: .blue,
-                        selected: exportReady,
-                        filledSelection: exportReady,
-                        horizontalPadding: 9
-                    ))
-                    .fixedSize()
-                    .disabled(!exportReady)
+                    WorkbenchExportButton(bridge: bridge, actions: bridge.editorActionStore)
                 }
-                Button { bridge.showInspector.toggle() } label: {
+                Button { bridge.toggleInspector() } label: {
                     Image(systemName: "sidebar.right")
                         .symbolRenderingMode(.hierarchical)
                         .font(.system(size: 16, weight: .medium))
@@ -136,7 +115,7 @@ struct WorkbenchView: View {
             else if bridge.exportGraphicPending { bridge.exportGraphicPending = false; bridge.showExportGraphic = true }
             else if let dialog = bridge.selectionStyleStore.pendingDialog {
                 bridge.selectionStyleStore.pendingDialog = nil
-                if bridge.state.canStyleSelection { bridge.selectionStyleStore.dialog = dialog }
+                if SelectionCommand.dialog(dialog).isAvailable(in: bridge.state) { bridge.selectionStyleStore.dialog = dialog }
             }
         }) { CommandSearch(bridge: bridge) }
         .background(SelectionDialogPresenter(bridge: bridge, store: bridge.selectionStyleStore))
@@ -306,6 +285,36 @@ private struct OfficePluginSheetPresenter: ViewModifier {
     }
 }
 
+private struct WorkbenchExportButton: View {
+    let bridge: DesktopBridge
+    @ObservedObject var actions: EditorActionStore
+
+    var body: some View {
+        let exportReady = actions.snapshot.canExport && !actions.snapshot.busy
+        Button {
+            if actions.snapshot.canSaveEdit { bridge.action("click", ["id": "save-edit"]) }
+            else { bridge.invoke("nativeExport") }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 12, weight: .medium))
+                Text(bridge.t(actions.snapshot.canSaveEdit ? "另存副本" : "导出 Word"))
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(exportReady ? Color.white : Color.secondary)
+        }
+        .buttonStyle(WorkbenchButtonStyle(
+            tint: .blue,
+            selected: exportReady,
+            filledSelection: exportReady,
+            horizontalPadding: 9
+        ))
+        .fixedSize()
+        .disabled(!exportReady)
+    }
+}
+
 struct WorkbenchStatusBar: View {
     private static let copiedLatexMessage = "已复制 LaTeX"
     private static let copiedPNGMessage = "已复制当前原生偏好的预览图片；提交可编辑公式请使用“导出 MathType Word”。"
@@ -321,7 +330,16 @@ struct WorkbenchStatusBar: View {
         var sawBusy = false
     }
 
-    @ObservedObject var bridge: DesktopBridge
+    let bridge: DesktopBridge
+    @ObservedObject private var actions: EditorActionStore
+    @ObservedObject private var status: RenderStore<StatusSnapshot>
+
+    init(bridge: DesktopBridge) {
+        self.bridge = bridge
+        _actions = ObservedObject(wrappedValue: bridge.editorActionStore)
+        _status = ObservedObject(wrappedValue: bridge.statusStore)
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pendingCopy: PendingCopy?
@@ -329,11 +347,11 @@ struct WorkbenchStatusBar: View {
     @State private var pngCopySuccess = 0
 
     private var hasAlert: Bool {
-        bridge.state.statusError || bridge.state.statusWarning || bridge.state.messageError
+        status.snapshot.statusError || status.snapshot.statusWarning || status.snapshot.messageError
     }
 
     private var isReady: Bool {
-        !hasAlert && bridge.state.valid
+        !hasAlert && actions.snapshot.valid
     }
 
     private var statusSymbol: String {
@@ -350,18 +368,18 @@ struct WorkbenchStatusBar: View {
 
     private var displayedStatusText: String {
         let raw: String
-        if bridge.state.statusError || (bridge.state.statusWarning && !bridge.state.messageError) {
-            raw = bridge.state.statusDetail
-        } else if bridge.state.message.isEmpty {
-            raw = bridge.state.statusTitle
+        if status.snapshot.statusError || (status.snapshot.statusWarning && !status.snapshot.messageError) {
+            raw = status.snapshot.statusDetail
+        } else if status.snapshot.message.isEmpty {
+            raw = status.snapshot.statusTitle
         } else {
-            raw = bridge.state.message
+            raw = status.snapshot.message
         }
         return bridge.t(raw)
     }
 
     var body: some View {
-        let latexEmpty = bridge.state.latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let latexEmpty = !actions.snapshot.hasLatex
         let english = bridge.language.usesEnglish
 
         HStack(spacing: 10) {
@@ -386,7 +404,7 @@ struct WorkbenchStatusBar: View {
                     .truncationMode(.tail)
                     .foregroundStyle(hasAlert ? Color.orange : Color.secondary)
             }
-            .help(bridge.t(bridge.state.statusDetail))
+            .help(bridge.t(status.snapshot.statusDetail))
 
             Spacer(minLength: 10)
 
@@ -397,16 +415,16 @@ struct WorkbenchStatusBar: View {
         }
         .padding(.horizontal, 18)
         .modifier(WorkbenchFooter())
-        .onChange(of: bridge.state.selected) { _, _ in
+        .onChange(of: status.snapshot.selected) { _, _ in
             pendingCopy = nil
         }
-        .onChange(of: bridge.state.documentPath) { _, _ in
+        .onChange(of: status.snapshot.documentPath) { _, _ in
             pendingCopy = nil
         }
-        .onChange(of: bridge.state.wordDocumentIdentity) { _, _ in
+        .onChange(of: status.snapshot.wordDocumentIdentity) { _, _ in
             pendingCopy = nil
         }
-        .onReceive(bridge.$state) { state in
+        .onReceive(status.$snapshot) { state in
             guard var pending = pendingCopy else { return }
             if state.busy {
                 pending.sawBusy = true
@@ -442,7 +460,7 @@ struct WorkbenchStatusBar: View {
         HStack(spacing: 5) {
             HStack(spacing: 4) {
                 Button {
-                    if !bridge.state.busy && !latexEmpty {
+                    if !actions.snapshot.busy && !latexEmpty {
                         pendingCopy = PendingCopy(kind: .latex, pasteboardChangeCount: NSPasteboard.general.changeCount)
                     }
                     bridge.action("click", ["id": "copy-latex"])
@@ -459,12 +477,12 @@ struct WorkbenchStatusBar: View {
                 .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 8))
                 .workbenchConfirmationFlash(trigger: latexCopySuccess, tint: .green)
                 .fixedSize()
-                .disabled(latexEmpty || bridge.state.busy)
+                .disabled(latexEmpty || actions.snapshot.busy)
                 .help(bridge.t("复制 LaTeX"))
                 .accessibilityLabel(bridge.t("复制 LaTeX"))
 
                 Button {
-                    if !bridge.state.busy && bridge.state.canExport {
+                    if !actions.snapshot.busy && actions.snapshot.canExport {
                         pendingCopy = PendingCopy(kind: .png, pasteboardChangeCount: NSPasteboard.general.changeCount)
                     }
                     bridge.action("click", ["id": "copy-png"])
@@ -485,7 +503,7 @@ struct WorkbenchStatusBar: View {
                 .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: showSecondaryLabels ? 8 : 5))
                 .workbenchConfirmationFlash(trigger: pngCopySuccess, tint: .green)
                 .fixedSize()
-                .disabled(bridge.state.busy || !bridge.state.canExport)
+                .disabled(actions.snapshot.busy || !actions.snapshot.canExport)
                 .help(bridge.t("复制公式图片"))
                 .accessibilityLabel(bridge.t("复制公式图片"))
 
@@ -505,7 +523,7 @@ struct WorkbenchStatusBar: View {
                 }
                 .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: showSecondaryLabels ? 8 : 5))
                 .fixedSize()
-                .disabled(bridge.state.busy || !bridge.state.canExport)
+                .disabled(actions.snapshot.busy || !actions.snapshot.canExport)
                 .help(bridge.t("导出公式图像…") + " (⌥⌘E)")
                 .accessibilityLabel(bridge.t("导出公式图像…"))
             }
@@ -523,12 +541,12 @@ struct WorkbenchStatusBar: View {
                     .font(.system(size: 12, weight: .medium))
                     .frame(width: 20)
             }
-            .buttonStyle(WorkbenchButtonStyle(selected: bridge.state.keyboardVisible, surface: true, horizontalPadding: 5))
+            .buttonStyle(WorkbenchButtonStyle(selected: status.snapshot.keyboardVisible, surface: true, horizontalPadding: 5))
             .fixedSize()
-            .disabled(bridge.state.busy)
+            .disabled(actions.snapshot.busy)
             .help(bridge.t("数学键盘"))
             .accessibilityLabel(bridge.t("数学键盘"))
-            .accessibilityValue(bridge.t(bridge.state.keyboardVisible ? "已展开" : "已收起"))
+            .accessibilityValue(bridge.t(status.snapshot.keyboardVisible ? "已展开" : "已收起"))
         }
         .fixedSize()
     }

@@ -334,6 +334,7 @@ void EquationLabTransportLaunch(NSString* url,void(^completion)(NSError*)) {
 @property(nonatomic) NSUInteger pollSequence;
 @property(nonatomic) BOOL pollScheduled;
 @property(nonatomic) BOOL legacyPoll;
+@property(nonatomic) BOOL legacyDocumentClaim;
 @property(nonatomic) BOOL sawRebind;
 @property(nonatomic) BOOL ticketConsumed;
 @property(nonatomic) BOOL receiptClaimed;
@@ -894,11 +895,13 @@ static ProbeEditorTransport* transport=nil;
 - (ProbeJsonRequest*)request:(NSString*)path body:(NSDictionary*)body reply:(ProbeReply)reply {
     return [[ProbeJsonRequest alloc] initWithURL:[NSURL URLWithString:[self.baseURL stringByAppendingString:path]] body:body completion:reply];
 }
-- (void)sendRejection:(NSDictionary*)body attempt:(NSUInteger)attempt {
+// Retry only the immutable receipt. Never re-enter the OLE commit path,
+// even if the service committed the acknowledgement but its reply was lost.
+- (void)sendReceipt:(NSDictionary*)body attempt:(NSUInteger)attempt {
     [self request:@"/api/native-ack" body:body reply:^(NSDictionary*,NSError* error){
         if(!error||attempt>=3||([error.domain isEqual:@"NativeEquationHTTP"]&&error.code==400))return;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(100<<attempt)*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
-            [self sendRejection:body attempt:attempt+1];
+            [self sendReceipt:body attempt:attempt+1];
         });
     }];
 }
@@ -907,7 +910,7 @@ static ProbeEditorTransport* transport=nil;
     // the first may claim it. Never downgrade a commit or an uncertain write.
     if(state.receiptClaimed)return;
     state.receiptClaimed=YES;
-    [self sendRejection:@{@"ticket":ticket,@"session":@(state.sessionId).stringValue,@"ok":@NO} attempt:0];
+    [self sendReceipt:@{@"ticket":ticket,@"session":@(state.sessionId).stringValue,@"ok":@NO} attempt:0];
 }
 - (void)retireTicket:(NSString*)ticket state:(ProbeEditState*)state attempt:(NSUInteger)attempt {
     if(!ticket.length)return;
@@ -1131,7 +1134,7 @@ static ProbeEditorTransport* transport=nil;
     if(!ok)lastError=ApplyFailure;
     NSMutableDictionary* receipt=[@{@"ticket":save.ticket,@"session":save.session,@"ok":@(ok)} mutableCopy];
     if(ok&&save.displayOnlyNumbering)receipt[@"numberingLocal"]=@YES;
-    [self request:@"/api/native-ack" body:receipt reply:^(NSDictionary*,NSError*){}];
+    [self sendReceipt:[receipt copy] attempt:0];
 }
 - (void)ackBackgroundUncertain:(ProbeBackgroundSave*)save {
     if(self.backgroundSave!=save)return;self.backgroundSave=nil;
@@ -1339,8 +1342,11 @@ static ProbeEditorTransport* transport=nil;
     const auto sequence=++state.pollSequence;
     const auto pollActivation=state.activation;
     NSString* ticket=state.ticket;
-    NSDictionary* body=(state.legacyPoll||[self wantsReopen:state])?@{@"ticket":ticket}:
-        @{@"ticket":ticket,@"waitMs":@(bridge_probe::native_poll::waitMilliseconds(self.interval))};
+    NSMutableDictionary* body=[@{@"ticket":ticket} mutableCopy];
+    if(!state.legacyPoll&&![self wantsReopen:state]){
+        body[@"waitMs"]=@(bridge_probe::native_poll::waitMilliseconds(self.interval));
+        if(state.enrichmentStarted&&!state.legacyDocumentClaim)body[@"documentClaimed"]=@YES;
+    }
     const auto started=std::chrono::steady_clock::now();
     state.request=[self request:@"/api/native-poll" body:body reply:^(NSDictionary* json,NSError* error){
         ProbeEditState* current=state;
@@ -1354,7 +1360,9 @@ static ProbeEditorTransport* transport=nil;
         const auto elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
         if(body[@"waitMs"]&&[error.domain isEqual:@"NativeEquationHTTP"]&&error.code==400){
             // Older strict services reject unknown fields before taking a ticket.
-            current.legacyPoll=YES;[self schedule:current];return;
+            if(body[@"documentClaimed"])current.legacyDocumentClaim=YES;
+            else current.legacyPoll=YES;
+            [self schedule:current];return;
         }
         if(error){if(++current.failures<=3)[self schedule:current after:self.interval];else[self fail:current code:NetworkFailure];return;}current.failures=0;
         id status=json[@"state"];
@@ -1493,7 +1501,7 @@ static ProbeEditorTransport* transport=nil;
             auto* ctx=static_cast<AfterCommitContext*>(raw);
             ctx->transport.applying=NO;
             ctx->ackSent=YES;
-            [ctx->transport request:@"/api/native-ack" body:@{@"ticket":ctx->ticket,@"session":ctx->session,@"ok":@YES} reply:^(NSDictionary*,NSError*){}];
+            [ctx->transport sendReceipt:@{@"ticket":ctx->ticket,@"session":ctx->session,@"ok":@YES} attempt:0];
         };
         current.ticketConsumed=YES;
         auto commitResult=bridge_probe::commitEdit(
@@ -1508,7 +1516,7 @@ static ProbeEditorTransport* transport=nil;
         current.applyingCommit=NO;
         if(commitResult.commitResult==bridge_probe::Ok){
             if(!afterCtx.ackSent){
-                [self request:@"/api/native-ack" body:@{@"ticket":ackTicket,@"session":ackSession,@"ok":@YES} reply:^(NSDictionary*,NSError*){}];
+                [self sendReceipt:@{@"ticket":ackTicket,@"session":ackSession,@"ok":@YES} attempt:0];
             }
             if(reopenRequested&&commitResult.reopenResult!=bridge_probe::Ok){
                 lastError=LaunchFailure;

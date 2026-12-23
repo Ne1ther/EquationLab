@@ -13,6 +13,14 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
     }
     var locale: Locale { Locale(identifier: usesEnglish ? "en" : "zh-Hans") }
     var shortLabel: String { usesEnglish ? "EN" : "中文" }
+    func mathFontStatus(_ families: [String]) -> String {
+        guard !families.isEmpty else {
+            return text("当前使用开源 STIX Two Math 与系统字体排版。安装原版 Euclid 或 MT Extra 后将自动启用。")
+        }
+        let names = families.joined(separator: usesEnglish ? ", " : "、")
+        return String(format: text("已自动启用本机原版字体渲染（%@）。"), names)
+    }
+
     @MainActor func localizeStandardMenu(_ menu: NSMenu) {
         let titles = ["File":"文件", "Edit":"编辑", "View":"显示", "Window":"窗口", "Help":"帮助",
                       "Undo":"撤销", "Redo":"重做", "Cut":"剪切", "Copy":"复制", "Paste":"粘贴", "Select All":"全选",
@@ -318,6 +326,8 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "保存并返回 Word":"Save to Word", "完成并插入":"Finish and insert", "更新公式":"Update equation", "另存副本":"Save a copy", "导出 Word":"Export to Word", "检查器":"Inspector", "显示或隐藏格式检查器":"Show or hide inspector", "隐藏检查器":"Hide inspector",
         "原版预设":"Presets", "原版默认与预设":"Defaults and presets", "恢复 MathType 默认":"Restore MathType defaults", "恢复此公式原始设置":"Restore equation settings", "设为新公式默认":"Use for new equations",
         "样式":"Style", "排版":"Layout", "文档":"Document", "字体与样式":"Font and style", "字体名称":"Font family", "字体预览":"Font sample", "选择字体或输入名称搜索":"Choose a font or type to search", "正体":"Regular", "粗体":"Bold", "斜体":"Italic", "粗斜体":"Bold italic",
+        "已自动启用本机原版字体渲染（%@）。":"Local MathType fonts enabled automatically for rendering (%@).",
+        "当前使用开源 STIX Two Math 与系统字体排版。安装原版 Euclid 或 MT Extra 后将自动启用。":"Using open-source STIX Two Math and system fonts. Euclid and MT Extra are enabled automatically when installed.",
         "每类字体与字形写入原生公式设置。":"Font roles and styles are saved in the native equation.", "标准字号":"Type sizes", "额外字号":"Additional sizes", "定义间距…":"Define spacing…", "矩阵与多行模板":"Matrices and multiline", "Word 位置与编号":"Word placement and numbering",
         "原生间距":"Native spacing", "30 项原版间距可分别定义；预览尚未完全复现所有间距。":"Edit the 30 native spacing values. Preview support varies by setting.", "矩阵与多行":"Matrices and multiline", "浏览矩阵与对齐模板":"Browse matrix and alignment templates", "选择模板后，在画布中逐格编辑；Tab 前往下一个位置。":"Choose a template and edit each cell. Tab moves to the next placeholder.",
         "Word 编排":"Word layout", "公式位置":"Placement", "编号格式":"Number format", "章":"Chapter", "节":"Section", "行内":"Inline", "独立居中":"Display, centered", "右侧编号":"Number on right", "左侧编号":"Number on left", "#C 为章、#S 为节、#E 为公式。编号与引用使用 Word 域。":"#C is chapter, #S section and #E equation. Numbers and references use Word fields.",

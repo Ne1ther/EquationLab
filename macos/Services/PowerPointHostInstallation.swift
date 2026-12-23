@@ -28,6 +28,12 @@ struct PowerPointHostInstallation {
 }
 
 extension DesktopBridge {
+    func continuePowerPointAfterOfficeAccess() {
+        powerPointOfficeAccessRequired = false
+        // Directory access authorizes a check. Installation has its own confirmation.
+        verifyPowerPointPlugin(showResult: true)
+    }
+
     @discardableResult
     func refreshPowerPointApplication() -> Bool {
         let generation = invalidatePowerPointHostProbes()

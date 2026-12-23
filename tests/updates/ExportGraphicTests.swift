@@ -1,4 +1,7 @@
 import XCTest
+import WebKit
+import AppKit
+import Combine
 import UniformTypeIdentifiers
 @testable import EquationLab
 
@@ -117,5 +120,71 @@ final class ExportGraphicTests: XCTestCase {
         XCTAssertEqual(state.lastOutcome?.format, .tiff)
         XCTAssertEqual(state.lastOutcome?.bytes, 27096)
         XCTAssertEqual(state.lastOutcome?.dpi, 600)
+    }
+
+    @MainActor
+    func testExportPreflightFalseAndRejectedPromiseBothAllowRetry() async throws {
+        let bridge = DesktopBridge()
+        let state = bridge.exportGraphicState
+        bridge.requestExportGraphic(["format": "png"])
+        XCTAssertFalse(state.isExporting)
+        XCTAssertNotNil(state.exportError)
+
+        let web = WKWebView()
+        bridge.webView = web
+        for outcome in ["false", "Promise.reject(new Error('rejected'))"] {
+            _ = try await web.evaluateJavaScript("window.workbenchAction = () => \(outcome); true")
+            let finished = expectation(description: "Sheet released after \(outcome)")
+            let subscription = state.$isExporting.dropFirst().first(where: { !$0 }).sink { _ in finished.fulfill() }
+            bridge.requestExportGraphic(["format": "png"])
+            XCTAssertTrue(state.isExporting)
+            await fulfillment(of: [finished], timeout: 3)
+            subscription.cancel()
+            XCTAssertFalse(state.isExporting)
+            XCTAssertNotNil(state.exportError)
+            XCTAssertNil(state.lastOutcome)
+        }
+    }
+
+    @MainActor
+    func testOldImageAndSuccessNeverSurviveNewFailuresOrClosure() throws {
+        let state = ExportGraphicState()
+        let png = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 1,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0)?.representation(using: .png, properties: [:]))
+        let preview: [String: Any] = ["ok": true, "data": ["width": 2.0, "height": 1.0, "png": png.base64EncodedString()]]
+        state.applyPreviewResult(requestID: state.beginPreview(), result: preview)
+        XCTAssertNotNil(state.previewImage)
+        XCTAssertEqual(state.widthPt, 2)
+        XCTAssertEqual(state.heightPt, 1)
+        let next = state.beginPreview()
+        XCTAssertNil(state.previewImage)
+        XCTAssertNil(state.widthPt)
+        XCTAssertNil(state.heightPt)
+        state.applyPreviewResult(requestID: next, result: ["ok": false, "error": "bad formula"])
+        state.applyPreviewResult(requestID: next, result: preview)
+        XCTAssertNil(state.previewImage)
+        XCTAssertEqual(state.previewError, "bad formula")
+        let exported: [String: Any] = ["ok": true, "data": ["path": "/tmp/old.png"]]
+        state.finishExport(requestID: state.beginExport(), result: exported)
+        XCTAssertNotNil(state.lastOutcome)
+        let current = state.beginExport()
+        XCTAssertNil(state.lastOutcome)
+        state.finishExport(requestID: current, result: ["ok": false, "error": "preflight"])
+        XCTAssertEqual(state.exportError, "preflight")
+        XCTAssertFalse(state.isExporting)
+        let stale = state.beginExport()
+        state.close()
+        XCTAssertFalse(state.isExporting)
+        let retry = state.beginExport()
+        state.finishExport(requestID: stale, result: exported)
+        XCTAssertTrue(state.isExporting)
+        state.finishExport(requestID: retry, result: ["cancelled": true])
+        XCTAssertFalse(state.isExporting)
+        XCTAssertNil(state.exportError)
+        XCTAssertNil(state.lastOutcome)
+        let reply = DesktopBridge.graphicPreviewReply(preview)
+        XCTAssertEqual(reply as? [String: Bool], ["ok": true])
+        XCTAssertEqual(DesktopBridge.graphicPreviewReply(["ok": false, "error": "missing"])["error"] as? String, "missing")
     }
 }

@@ -2,6 +2,66 @@ import XCTest
 @testable import EquationLab
 
 final class EquationEngineTests: XCTestCase {
+    func testTimeoutAndLocalErrorsLeaveSiblingRequestsAliveAndIgnoreLateReply() async throws {
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("equationlab-timeout-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let launcher = scratch.appendingPathComponent("test-worker")
+        // Wait for the timeout callback to send the third request before
+        // replying to the first two. No clock assumptions about worker startup.
+        let script = #"""
+        #!/bin/sh
+        echo start >> launches
+        IFS= read -r first || exit
+        IFS= read -r second || exit
+        IFS= read -r third || exit
+        echo '{"id":"slow","ok":true,"data":"late"}'
+        echo '{"id":"sibling","ok":true}'
+        echo '{"id":"release","ok":true}'
+        IFS= read -r retry || exit
+        echo '{"id":"slow","ok":true,"data":"retry"}'
+        while IFS= read -r line; do :; done
+        """#
+        try script.write(to: launcher, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
+        let engine = EquationEngine()
+        defer { engine.stop() }
+        let done = expectation(description: "Six requests complete exactly once")
+        done.expectedFulfillmentCount = 6
+        done.assertForOverFulfill = true
+        engine.request(id: "slow", action: "validate", payload: [:], node: launcher, root: scratch,
+                       timeoutInterval: 0.075) { result in
+            XCTAssertEqual(result["ok"] as? Bool, false)
+            XCTAssertTrue((result["error"] as? String)?.contains("超时") == true)
+            done.fulfill()
+            engine.request(id: "slow", action: "validate", payload: [:], node: launcher, root: scratch) { duplicate in
+                XCTAssertEqual(duplicate["ok"] as? Bool, false)
+                done.fulfill()
+            }
+            engine.request(id: "release", action: "validate", payload: [:], node: launcher, root: scratch) { released in
+                XCTAssertEqual(released["ok"] as? Bool, true)
+                done.fulfill()
+                engine.request(id: "slow", action: "validate", payload: [:], node: launcher, root: scratch) { retry in
+                    XCTAssertEqual(retry["data"] as? String, "retry")
+                    done.fulfill()
+                }
+            }
+        }
+        engine.request(id: "sibling", action: "validate", payload: [:], node: launcher, root: scratch) { result in
+            XCTAssertEqual(result["ok"] as? Bool, true)
+            done.fulfill()
+        }
+        engine.request(id: "oversize", action: "validate", payload: ["latex": String(repeating: "x", count: 5_000_001)],
+                       node: launcher, root: scratch) { result in
+            XCTAssertEqual(result["ok"] as? Bool, false)
+            XCTAssertTrue((result["error"] as? String)?.contains("过大") == true)
+            done.fulfill()
+        }
+        await fulfillment(of: [done], timeout: 6)
+        let launches = try String(contentsOf: scratch.appendingPathComponent("launches"), encoding: .utf8)
+        XCTAssertEqual(launches, "start\n")
+    }
+
     func testWebRepliesCanBypassObjectDecodingWithoutLosingNativeRequests() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let directory = environment["EQUATIONLAB_ENGINE_ROOT"], let runtime = environment["EQUATIONLAB_TEST_NODE"] else {

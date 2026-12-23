@@ -2,11 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {performance} from 'node:perf_hooks';
-import {readFile} from 'node:fs/promises';
+import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {fileURLToPath} from 'node:url';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 
 const appSource=await readFile(new URL('../desktop/app.js',import.meta.url),'utf8');
 const workspaceSource=await readFile(new URL('../desktop/word-document-workspace.js',import.meta.url),'utf8');
 const sidebarSource=await readFile(new URL('../desktop/sidebar-state.js',import.meta.url),'utf8');
+const preferencesSource=await readFile(new URL('../desktop/preferences.js',import.meta.url),'utf8');
+const previewSwap=preferencesSource.slice(preferencesSource.indexOf('function decodedPreviewSwap('),preferencesSource.indexOf('\n let base='));
 const slice=(from,to)=>appSource.slice(appSource.indexOf(from),appSource.indexOf(to));
 const ticket='a'.repeat(64);
 const freshTicket='b'.repeat(64);
@@ -117,6 +124,92 @@ function createEditor({recoverDrafts=false}={}){
   element
  };
 }
+
+test('Clicking the current Word catalogue position does not reopen the owner during loading',async()=>{
+ for(const saved of [true,false]){
+  const e=createEditor(),c=e.context,requests=[];
+  const owner={...documentObjects[0],index:saved?455:0};
+  c.wordTicket=ticket;c.selected=owner;c.mf.value=owner.latex;
+  c.source={...documentSnapshotFor(owner.index),documentLoading:true,documentPosition:455,documentTotal:1050,
+   ...saved?{savedCatalogue:true}:{catalogProof:'proof'}};
+  c.source.objects[owner.index]=owner;
+  c.window.wordDocumentWorkspace.select=index=>requests.push(index);
+  c.window.cancelWordBackgroundThumbnail=()=>requests.push('cancel');
+  await c.window.nativeSelectObject(455);
+  assert.deepEqual(requests,[]);assert.equal(c.wordTicket,ticket);assert.equal(c.selected,owner);
+  await c.window.nativeSelectObject(0);
+  assert.deepEqual(requests,['cancel',0],'local owner index zero is distinct from document position zero');
+ }
+});
+
+test('PowerPoint saved canvas exports a standalone DOCX and never restores an unverified thumbnail',async t=>{
+ const {desktopRequest}=await import('../src/desktop-rpc.mjs');
+ const {inspectDocx}=await import('../src/document.mjs');
+ const dir=await mkdtemp(join(tmpdir(),'equationlab-ppt-retained-'));
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const output=join(dir,'saved.docx'),identity='ppt:/fixture/deck.pptx',name='deck.pptx';
+ const before='a'.repeat(64),after='c'.repeat(64),image='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB';
+ for(const recovery of ['direct','saved hash','change','receipt','missing']){
+  const e=createEditor(),c=e.context,ppt=c.window.pptWorkspace;
+  c.document={createElement:()=>({})};
+  const mode=e.element('layout-mode');
+  mode.options=[];mode.append=option=>mode.options.push(option);
+  vm.runInContext([
+   slice('function loadObjectLayout(','window.nativeApplyNumberingFormat='),
+   slice('window.nativeExport=()',"$('export').onclick=")
+  ].join('\n'),c);
+  const row={index:0,slideId:256,slideIndex:1,shapeId:5,latex:'x',image,nativeSha256:before};
+  e.setNativeBehavior(async(action,payload)=>{
+   if(action==='pptWorkspaceStatus')return {connected:true,presentations:[{identity,name,slideCount:1}]};
+   if(action==='pptDocumentOpen')return {identity,name,slideCount:1,objects:[row]};
+   if(action==='pptEquationActivate')return {requestId:freshTicket};
+   if(action==='wordSessionSave'){
+    if(recovery==='direct')return {nativeSha256:after};
+    throw Error('Transport lost after submission');
+   }
+   if(action==='wordSessionStatus'){
+    const change={afterNativeSha256:after,nativeSha256:before};
+    const status=recovery==='saved hash'?{savedNativeSha256:after,change:{nativeSha256:before}}:
+     recovery==='receipt'?{receipt:{change}}:recovery==='change'?{change}:{};
+    return {state:'committed',...status,thumbnail:{nativeSha256:before,image}};
+   }
+   if(action==='export')return desktopRequest({action,payload:{...structuredClone(payload),output}});
+   return {};
+  });
+  assert.equal(await ppt.openPresentation(identity),true);
+  assert.equal(await ppt.activateRow(0),true);
+  c.wordTicket=ticket;c.selected={...row,editorBaseline:'x',layout:{mode:'unknown'}};
+  c.source={host:'powerpoint',documentIdentity:identity,requestId:freshTicket,activationMatch:'verified',
+   slideId:256,shapeId:5,activeIndex:0,objects:[c.selected]};
+  ppt.attachLiveSession(c.source);
+  assert.equal(c.source.pptDeckIndex,0);
+  c.loadObjectLayout(c.selected);c.mf.value='x+7';
+  assert.equal(c.wordLayout().mode,'unknown');assert.equal(c.wordLayout().chapter,0);
+  assert.equal(await c.window.nativeCommitWordSession(),true,JSON.stringify(e.messages));
+  assert.equal(e.calls.filter(call=>call.action==='wordSessionSave').length,1);
+  assert.equal(c.wordTicket,null);assert.equal(c.selected,null);assert.equal(c.mf.value,'x+7');
+  const saved=ppt.cachedDeck.objects[0];
+  assert.equal(saved.latex,'x+7');assert.equal(saved.image,null,recovery);
+  assert.equal(saved.nativeSha256,recovery==='missing'?null:after,recovery);
+  assert.equal(saved.needsRefresh,recovery==='missing');assert.equal(ppt.cachedDeck.stale,recovery==='missing');
+  if(recovery==='missing'){
+   assert.equal(await ppt.activateRow(0),false);
+   assert.equal(e.calls.filter(call=>call.action==='pptEquationActivate').length,1);
+   e.setNativeBehavior(async action=>action==='pptDocumentOpen'?{identity,name,slideCount:1,captureFallback:true,objects:[row]}:{});
+   assert.equal(await ppt.refreshCurrentPresentation(),false);
+   assert.equal(ppt.cachedDeck.objects[0],saved,'a stale on-disk copy cannot verify the new row');
+  }
+  assert.deepEqual(structuredClone(c.wordLayout()),{mode:'inline',numberFormat:'(#E1)',chapter:1,section:1});
+  assert.equal(c.window.hasRecoverableDraft(),false);
+  for(const id of ['layout-mode','layout-format','layout-chapter','layout-section'])assert.equal(e.element(id).disabled,false);
+  if(recovery==='receipt'){
+   assert.equal(await c.window.nativeExport(),true,JSON.stringify(e.messages));
+   assert.equal(e.calls.find(call=>call.action==='export').payload.source,undefined);
+   const {objects}=await inspectDocx(await readFile(output));
+   assert.equal(objects.length,1);assert.equal(objects[0].latex,'x+7');assert.equal(objects[0].layout.mode,'inline');
+  }
+ }
+});
 
 test('Settings-only insertion drafts require confirmation before sidebar switching',async()=>{
  for(const change of [e=>e.setTypographyPatch({size:14}),e=>{e.context.editingRuler=[{position:24,align:'left'}];},e=>{e.element('layout-format').value='(#C1.#E1)';}]){
@@ -1258,16 +1351,61 @@ for(const entry of ['follow','Dock'])for(const change of ['B','A → B → A','l
  });
 }
 
+test('WebKit stages Word foreground previews and ink backdrops without changing the visible DOM',{
+ skip:process.platform!=='darwin',timeout:45000
+},async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'equationlab-word-follow-'));
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const input=join(dir,'preview.html'),output=join(dir,'result'),binary=join(dir,'webkit');
+ await writeFile(input,`<!doctype html><figure hidden><img></figure><script>
+ ${previewSwap}
+ const image=document.querySelector('img'),paper=image.parentElement,result={};
+ const swap=decodedPreviewSwap(image,value=>{paper.hidden=!value;});
+ const svg=(color,width)=>'data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="'+width+'" height="35"><rect width="25" height="30" fill="'+color+'"/></svg>');
+ const read=()=>[paper.hidden,image.style.getPropertyValue('--word-preview-natural-width'),paper.dataset.inkMode,paper.style.getPropertyValue('--word-preview-paper')];
+ globalThis.ready=(async()=>{
+  await swap(svg('#fff',80));await image.decode();
+  result.before=read();
+  let mutations=0;
+  const observer=new MutationObserver(changes=>{mutations+=changes.length;});
+  observer.observe(paper,{subtree:true,attributes:true});
+  await swap.prepare('data:image/png;base64,AAAA');
+  const commit=await swap.prepare(svg('#000',120));
+  result.edits=mutations+observer.takeRecords().length;observer.disconnect();
+  result.staged=read();
+  result.published=commit();result.after=read();
+  await image.decode();result.width=image.naturalWidth;
+ })();
+ globalThis.readout=()=>result;
+ </script>`);
+ const run=promisify(execFile);
+ await run('/usr/bin/swiftc',[fileURLToPath(new URL('fixtures/radical-webkit.swift',import.meta.url)),'-o',binary],{timeout:30000});
+ await run(binary,[input,output,'--readout-only'],{timeout:10000});
+ const result=JSON.parse(await readFile(output+'.json','utf8'));
+ assert.deepEqual(result.before,[false,'80px','light','#25272a']);
+ assert.equal(result.edits,0);assert.deepEqual(result.staged,result.before);
+ assert.equal(result.published,true);assert.deepEqual(result.after,[false,'120px','dark','#fff']);
+ assert.equal(result.width,120);
+});
+
 test('Automatic delivery waits for preview decoding and ignores a late A status after an observed switch',{timeout:3000},async()=>{
  for(const timing of ['decode','last check','disconnected','success']){
   const e=automaticDeliveryEditor(),c=e.context,w=c.window.wordDocumentWorkspace;
   const decoding=deferred(),decoded=deferred(),checking=deferred(),checked=deferred();
   Object.assign(c,{validationRunning:null,formulaKey:()=>c.mf.value,status(){}});
   vm.runInContext(slice('async function validate(','function changed('),c);
-  const restored=[];
-  c.window.desktopFontPreview=async svg=>{decoding.resolve(svg);await decoded.promise;return true;};
-  e.element('desktop-font-preview-image').getAttribute=()=> 'prior-preview';
-  c.window.desktopStoredPreview=async url=>{restored.push(url);};
+  const swapFactory=vm.runInContext('('+previewSwap+')',c);
+  const paper=e.element('desktop-font-preview'),image=e.element('desktop-font-preview-image'),events=[];
+  Object.assign(paper,{dataset:{inkMode:'light',darkInk:'false'},style:{setProperty:(_,v)=>events.push(v)}});
+  Object.assign(image,{src:'prior-preview',parentElement:paper,style:{setProperty:(_,v)=>events.push(v)},removeAttribute(){this.src='';}});
+  const swap=swapFactory(image,visible=>{paper.hidden=!visible;events.push(visible);},()=>({
+   naturalWidth:123,naturalHeight:45,decode(){decoding.resolve(this.src);return decoded.promise;}
+  }));
+  c.window.desktopPrepareFontPreview=swap.prepare;
+  const unchanged=()=>{
+   assert.equal(image.src,'prior-preview');assert.equal(paper.hidden,false);
+   assert.equal(paper.dataset.inkMode,'light');assert.deepEqual(events,[]);
+  };
   if(timing==='decode'){
    c.validationPending=true;
    c.timer=c.setTimeout(()=>assert.fail('old debounce ran during first-frame decoding'),5000);
@@ -1275,6 +1413,7 @@ test('Automatic delivery waits for preview decoding and ignores a late A status 
   assert.equal(await w.syncCurrent(),true);
   const opening=e.open(ticket);
   assert.equal(await decoding.promise,documentObjects[0].latex);
+  unchanged();
   assert.equal(c.wordTicket,null);assert.equal(c.source,null);assert.equal(w.pending,true);
   if(timing==='decode'){await e.advance(5000);e.publish(1);e.publish(0);}
   if(timing==='disconnected'){
@@ -1295,6 +1434,7 @@ test('Automatic delivery waits for preview decoding and ignores a late A status 
   decoded.resolve();
   if(timing==='last check'){
    await checking.promise;
+   unchanged();
    e.publish(1);
    await c.window.nativeRecheckWordAutoFollow();
    checked.resolve();
@@ -1303,9 +1443,11 @@ test('Automatic delivery waits for preview decoding and ignores a late A status 
   assert.equal(c.wordTicket,timing==='success'?ticket:null);
   assert.equal(w.pending,false);
   assert.equal(e.calls.filter(call=>call.action==='editPreview').length,1);
-  assert.deepEqual(restored,timing==='success'?[]:['prior-preview']);
   assert.equal(c.validationPending,false);
-  if(timing==='success')assert.equal(c.valid,true);
+  if(timing==='success'){
+   assert.equal(c.valid,true);assert.equal(image.src,documentObjects[0].latex);
+   assert.equal(paper.dataset.inkMode,'dark');assert.deepEqual(events,['123px','#fff',true]);
+  }else unchanged();
  }
 });
 

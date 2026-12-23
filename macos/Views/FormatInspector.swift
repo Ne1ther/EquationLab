@@ -161,6 +161,55 @@ enum SceneSizePreset: String, CaseIterable, Identifiable {
     }
 }
 
+@MainActor
+enum InspectorFieldFocus {
+    static func owns(_ responder: NSResponder?, anchor: NSView?) -> Bool {
+        guard let anchor, let window = anchor.window, let text = responder as? NSText,
+              text.isFieldEditor || text.isEditable, text.window === window else { return false }
+        // The window shares one field editor between the inspector and search.
+        // Its delegate owns the field, even if it has scrolled vertically offscreen.
+        let owner = (text.isFieldEditor ? text.delegate as? NSView : nil) ?? text
+        guard owner.window === window else { return false }
+        let x = anchor.convert(owner.bounds, from: owner).midX
+        return x >= anchor.bounds.minX && x < anchor.bounds.maxX
+    }
+}
+
+private struct InspectorFocusAnchor: NSViewRepresentable {
+    let bridge: DesktopBridge
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        bridge.inspectorFocusAnchor = view
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        bridge.inspectorFocusAnchor = view
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+}
+
+struct MathFontStatus {
+    // Match the font helper's family check. CoreText can silently substitute
+    // a missing name, and the system Symbol face alone is not a MathType font.
+    static let local = MathFontStatus { name in
+        let font = CTFontCreateWithName(name as CFString, 1000, nil)
+        return CTFontCopyFamilyName(font) as String
+    }
+
+    let families: [String]
+
+    init(resolveFamily: (String) -> String) {
+        families = ["Euclid", "Euclid Symbol", "Euclid Math One", "Euclid Math Two", "MT Extra"].filter {
+            resolveFamily($0).caseInsensitiveCompare($0) == .orderedSame
+        }
+    }
+}
+
 struct FormatInspector: View {
     let bridge: DesktopBridge
     @ObservedObject private var store: InspectorRenderStore
@@ -263,6 +312,7 @@ struct FormatInspector: View {
             }
         }
         .background(.regularMaterial)
+        .background { InspectorFocusAnchor(bridge: bridge).allowsHitTesting(false) }
         .onAppear { mountedTabs.insert(navigation.selectedTab) }
         .onChange(of: navigation.selectedTab) { _, tab in
             mountedTabs.insert(tab)
@@ -469,6 +519,10 @@ struct FormatInspector: View {
                 Text(t("每类字体与字形写入原生公式设置。"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                Text(verbatim: snapshot.language.mathFontStatus(MathFontStatus.local.families))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             InspectorSection("标准字号", icon: "textformat.size", tint: .blue, language: snapshot.language) {
@@ -1067,9 +1121,45 @@ extension EquationSelectionColor {
     }
 }
 
+@MainActor
+final class SelectionColorCommitter: ObservableObject {
+    @Published private(set) var pendingSelectionColor: String?
+    private var task: Task<Void, Never>?
+    private let isDragging: @MainActor () -> Bool
+
+    init(isDragging: @escaping @MainActor () -> Bool = { NSEvent.pressedMouseButtons & 1 != 0 }) {
+        self.isDragging = isDragging
+    }
+
+    func select(_ color: String, commit: @escaping @MainActor (String) -> Void) {
+        // A stale WebKit echo can equal the final color in A → B → A.
+        guard color != pendingSelectionColor else { return }
+        task?.cancel()
+        pendingSelectionColor = color
+        task = Task { @MainActor [weak self] in
+            // A pause while dragging the system color picker is still one edit.
+            do {
+                repeat { try await Task.sleep(for: .milliseconds(120)) }
+                while self?.isDragging() == true
+            } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.pendingSelectionColor = nil
+            self.task = nil
+            commit(color)
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        if pendingSelectionColor != nil { pendingSelectionColor = nil }
+    }
+}
+
 private struct SelectionStyleControls: View {
     let bridge: DesktopBridge
     @ObservedObject var store: SelectionStyleStore
+    @StateObject private var colorCommitter = SelectionColorCommitter()
     let language: InterfaceLanguage
     @Environment(\.colorScheme) private var colorScheme
 
@@ -1097,6 +1187,7 @@ private struct SelectionStyleControls: View {
             .accessibilityLabel(language.text("样式槽位"))
             .accessibilityValue(fontLabel)
             .help(fontLabel)
+            .disabled(!store.snapshot.canStyleFont)
 
             Menu(language.text("标注")) {
                 ForEach(SelectionCommand.annotations) { command in
@@ -1105,16 +1196,18 @@ private struct SelectionStyleControls: View {
             }
             .fixedSize()
             .help(language.text("标注选中内容"))
+            .disabled(!store.snapshot.canWrapSelection)
         }
         .controlSize(.small)
     }
 
     private var colors: some View {
-        let current = store.snapshot.selectionColor
+        let current = colorCommitter.pendingSelectionColor ?? store.snapshot.selectionColor
         return HStack(spacing: 3) {
             ForEach(EquationSelectionColor.allCases, id: \.self) { color in
                 let selected = current == color.rawValue
                 Button {
+                    colorCommitter.cancel()
                     bridge.applySelectionColor(color.rawValue)
                 } label: {
                     Circle()
@@ -1132,10 +1225,13 @@ private struct SelectionStyleControls: View {
             }
             Spacer(minLength: 0)
             ColorPicker(language.text("自定义颜色…"), selection: Binding(
-                get: { EquationSelectionColor.swatch(current) },
+                get: { EquationSelectionColor.swatch(colorCommitter.pendingSelectionColor ?? store.snapshot.selectionColor) },
                 set: { color in
-                    if let hex = EquationSelectionColor.hex(color), hex != store.snapshot.selectionColor {
-                        bridge.applySelectionColor(hex)
+                    guard let hex = EquationSelectionColor.hex(color) else { return }
+                    let revision = store.snapshot.selectionRevision
+                    colorCommitter.select(hex) { [weak bridge = bridge, weak store = store] value in
+                        guard let store, store.snapshot.selectionRevision == revision, store.snapshot.canStyleColor else { return }
+                        bridge?.applySelectionColor(value)
                     }
                 }
             ), supportsOpacity: false)
@@ -1143,6 +1239,7 @@ private struct SelectionStyleControls: View {
             .controlSize(.small)
             .help(language.text("自定义颜色…"))
             Button {
+                colorCommitter.cancel()
                 bridge.applySelectionColor(nil)
             } label: {
                 Image(systemName: "arrow.counterclockwise").frame(width: 22, height: 22)
@@ -1193,10 +1290,12 @@ private struct SelectionStyleControls: View {
             .background(WorkbenchSurface.recessedFill(colorScheme), in: RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius))
             .accessibilityElement(children: .contain)
             .accessibilityLabel(title)
+            .disabled(!store.snapshot.canStyleFont)
             menus
-            colors
+            colors.disabled(!store.snapshot.canStyleColor)
         }
-        .disabled(!store.snapshot.canApply)
+        .onChange(of: store.snapshot.selectionRevision) { _, _ in colorCommitter.cancel() }
+        .onDisappear { colorCommitter.cancel() }
         .help(current == nil ? language.text("请先在画布中选中字符") : title)
     }
 }

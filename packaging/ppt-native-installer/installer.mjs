@@ -148,7 +148,7 @@ async function readPptArtifacts(directory, verifySignature = (bundle) => execFil
     binarySha256,
     addInSha256,
     registrySha256,
-    version: '0.1.0',
+    version: '0.1.1',
   };
 }
 

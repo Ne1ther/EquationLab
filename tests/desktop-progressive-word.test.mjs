@@ -191,7 +191,7 @@ function thumbnailVisibilityTest(reply) {
  });
  vm.runInContext(thumbnailLoader,context);
  const show=(index,visible=true)=>context.window.nativeWordThumbnailVisibility(JSON.stringify({index,visible,path:source.path}));
- return {show,source,requests};
+ return {show,source,requests,showBatch:items=>context.window.nativeWordThumbnailVisibility(JSON.stringify(items))};
 }
 
 test('A source reopened at the same path ignores stale visibility events and delayed images',async()=>{
@@ -498,4 +498,13 @@ test('P0-2 (host supplement): rebindWordDocument preserves active draft across m
   assert.equal(h.field.value,'user unsaved draft + 42','user draft must survive both rebind and full enrichment untouched');
   assert.ok(h.calls.some(c=>c[0]==='accepted'&&c[1]===partialRebound));
  }
+});
+
+test('A visibility frame ignores stale documents without dropping valid siblings',async()=>{
+ const {showBatch,source,requests}=thumbnailVisibilityTest(async()=>{});
+ showBatch([{index:2,path:'stale',visible:true},null,{index:4,path:source.path,visible:true},
+  {index:5,path:source.path,visible:true},{index:4,path:source.path,visible:false}]);
+ await settle();
+ assert.deepEqual(requests,[5]);
+ assert.equal(source.objects[5].image,'image-5');
 });

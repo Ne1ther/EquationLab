@@ -76,6 +76,34 @@ test('Postfix primes share the letter with the subscript and clear tall script i
  assert.ok(tall.slice(2).every(box=>box[0]>tall[1][2]));
 });
 
+test('Assembled brackets add their own ink and G29 to the same fraction body',async()=>{
+ const body=String.raw`\frac{1}{1+\frac{1}{x}}`;
+ const [bare,bracketed,identity]=await Promise.all([
+  render(body),render('\\left['+body+'\\right]'),
+  render('\\begin{bmatrix}1&0&0\\\\0&1&0\\\\0&0&1\\end{bmatrix}')
+ ]);
+ assert.deepEqual(geometry(bare),[29,47,19]);
+ assert.deepEqual(geometry(bracketed),[40,62,34]);
+ assert.deepEqual(geometry(identity),[54,56,31]);
+});
+
+test('Binary operators before a rule count both facing bearings once',async()=>{
+ for(const op of ['+','\\times ']){
+  const p=await render('2'+op+'\\frac{r}{s}');
+  const [digit,sign,...fraction]=items(p).map(ink);
+  const rule=fraction.at(-1);
+  for(const gap of [sign[0]-digit[2],rule[0]-sign[2]]){
+   assert.ok(Math.abs(gap*p.fullSize/1000-84/32)<1/64,op+' gap '+gap);
+  }
+ }
+});
+
+test('A zero native rule still occupies the minimum vector grid unit',async()=>{
+ const p=await render('\\frac{r}{s}',{spaces:{12:percent(0)}});
+ const rule=ink(items(p).at(-1));
+ assert.ok(Math.abs((rule[3]-rule[1])*p.fullSize/1000-1/32)<1/64);
+});
+
 test('Script fractions use the subordinate rule and clear the base letter',async()=>{
  const latex='x^{\\frac{a}{b}}',p=await render(latex);
  assert.deepEqual(geometry(p),[15,25,22]);

@@ -112,7 +112,7 @@ function createConverter(integrals){
     }
   }
 
-  return function publicEquationLatex(text){
+  return function publicEquationLatex(text,styleResolver){
     if(typeof text!=='string'||!text.includes('\\'))return text;
     let result='',index=0;
     while(index<text.length){
@@ -141,7 +141,8 @@ function createConverter(integrals){
         if(!parts)continue;
         args={values:args.values.concat(parts.values),end:parts.end};
       }
-      const values=args.values.map(publicEquationLatex);
+      const convert=value=>publicEquationLatex(value,styleResolver);
+      const values=args.values.map(convert);
       let output;
       if(prime){
         const body=values[0].trim(),base=/^(?:[\p{L}\p{N}]|\\[A-Za-z]+)$/u.test(body)?body:'{'+body+'}';
@@ -154,13 +155,17 @@ function createConverter(integrals){
           if(token[1]==='_')lower=script;else upper=script;
           args.end=script.end;
         }
-        const sub=lower?'_{'+publicEquationLatex(lower.value)+'}':'';
-        output=upper?base+sub+'^{'+('\\prime ').repeat(prime)+publicEquationLatex(upper.value)+'}':base+"'".repeat(prime)+sub;
+        const sub=lower?'_{'+convert(lower.value)+'}':'';
+        output=upper?base+sub+'^{'+('\\prime ').repeat(prime)+convert(upper.value)+'}':base+"'".repeat(prime)+sub;
         if(/[\^_]\s*$/.test(result))output='{'+output+'}';
       }else{
-        output=replacement(name,values);
+        // Only the portable renderer has the native font table. Clipboard
+        // conversion keeps the widely supported public TeX spellings.
+        const resolved=typeof styleResolver==='function'&&(name==='mtfont'||name==='mtslot')
+          ?styleResolver(name,values):undefined;
+        output=resolved??replacement(name,values);
         if(name==='mtslot'&&output===values[1]){
-          if(/[_^]\s*$/.test(result))output='{'+output+'}';
+          if(/[_^]\s*$/.test(result)||/^\s*[_^']/.test(text.slice(args.end))&&!/^(?:[\p{L}\p{N}]|\\[A-Za-z]+)$/u.test(output.trim()))output='{'+output+'}';
           else if(/\\[A-Za-z]+$/.test(result)&&/^[A-Za-z]/.test(output))output=' '+output;
         }
       }
