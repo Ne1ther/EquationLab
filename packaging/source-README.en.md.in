@@ -38,6 +38,9 @@
 > [!NOTE]
 > Requires an **Apple Silicon Mac running macOS 14 or later** and **desktop Word / PowerPoint for Mac** for Office integration. The installer bundles the app, Word plugin, optional PowerPoint plugin, fonts, and runtime — MathType is not required. **By default, the installer only installs the app and Word plugin; the PowerPoint plugin is strictly opt-in from the app’s Office Plugins panel after reviewing permissions and risks.**
 
+> [!TIP]
+> **What’s new in v0.9.3 (special thanks to [@TonyHu0117](https://github.com/TonyHu0117) for the community ideas)**: editing existing Windows MathType equations in Word for Mac (such as recoloring a script or tweaking a term) now keeps the equation’s own fonts, sizes, and layout steady on writeback (existing equations inherit their own fonts; new ones default to `Times New Roman`). Also adds **installed macOS font support across all 12 global styles**, **pure native named Style & Layout presets** (with JSON import/export, batch Word-copy preflight, and CLI `--preset`), plus cleaner superscript/subscript selection styling and live-aligned dashed scope outlines. See [Release Notes](docs/releases.md).
+
 ---
 
 ## At a glance
@@ -47,8 +50,8 @@ I built Equation Lab so I could keep editing existing MathType equations in Word
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>In-place Word editing, per-character styles &amp; 6-format export</strong><br><br>
-      Use the <strong>Equation Lab</strong> ribbon in Word to insert inline, centered, or left/right-numbered equations, or <strong>double-click an existing MathType equation</strong> to edit in place. Select any individual character or sub-expression to switch upright / bold / italic locally, bind native <strong>MathType style slots</strong> (Vector-Matrix / Text / Function / User 1–2), pick any <strong>custom macOS font</strong>, apply selection colors, or wrap in boxes / cancel / vector arrows — or press <strong>⌥⌘E</strong> to export clean equation graphics in PDF, SVG, pure-vector EPS, PNG, TIFF, or JPEG (up to 1200 DPI). Spacing and layout are aligned closer to Windows MathType 7.8 using open-source STIX Two Math and system fonts, and the optional <strong>PowerPoint plugin</strong> can be enabled from <strong>Office Plugins</strong>.<br><br>
+      <strong>In-place Word editing, custom presets &amp; 6-format export</strong><br><br>
+      Use the <strong>Equation Lab</strong> ribbon in Word to insert inline, centered, or left/right-numbered equations, or <strong>double-click an existing MathType equation</strong> to edit in place while preserving its own fonts, sizes, and layout. All 12 global styles support any <strong>installed macOS font</strong>, and you can save, share (JSON), and batch-apply <strong>named Style &amp; Layout presets</strong>. Select any individual character or sub-expression (including full superscripts/subscripts) to switch upright / bold / italic locally, bind native <strong>MathType style slots</strong> (Vector-Matrix / Text / Function / User 1–2), pick any <strong>custom macOS font</strong>, apply selection colors, or wrap in boxes / cancel / vector arrows — or press <strong>⌥⌘E</strong> to export clean equation graphics in PDF, SVG, pure-vector EPS, PNG, TIFF, or JPEG (up to 1200 DPI). Spacing and layout are aligned closer to Windows MathType 7.8 using open-source STIX Two Math and system fonts, and the optional <strong>PowerPoint plugin</strong> can be enabled from <strong>Office Plugins</strong>.<br><br>
       <a href="docs/features.md">Editor guide</a> · <a href="docs/draft-recovery.md">Draft recovery</a>
     </td>
     <td width="50%" valign="top">

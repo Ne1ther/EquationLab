@@ -38,6 +38,9 @@
 > [!NOTE]
 > 适用 **Apple Silicon（M 系列）Mac，macOS 14 及以上**，联动需要**桌面版 Word / PowerPoint for Mac**。安装包内置 App、Word 插件、可选 PowerPoint 插件、字体与运行时，无需另装 MathType。**默认安装包只装 App 和 Word 插件，PowerPoint 插件需在 App 内确认权限与风险后按需开启。**
 
+> [!TIP]
+> **v0.9.3 亮点（感谢 [@TonyHu0117](https://github.com/TonyHu0117) 提供的社区思路）**：在 macOS Word 里双击修改 Windows MathType 原稿公式（如局部标色、改字或调整结构）再写回，可稳稳守住原公式的字体、字号与排版结构不再走样（已有公式默认沿用自身字体，新建默认 `Times New Roman`）；同时新增**全局 12 类样式支持任意已安装 macOS 字体**、**纯原生命名自定义样式/排版预设**（支持导入导出 JSON 预设包、一键批量应用到 Word 副本与 CLI `--preset` 复用），以及更贴合的上/下标选区上色与虚线定位框。查看 [完整更新记录](docs/releases.md)。
+
 ---
 
 ## 一眼看懂：它能做什么
@@ -47,8 +50,8 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>Word 原地编辑 &amp; 局部样式 + 6 格式图像导出</strong><br><br>
-      在 Word 顶部 <strong>Equation Lab</strong> 功能区插入行内、居中或左右编号公式，或直接<strong>双击已有 MathType 公式</strong>写回原位；支持选中公式里任意单个字母或片段独立切换正斜体、<strong>MathType 样式槽位</strong>（向量-矩阵 / 文本 / 函数 / 用户 1–2）、<strong>本机自定义字体</strong>、文字颜色及一键方框 / 删除线 / 向量箭头包裹，也提供 <strong>导出公式图像（⌥⌘E）</strong> 弹窗，一键导出 PDF、SVG、纯矢量 EPS、PNG、TIFF、JPEG（最高 1200 DPI）。内置开源 STIX Two Math 与系统字体排版，分式、根式、基线与间距表进一步贴齐 Windows MathType 7.8；可在 <strong>Office 插件</strong> 面板按需开启可选 <strong>PowerPoint 插件</strong>。<br><br>
+      <strong>Word 原地编辑、本机字体预设 &amp; 6 格式图像导出</strong><br><br>
+      在 Word 顶部 <strong>Equation Lab</strong> 功能区插入行内、居中或左右编号公式，或直接<strong>双击已有 MathType 公式</strong>写回原位，默认忠实沿用原公式自身的字体、字号与排版；全局 12 类样式现已全面支持选用<strong>任意已安装 macOS 字体</strong>，并可将常用字体字号与 30 项间距保存为<strong>命名自定义预设</strong>一键复用或导入/导出。支持选中公式里任意单个字母或片段（含整段上/下标）独立切换正斜体、<strong>MathType 样式槽位</strong>（向量-矩阵 / 文本 / 函数 / 用户 1–2）、<strong>本机自定义字体</strong>、文字颜色及一键方框 / 删除线 / 向量箭头包裹，也提供 <strong>导出公式图像（⌥⌘E）</strong> 弹窗，一键导出 PDF、SVG、纯矢量 EPS、PNG、TIFF、JPEG（最高 1200 DPI）。内置开源 STIX Two Math 与系统字体排版，分式、根式、基线与间距表进一步贴齐 Windows MathType 7.8；可在 <strong>Office 插件</strong> 面板按需开启可选 <strong>PowerPoint 插件</strong>。<br><br>
       <a href="docs/features.md">编辑与样式说明</a> · <a href="docs/draft-recovery.md">草稿恢复说明</a>
     </td>
     <td width="50%" valign="top">
