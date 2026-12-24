@@ -8,7 +8,9 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { hash, inspectDocx } from '../src/document.mjs';
 import { inspectOle } from '../src/native.mjs';
+import { MATHTYPE_FACTORY_TYPOGRAPHY } from '../src/new-formula.mjs';
 import { execute } from '../src/headless-cli.mjs';
+import { syntheticFont } from './helpers/synthetic-font.mjs';
 
 const entry = fileURLToPath(new URL('../bin/equationlab', import.meta.url));
 async function directory(t) {
@@ -17,8 +19,8 @@ async function directory(t) {
   return path;
 }
 
-function invoke(args, { status = 0, input, plain = false, nodeArgs = [] } = {}) {
-  const p = spawnSync(process.execPath, [...nodeArgs, entry, ...args], { encoding: 'utf8', input, timeout: 30000 });
+function invoke(args, { status = 0, input, plain = false, nodeArgs = [], env } = {}) {
+  const p = spawnSync(process.execPath, [...nodeArgs, entry, ...args], { encoding: 'utf8', input, env, timeout: 30000 });
   if (p.error) throw p.error;
   assert.equal(p.status, status, [args.join(' '), p.stderr, p.stdout].join('\n'));
   if (p.stderr) {
@@ -46,10 +48,68 @@ test('doctor checks the actual engine and reports the package version even with 
   assert.equal(typeof doc.skillInstalled, 'boolean');
   assert.equal(typeof doc.wordLiveBridge.connected, 'boolean');
   assert.equal(invoke(['--version'], { plain: true }), doc.version);
-  assert.match(invoke(['--help'], { plain: true }), /edit-batch/);
+  const help = invoke(['--help'], { plain: true });
+  for (const term of ['edit-batch', 'fonts import', 'fonts clear', '--no-user-fonts']) assert.ok(help.includes(term));
   const { presets } = invoke(['presets']);
-  assert.deepEqual(presets.map(p => [p.id, p.size]), [['gb-thesis', 12], ['cjk-5', 10.5], ['ieee', 10], ['ppt', 20]]);
-  assert.equal(presets[3].typography.styles[3].font, 'Arial');
+  assert.deepEqual(presets.map(p => [p.id, p.size]), [['mathtype', 12], ['gb-thesis', 12], ['cjk-5', 10.5], ['ieee', 10], ['ppt', 20]]);
+  assert.deepEqual(presets[0].typography, MATHTYPE_FACTORY_TYPOGRAPHY);
+  assert.deepEqual(invoke(['format', '--list-presets']).presets, presets);
+  assert.equal(presets.find(p => p.id === 'ppt').typography.styles[3].font, 'Arial');
+});
+
+test('fonts tracks local copies, doctor reports them, and --no-user-fonts only affects one render', async t => {
+  const root = await directory(t), dir = join(root, 'UserFonts'), configPath = join(root, 'user-fonts.json');
+  const env = { ...process.env, EQUATIONLAB_USER_FONTS_DIR: dir, EQUATIONLAB_USER_FONTS_CONFIG: configPath };
+  delete env.EQUATIONLAB_USER_FONTS_ENABLED;
+  const run = (args, options) => invoke(args, { env, ...options });
+  for (const args of [['import'], ['clear', 'unexpected'], ['install']]) run(['fonts', ...args], { status: 2 });
+  const empty = run(['fonts']);
+  assert.ok(empty.ok && empty.enabled && !empty.active);
+  assert.equal(empty.dir, dir);
+  assert.equal(empty.configPath, configPath);
+  assert.equal(empty.fileCount, 0);
+  assert.deepEqual(empty.files, []);
+  assert.deepEqual(empty.detectedFamilies, []);
+
+  const symbol = join(root, 'symbol.ttf'), source = join(root, 'MathType Fonts');
+  await fs.mkdir(join(source, 'subfolder'), { recursive: true });
+  await writeFile(symbol, syntheticFont('Symbol', 'SymbolMT', [0xf03d, 0xf061, 0xf0f2]));
+  await writeFile(join(source, 'extra.OTF'), syntheticFont('MT Extra', 'ELFixture-Extra', [0xf04c]));
+  await writeFile(join(source, 'euclid.ttf'), syntheticFont('Euclid', 'ELFixture-Euclid', [120]));
+  await writeFile(join(source, 'subfolder', 'nested.ttf'), syntheticFont('ELNested', 'ELNested', [120]));
+  const result = run(['fonts', 'import', symbol, source]);
+  assert.ok(result.ok && result.status.active);
+  assert.equal(result.imported.length, 3);
+  assert.ok(Array.isArray(result.skipped));
+  const status = run(['fonts', 'status']);
+  assert.deepEqual(status, { ok: true, ...result.status });
+  assert.equal(status.fileCount, 3);
+  assert.deepEqual(status.files.slice().sort(), ['euclid.ttf', 'extra.OTF', 'symbol.ttf']);
+  assert.deepEqual(status.detectedFamilies.slice().sort(), ['Euclid', 'MT Extra', 'Symbol']);
+  const detectedGroups = { windowsSymbol: true, mtExtra: true, euclid: true };
+  assert.deepEqual(status.detectedGroups, detectedGroups);
+  const summary = { enabled: true, active: true, dir, fileCount: 3, detectedGroups };
+  assert.deepEqual(run(['doctor']).userFonts, summary);
+  assert.deepEqual(run(['--no-user-fonts', 'doctor']).userFonts, { ...summary, enabled: false, active: false });
+  const render = ['render', '--latex', '\\int', '--stdout'];
+  const original = run(render, { plain: true });
+  const fallback = run([...render, '--no-user-fonts'], { plain: true });
+  assert.notEqual(original, fallback);
+  assert.deepEqual(run(['fonts']), status);
+
+  const disabled = run(['fonts', 'disable']);
+  assert.ok(disabled.ok && !disabled.enabled && !disabled.active);
+  assert.deepEqual(disabled.files, status.files);
+  assert.deepEqual(JSON.parse(await readFile(configPath)), { schema: 'equationlab.user-fonts.v1', enabled: false });
+  assert.deepEqual(run(['fonts']), disabled);
+  assert.equal(run(render, { plain: true }), fallback);
+  assert.deepEqual(run(['fonts', 'enable']), status);
+  const cleared = run(['fonts', 'clear']);
+  assert.ok(cleared.ok && !cleared.status.active && cleared.status.enabled);
+  assert.equal(cleared.removed.length, 3);
+  assert.equal(cleared.status.fileCount, 0);
+  assert.deepEqual(await readdir(dir), []);
+  assert.ok((await readFile(symbol)).length > 0);
 });
 
 test('the legacy cli command cannot reach the demo writer or other low-level commands', () => {
@@ -240,11 +300,11 @@ test('both spec orders, native edit shortcut and legacy edit-batch preserve unse
   const a = join(dir, 'first.docx'), b = join(dir, 'second.docx'), c = join(dir, 'third.docx');
   const spec = join(dir, 'spec.json');
   await writeFile(spec, JSON.stringify({ equations: [{ latex: 'x' }, { latex: 'y' }] }));
-  const before = invoke(['create', a, spec]);
+  const before = invoke(['create', a, spec, '--no-user-fonts']);
   const [x, y] = before.equations;
   const change = ['edit', a, '--out', b, '--index', '1', '--latex', 'z', '--sha'];
   invoke([...change, 'a'.repeat(64)], { status: 3 });
-  const edited = invoke([...change, y.nativeSha256]);
+  const edited = invoke([...change, y.nativeSha256, '--no-user-fonts']);
   const detail = invoke(['inspect', b, '--index', '1']);
   assert.equal(detail.sourceSha256, edited.outputSha256);
   assert.equal(detail.equation.latex, 'z');
@@ -259,6 +319,37 @@ test('both spec orders, native edit shortcut and legacy edit-batch preserve unse
   assert.equal(hash(await readFile(a)), before.outputSha256);
   const classic = invoke(['create', spec, join(dir, 'classic.docx')]);
   assert.equal(classic.equations[0].nativeSha256, x.nativeSha256);
+});
+
+test('MathType create and format write all 49 Native preferences and limit explicit overrides', async t => {
+  const dir = await directory(t);
+  const created = join(dir, 'created.docx'), custom = join(dir, 'custom.docx');
+  const formatted = join(dir, 'formatted.docx'), overridden = join(dir, 'overridden.docx');
+  const factory = MATHTYPE_FACTORY_TYPOGRAPHY;
+  async function check(path, expected) {
+    const { typography } = (await inspectDocx(await readFile(path))).objects[0];
+    assert.deepEqual(typography.styles.slice(0, 11).map(({ font, style }) => ({ font, style })), Object.values(expected.styles));
+    for (const key of ['sizes', 'spaces', 'extraSizes']) assert.deepEqual(typography[key], Object.values(expected[key]));
+  }
+  invoke(['create', '--latex', 'x+1', '--preset', 'mathtype', '--out', created]);
+  await check(created, factory);
+
+  const changed = structuredClone(factory);
+  for (const entry of Object.values(changed.styles)) entry.style ^= 1;
+  changed.styles[9].font = 'Arial';
+  for (const key of ['sizes', 'spaces', 'extraSizes']) {
+    for (const entry of Object.values(changed[key])) entry.value = String(Number(entry.value) + 1);
+  }
+  await execute('create', { out: custom, formulas: [{ latex: 'x+1', typography: changed }] });
+  await check(custom, changed);
+  invoke(['format', custom, '--preset', 'mathtype', '--out', formatted, '--no-user-fonts']);
+  await check(formatted, factory);
+
+  const expected = structuredClone(factory);
+  expected.sizes[0].value = '14';
+  for (const id of [1, 2, 3, 7, 8]) expected.styles[id].font = 'Arial';
+  invoke(['create', '--latex', 'x+1', '--preset', 'MathType 7.8', '--size', '14', '--font', 'Arial', '--out', overridden]);
+  await check(overridden, expected);
 });
 
 test('presets and overrides reach Native typography, preflight is non-writing, all existing aliases are protected', async t => {
@@ -314,6 +405,7 @@ test('invalid options are usage errors and missing files are runtime failures', 
   const dir = await directory(t);
   for (const args of [
     ['inspect', 'a.docx', '--index', '-1'], ['doctor', '--unknown'], ['validate', '--stdin', '--latex', 'x'],
+    ['doctor', '--no-user-fonts=false'], ['--no-user-fonts', 'doctor', '--no-user-fonts'],
     ['render', '--latex', 'x', '--stdout', '--format', 'webp'], ['create', '--out', join(dir, 'x.docx'), '--latex', 'x', '--preset', 'oops'],
     ['create', '--latex', 'x', '--out', 'out.docx', '--compact-inline', '--no-compact-inline'],
   ]) invoke(args, { status: 2 });

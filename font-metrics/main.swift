@@ -21,6 +21,128 @@ func bundledMathDescriptor() -> CTFontDescriptor? {
 }
 let shippedMathDescriptor = bundledMathDescriptor()
 
+// Match the storage checks in user-fonts.mjs, including macOS temporary paths.
+private func isFontDirectory(_ url: URL) -> Bool {
+    var current = url
+    while current.path != "/" {
+        if current.path == "/tmp" || current.path == "/var" { return true }
+        guard (try? FileManager.default.attributesOfItem(atPath: current.path)[.type] as? FileAttributeType) == .typeDirectory else { return false }
+        current.deleteLastPathComponent()
+    }
+    return true
+}
+
+private struct UserFontsConfig: Decodable {
+    let schema: String
+    let enabled: Bool
+
+    static func isEnabled(_ environment: [String: String], folder: URL, isolated: Bool) -> Bool {
+        if let flag = environment["EQUATIONLAB_USER_FONTS_ENABLED"], !flag.isEmpty {
+            return !["0", "false"].contains(flag.lowercased())
+        }
+        let base = isolated ? folder : folder.deletingLastPathComponent()
+        let config = environment["EQUATIONLAB_USER_FONTS_CONFIG"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+            ?? base.appendingPathComponent("user-fonts.json")
+        guard let info = try? FileManager.default.attributesOfItem(atPath: config.path),
+              info[.type] as? FileAttributeType == .typeRegular,
+              isFontDirectory(config.deletingLastPathComponent()),
+              let size = info[.size] as? NSNumber, size.intValue <= 4096,
+              let data = try? Data(contentsOf: config),
+              let value = try? JSONDecoder().decode(Self.self, from: data),
+              value.schema == "equationlab.user-fonts.v1" else { return true }
+        return value.enabled
+    }
+}
+
+private func isFontFile(_ url: URL) -> Bool {
+    let name = url.lastPathComponent
+    guard name.utf8.count <= 255, !name.hasPrefix("."), !name.contains("\\"), !name.contains(":"),
+          name.rangeOfCharacter(from: .controlCharacters) == nil,
+          ["ttf", "otf", "ttc"].contains(url.pathExtension.lowercased()),
+          let info = try? FileManager.default.attributesOfItem(atPath: url.path),
+          info[.type] as? FileAttributeType == .typeRegular,
+          let size = info[.size] as? NSNumber else { return false }
+    return (1...32 * 1024 * 1024).contains(size.intValue)
+}
+
+private func hasSymbolSlots(_ font: CTFont) -> Bool {
+    glyphForText("\u{f061}", font) != nil && glyphForText("\u{f0f2}", font) != nil
+}
+
+// Read descriptors without registration, even when rendering is disabled.
+// Report only the supplied files, never matching system or fallback faces.
+private struct FontFileInfo: Encodable {
+    var families: [String] = []
+    var windowsSymbol = false
+
+    init(path: String) {
+        let url = URL(fileURLWithPath: path)
+        guard isFontFile(url),
+              let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor] else { return }
+        for descriptor in descriptors {
+            let font = CTFontCreateWithFontDescriptor(descriptor, 1000, nil)
+            let name = CTFontCopyFamilyName(font) as String
+            guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  name.utf8.count <= 128, name.rangeOfCharacter(from: .controlCharacters) == nil else { continue }
+            if !families.contains(name) { families.append(name) }
+            if name.lowercased() == "symbol" && hasSymbolSlots(font) { windowsSymbol = true }
+        }
+    }
+}
+
+// Keep the faces created from the file descriptors. Registration alone may
+// lose to a system face with the same PostScript name (notably Symbol).
+private struct UserFonts {
+    var families: [String: [CTFont]] = [:]
+    var postscript: [String: CTFont] = [:]
+
+    init() {
+        let manager = FileManager.default
+        let environment = ProcessInfo.processInfo.environment
+        let override = environment["EQUATIONLAB_USER_FONTS_DIR"]
+        let folder = override.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? manager.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Equation Lab/UserFonts", isDirectory: true)
+        guard UserFontsConfig.isEnabled(environment, folder: folder, isolated: override?.isEmpty == false),
+              isFontDirectory(folder),
+              let files = try? manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return }
+        var count = 0
+        for url in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            guard count < 64 else { break }
+            guard isFontFile(url) else { continue }
+            count += 1
+            _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+            guard let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor] else { continue }
+            for descriptor in descriptors {
+                let font = CTFontCreateWithFontDescriptor(descriptor, 1000, nil)
+                let family = (CTFontCopyFamilyName(font) as String).lowercased()
+                families[family, default: []].append(font)
+                let name = CTFontCopyPostScriptName(font) as String
+                if postscript[name] == nil { postscript[name] = font }
+            }
+        }
+    }
+
+    func face(_ family: String, traits: CTFontSymbolicTraits = []) -> CTFont? {
+        guard let fonts = families[family.lowercased()] else { return nil }
+        // Prefer an exact face, then synthesize missing traits on a private
+        // face without asking CoreText to re-match a system family.
+        let mask: CTFontSymbolicTraits = [.traitBold, .traitItalic]
+        for wanted in [traits, traits.intersection(.traitBold), traits.intersection(.traitItalic), []] {
+            if let font = fonts.first(where: { CTFontGetSymbolicTraits($0).intersection(mask) == wanted }) { return font }
+        }
+        return fonts.first
+    }
+}
+private let userFonts = UserFonts()
+
+// Native spacing reserves a fifth of the glyph height for the italic
+// shoulder (symbolShoulder in native-layout.mjs). The Windows Symbol
+// ink has a steeper shear: fitting the WMF alpha and beta gives 1/3.
+private let layoutItalicShear = 0.2
+private func italicInkShear(_ postscript: String) -> Double {
+    postscript == "SymbolMT" ? 1.0 / 3.0 : layoutItalicShear
+}
+
 // The stdio loop processes one request at a time. Bound both the number of
 // retained CoreText objects and the variable-size strings kept between calls.
 private struct Cache<Key: Hashable, Value> {
@@ -74,7 +196,7 @@ struct VectorClip: Decodable { let matrix: [Double]; let rect: [Double] }
 struct VectorGlyph: Decodable { let postscript: String; let glyphId: Int; let code: Int; let syntheticItalic: Bool? }
 struct VectorOutline: Decodable { let matrix: [Double]; let commands: [OutlineCommand]?; let commandIndex: Int?; let fill: String; let stroke: String; let strokeWidth: Double; let clips: [VectorClip]?; let lineCap: String?; let lineJoin: String?; let glyph: VectorGlyph? }
 struct Thumbnail: Decodable { let width: Double; let height: Double; let viewBox: [Double]; let scale: Double }
-struct Request: Decodable { let availableFonts: Bool?; let faces: [Face]?; let probeMathFonts: Bool?; let vector: [VectorOutline]?; let packedCommands: PackedCommands?; let viewBox: [Double]?; let png: String?; let width: Double?; let height: Double?; let format: String?; let scale: Double?; let dpi: Double?; let background: String?; let quality: Double?; let storedPreview: String?; let compactStoredPreview: Bool?; let thumbnail: Thumbnail? }
+struct Request: Decodable { let inspectFontFiles: [String]?; let availableFonts: Bool?; let faces: [Face]?; let probeMathFonts: Bool?; let vector: [VectorOutline]?; let packedCommands: PackedCommands?; let viewBox: [Double]?; let png: String?; let width: Double?; let height: Double?; let format: String?; let scale: Double?; let dpi: Double?; let background: String?; let quality: Double?; let storedPreview: String?; let compactStoredPreview: Bool?; let thumbnail: Thumbnail? }
 
 // Each base64 entry contains little-endian Float64 values: an ASCII opcode
 // followed by exactly 0, 2, 4 or 6 coordinates. Paths are local to the request
@@ -147,11 +269,20 @@ private func resolveTrueTypeFont(_ postscript: String) -> CTFont? {
     if let cached = trueTypeFonts[postscript] { return cached }
     let lower = postscript.lowercased()
     guard !lower.contains("lastresort"), lower != "stixtwomath-regular" else { return nil }
-    let font = CTFontCreateWithName(postscript as CFString, 1000, nil)
+    let symbol = windowsSymbol.flatMap { (CTFontCopyPostScriptName($0) as String) == postscript ? $0 : nil }
+    let font = symbol ?? userFonts.postscript[postscript] ?? CTFontCreateWithName(postscript as CFString, 1000, nil)
     let matched = (CTFontCopyPostScriptName(font) as String) == postscript && isTrueTypeFont(font)
     let resolved: CTFont? = matched ? font : nil
     trueTypeFonts.insert(resolved, for: postscript)
     return resolved
+}
+// Text in a PDF must round-trip through the semantic scalar. An ANSI slot
+// such as F0F2 may only exist in the private cmap. In that case transmit
+// the original outline alone, never a misleading Unicode text run.
+private func validatedTextFont(_ postscript: String, _ glyph: CGGlyph, _ scalar: UnicodeScalar) -> CTFont? {
+    guard let font = resolveTrueTypeFont(postscript), Int(glyph) < CTFontGetGlyphCount(font),
+          glyphForText(String(scalar), font) == glyph else { return nil }
+    return font
 }
 private func sizedFont(_ base: CTFont, _ postscript: String, _ size: CGFloat) -> CTFont {
     let key = SizedFontKey(postscript: postscript, size: size)
@@ -227,16 +358,14 @@ func drawVectors(_ vector: [VectorOutline], _ packed: PackedCommands?, _ context
             guard let scalar = UnicodeScalar(glyphInfo.code), glyphInfo.code > 0,
                   glyphInfo.glyphId >= 1, glyphInfo.glyphId <= Int(UInt16.max),
                   fill != nil, stroke == nil || outline.strokeWidth == 0,
-                  let baseFont = resolveTrueTypeFont(glyphInfo.postscript),
-                  glyphInfo.glyphId < CTFontGetGlyphCount(baseFont),
-                  glyphForText(String(scalar), baseFont) == CGGlyph(glyphInfo.glyphId) else { throw invalid() }
+                  let baseFont = validatedTextFont(glyphInfo.postscript, CGGlyph(glyphInfo.glyphId), scalar) else { throw invalid() }
             let sx = Double(viewTransform.a), sy = Double(viewTransform.d)
             let a0 = sx * m[0], b0 = sy * m[1], c0 = sx * m[2], d0 = sy * m[3]
             let det = a0 * d0 - b0 * c0
             let fontSize = 1000.0 * hypot(c0, d0)
             guard det > 0, fontSize.isFinite, fontSize >= 0.5, fontSize <= 2000 else { throw invalid() }
             if allowTextGlyphs {
-                let shear = glyphInfo.syntheticItalic == true ? 0.2 : 0.0
+                let shear = glyphInfo.syntheticItalic == true ? italicInkShear(glyphInfo.postscript) : 0.0
                 let a = sx * m[0], b = sy * m[1]
                 let c = sx * (m[0] * shear + m[2]), d = sy * (m[1] * shear + m[3])
                 let tx = sx * m[4] + Double(viewTransform.tx), ty = sy * m[5] + Double(viewTransform.ty)
@@ -512,6 +641,10 @@ private struct FaceKey: Hashable {
         var traits: CTFontSymbolicTraits = []
         if style & 1 != 0 { traits.insert(.traitBold) }
         if style & 2 != 0 { traits.insert(.traitItalic) }
+        let family = CTFontCopyFamilyName(font) as String
+        if family.caseInsensitiveCompare("Symbol") == .orderedSame {
+            if let windowsSymbol { return windowsSymbol }
+        } else if let face = userFonts.face(family, traits: traits) { return face }
         return CTFontCreateCopyWithSymbolicTraits(font, 1000, nil, traits, [.traitBold, .traitItalic]) ?? font
     }
 }
@@ -588,9 +721,14 @@ private var glyphCache = Cache<GlyphKey, GlyphResult>(limit: 1024, budget: 2 * 1
 func process(_ bytes: Data) throws -> Data {
     guard bytes.count <= 24_000_000 else { throw NSError(domain: "EquationFont", code: 1, userInfo: [NSLocalizedDescriptionKey: "Font request too large"]) }
     let request = try decoder.decode(Request.self, from: bytes)
+    if let paths = request.inspectFontFiles {
+        guard paths.count <= 64 else { throw NSError(domain: "EquationFont", code: 1) }
+        return try encoder.encode(paths.map { FontFileInfo(path: $0) })
+    }
     if request.availableFonts == true {
         let families = CTFontManagerCopyAvailableFontFamilyNames() as? [String] ?? []
-        let names = Set(families.filter {
+        let local = userFonts.families.values.compactMap { $0.first.map { CTFontCopyFamilyName($0) as String } }
+        let names = Set((families + local).filter {
             !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             $0.utf8.count <= 128 && $0.rangeOfCharacter(from: .controlCharacters) == nil
         })
@@ -690,7 +828,7 @@ func process(_ bytes: Data) throws -> Data {
                 guard let glyph = encoded ?? glyphForText(text, font) else { return false }
                 if !requireOutline || !isColorFont(font) {
                     let italic = face.style & 2 != 0 && !CTFontGetSymbolicTraits(font).contains(.traitItalic)
-                    var transform = CGAffineTransform(a: 1, b: 0, c: italic ? 0.2 : 0, d: 1, tx: 0, ty: 0)
+                    var transform = CGAffineTransform(a: 1, b: 0, c: italic ? layoutItalicShear : 0, d: 1, tx: 0, ty: 0)
                     let raw = CTFontCreatePathForGlyph(font, glyph, &transform)
                     if !requireOutline || raw?.isEmpty == false {
                         match = (font, glyph, raw)
@@ -726,18 +864,20 @@ func process(_ bytes: Data) throws -> Data {
                     combined.addPath(raw.copy(strokingWithWidth: 20, lineCap: .round, lineJoin: .round, miterLimit: 4))
                     outline = combined
                 }
+                // Retain the logical bearings for layout. The renderer
+                // unions the finished paths into the actual picture box.
                 let rect = outline?.boundingBoxOfPath ?? .zero
-                let pathString = outline.map(pathData) ?? ""
                 let glyphPostscript = CTFontCopyPostScriptName(font) as String
-                let trueType: Bool
-                if !syntheticBold, !pathString.isEmpty, glyph > 0,
-                   let resolved = resolveTrueTypeFont(glyphPostscript),
-                   Int(glyph) < CTFontGetGlyphCount(resolved),
-                   glyphForText(text, resolved) == glyph {
-                    trueType = true
-                } else {
-                    trueType = false
+                if syntheticItalic, let path = outline {
+                    let correction = italicInkShear(glyphPostscript) - layoutItalicShear
+                    if correction != 0 {
+                        var transform = CGAffineTransform(a: 1, b: 0, c: correction, d: 1, tx: 0, ty: 0)
+                        outline = path.copy(using: &transform) ?? path
+                    }
                 }
+                let pathString = outline.map(pathData) ?? ""
+                let trueType = !syntheticBold && !pathString.isEmpty && glyph > 0 &&
+                    validatedTextFont(glyphPostscript, glyph, scalar) != nil
                 value = GlyphResult(advance: advance.width, height: max(0, rect.maxY), depth: max(0, -rect.minY),
                                     bottom: rect.minY, left: rect.minX, right: rect.maxX, path: pathString,
                                     postscript: glyphPostscript, glyphId: Int(glyph), trueType: trueType,
@@ -791,12 +931,13 @@ private func missingOutlinePlaceholder() -> (path: String, advance: Double, rect
 // Apple's Unicode face. Require real Symbol slots instead of trusting a name
 // that CTFontCreateWithName might silently substitute.
 private let windowsSymbol: CTFont? = {
+    if let font = userFonts.families["symbol"]?.first(where: hasSymbolSlots) { return font }
     let descriptor = CTFontDescriptorCreateWithAttributes([kCTFontFamilyNameAttribute: "Symbol"] as CFDictionary)
     let matches = CTFontDescriptorCreateMatchingFontDescriptors(descriptor, nil) as? [CTFontDescriptor] ?? []
     for match in matches {
         let font = CTFontCreateWithFontDescriptor(match, 1000, nil)
         if (CTFontCopyFamilyName(font) as String).caseInsensitiveCompare("Symbol") == .orderedSame,
-           glyphForText("\u{f061}", font) != nil, glyphForText("\u{f0f2}", font) != nil { return font }
+           hasSymbolSlots(font) { return font }
     }
     return nil
 }()
@@ -839,7 +980,9 @@ private let installedOverlays: [String: IntegralOverlay] = {
     return marks
 }()
 private func namedFont(_ family: String) -> CTFont {
-    if family.caseInsensitiveCompare("Symbol") == .orderedSame, let windowsSymbol { return windowsSymbol }
+    if family.caseInsensitiveCompare("Symbol") == .orderedSame {
+        if let windowsSymbol { return windowsSymbol }
+    } else if let privateFont = userFonts.face(family) { return privateFont }
     if family.caseInsensitiveCompare("STIX Two Math") == .orderedSame, let descriptor = shippedMathDescriptor {
         return CTFontCreateWithFontDescriptor(descriptor, 1000, nil)
     }

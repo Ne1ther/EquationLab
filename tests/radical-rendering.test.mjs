@@ -8,6 +8,7 @@ import vm from 'node:vm';
 import sharp from 'sharp';
 import {DOMParser} from '@xmldom/xmldom';
 import {radicalContour} from '../src/radical-contour.mjs';
+import {outlineCommands} from '../src/vector-pdf.mjs';
 import {buildMathLiveEditor} from '../packaging/mathlive-editor.mjs';
 
 const directory=await mkdtemp(join(tmpdir(),'equationlab-radical-test-'));
@@ -27,6 +28,41 @@ test('Actual MathLive radical render preserves every layout box extent and LaTeX
  for(const before of baseline){const {root,box}=mathlive.equationRadicalBoxes(before.latex);assert.equal(box.width,before.width,before.latex);assert.equal(box.height,before.height,before.latex);assert.equal(box.depth,before.depth,before.latex);assert.equal(root.bodyToLatex({expandMacro:false}),before.value,before.latex);
   const markup=box.toMarkup(),count=(before.latex.match(/\\sqrt/g)||[]).length;
   assert.equal((markup.match(/data-equation-radical="continuous"/g)||[]).length,count,before.latex);assert.doesNotMatch(markup,/ML__sqrt-line|[\uE000\uE001\u23B7]/,before.latex);
+ }
+});
+
+test('Native 12 pt radicals reproduce the eleven WMF polygon vertices across heights',()=>{
+ // Relative to the top left of the radical, in 1/32 pt. The bar length
+ // follows the caller's radicand. Its endpoint also tests wide expressions.
+ const samples=[
+  // Windows fresh image1, source image39 and image68, historical return image4.
+  [[0,362],[53,324],[135,492],[230,0],[1370,0],[1370,19],[245,19],[145,539],[126,539],[32,352],[7,372]],
+  [[0,381],[53,341],[135,518],[230,0],[1514,0],[1514,19],[245,19],[145,568],[126,568],[32,371],[7,391]],
+  [[0,494],[53,443],[135,673],[230,0],[10403,0],[10403,19],[246,19],[145,737],[126,737],[32,479],[9,503]],
+  [[0,364],[53,326],[135,496],[230,0],[1358,0],[1358,19],[245,19],[145,543],[126,543],[32,355],[7,374]]
+ ];
+ for(const points of samples){
+  const p=radicalContour({width:points[4][0]/384,height:points[7][1]/384,stemWidth:230/384,rule:19/384,unitsPerEm:384});
+  const path=outlineCommands(p.d);
+  assert.equal(path.map(c=>c.op).join(''),'M'+'L'.repeat(10)+'Z');
+  assert.deepEqual(path.slice(0,-1).map(({values:[x,y]})=>[Math.round(x*p.scaleX*384),Math.round(y*p.scaleY*384)]),points);
+ }
+});
+
+test('The radical pen changes the heel and hook independently of the stem width',()=>{
+ const draw=pen=>outlineCommands(radicalContour({width:3,height:1.5,stemWidth:.6,rule:pen/384,unitsPerEm:384}).d).map(c=>c.values);
+ const thin=draw(10),thick=draw(24);
+ for(const i of [0,1,3,4,8])assert.deepEqual(thin[i],thick[i]);
+ for(const [points,pen] of [[thin,10],[thick,24]]){
+  assert.equal(points[7][0]-points[8][0],pen);
+  assert.equal(points[5][1]-points[4][1],pen);
+ }
+ assert.ok(thick[2][1]<thin[2][1]&&thick[9][0]<thin[9][0]&&thick[10][0]>thin[10][0]);
+ for(const pen of [0,1,2]){
+  const p=draw(pen);
+  const upperEdge=x=>p[0][1]+x*(p[1][1]-p[0][1])/p[1][0];
+  for(const [x,y] of [p[9],p[10]])assert.ok(y>upperEdge(x),'hairline hook must not fold over');
+  assert.equal(p[5][1],pen);
  }
 });
 

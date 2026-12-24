@@ -7,6 +7,7 @@ import {patchTypography} from '../src/typography-native.mjs';
 import {renderNative,nativePdf,nativeRendererStats} from '../src/font-renderer.mjs';
 import {vectorPdfRequest,vectorInkBounds} from '../src/vector-pdf.mjs';
 import {DOMParser,XMLSerializer} from '@xmldom/xmldom';
+import {windowsSymbol} from './helpers/math-font-profile.mjs';
 
 function limitInk(svg){
  const dom=new DOMParser().parseFromString(svg,'image/svg+xml'),serialize=new XMLSerializer(),stack=Array.from(dom.getElementsByTagName('g')).find(n=>n.getAttribute('data-mml-node')==='munderover');
@@ -50,7 +51,10 @@ test('Fourier transform and convolution preview accept the native ASCII asterisk
  assertInkInsideViewport(p,'Fourier/convolution');
  assert.deepEqual(ole,before);assert.deepEqual(inspectOle(ole).native,native);
  const isolated=await renderNative(legacyAsteriskOle('f * g'),{raster:false}),withoutStar=await renderNative(makeNewOle('f g'),{raster:false});
- assert.ok(isolated.faces.some(face=>face.font==='STIX Two Math'),'the Symbol asterisk uses the bundled math outline for preview');
+ const star=isolated.faces.find(face=>face.font===(windowsSymbol?'Symbol':'STIX Two Math'));
+ assert.equal(star?.postscript,windowsSymbol?'SymbolMT':'STIXTwoMath-Regular');
+ assert.match(isolated.svg,/data-c="2217"/);
+ if(windowsSymbol)assert.equal(isolated.svg,(await renderNative(makeNewOle('f * g'),{raster:false})).svg);
  assert.ok(isolated.width>withoutStar.width+5,'the asterisk contributes visible width instead of disappearing');
 });
 

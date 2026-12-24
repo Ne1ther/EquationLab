@@ -7,6 +7,7 @@ import {makeNewOle,MATHTYPE_FACTORY_TYPOGRAPHY} from '../src/new-formula.mjs';
 import {patchTypography} from '../src/typography-native.mjs';
 import {renderNative,nativePdf} from '../src/font-renderer.mjs';
 import {vectorPdfRequest,vectorInkBounds} from '../src/vector-pdf.mjs';
+import {euclidOne,euclidTwo,mtExtra,windowsSymbol} from './helpers/math-font-profile.mjs';
 
 // Supply the wire records independently of the current LaTeX writer. A CHAR
 // position is an index in the original font, not the Unicode to draw on Mac.
@@ -94,8 +95,10 @@ test('MT Extra and fixed Symbol brackets use mathematical outlines for their nat
  const records=[[6,0x2329,0xe1],[11,0x22ef,0x4c],[11,0x210f,0x68],[11,0x2113,0x6c],[6,0x232a,0xf1]];
  const ole=nativeChars(makeNewOle('ABCDE'),n=>records[n.code-65]);
  const p=await preview(ole);
- assert.deepEqual(Array.from(p.svg.matchAll(/data-c="(\w+)"/g),m=>m[1]),['3008','22EF','210F','2113','3009']);
- assert.deepEqual(p.faces.map(f=>f.font),['Symbol','STIX Two Math']);
+ assert.deepEqual(Array.from(p.svg.matchAll(/data-c="(\w+)"/g),m=>m[1]),[windowsSymbol?'2329':'3008','22EF','210F','2113',windowsSymbol?'232A':'3009']);
+ assert.deepEqual(p.faces.map(f=>f.font),['Symbol',mtExtra?'MT Extra':'STIX Two Math']);
+ if(windowsSymbol)assert.equal(p.faces[0].postscript,'SymbolMT');
+ if(mtExtra)assert.equal(p.faces[1].postscript,'MT-Extra');
  await separateStrokes(p.svg,'fixed angles and MT Extra');
  const norm=makeNewOle('\\|x\\|_2');
  for(const source of [norm,nativeChars(norm,n=>n.code===0x2016&&[6,n.code])]){
@@ -106,16 +109,26 @@ test('MT Extra and fixed Symbol brackets use mathematical outlines for their nat
  }
 });
 
-test('Euclid private A–Z, including the BMP exceptions, retain all 52 MathJax outlines',async()=>{
- for(const [macro,base,family] of [['mathbb',0xf080,'MathJax AMS'],['mathcal',0xf100,'MathJax Calligraphic']]){
+test('Euclid private A–Z, including the BMP exceptions, retain all 52 math outlines',async()=>{
+ for(const [macro,base,family] of [['mathbb',0xf080,euclidTwo?'Euclid Math Two':'MathJax AMS'],['mathcal',0xf100,euclidOne?'Euclid Math One':'MathJax Calligraphic']]){
   let index=0;
   const seed=makeNewOle('\\'+macro+'{'+'A'.repeat(26)+'}');
   const privateOle=nativeChars(seed,n=>[n.typeface,base+index,65+index++]);
   const p=await preview(privateOle),regular=await preview(makeNewOle('\\'+macro+'{ABCDEFGHIJKLMNOPQRSTUVWXYZ}'));
-  assert.deepEqual(p.faces.map(f=>f.font),[family]);
+  const sets=macro==='mathbb'&&mtExtra;
+  assert.deepEqual(p.faces.map(f=>f.font),sets&&!euclidTwo?[family,'MT Extra']:[family]);
+  assert.deepEqual(regular.faces.map(f=>f.font),sets?[family,'MT Extra']:[family]);
   assert.equal(p.vector.length,26);
-  assert.deepEqual(p.vector.map(g=>g.commands),regular.vector.map(g=>g.commands));
+  assert.equal(regular.vector.length,26);
+  for(const [i,item] of p.vector.entries()){
+   // Windows re-encodes five BMP sets as MT Extra. The two fonts
+   // share their visible bounds but use different inner curves.
+   if(sets&&euclidTwo&&'CNQRZ'.includes(String.fromCharCode(i+65)))
+    assert.deepEqual(vectorInkBounds({vector:[item]}),vectorInkBounds({vector:[regular.vector[i]]}));
+   else assert.deepEqual(item.commands,regular.vector[i].commands);
+  }
   await separateStrokes(p.svg,macro);
+  if(sets)await separateStrokes(regular.svg,macro+' with MT Extra');
  }
 });
 

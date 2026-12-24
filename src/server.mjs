@@ -7,6 +7,13 @@ import {APP_VERSION} from './version.mjs';
 import {MAX_CATALOGUE_REQUEST_BYTES} from './word-catalogue-limits.mjs';
 
 export async function operation(path,body,options) {
+ if(path==='reload-fonts'){
+  if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length)throw Error('Expected an empty JSON object');
+  const [{reloadNativeFontRenderer},{pptWorkspace}]=await Promise.all([import('./font-renderer.mjs'),import('./ppt-workspace.mjs')]);
+  pptWorkspace.clearThumbnails();
+  await reloadNativeFontRenderer();
+  return {ok:true};
+ }
  if(path.startsWith('native-document-'))return (await import('./word-document-requests.mjs')).wordDocumentRequests.handle(path,body);
  if(path.startsWith('ppt-'))return (await import('./ppt-workspace.mjs')).pptWorkspace.handle(path,body);
  if(['ribbon-create','ribbon-number','ribbon-chapter'].includes(path)){
@@ -38,12 +45,13 @@ export function localServer({port=37952}={}) {
     const pptResultRequest=req.url==='/api/ppt-workspace-result';
     const pptRequest=pptResultRequest||/^\/api\/ppt-(workspace-update|workspace-status|workspace-poll|document-open|document-thumbnails|equation-activate)$/.test(req.url);
     const ribbonRequest=/^\/api\/ribbon-(create|number|chapter)$/.test(req.url);
-    if(!nativeRequest&&!pptRequest&&!ribbonRequest){res.writeHead(404);return res.end();}
+    const reloadFonts=req.url==='/api/reload-fonts';
+    if(!nativeRequest&&!pptRequest&&!ribbonRequest&&!reloadFonts){res.writeHead(404);return res.end();}
     if(currentPort!==37952)throw Error('原生 Word 服务只在本机 37952 端口提供');
     // IncomingMessage closes on normal body completion, even for a live poll.
     const controller=req.url==='/api/native-poll'?new AbortController():null;
     if(controller)res.once('close',()=>{if(!res.writableEnded)controller.abort();});
-    const limit=catalogueRequest?MAX_CATALOGUE_REQUEST_BYTES:pptResultRequest?96_000_000:(nativeRequest||pptRequest)?48_000_000:30_000_000;
+    const limit=reloadFonts?1024:catalogueRequest?MAX_CATALOGUE_REQUEST_BYTES:pptResultRequest?96_000_000:(nativeRequest||pptRequest)?48_000_000:30_000_000;
     let chunks=[],size=0;for await(const c of req){size+=c.length;if(size>limit)throw Error('请求过大');chunks.push(c);}
     const body=JSON.parse(Buffer.concat(chunks).toString());
     let result;
@@ -57,7 +65,7 @@ export function localServer({port=37952}={}) {
      throw error;
     }
     if(res.destroyed)return;
-    trace({stage:pptRequest?'ppt':nativeRequest?'native':'ribbon',operation:req.url,state:result.state||'opened'});
+    trace({stage:reloadFonts?'fonts':pptRequest?'ppt':nativeRequest?'native':'ribbon',operation:req.url,state:result.state||'opened'});
     res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify(result));
    }
    if(req.method!=='GET'){res.writeHead(405);return res.end();}

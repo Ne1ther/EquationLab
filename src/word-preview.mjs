@@ -131,7 +131,7 @@ function tableCellNetWidth(cell,styles){
 /** Use the paragraph's section/column geometry when it is resolved. Closest
  * body block geometry remains a page-level bound for tables and other nested
  * paragraphs that the standalone arrangement engine cannot edit. */
-export function wordObjectPreviewLimits(container,resolveGeometry,styles){
+export function wordObjectPreviewLimits(container,resolveGeometry,styles,imagePath){
  let paragraph=container;
  while(paragraph&&!isWord(paragraph,'p'))paragraph=paragraph.parentNode;
  let block=paragraph;
@@ -143,6 +143,15 @@ export function wordObjectPreviewLimits(container,resolveGeometry,styles){
  const limits={retainedPosition:runPosition(container)};
  const shape=objectShape(container),oldFrame=storedFrame(shape);
  if(oldFrame)limits.oldFrame=oldFrame;
+ // Word's snapshot can omit the picture bytes. The relationship still
+ // identifies an imported WMF, whose VML size may differ per axis from
+ // the original MathType size. A replacement EMF has its own extents.
+ if(oldFrame&&/\.wmf$/i.test(imagePath)){
+  const w=nonnegativeInteger(attr(container,'dxaOrig')),h=nonnegativeInteger(attr(container,'dyaOrig'));
+  if(w>0&&h>0&&w<=31680&&h<=31680&&oldFrame.width<=1584&&oldFrame.height<=1584){
+   limits.wmfScale={x:oldFrame.width*20/w,y:oldFrame.height*20/h};
+  }
+ }
  if(geometry?.widthTwips>0)limits.widthTwips=geometry.widthTwips;
  if(geometry?.heightTwips>0)limits.heightTwips=geometry.heightTwips;
  for(let node=block;node&&!(limits.widthTwips&&limits.heightTwips);node=node.nextSibling){

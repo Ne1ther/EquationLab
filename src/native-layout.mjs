@@ -17,8 +17,7 @@ const {jstat,integralOverlays,jointGeometry}=JSON.parse(readFileSync(new URL('./
 const text=n=>n.getText?.()??n.childNodes?.map(text).join('')??'';
 const isInvisibleOperator=n=>n?.kind==='mo'&&/^[\u2061-\u2064]+$/.test(text(n));
 const isSpacingAtom=n=>n.kind!=='mspace'&&!isInvisibleOperator(n);
-// Whole-character limits in 670eb0/6719c0. The replacement contours
-// (STIX and the MathJax assemblies) remain open-source resources.
+// Whole-character limits in 670eb0/6719c0, in the delimiter’s own em.
 const wholeLimit={'(':2.2,')':2.2,'[':1.25,']':1.25,'{':2.4,'}':2.4};
 const fixedBar=n=>n?.kind==='mo'&&n.getProperty('equationNativeSize')&&/^[|∣]$/.test(text(n));
 const isBigOpNode=n=>{
@@ -75,8 +74,8 @@ function tokenClass(node,side='all'){
  return value.trim()?2:0;
 }
 /** Consumers follow retained REA integer 1/32pt preferences and box contracts.
- * Font extents are CoreText, and stretchy contours remain MathJax; this is not
- * Windows GDI pixel parity. Unknown preference dimensions are never guessed. */
+ * CoreText supplies character metrics. Tall Symbol fences share a measured
+ * cell with the geometric fallback. Preserve unknown preference dimensions. */
 export function createNativeLayout(prefs,full,nativeFaces,options){
  if(!prefs)return {factory:new SVGWrapperFactory(),postFilter:()=>{},spacing:null};
  return buildLayoutEngine().configure(prefs,full,nativeFaces,options);
@@ -133,14 +132,54 @@ function buildLayoutEngine(){
   return nativeFaces[Number(variant.slice(2))]??null;
  };
  const glyphMetrics=node=>glyphFace(node)?.glyphs[text(node).codePointAt(0)]??null;
+ // Logical Symbol metrics reserve 0.2 of the height even when the
+ // actual Windows outline uses the steeper GDI italic simulation. At a
+ // face change reserve the projecting shoulder not already in the ink.
+ function symbolShoulder(node){
+  const face=glyphFace(node),g=glyphMetrics(node);
+  if(!g||face.style!==2||!face.syntheticItalic||face.font!=='Symbol')return 0;
+  return Math.max(0,.2*g.height-Math.max(0,g.right-g.advance))*nativeRatio(node)/1000;
+ }
  function baseGlyph(node){
   while(node?.getProperty('elNativePrime')||node?.childNodes?.length===1&&!node.getProperty('equationNativeSize'))node=node.childNodes[0];
   return node;
+ }
+ function windowsDisplay(node){
+  const leaf=baseGlyph(node);
+  if(leaf?.getProperty('elLogicalSize')!==3)return false;
+  const face=glyphFace(leaf);
+  return face?.style===0&&(glyphMetrics(leaf)?.nativeDisplayGeometry||
+   face.font.toLowerCase()==='symbol'&&glyphMetrics(leaf)?.postscript==='SymbolMT');
+ }
+ function casesTable(node){
+  while(['mstyle','inferredMrow','TeXAtom'].includes(node?.kind)&&node.childNodes.length===1)node=node.childNodes[0];
+  if(node?.kind!=='mrow'||node.childNodes.length!==3)return null;
+  const [open,body,end]=node.childNodes;
+  if(open.kind!=='mo'||text(open)!=='{'||!open.attributes.get('fence')||end.kind!=='mo'||text(end).trim())return null;
+  const table=baseGlyph(body);
+  return table?.kind==='mtable'&&!table.getProperty('elPile')?table:null;
+ }
+ function inFencedLine(node){
+  // A colour group or a TeX operator can wrap the entire native LINE.
+  for(let row=node.parent;row&&['TeXAtom','mstyle','mrow','inferredMrow'].includes(row.kind);row=row.parent){
+   const nodes=row.childNodes;
+   if([nodes[0],nodes.at(-1)].some(c=>c?.kind==='mo'&&c.attributes.get('stretchy')&&c.attributes.get('fence')))return true;
+  }
+  return false;
  }
  function isRuleBox(node){
   while(node&&['TeXAtom','inferredMrow','mrow','mstyle'].includes(node.kind)&&node.childNodes.length===1)node=node.childNodes[0];
   return ['mfrac','mroot','msqrt'].includes(node?.kind);
  }
+ function templateEdge(node,right=false){
+  if(!node)return false;
+  while(['TeXAtom','mstyle','inferredMrow','mrow'].includes(node.kind)&&node.childNodes.length===1)node=node.childNodes[0];
+  if(!right&&scriptNode(node))return templateEdge(node.childNodes[0]);
+  if(node.kind!=='mrow')return false;
+  const edge=node.childNodes.at(right?-1:0);
+  return edge?.kind==='mo'&&edge.attributes.get('stretchy')&&edge.attributes.get('fence')&&/^[()[\]]$/.test(text(edge));
+ }
+ const scriptNode=node=>['msub','msup','msubsup'].includes(node?.kind);
  function firstGlyph(node){
   if(!node)return null;
   if(node.getProperty?.('equationNativeSize'))return node;
@@ -169,6 +208,29 @@ function buildLayoutEngine(){
     // variant below are measured in the fence's own em.
     const local=WH.map(x=>x/this.bbox.rscale);
     const fit=this.node.getProperty('elFenceFitBody')&&WH.length===2;
+    const round=/^[()]$/.test(text(this.node));
+    if((round||/^[\[\]]$/.test(text(this.node)))&&!fit&&local.length===2){
+     // A template encloses a LINE, even when it only contains lowercase
+     // ink. Fixed CHAR parentheses never take this path. Measure the
+     // line before adding FenceOver, in the fence's own size.
+     local[0]=Math.max(local[0],1-M1,M0);
+     local[1]=Math.max(local[1],M1);
+     // A subscript's line reserve is not descender ink. A single
+     // subscript and a plain letter use the same whole Symbol variant.
+     const bodyNodes=this.parent.childNodes.slice(1,-1);
+     if(local[1]<=1/3+1/full32&&bodyNodes.some(c=>c.node.kind==='msub'))
+      local[1]=Math.min(local[1],Math.max(M1,local[0]-2*this.font.params.axis_height));
+     let body=this.parent.childNodes[1];
+     while(body?.childNodes.length===1)body=body.childNodes[0];
+     if(body?.node.kind==='mfrac'&&!body.node.attributes.get('bevelled')){
+      // Fraction layout reserves a whole-point ascent for the viewport.
+      // Reflecting that rounding about the axis also raises a following
+      // superscript. Use the continuous LINE ascent inside the fence.
+      const num=body.childNodes[0],box=num.getOuterBBox(),r=nativeRatio(num.node);
+      const ascent=Math.max(typoAscent*r/1000,box.h*box.rscale);
+      local[0]-=Math.max(0,templateAscent*r-ascent)*body.bbox.scale/this.bbox.scale;
+     }
+    }
     if(fit){
      // A body-fit fraction must follow the numerator ink. Its reserved
      // line ascent (e.g. above a lowercase x) is not part of that ink.
@@ -185,8 +247,11 @@ function buildLayoutEngine(){
     if(fit||span>.85){
      const over=Math.max(0,P(15)??0);
      this.nativeFenceSpan=span+2*over;
-     const limit=wholeLimit[text(this.node)];
-     if(limit&&this.nativeFenceSpan>limit&&this.stretch.stretch){
+     // Compare integer sizes. A fractional CoreText unit at the 125%
+     // square-bracket threshold must not select an assembly.
+     const limit=wholeLimit[text(this.node)],units=full32*this.bbox.scale;
+     this.wholeFence=limit&&Math.trunc(this.nativeFenceSpan*units)<=Math.trunc(limit*units);
+     if(limit&&!this.wholeFence&&this.stretch.stretch){
       // Do not mutate the shared delimiter dictionary. MathJax may
       // require more room than the requested span for its two caps.
       const variants=this.getStretchVariants();
@@ -262,7 +327,8 @@ function buildLayoutEngine(){
    const ratio=this.bbox.scale||1;
    const pref=P(29,ratio);
    const bearing=pref===undefined ? .1 : (Math.trunc(Math.round(pref*full32)*(G(17)??3200)/100)>>5)/(full32*ratio);
-   const gap=Math.max(overhang?overhang+.025:0,bearing),w=bbox.w;
+   let gap=Math.max(overhang?overhang+.025:0,bearing);
+   const w=bbox.w;
    let sx=1,dx=0,sy=1,dy=0;
    if(this.nativeFenceSpan){
     // A finite STIX variant specifies the contour, not the final height.
@@ -275,12 +341,51 @@ function buildLayoutEngine(){
     bbox.d=this.nativeFenceSpan/2-center;
     // Optical advances in em, excluding G29.
     const square=/^[\[\]⌈⌉⌊⌋]$/.test(ch),single=/^[|∣]$/.test(ch),double=/^[‖∥]$/.test(ch);
-    // A one-sided brace (cases) keeps the STIX optical width up to
-    // half an em. Paired curved fences share a narrower advance.
-    const other=this.node.parent.childNodes.at(close?0:-1);
-    const loneBrace=/^[{}]$/.test(ch)&&other?.kind==='mo'&&!text(other).trim();
-    const curved=loneBrace?Math.min(.5,w):3/8;
-    let advance=single?1/6:double?0.28:square?1/4:curved;
+    // The template advance is the union of the Symbol cap ink, not
+    // lfWidth and not the advance of a single text parenthesis. Both
+    // fonts use the same cell. The right cap can have a negative bearing.
+    if(wholeLimit[ch]&&!this.wholeFence&&this.font.variant['-fence-parts']){
+     const round=ch==='('||ch===')',brace=ch==='{'||ch==='}';
+     const slot=(close?0xf0f0:0xf0e0)+(round?6:brace?12:9);
+     const table=baseGlyph(this.node.parent.childNodes[1])?.kind==='mtable';
+     // Preserve the logical third-em bracket cell for an ordinary LINE.
+     // A table spans its column edges and needs the full cap on both sides.
+     const advance=(round?152:brace?(this.size<0?168:164):table||this.size<0?132:128)/384;
+     const left=(round?(close?-20:16):brace?5:close?6:0)/384;
+     const ink=(round?152:brace?165:132)/384;
+     this.parts={slot,x:(close?gap+advance-ink:0)-left};
+     bbox.w=advance+gap;
+     return;
+    }
+    let advance=single?1/6:double?0.28:square?1/4:3/8;
+    // A finite variant still carries font bearings. Keep its optical
+    // advance separate from the inner G29, as for assembled brackets.
+    if((/^[()]$/.test(ch)||square)&&this.wholeFence){
+     // Optical estimates for the replacement contours. The WMF stores
+     // the same lfWidth at different heights, not a scaled advance.
+     advance=square?7/32:17/64;
+     // G29 separates the two visible edges. It does not get added
+     // again to an italic bearing or the blank of a tabular digit.
+     const body=this.parent.childNodes.at(close?-2:1);
+     if(body&&body!==this&&body.node.kind!=='mspace'){
+      const ink=operandInk(body);
+      if(ink){
+       const box=body.getOuterBBox();
+       const first=firstGlyph(body.node);
+       const projected=first&&glyphFace(first)?.syntheticItalic?glyphMetrics(first):null;
+       const shoulder=projected?Math.max(0,projected.right-projected.advance-40)*nativeRatio(first)/750:0;
+       const blank=close?box.w*box.rscale-ink[1]:ink[0]+shoulder;
+       gap=Math.max(-advance/2,bearing-blank/this.bbox.rscale);
+       // A tall projecting stroke already clears the closing fence.
+       // At x-height allow only the shoulder beyond the measured projection.
+       if(close&&projected?.postscript==='SymbolMT'&&
+          (projected.right<=projected.advance||projected.height<=this.font.params.x_height*1000))
+        gap+=Math.max(0,symbolShoulder(body.node)-shoulder)/this.bbox.rscale;
+       if(close&&scriptNode(body.node))gap+=P(5)??0;
+      }
+     }
+    }
+    if(square&&this.size>=0&&wholeLimit[ch]&&!this.wholeFence)advance=1/3;
     const ink=square&&this.size<0&&this.stretch.stretch&&this.assemblyInk(w);
     if(ink){
      advance=2*centeredExtent(ink.width/2,ratio);
@@ -310,10 +415,11 @@ function buildLayoutEngine(){
   getBaseline(WH,HD,C){return this.nativeFenceCenter===undefined?super.getBaseline(WH,HD,C):[HD/2+this.nativeFenceCenter,HD/2-this.nativeFenceCenter];}
   getCenterOffset(bbox=null){
    const axis=this.font.params.axis_height;
-   // Display integrals are enlarged around the line's math axis. Scaling
-   // that axis as well shifts the contour and both limits upwards.
-   const center=glyphFace(this.node)?.stixIntegral&&this.node.getProperty('elLogicalSize')===3
-    ?axis/this.bbox.scale:this.nativeFenceCenter??axis;
+   // The 18 pt SymbolMT sum in a 12 pt WMF is centred 96/32 pt
+   // above the line, not 144/32 pt. Scale the ink around the Full axis.
+   const display=windowsDisplay(this.node)||
+    (glyphFace(this.node)?.stixIntegral&&this.node.getProperty('elLogicalSize')===3);
+   const center=display?axis/this.bbox.scale:this.nativeFenceCenter??axis;
    return super.getCenterOffset(bbox)+center-axis;
   }
   addMidV(n,variant,width){
@@ -325,7 +431,34 @@ function buildLayoutEngine(){
   // Native character records already identify the intended glyph. MathJax's
   // TeX remapping would turn text hyphens and asterisks into other outlines.
   remapChars(chars){return this.node.getProperty('equationNativeSize')?chars:super.remapChars(chars);}
-  toSVG(parent){super.toSVG(parent);
+  drawFenceParts(parent){
+   const {slot,x}=this.parts,{h,d}=this.bbox;
+   const group=this.standardSVGnode(parent);
+   this.adaptor.setAttribute(group,'data-equation-fence',text(this.node));
+   // The native cell runs from -354 to +30. The glyph ink overlaps
+   // the cell by about 1.5 units at either end. Keep each piece at Full
+   // and shorten the final step, never stretch a curved end to fill it.
+   const unit=1/384,first=354-h/unit,last=d/unit-30;
+   const draw=(code,y)=>this.addGlyph(code,'-fence-parts',x,-y*unit,group);
+   const extend=(code,from,to,limit,reserve)=>{
+    const count=Math.ceil((to-from-limit)/368-1e-8);
+    if(count>2048)throw Error('Native fence exceeds the assembly limit');
+    for(let i=1;i<=count;i++)draw(code,Math.min(from+i*368,to-reserve));
+   };
+   draw(slot,first);
+   if((slot&15)===12){
+    const middle=(first+last)/2;
+    extend(0xf0ef,first,middle,344,288);
+    draw(slot+1,middle);
+    extend(0xf0ef,middle,last,344,57);
+   }else{
+    extend(slot+1,first,last,368,(slot&15)===6?241:65);
+   }
+   draw(slot+2,last);
+  }
+  toSVG(parent){
+   if(this.parts)return this.drawFenceParts(parent);
+   super.toSVG(parent);
    // MathJax 3's symmetric-operator translation replaces the scale installed
    // by standardSVGnode(). Keep the native glyph size in the drawn outline
    // as well as its measured box, or limits float around a smaller symbol.
@@ -348,17 +481,55 @@ function buildLayoutEngine(){
    // own baseline, even when the line contains another fraction.
    const minN=fractionQ(P32(19,rN)??0),minD=small?minN:fractionQ(P32(19,rD)??0);
    const numGap=small?minN:Math.max(minN,(P(9,rN)??0)-n.d*n.rscale);
-   const denGap=small?minD:Math.max(minD,(P(10,rD)??0)-d.h*d.rscale);
-   return {n,d,top,numY:top+numGap+n.d*n.rscale,denY:top-t-denGap-d.h*d.rscale,over:P(11,r)??.1};
+   // A subordinate rule or a raised denominator needs a little extra
+   // clearance. The Windows 12 pt WMF puts the scripted denominator
+   // 400/32 pt below the axis, 6/32 pt beyond the ordinary baseline.
+   const raised=d.h*d.rscale>templateAscent*rD+(P(19,rD)??0)||this.node.getProperty('elFractionFull')===false;
+   // A fraction rule over a radical needs room for two parallel
+   // strokes. In the WMF their centrelines are three pens apart.
+   let denominator=this.childNodes[1].node;
+   while(['mrow','inferredMrow','mstyle','TeXAtom'].includes(denominator.kind)&&denominator.childNodes.length===1)
+    denominator=denominator.childNodes[0];
+   const radical=['msqrt','mroot'].includes(denominator.kind);
+   const clearance=radical?Math.max(minD,t+Math.max(0,P(28,rD)??0)):minD;
+   const denGap=small?minD:Math.max(clearance,(P(10,rD)??0)+(raised?rD/64:0)-d.h*d.rscale);
+   const over=P(11,r)??.1;
+   // A leading tabular digit may have more blank than the rule's own
+   // overhang. Measure its visible edge, including in a compound LINE.
+   const trim=(child,box)=>{
+    let line=child.node;
+    while(['mrow','inferredMrow','mstyle','TeXAtom'].includes(line.kind)&&line.childNodes.length===1)line=line.childNodes[0];
+    if(!['mrow','inferredMrow'].includes(line.kind)||line.childNodes[0]?.kind!=='mn')return 0;
+    const first=line.childNodes[0],lead=(glyphMetrics(first)?.left??0)*nativeRatio(first)/1000;
+    return Math.max(0,Math.min(box.w*box.rscale,lead-(isRuleBox(line.childNodes.at(-1))?over:0)));
+   };
+   const leftN=trim(this.childNodes[0],n),leftD=trim(this.childNodes[1],d);
+   // The script shoulder is at the far end of the slot. Do not split
+   // it between the two ends when centring the numerator or denominator.
+   const rightN=scriptEnd(this.childNodes[0],rN),rightD=scriptEnd(this.childNodes[1],!rightN&&raised?undefined:rD);
+   const W=Math.max((n.L+n.w+n.R)*n.rscale-leftN+rightN,(d.L+d.w+d.R)*d.rscale-leftD+rightD);
+   const numX=this.getAlignX(W+leftN-rightN,n,this.node.attributes.get('numalign'))+over-leftN;
+   const denX=this.getAlignX(W+leftD-rightD,d,this.node.attributes.get('denomalign'))+over-leftD;
+   return {n,d,top,numY:top+numGap+n.d*n.rscale,denY:top-t-denGap-d.h*d.rscale,over,numX,denX,W};
   }
   getFractionBBox(bbox,_display,t){
    const p=this.dimensions(t),rN=nativeRatio(this.childNodes[0].node);
    bbox.combine(p.n,0,p.numY);bbox.combine(p.d,0,p.denY);
    bbox.h=Math.max(bbox.h,p.numY+templateAscent*rN);
-   bbox.w+=2*p.over;
+   bbox.w=p.W+2*p.over;
   }
-  makeFraction(_display,t){const p=this.dimensions(t),[num,den]=this.childNodes,W=Math.max((p.n.L+p.n.w+p.n.R)*p.n.rscale,(p.d.L+p.d.w+p.d.R)*p.d.rscale);num.toSVG(this.element);den.toSVG(this.element);num.place(this.getAlignX(W,p.n,this.node.attributes.get('numalign'))+p.over,p.numY);den.place(this.getAlignX(W,p.d,this.node.attributes.get('denomalign'))+p.over,p.denY);this.adaptor.append(this.element,this.svg('rect',{width:this.fixed(W+2*p.over),height:this.fixed(t),x:0,y:this.fixed(p.top-t)}));}
+  makeFraction(_display,t){
+   const p=this.dimensions(t),[num,den]=this.childNodes;
+   num.toSVG(this.element);den.toSVG(this.element);
+   num.place(p.numX,p.numY);den.place(p.denX,p.denY);
+   this.adaptor.append(this.element,this.svg('rect',{width:this.fixed(p.W+2*p.over),height:this.fixed(t),x:0,y:this.fixed(p.top-t)}));
+  }
   getBevelData(display){const p=super.getBevelData(display),gap=P(14,nativeRatio(this.childNodes[0].node));return gap===undefined?p:{...p,delta:-Math.max(0,gap)*2};}
+ }
+ function scriptEnd(child,ratio){
+  let n=child.node;
+  while(['mrow','inferredMrow','mstyle','TeXAtom'].includes(n?.kind))n=n.childNodes.at(-1);
+  return ['msup','msubsup'].includes(n?.kind)?P(5,ratio??nativeRatio(n.childNodes.at(-1)))??0:0;
  }
  function lineEdges(child,box){
   // A rule should cover the ink, including an italic overhang. Do not
@@ -366,6 +537,11 @@ function buildLayoutEngine(){
   const edge=right=>{
    let node=child.node;
    while(['mrow','inferredMrow','mstyle','TeXAtom'].includes(node?.kind))node=node.childNodes.at(right?-1:0);
+   if(['msup','msub','msubsup'].includes(node?.kind)){
+    if(right)return -scriptEnd(child,nativeRatio(child.node));
+    const letter=baseGlyph(node.childNodes[0]);
+    return Math.min(0,glyphMetrics(letter)?.left??0)*nativeRatio(letter)/1000;
+   }
    const g=node&&glyphMetrics(node);
    return g?(right?Math.max(0,g.advance-g.right):g.left)*nativeRatio(node)/1000:0;
   };
@@ -382,20 +558,21 @@ function buildLayoutEngine(){
    // 681330: preserve integer operation order for RadWidth rather than a
    // percentage of MathJax's chosen glyph width.
    const size=Math.trunc(full32*ratio),w=(Math.trunc((G(22)??3200)*Math.trunc(size*60/100)/100)>>5)/(32*full);
-   const top=Math.max(n.h*n.rscale,templateAscent*ratio)+t+gap,bottom=-n.d*n.rscale-fence;
+   // In a denominator the parallel-rule clearance already supplies
+   // the outside half of the radical pen. Measure G20 to its centre.
+   let slot=this.node;
+   while(['mrow','inferredMrow','mstyle','TeXAtom'].includes(slot.parent?.kind)&&slot.parent.childNodes.length===1)slot=slot.parent;
+   const underRule=slot.parent?.kind==='mfrac'&&!slot.parent.attributes.get('bevelled')&&slot.parent.childNodes[1]===slot;
+   const top=Math.max(n.h*n.rscale,templateAscent*ratio)+(underRule?t/2:t)+gap,bottom=-n.d*n.rscale-fence;
    const edges=lineEdges(this.childNodes[this.base],n);
    let extraX=0,extraY=0,indexX=0,indexY=0;
    if(this.root){const j=this.childNodes[this.root].getOuterBBox(),q=Q(ratio/20),surd=this.childNodes[this.surd],sbox=surd.getBBox(),surdHeight=sbox.h+sbox.d;
-    // The recovered native index rectangle assumes the original drawn
-    // radical. Our MathJax outline has a taller entry hook. Keep the native
-    // position as a minimum, then clear that actual contour using MathJax's
-    // own root-height contract, mapped through the same vertical stretch.
+    // Retain the degree clearance reserved by the original layout box,
+    // including the extra clearance for a tall, assembled surd.
     const hookClearance=(surd.size<0?1.9:.55*surdHeight)*(top-bottom)/surdHeight;
     const indexBottom=Math.max(bottom+.395*(top-bottom)+q,bottom+hookClearance+q),available=.625*w+.375*w*(indexBottom-bottom)/(top-bottom)-q,jw=j.w*j.rscale;
     if(available<jw)extraX=jw-available;else indexX=(available-jw)/2;indexY=indexBottom+j.d*j.rscale;extraY=Math.max(0,indexY+j.h*j.rscale-top);
-    // The KaTeX entry hook starts about a tenth of a stem width inside
-    // the outline. Share that sidebearing with a centred, nonempty degree.
-    // Move both together, retaining the clearance computed above.
+    // Move the degree and radical together to preserve their clearance.
     const inset=jw>0?Math.min(indexX,w/10,ratio/16):0;
     indexX-=inset;extraX-=inset;
    }
@@ -403,7 +580,7 @@ function buildLayoutEngine(){
    return {t,w,top,bottom,width:start+edges.width+over,bodyX:start-edges.left,extraX,extraY,indexX,indexY};
   }
   computeBBox(bbox,recompute){const p=this.nativeGeometry();bbox.h=p.top+p.extraY; bbox.d=-p.bottom; bbox.w=p.extraX+p.width;this.setChildPWidths(recompute);}
-  toSVG(parent){const p=this.nativeGeometry(),SVG=this.standardSVGnode(parent),base=this.childNodes[this.base],contour=radicalContour({width:p.width,height:p.top-p.bottom,stemWidth:p.w,rule:p.t});
+  toSVG(parent){const p=this.nativeGeometry(),SVG=this.standardSVGnode(parent),base=this.childNodes[this.base],contour=radicalContour({width:p.width,height:p.top-p.bottom,stemWidth:p.w,rule:p.t,unitsPerEm:full32});
    // The old stretched font cap and separate rectangle disagreed at tall
    // heights. One closed outline joins the hook, stem and requested rule.
    const radical=this.adaptor.append(SVG,this.svg('g',{'data-equation-radical':'continuous','data-rule':this.fixed(p.t),transform:'translate('+this.fixed(p.extraX)+' '+this.fixed(p.top)+') scale('+contour.scaleX*1000+' '+(-contour.scaleY*1000)+')'}));
@@ -447,6 +624,17 @@ function buildLayoutEngine(){
      if(margin>0&&margin<half)data.W[i]=2*centeredExtent(half-margin);
     }
    }
+   // A plain two-line matrix in Windows Times splits its em
+   // 49:15 across the baseline. Keep G1 and tall cells independent.
+   if(!pile&&this.numRows===2&&this.node.attributes.get('align')==='axis'&&functionFace?.font==='Times New Roman'&&
+      data.H.every(h=>h===this.rowAscent*r)&&data.D.every(d=>d===M1*r)&&
+      this.tableRows.every(row=>row.childNodes.every(cell=>cell.getBBox().h*row.bbox.rscale<=49/64*r))){
+    data.H.fill(49/64*r);data.D.fill(15/64*r);
+   }
+   // A baseline-aligned matrix uses its top LINE ascent, rounded in
+   // points before mirroring the rows about the central baseline.
+   if(!pile&&this.numRows>1&&this.node.attributes.get('align')==='baseline '+(this.numRows+1)/2&&data.H[0]===this.rowAscent*r)
+    data.H[0]=Math.max(data.H[0],templateAscent*r);
    if(rowSpace!==undefined){
     const minGap=Q(P(19,r)??.08),explicitRows=this.node.getProperty('elExplicitRowSpacing');
     const equalRows=!!this.node.attributes.get('equalrows');
@@ -458,14 +646,22 @@ function buildLayoutEngine(){
     for(let j=0;j<this.rSpace.length;j++){
      const extra=Array.isArray(explicitRows)&&explicitRows.length===this.rSpace.length?explicitRows[j]/(32*full):0;
      if(pile){
-      // PileBoxClass uses the same M0/M1 as the line boxes. Subtracting
-      // CoreText's untrimmed ascent here loses the internal leading twice.
-      this.rSpace[j]=Math.max(minGap,leading)+extra;
+      // Estimate the internal leading already included in tall slots.
+      // A relation-aligned pile has two independently measured cells.
+      // Keep the user's explicit line offset outside that adjustment.
+      const excess=Math.max(0,data.D[j]-M1*r)+Math.max(0,data.H[j+1]-this.rowAscent*r);
+      const tall=data.H[j]+data.D[j]>rowSpace;
+      const internal=this.numCols===2||tall?Math.max(0,(excess-r/2)/2):excess;
+      this.rSpace[j]=Math.max(minGap,leading-Math.min(internal,this.numCols===2?r/6:r/12))+extra;
      }else {
-      // MatBoxClass measures MatrixRowSpacing baseline-to-baseline, only
-      // expanding beyond rowSpace when tall cells would collide.
+      // MatBoxClass reserves half the leading on each side of a tall
+      // row. Reducing it to MinGap loses space at every fraction seam.
       const boxSpan=equalRows?equalSpan:data.D[j]+data.H[j+1];
-      this.rSpace[j]=Math.max(minGap,rowSpace+extra-boxSpan);
+      const halfLeading=Math.max(0,(leading-r/16)/2);
+      const upper=data.D[j]-M1*r,lower=data.H[j+1]-this.rowAscent*r;
+      const tall=!equalRows&&(upper>halfLeading||lower>halfLeading);
+      const reserve=tall?2*halfLeading-(upper<halfLeading?upper:0)-(lower<halfLeading?lower:0):0;
+      this.rSpace[j]=Math.max(minGap,rowSpace+extra-boxSpan,reserve);
      }
     }
    }
@@ -484,18 +680,23 @@ function buildLayoutEngine(){
  }
  function scriptClass(Base){return class extends Base{
   nativeScriptX(scriptChild,isSub){
-   const baseNode=this.baseChild.node,baseLeaf=baseGlyph(baseNode),bg=glyphMetrics(baseLeaf),bf=glyphFace(baseLeaf);
+   const baseNode=this.baseChild.node,baseLeaf=baseGlyph(baseNode),bg=glyphMetrics(baseLeaf);
    const ratio=nativeRatio(baseNode),gap=P(5,ratio)??0;
-   if(bg&&bf?.stixIntegral){
+   if(bg&&this.isIntegralBase()){
     const br=nativeRatio(baseLeaf);
     const scLeaf=firstGlyph(scriptChild?.node),sg=glyphMetrics(scLeaf),sr=scLeaf?nativeRatio(scLeaf):ratio;
     const scriptLeft=sg?Math.max(0,sg.left)/1000*sr:0;
+    // The narrow SymbolMT integral uses the entire cell at the lower hook.
+    if(isSub&&windowsDisplay(baseLeaf))return Math.max((bg.nativeDisplayGeometry?bg.right:bg.advance)*br/1000-scriptLeft*.5,0);
     const edge=isSub?outlineRightBelow(bg,0)/1000*br:bg.right/1000*br;
     return Math.max(edge+gap-scriptLeft*.5,bg.advance/1000*br*(isSub?.55:.85));
    }
    return super.getBaseWidth()+gap;
   }
-  isIntegralBase(){return !!glyphFace(baseGlyph(this.baseChild.node))?.stixIntegral;}
+  isIntegralBase(){
+   const base=baseGlyph(this.baseChild.node);
+   return !!glyphFace(base)?.stixIntegral||windowsDisplay(base)&&text(base)==='∫';
+  }
   isCapitalBase(){return !!glyphFace(this.baseCore.node)?.mathCapital;}
   endsInFence(){
    const base=baseGlyph(this.baseChild.node);
@@ -516,9 +717,29 @@ function buildLayoutEngine(){
    }
    const base=this.baseChild.node,ratio=nativeRatio(base);
    const width=super.getBaseWidth()+(P(5,ratio)??0);
-   // A stretchy closing fence already includes a side allowance. Honour
-   // larger user-defined script gaps without counting the allowance twice.
-   if(this.endsInFence())return super.getBaseWidth()+Math.max(0,(P(5,ratio)??0)-(P(29,ratio)??0));
+   if(base.kind==='TeXAtom'&&base.texClass===1&&!isBigOpNode(base)&&this.scriptChild)
+    return super.getBaseWidth()+(P(5,nativeRatio(this.scriptChild.node))??0);
+   // A mark above an italic letter does not extend its lower stem.
+   const decorated=baseGlyph(base);
+   if(this.node.kind==='msub'&&decorated.kind==='mover'&&decorated.attributes.get('accent')){
+    const letter=baseGlyph(decorated.childNodes[0]),g=glyphMetrics(letter);
+    if(g&&glyphFace(letter)?.style===2){
+     const lead=glyphMetrics(firstGlyph(this.scriptChild.node));
+     return Math.max(0,g.right*ratio/1000+((P(5,ratio)??0)/2)-(lead?.left??0)*nativeRatio(this.scriptChild.node)/1000);
+    }
+   }
+   // G29 is inside the fence. A raised script at a curved tip still
+   // needs its own clearance, measured at the script's logical size.
+   if(this.endsInFence()){
+    const round=text(baseGlyph(base).childNodes.at(-1))===')';
+    const script=round&&this.node.kind==='msup'?this.scriptChild.node:null;
+    // Use the slot, not the leading bearing of the particular digit.
+    const fullGap=P(5,ratio)??0;
+    const box=this.baseChild.getOuterBBox();
+    const whole=(box.h+box.d)*box.rscale<=wholeLimit[')']*ratio;
+    const minimum=script?(whole?fullGap:P(5,nativeRatio(script))??0):0;
+    return super.getBaseWidth()+Math.max(0,minimum,fullGap-(P(29,ratio)??0));
+   }
    // A postfix subscript shares the base letter with its prime. It can
    // tuck below the prime as long as the two ink bands do not intersect.
    const prime=base.getProperty('elNativePrime')&&this.node.kind==='msub';
@@ -539,14 +760,45 @@ function buildLayoutEngine(){
     // positive leading bearing, but keep enough room for italic strokes.
     const atom=baseGlyph(script.node),scale=nativeRatio(script.node);
     const nested=['msub','msup','msubsup'].includes(atom.kind);
-    const gap=P(5,nested?ratio:scale)??0;
-    const lead=glyphMetrics(atom);
+    const nestedLower=nested&&this.node.kind==='msub'&&glyphFace(base)?.style===2&&glyph.left>=0;
+    const gap=P(5,nested&&!nestedLower?ratio:scale)??0;
+    const head=firstGlyph(atom);
+    const sign=this.node.kind==='msup'&&head&&/^[+−]$/.test(text(head));
+    const lead=glyphMetrics(nestedLower?baseGlyph(atom.childNodes[0]):sign?head:atom);
     const bearing=Math.max(0,lead?.left??0)*scale/1000;
     // A paired script has a common origin. Discount only a bearing
     // shared by both lines, otherwise the nearer stroke loses G5.
     const upper=this.supChild&&glyphMetrics(baseGlyph(this.supChild.node));
     const shared=upper?Math.min(bearing,Math.max(0,upper.left)*nativeRatio(this.supChild.node)/1000):bearing;
-    const x=origin+Math.max(0,gap-shared);
+    // An italic subscript can tuck under an overhanging shoulder.
+    // Measure the lower stem and verify the final position strip by strip.
+    if(!prime&&this.node.kind==='msub'&&glyphFace(base)?.style===2&&
+       glyphFace(base).font==='Times New Roman'&&/^[a-z]$/.test(text(base))){
+     const stem=outlineRightBelow(glyph,100);
+     const edge=Math.min(glyph.advance,glyph.right);
+     if((glyph.right<=glyph.advance&&edge-stem>40||edge-stem>200)&&!(lead?.left<0))
+      origin=Math.min(origin,(edge-Math.max(0,edge-stem)/2)*ratio/1000);
+    }
+    if(!prime&&this.node.kind==='msub'&&glyphFace(base)?.syntheticItalic&&glyphFace(base).font==='Symbol'){
+     if(glyph.left>50&&glyph.depth>100){
+      // A compound slot can tuck only halfway into the side bearing
+      // of a descending italic stem. Still test the actual contours.
+      const tuck=!lead&&glyph.postscript==='SymbolMT'?1/8:1/4;
+      origin=Math.min(origin,Math.max(glyph.advance*(1-tuck),outlineRightBelow(glyph,0))*ratio/1000);
+     }else origin+=Math.max(0,glyph.right-glyph.advance)*ratio/2000;
+    }
+    // A raised, upright Symbol mark still needs the projecting shoulder
+    // of its slanted base, even when their logical bearings overlap.
+    if(this.node.kind==='msup'&&glyph.postscript==='SymbolMT'&&glyph.syntheticItalic&&
+       lead&&glyphFace(atom)?.style===0&&glyph.right>glyph.advance)
+     origin+=symbolShoulder(base);
+    // A slanted capital with an inset left edge and no right
+    // overhang can share the positive bearing of a multi-glyph script.
+    if(!prime&&glyphFace(base)?.style===2&&glyphFace(base).font==='Times New Roman'&&
+       /^[A-Z]$/.test(text(base))&&glyph.left>0&&glyph.right<=glyph.advance+4&&(!lead||this.node.kind==='msub'&&glyphFace(atom)?.syntheticItalic)&&!nested)
+     origin-=glyph.left*ratio/1000;
+    const x=origin+(origin<super.getBaseWidth()?gap-shared:Math.max(0,gap-shared))
+     +(this.node.kind==='msub'?Math.max(0,-(lead?.left??0))*scale/1000:0);
     const rise=this.subChild?this.getUVQ()[1]:this.getOffset()[1];
     return x+this.scriptClearance(script,x,rise);
    }
@@ -577,7 +829,20 @@ function buildLayoutEngine(){
    const lift=P(prime?24:3,ratio)??.45*ratio;
    // A deep fraction needs its bottom above the base, not simply on
    // the baseline. Ordinary glyph descenders already fit below the axis.
-   return Math.max(depth,lift+Math.max(0,depth-this.font.params.axis_height*s));
+   // The end fence already reserves a complete line below its
+   // baseline. Only the protruding nested subscript raises this line.
+   let row=script;
+   while(row.childNodes.length===1)row=row.childNodes[0];
+   const last=row.childNodes.at(-1);
+   const fence=last&&templateEdge(last.node,true)?last.getOuterBBox():null;
+   const reserve=fence?Math.max(this.font.params.axis_height*s,fence.d*fence.rscale*row.bbox.scale):this.font.params.axis_height*s;
+   return Math.max(depth,lift+Math.max(0,depth-reserve));
+  }
+  // Side limits on the enlarged SymbolMT glyph use the Full line's
+  // 10% inset. STIX integral limits retain their Script-size inset.
+  upperInsetRatio(ratio,scriptRatio){
+   if(windowsDisplay(this.baseChild.node))return Math.min(1,ratio);
+   return this.isIntegralBase()?scriptRatio:ratio;
   }
   getU(){
    const ratio=nativeRatio(this.baseChild.node);
@@ -585,8 +850,12 @@ function buildLayoutEngine(){
    // ScrBoxClass 0x681e43..0x681ebe: for non-char/template bases (fences,
    // fractions, matrices, etc.), MathType aligns the superscript's math axis
    // (baseline - m2) to base.top + 0.1 * E(base.size): u = base.h - 0.1*r - axis*sScale.
-   const baseLift=this.baseCharZero(baseBox.h*baseBox.rscale-.1*(this.isIntegralBase()?sScale:ratio)-this.font.params.axis_height*sScale);
-   return Math.max(baseLift,this.superscriptLift(this.scriptChild,ratio));
+   const baseLift=this.baseCharZero(baseBox.h*baseBox.rscale-.1*this.upperInsetRatio(ratio,sScale)-this.font.params.axis_height*sScale);
+   const lift=this.superscriptLift(this.scriptChild,ratio),base=this.baseChild.node;
+   // A function name is a run of CHARs even though TeX groups it as OP.
+   // Its explicit script prime follows G24, without a template inset.
+   if(base.kind==='TeXAtom'&&base.texClass===1&&/^[A-Za-z]+$/.test(text(base))&&/^[′″‴]+$/.test(text(this.scriptChild.node)))return lift;
+   return Math.max(baseLift,lift);
   }
   getV(){
    const ratio=nativeRatio(this.baseChild.node);
@@ -596,15 +865,22 @@ function buildLayoutEngine(){
   }
   subscriptDrop(box,ratio,scriptRatio){
    const depth=box.d*box.rscale;
-   if(this.isIntegralBase())return depth;
-   if(this.endsInFence())return depth-.1*ratio;
+   if(this.isIntegralBase()&&!windowsDisplay(this.baseChild.node))return depth;
+   if(this.endsInFence()){
+    const last=baseGlyph(this.baseChild.node).childNodes.at(-1);
+    return depth-(/^[|∣]$/.test(text(last))&&scriptRatio<ratio&&box.h*box.rscale<1.25*ratio?0:.1*ratio);
+   }
    return this.baseCharZero(depth+this.font.params.sub_drop*scriptRatio);
   }
   getUVQ(){
    if(!this.subChild||!this.supChild)return super.getUVQ();
    const baseBox=this.baseChild.getOuterBBox(),sub=this.subChild.getOuterBBox(),sup=this.supChild.getOuterBBox(),r=nativeRatio(this.baseChild.node);
    const supRatio=nativeRatio(this.supChild.node),subRatio=nativeRatio(this.subChild.node);
-   let u=Math.max(this.baseCharZero(baseBox.h*baseBox.rscale-.1*(this.isIntegralBase()?supRatio:r)-this.font.params.axis_height*supRatio),this.superscriptLift(this.supChild,r));
+   let u=Math.max(this.baseCharZero(baseBox.h*baseBox.rscale-.1*this.upperInsetRatio(r,supRatio)-this.font.params.axis_height*supRatio),this.superscriptLift(this.supChild,r));
+   // A compound side limit such as T_n sits flush with the top of
+   // the display sum. Its own height already includes a LINE reserve.
+   if(isBigOpNode(this.node)&&text(this.baseChild.node)==='∑'&&scriptNode(baseGlyph(this.supChild.node)))
+    u=Math.max(baseBox.h*baseBox.rscale-sup.h*sup.rscale,this.superscriptLift(this.supChild,Math.min(1,r)));
    let v=Math.max(this.subscriptDrop(baseBox,r,subRatio),P(4,r)??.25);
    const gap=P(19,r)??0,q=u+v-sup.d*sup.rscale-sub.h*sub.rscale;
    if(q<gap){u+=(gap-q)/2;v+=(gap-q)/2;}
@@ -623,15 +899,25 @@ function buildLayoutEngine(){
     const ink=operandInk(this.baseChild);
     if(ink)bbox.w=Math.max(ink[1],this.getBaseWidth()+sub.getOuterBBox().w*sub.getOuterBBox().rscale);
    }
+   if(sup&&windowsDisplay(this.baseChild.node)){
+    const u=this.subChild&&this.supChild?this.getUVQ()[0]:this.getU();
+    // A fence mirrors the side limit's ascent. Use the continuous
+    // LINE there so the two halves do not both include rounding.
+    const ascent=text(this.baseChild.node)==='∑'&&inFencedLine(this.node)?M0:templateAscent;
+    bbox.h=Math.max(bbox.h,u+ascent*nativeRatio(sup.node));
+   }
    if(sup&&!isIntegral&&!isBigOpNode(this.node)){
     const sScale=nativeRatio(sup.node);
     const u=this.subChild&&this.supChild?this.getUVQ()[0]:this.getU();
-    const h=Math.max(bbox.h,u+M0*sScale);
     // Stretchy fences consume continuous dimensions on both sides of
-    // the axis. Rounding their contents early doubles the rounding error.
+    // the axis. Use the same full line as the enclosing template, at
+    // Script size. Rounding it early doubles the rounding error.
     const siblings=this.node.parent?.childNodes??[];
-    const enclosed=[siblings[0],siblings.at(-1)].some(c=>c?.kind==='mo'&&c.attributes.get('stretchy')&&c.attributes.get('fence'));
-    bbox.h=enclosed?h:Math.ceil(h*full-1e-6)/full;
+    const enclosed=this.node.parent?.parent?.kind==='msqrt'||[siblings[0],siblings.at(-1)].some(c=>c?.kind==='mo'&&c.attributes.get('stretchy')&&c.attributes.get('fence'));
+    const h=Math.max(bbox.h,u+(enclosed?Math.max(M0,1-M1):M0)*sScale);
+    const upper=baseGlyph(sup.node);
+    const compound=scriptNode(upper)||templateEdge(upper.childNodes?.at(-1),true);
+    bbox.h=enclosed||compound?h:Math.ceil(h*full-1e-6)/full;
    }
    if(sub&&!isIntegral){
     const sScale=nativeRatio(sub.node);
@@ -699,14 +985,25 @@ function buildLayoutEngine(){
     // BigOpBox passes the LIMIT line's logical size to 688c30, not the
     // enlarged operator size. LimHeight is measured from the operator's
     // ink edge to the limit baseline; subtract only the limit's depth.
-    const limitRatio=nativeRatio(child.node),k=Math.max(Q(P(19,limitRatio)??0),(P(6,limitRatio)??0)-over.d*over.rscale);return [k,base.h*base.rscale+k+over.d*over.rscale];
+    const limitRatio=nativeRatio(child.node);
+    // The substituted display sum sits higher than the original GDI
+    // symbol. Offset half the upper limit's excess above x-height.
+    const sum=this.node.kind==='munderover'&&text(this.baseChild.node)==='∑';
+    const cap=sum&&!windowsDisplay(this.baseChild.node)?Math.max(0,over.h*over.rscale-this.font.params.x_height*limitRatio):0;
+    const k=Math.max(Q(P(19,limitRatio)??0),(P(6,limitRatio)??0)-over.d*over.rscale-cap/2);
+    return [k,base.h*base.rscale+k+over.d*over.rscale];
    }
    const gap=P(horizontal?29:this.node.getProperty('elNativeWideMark')?19:23,r)??0,k=accent?gap:Math.max(P(19,r)??0,gap-base.h*base.rscale-over.d*over.rscale);return [k,base.h*base.rscale+k+over.d*over.rscale];
   }
   getUnderKV(base,under){const child=this.underChild??this.scriptChild,r=nativeRatio(this.baseChild.node),accent=this.node.attributes.get('accentunder'),horizontal=/[⏟⏝]/.test(text(child?.node??{}));
    if(this.isBraceLabel()){const k=P(29,r)??0;return [k,-(base.d*base.rscale+k+under.h*under.rscale)];}
    if(!accent&&!horizontal&&!this.node.getProperty('elNativeWideMark')){
-    const limitRatio=nativeRatio(child.node),k=Math.max(Q(P(19,limitRatio)??0),(P(7,limitRatio)??0)-under.h*under.rscale);return [k,-(base.d*base.rscale+k+under.h*under.rscale)];
+    const limitRatio=nativeRatio(child.node);
+    // The sum's lower serifs project past the limit slot by 1/64
+    // Script em (218.6 units to the baseline at a 222-unit limit).
+    const inset=windowsDisplay(this.baseChild.node)&&text(this.baseChild.node)==='∑'?limitRatio/64:0;
+    const k=Math.max(Q(P(19,limitRatio)??0),(P(7,limitRatio)??0)-under.h*under.rscale-inset);
+    return [k,-(base.d*base.rscale+k+under.h*under.rscale)];
    }
    const gap=P(horizontal?29:this.node.getProperty('elNativeWideMark')?19:23,r)??0,k=accent?gap:Math.max(P(19,r)??0,gap-base.d*base.rscale-under.h*under.rscale);return [k,-(base.d*base.rscale+k+under.h*under.rscale)];
   }
@@ -715,6 +1012,20 @@ function buildLayoutEngine(){
    if(mark){bbox.h=mark.h;bbox.d=mark.d;bbox.w=mark.width;this.setChildPWidths(recompute);return;}
    if(!this.isLineAbove&&!this.isLineBelow){
     super.computeBBox(bbox,recompute);
+    // The native upper slot is a LINE. Reserve its ascent above the
+    // measured baseline even for lowercase n or infinity. Do not stretch
+    // the shorter SymbolMT sum or move either limit to fill the box.
+    const upper=this.overChild??(this.node.kind==='mover'?this.scriptChild:null);
+    if(upper&&!this.node.attributes.get('accent')&&windowsDisplay(this.baseChild.node)){
+     const u=this.getOverKU(this.baseChild.getOuterBBox(),upper.getOuterBBox())[1];
+     bbox.h=Math.max(bbox.h,u+templateAscent*nativeRatio(upper.node));
+     // In an aligned pile the next row clears the full lower LINE.
+     const lower=this.underChild;
+     if(lower&&isAlignedRightCell(this.node)){
+      const v=this.getUnderKV(this.baseChild.getOuterBBox(),lower.getOuterBBox())[1];
+      bbox.d=Math.max(bbox.d,-v+M1*nativeRatio(lower.node));
+     }
+    }
     // A named limit retains a full text line above its lower slot. The
     // next operand is separated from the rightmost ink of either line.
     if(this.node.kind==='munder'&&!this.node.attributes.get('accentunder')&&
@@ -745,16 +1056,32 @@ function buildLayoutEngine(){
   if(type===3||type===4)return find(wrapper,type)??0;return 0;
  }
  class RulerRow extends SVGmrow{
+  // SlashBox variation 6 keeps both LINE baselines. The diagonal grows
+  // with the union of the slots (12 pt WMF: 123/384 and 189/588).
+  inlineFraction(){
+   const [a,b]=this.childNodes.map(c=>c.getOuterBBox()),r=nativeRatio(this.node);
+   const h=Math.max(this.font.params.axis_height*r+r/2,a.h*a.rscale,b.h*b.rscale);
+   const d=Math.max(r/4,a.d*a.rscale,b.d*b.rscale);
+   const t=fractionQ(P32(12,r)??0),gap=Math.max(0,P(14,r)??0);
+   const left=a.w*a.rscale+gap+t,right=left+Q((h+d)*.32);
+   return {h,d,t,left,right,x:right+gap,w:right+gap+b.w*b.rscale};
+  }
   primeGeometry(){
    const [base,mark]=this.childNodes.map(child=>child.getOuterBBox()),ratio=nativeRatio(this.node);
    // The original 12 pt Symbol prime in Identity′ starts 5.625 pt right
    // and 0.6875 pt above the italic y origin. Keep the base advance/ink
    // shoulder and scale that clearance, while honoring PrimeHeight changes.
-   const shoulder=.025*ratio,referenceLift=22/384,referencePrimeHeight=.45;
+   // G24 is truncated at Full, then scaled to the current slot. Apply
+   // only its deviation from the factory 45% to the full-size mark.
+   const size32=Math.trunc(full32*ratio),nominal=Math.trunc(Math.trunc(full32*.45)*size32/full32);
+   const shoulder=.025*ratio;
    const subscript=this.node.parent?.kind==='msub'&&this.node.parent.childNodes[0]===this.node;
-   const x=base.w*base.rscale+(subscript?0:shoulder);
+   const advance=base.w*base.rscale+shoulder;
+   const letter=baseGlyph(this.node.childNodes[0]);
+   const snap=glyphFace(letter)?.font==='Times New Roman'&&glyphFace(letter)?.style===0;
+   const x=subscript?base.w*base.rscale:snap?Math.round(advance*64/ratio)*ratio/64:advance;
    const capHeight=(metric?.ascent??750)/1000*ratio;
-   const y=referenceLift*ratio+((P(24,ratio)??referencePrimeHeight*ratio)-referencePrimeHeight*ratio)
+   const y=(Math.round(size32*22/384)+(P32(24,ratio)??nominal)-nominal)/full32
     +Math.max(0,base.h*base.rscale-capHeight);
    return {base,mark,x,y};
   }
@@ -845,12 +1172,24 @@ function buildLayoutEngine(){
   whiteGeometry(){const flags=this.node.getProperty('elWhiteFence');if(!flags)return null;const box=this.childNodes[0].getOuterBBox(),r=nativeRatio(this.node),w=(this.font.getChar('normal',0x5b)?.[2]??.278)*r,over=P(15,r)??0;return {flags,box,w,top:box.h*box.rscale+over,bottom:-box.d*box.rscale-over,t:Math.max(0,P(12,r)??.04)};}
   positions(){const tabs=this.node.getProperty('elRuler');if(!tabs)return null;let current=0;const result=[];for(let i=0;i<this.childNodes.length;i++){const child=this.childNodes[i],box=child.getOuterBBox();let x=current;if(i){const tab=tabs.positions.findIndex(p=>p>current*full*32+1e-7),position=tab<0?(Math.trunc(current*full*32/1152)+1)*1152:tabs.positions[tab],type=tab<0?0:tabs.types[tab];x=position/(32*full)-anchor(child,type);}result.push(x);current=Math.max(current,x+(box.L+box.w+box.R)*box.rscale);}return result;}
   computeBBox(bbox,recompute){
+   if(this.node.getProperty('elInlineFraction')){
+    const {h,d,w}=this.inlineFraction();
+    Object.assign(bbox,{h,d,w});this.setChildPWidths(recompute);return;
+   }
    if(this.node.getProperty('elNativePrime')){
     const {base,mark,x,y}=this.primeGeometry();bbox.empty();bbox.combine(base,0,0);bbox.combine(mark,x,y);bbox.clean();this.setChildPWidths(recompute);return;
    }
    const bar=this.barGeometry();if(bar){bbox.empty();bbox.append(bar.box);bbox.h=bar.top;bbox.w=bar.width;if(bar.under)bbox.d+=bar.gap+bar.t+(bar.count-1)*3*bar.t;else bbox.h+=bar.gap+bar.t+(bar.count-1)*3*bar.t;bbox.clean();this.setChildPWidths(recompute);return;}const integral=this.integralGeometry();if(integral){bbox.empty();for(const[child,x,y,visible,,custom]of integral.items)if(visible)bbox.combine(custom??child.getOuterBBox(),x,y);if(integral.overlay){bbox.h=Math.max(bbox.h,integral.overlayY+integral.overlay.bounds[3]*integral.r/1000);bbox.d=Math.max(bbox.d,-integral.overlayY-integral.overlay.bounds[1]*integral.r/1000);}bbox.clean();this.setChildPWidths(recompute);return;}const joint=this.jstatGeometry();if(joint){bbox.h=joint.h;bbox.d=joint.box.d*joint.box.rscale;bbox.w=joint.w;this.setChildPWidths(recompute);return;}const double=this.doubleGeometry();if(double){bbox.empty();for(const [child,x,y,visible]of double.items)if(visible)bbox.combine(child.getOuterBBox(),x,y);bbox.w=double.w;bbox.clean();this.setChildPWidths(recompute);return;}const white=this.whiteGeometry();if(white){bbox.h=white.top;bbox.d=-white.bottom;bbox.w=white.box.w*white.box.rscale+((white.flags&1?1:0)+(white.flags&2?1:0))*white.w;this.setChildPWidths(recompute);return;}const positions=this.positions();if(!positions)return super.computeBBox(bbox,recompute);bbox.empty();this.childNodes.forEach((child,i)=>bbox.combine(child.getOuterBBox(),positions[i],0));bbox.clean();this.setChildPWidths(recompute);
   }
   toSVG(parent){
+   if(this.node.getProperty('elInlineFraction')){
+    const {h,d,t,left,right,x}=this.inlineFraction(),svg=this.standardSVGnode(parent);
+    const [a,b]=this.childNodes;
+    a.toSVG(svg);a.place(0,0);b.toSVG(svg);b.place(x,0);
+    this.adaptor.append(svg,this.svg('path',{fill:'none','stroke-width':this.fixed(t),
+     d:'M'+this.fixed(right)+' '+this.fixed(h)+'L'+this.fixed(left)+' '+this.fixed(-d)}));
+    return;
+   }
    if(this.node.getProperty('elNativePrime')){
     const {x,y}=this.primeGeometry(),svg=this.standardSVGnode(parent),[base,mark]=this.childNodes;
     base.toSVG(svg);base.place(0,0);mark.toSVG(svg);mark.place(x,y);return;
@@ -868,6 +1207,8 @@ function buildLayoutEngine(){
  function operandInk(wrapper){
   const {node}=wrapper,glyph=glyphMetrics(node),{rscale}=wrapper.getOuterBBox();
   if(glyph)return [glyph.left*rscale/1000,glyph.right*rscale/1000];
+  if(node.kind==='mo'&&node.attributes.get('stretchy')&&node.attributes.get('fence'))
+   return [0,wrapper.getOuterBBox().w*rscale];
   // A non-bevelled fraction with a visible rule has two known edges.
   if(node.kind==='mfrac'&&!node.attributes.get('bevelled')&&parseFloat(node.attributes.get('linethickness'))>0)
    return [0,wrapper.getOuterBBox().w*rscale];
@@ -927,11 +1268,18 @@ function buildLayoutEngine(){
    const leftBox=left.getOuterBBox(),eqBox=eq.getOuterBBox(),rightBox=right.getOuterBBox();
    const lead=eqInk[0],trail=eqBox.w*eqBox.rscale-eqInk[1];
    const leftBlank=leftBox.w*leftBox.rscale-leftInk[1]+lead,rightBlank=trail+rightInk[0];
-   // Keep half the average equals bearing for optical clearance. At low
-   // spacing preferences the wider blank sets the minimum for both sides.
+   // With the thin preview outline the two bearings together are under
+   // half the original pair. Retain a full average bearing for digits.
+   // An elevated prime leaves a clear band at the relation's height.
    const gap=Math.max(before*eqBox.rscale,after*rightBox.rscale);
-   const target=Math.max(leftBlank,rightBlank,gap+(lead+trail)/4);
-   eq.bbox.L=(target-leftBlank)/eqBox.rscale;
+   const thin=glyphMetrics(eq.node)?.thinSymbolOperator;
+   const shoulder=thin?symbolShoulder(left.node):0,closing=tokenClass(left.node,'right')===8;
+   const clearance=templateEdge(left.node,true)?-gap/10:
+    thin&&(left.node.getProperty('elNativePrime')||isRuleBox(left.node))?-gap/12:
+    shoulder||closing?lead+trail:(lead+trail)/(thin?2:4);
+   const target=Math.max(leftBlank,rightBlank,gap+clearance);
+   const outer=closing?Math.max(0,leftBlank-lead):shoulder;
+   eq.bbox.L=(target+outer-leftBlank)/eqBox.rscale;
    right.bbox.L=(target-rightBlank)/rightBox.rscale;
   }
  }
@@ -953,6 +1301,134 @@ function buildLayoutEngine(){
    }
   });
  }
+ function operandEnd(node){
+  while(['mstyle','inferredMrow','mrow','TeXAtom'].includes(node.kind)&&node.childNodes.length)node=node.childNodes.at(-1);
+  return node;
+ }
+ const scriptBase=node=>baseGlyph(scriptNode(node)?node.childNodes[0]:node);
+ // As for the substitute capitals, leave half a thin space before a
+ // fence. A projecting swash or a simple side script already provides it.
+ function euclidFenceGap(previous){
+  const tail=operandEnd(previous);
+  if(scriptNode(tail)&&glyphMetrics(baseGlyph(tail.childNodes[1])))return false;
+  const base=scriptNode(tail)||tail.kind==='munder'?tail.childNodes[0]:tail;
+  const letter=glyphMetrics(baseGlyph(base));
+  return /^EuclidMath(One|Two)$/.test(letter?.postscript)&&letter.right<=letter.advance;
+ }
+ // Template fences bound a separate line. Keep this outer spacing
+ // independent of G29 and of the selected STIX optical variant.
+ function openingGap(previous,child,before,r,script,gap){
+  if(before===10&&/^[∑∏]/.test(text(previous))){
+   const tail=operandEnd(previous);
+   return gap+spaceEm(7,r)+(scriptNode(tail)?P(5,r)??0:0);
+  }
+  if([3,4].includes(before)&&/^[∑∏]/.test(text(previous)))return spaceEm(2,r);
+  if(![1,2,3,8].includes(before))return gap;
+  const base=scriptBase(previous),face=glyphFace(base),glyph=glyphMetrics(previous);
+  // The prime already has a right bearing. A template opening after
+  // an italic variable needs MinGap plus the original opening bearing
+  // (1/24 em), since our STIX parenthesis starts at its ink edge.
+  if(before===2&&previous.getProperty('elNativePrime')&&(face?.style&2)&&text(child).startsWith('('))
+   return Math.max(0,P(19,r)??0)+r/24;
+  // A plain function and a single letter argument share EF01.
+  if(before===3&&!/[′″‴]/.test(text(previous))&&/^[(].[)]$/u.test(text(child)))return 0;
+  const trail=glyph?Math.max(0,glyph.advance-glyph.right)*nativeRatio(previous)/1000:0;
+  const thin=spaceEm(7,r);
+  gap=Math.max(0,spaceEm(2,r)-trail);
+  if(scriptNode(previous)){
+   const slot=previous.childNodes[1],first=firstGlyph(slot);
+   gap+=P(5,r)??0;
+   if(!script&&before===2){
+    // A script followed by another box reserves its outside
+    // shoulder. In scripts, that clearance is already part of G5.
+    const single=first&&first===baseGlyph(slot),projecting=glyphFace(first)?.syntheticItalic;
+    const left=glyphMetrics(base)?.left??0;
+    const slanted=face?.style===2||base.kind==='mover'&&base.attributes.get('accent');
+    const lower=previous.kind==='msub'&&(single&&slanted||projecting)&&!(left>0&&projecting);
+    const raised=previous.kind==='msup'&&projecting&&/^[a-z]$/.test(text(base));
+    if(lower||/^[A-Z]+$/.test(text(slot)))gap+=thin;
+    if(previous.kind==='msup')gap+=thin/3;
+    if(previous.kind==='msup'&&single&&projecting&&glyphMetrics(first)?.postscript==='SymbolMT'&&slanted&&!raised)gap+=thin/2;
+    if(raised)gap+=glyphMetrics(first)?.postscript==='SymbolMT'?thin*2/3:thin;
+    if(previous.kind==='msub'&&single&&face?.syntheticItalic&&projecting)
+     gap+=Math.min(thin*1.5,Math.max(0,left-25)*r/125);
+    if(previous.kind==='msup'&&projecting&&!single)gap+=thin/2;
+   }
+  }else if(glyph?.left<0)gap+=thin/2;
+  else if(face?.syntheticItalic&&glyph?.depth>100)gap+=thin;
+  return gap;
+ }
+ // A variable can meet an operator, a script or a rule box. Keep
+ // the italic shoulder separate from explicit MTEF space records.
+ function variableGap(previous,child,before,r,script,gap){
+  if(!previous)return gap;
+  const base=scriptBase(child),face=glyphFace(base);
+  if(text(previous)==='*'&&glyphFace(previous)===functionFace&&scriptNode(child))
+   return Math.max(gap,spaceEm(2,r));
+  if(before===3&&scriptNode(previous)&&!isBigOpNode(previous))return gap+spaceEm(7,r);
+  if(before===3&&face?.syntheticItalic&&scriptNode(child))return Math.max(0,gap-spaceEm(7,r));
+  if(script)return gap;
+  if(before===10&&isRuleBox(previous)&&scriptNode(child))return face?.mathCapital?gap:gap+spaceEm(2,r);
+  // MathJax wraps an entire operator and its operand in one style.
+  // The next atom sees the tail of that operand, not a second operator.
+  if(before===10&&previous.kind==='mstyle'&&/^[∑∏]/.test(text(previous))){
+   const tail=operandEnd(previous);
+   if(fixedBar(tail)||scriptNode(tail)&&!isBigOpNode(tail))return 0;
+  }
+  if(before===8&&templateEdge(previous,true)&&(face?.syntheticItalic||base?.kind==='mover'))return gap+spaceEm(7,r);
+  if(before!==2)return gap;
+  const prev=scriptBase(previous);
+  if(scriptNode(previous)&&text(prev)==='∇')return Math.max(gap,spaceEm(2,r));
+  if(previous.kind==='msup'&&glyphFace(prev)?.syntheticItalic&&face?.style===2)
+   return Math.max(0,gap-spaceEm(2,r));
+  if(face?.font==='Times New Roman'&&glyphFace(previous)?.syntheticItalic&&glyphMetrics(previous)?.depth>100&&
+     glyphMetrics(base)?.left<100)
+   return gap+spaceEm(7,r);
+  if(face?.font==='Times New Roman'&&glyphMetrics(base)?.left<0){
+   if(scriptNode(previous)&&glyphFace(prev)?.font==='Symbol')return gap+spaceEm(2,r);
+   if(glyphFace(previous)?.syntheticItalic)return gap+spaceEm(7,r);
+  }
+  return gap;
+ }
+ // Native spaced boundaries meet the visible symbol edges. Conditional
+ // bars have a fixed advance, even when the right operand is a script.
+ function relationGap(node,children,i,before,after,r,gap){
+  const child=children[i],previous=children[i-1],prior=children[i-2];
+  const left=glyphMetrics(previous),right=glyphMetrics(child),unit=r/1000;
+  const trail=left?Math.max(0,left.advance-left.right):0;
+  const cell=node.parent?.kind==='mtd'&&node.parent.parent?.parent;
+  const centered=cell&&!cell.getProperty('elPile')&&node.parent.attributes.get('columnalign')==='center';
+  const relation=centered?/^[<>≤≥∈∉∼]$/:/^[<>∈∉∼]$/;
+  if(after===6&&right){
+   if(fixedBar(child)&&templateEdge(node)){
+    const compound=scriptNode(previous)&&!glyphMetrics(baseGlyph(previous.childNodes.at(-1)));
+    if(left||previous.getProperty('elNativePrime')||compound)
+     gap-=right.left*unit*(compound ? .5 : 1);
+   }else if(relation.test(text(child)))gap-=(right.left+trail)*unit;
+   else if(before===8&&left&&isRuleBox(children[i+1]))gap-=trail*unit;
+  }
+  if(before===6&&left){
+   const op=text(previous),base=scriptBase(child),lead=glyphMetrics(base);
+   if(fixedBar(previous)&&(scriptNode(child)||child.getProperty('elNativePrime')||right&&templateEdge(node))){
+    // A slanted script needs clearance at the bar's upper end.
+    const inset=(lead?.left??0)*(glyphFace(base)?.syntheticItalic&&lead?.left>0 ? .5 : 1);
+    gap-=(left.left+inset)*unit;
+   }else if(relation.test(op)){
+    gap-=(trail+(right?.left??0))*unit;
+    if(op==='∼'&&scriptNode(child)&&glyphFace(scriptBase(child))?.syntheticItalic&&!scriptNode(prior))
+     gap-=spaceEm(2,r);
+   }else if(op==='→'&&templateEdge(child))gap-=trail*unit;
+   if(right?.left>0&&glyphFace(child)?.syntheticItalic&&(op!=='='||scriptNode(prior)))gap-=right.left*unit;
+   if(op==='='&&templateEdge(child))gap-=(P(19,r)??0);
+   if(op==='='&&after===7&&casesTable(child)){
+    gap-=(P(19,r)??0)/2;
+    if(prior&&left.postscript==='SymbolMT'&&tokenClass(prior,'right')===8)gap-=trail*unit;
+   }
+   if(op==='='&&isAlignedRightCell(node)&&right?.left<0)gap-=right.left*unit;
+   if(isRuleBox(child)&&glyphMetrics(prior)&&tokenClass(prior,'right')===8)gap-=(P(19,r)??0)/2;
+  }
+  return Math.max(0,gap);
+ }
  const postFilter=({data})=>{
   data.root.walkTree(node=>{
    if(node.kind==='mspace'){
@@ -971,7 +1447,7 @@ function buildLayoutEngine(){
       // and suppress TeX's additional script multiplier. A Subsymbol
       // begins a Script line but its own enlarged glyph is not the line.
       const glyph=firstGlyph(node.parent),logical=glyph?.getProperty('elLogicalSize');
-      if(logical===1||logical===2||logical===4){
+      if(logical===0||logical===1||logical===2||logical===4){
        parentRatio=logical===4?nativeDimension32(prefs.sizes[1],full32)/full32:nativeRatio(glyph);
        node.attributes.set('scriptlevel',0);
       }
@@ -1009,6 +1485,15 @@ function buildLayoutEngine(){
      const script=inScript(child);
      let gap=i?boundaryGap(rightClasses[i-1],leftClasses[i],ratio,script):0;
      const before=rightClasses[i-1],after=leftClasses[i];
+     if(after===7&&templateEdge(child))gap=openingGap(previous,child,before,ratio,script,gap);
+     // A fixed Function-face parenthesis gets no template bearings,
+     // but it still has to clear the script just before it.
+     else if(after===7&&before===2&&previous.kind==='msup'&&scriptNode(children[i+1])&&glyphFace(child)===functionFace)gap=spaceEm(2,ratio);
+     else if(after===8&&before===2&&previous.kind==='msub'&&glyphFace(child)===functionFace)gap=P(5,ratio)??0;
+     if(before===8&&templateEdge(previous,true)&&[1,2,9].includes(after)){
+      const lead=glyphMetrics(scriptBase(child));
+      gap=Math.max(0,spaceEm(2,ratio)+spaceEm(7,ratio)/2-(lead?.left??0)*ratio/1000);
+     }
      // 67bb7b..67bc04 and 684720: a forced EF01 is G19 measured
      // between ink edges. Never consume an explicit native space.
      if(!script&&!explicitBefore.has(i)&&previousGlyph&&glyph&&glyphFace(previous)!==glyphFace(child)){
@@ -1022,19 +1507,30 @@ function buildLayoutEngine(){
        if(before===1&&after===8||before===2&&after===9&&(glyphFace(previous).style&2))
         gap=minimum-blank;
        else if(before===2&&after===7&&previousGlyph.right>previousGlyph.advance)gap=minimum;
-       else if(product||leading||before===2&&after===7)gap=Math.max(0,minimum-blank);
+       else if(product||leading||before===2&&after===7){
+        // Keep MinGap inside a tight function argument. It cannot
+        // become a space between the function name and the opening.
+        const argument=leading&&rightClasses[i-2]===3;
+        gap=Math.max(argument?minimum:0,minimum-blank);
+       }
       }
       // AMS/Calligraphic substitute glyphs have their own side bearings.
       if(gap>0&&before===9&&glyphFace(child)?.mathCapital)gap=Math.max(0,gap-blank);
      }
-     if(!script&&before===3&&after===7&&!isBigOpNode(previous))gap=Math.max(gap,(G(19)??0)/full32);
+     // Function followed by an opening delimiter is EF01. A following
+     // variable still uses EF02; a native space remains a separate atom.
+     if(before===3&&after===7&&previous.kind==='msup'&&!isBigOpNode(previous))
+      gap=P(19,ratio)??0;
      // Space after a superscript belongs to the following boundary, not
      // to the trailing edge of a formula or a matrix cell.
      const numeric=!script&&leftClasses[i]===6&&text(child)==='='&&children[i+1]&&(rightClasses[i-1]===1||leftClasses[i+1]===1);
      if(!numeric&&!script&&gap&&['msup','msubsup'].includes(previous?.kind)&&glyphMetrics(baseGlyph(previous.childNodes[0]))&&!isBigOpNode(previous)&&[5,6].includes(leftClasses[i])){
       // Treat the script shoulder as a minimum optical clearance.
       // Enlarged operator spacing already supplies some of that space.
-      const shoulder=spaceEm(after===5?3:4,ratio)+boundaryGap(2,3,ratio);
+      const upper=previous.childNodes.at(-1);
+      const paired=previous.kind==='msubsup'&&after===6;
+      const shoulder=spaceEm(after===5?3:4,ratio)+(paired?boundaryGap(2,3,ratio):
+       tokenClass(upper)===2?0:boundaryGap(2,3,nativeRatio(upper)));
       gap=Math.max(gap,shoulder);
      }
      // Ensure a leading italic descender (e.g. f after \iint_D) clears the
@@ -1047,8 +1543,17 @@ function buildLayoutEngine(){
        gap=rightClasses[i-1]===4?gap+overhang:Math.max(gap,overhang+.06*ratio);
       }
      }
-     // Give the serif or swash room before an opening fence (half a thin space).
-     if(leftClasses[i]===7&&glyphFace(previous)?.mathCapital)gap+=ratio/12;
+     if(after===7&&previous&&(glyphFace(previous)?.mathCapital||euclidFenceGap(previous)))gap+=ratio/12;
+     if(after===2)gap=variableGap(previous,child,before,ratio,script,gap);
+     // Across math families the synthetic Greek slant has no kerning
+     // pair. Preserve its unoccupied shoulder before a swash or relation.
+     if(!script&&previousGlyph?.postscript==='SymbolMT'&&
+        (glyph?.postscript==='EuclidMathOne'||glyph?.postscript==='MT-Extra'&&after===6&&previousGlyph.right<=previousGlyph.advance))
+      gap+=symbolShoulder(previous);
+     if(after===9&&scriptNode(previous)&&nativeRatio(previous)===ratio){
+      const slot=previous.childNodes.at(-1);
+      if(!/\d$/.test(text(slot))||baseGlyph(slot).kind==='mn')gap+=P(5,ratio)??0;
+     }
      if(numeric&&!explicitBefore.has(i)&&!explicitBefore.has(i+1)&&(previous||isAlignedRightCell(node)))numericEquals.push(i);
      // A conditional bar has two operands. A negative left bearing on
      // the second operand must not consume the relation's right gap.
@@ -1059,11 +1564,54 @@ function buildLayoutEngine(){
      // Include the operand's trailing bearing before a binary operator
      // leading into a rule box. A product must only be adjusted once.
      const ruleBoundary=after===5&&isRuleBox(children[i+1])||before===5&&isRuleBox(child);
-     if(!script&&gap>0&&(unary||product||ruleBoundary)){
-      const prevTrail=previousGlyph?Math.max(0,previousGlyph.advance-previousGlyph.right)/1000*nativeRatio(previous):0;
-      const curLead=glyph?Math.max(0,glyph.left)/1000*ratio:0;
-      gap=Math.max(0,gap-prevTrail-curLead);
+     const binary=after===5&&/^[+−-]$/.test(text(child))||before===5&&/^[+−-]$/.test(text(previous));
+     const equality=after===6&&text(child)==='='||before===6&&text(previous)==='=';
+     if(!script&&gap>0&&(unary||product||ruleBoundary||binary||equality&&!numeric&&numericEquals.at(-1)!==i-1)){
+      // Keep the original Symbol cell between tabular digits. At a rule
+      // or other optical boundary, measure the replacement ink itself.
+      const numericProduct=product&&(after===5?before===1&&leftClasses[i+1]===1:after===1&&rightClasses[i-2]===1);
+      const right=numericProduct?previousGlyph?.symbolRight??previousGlyph?.right:previousGlyph?.right;
+      const prevTrail=previousGlyph&&before!==8?Math.max(0,previousGlyph.advance-right)/1000*nativeRatio(previous):0;
+      const scripted=binary&&['msup','msub','msubsup'].includes(child.kind);
+      const lead=scripted?glyphMetrics(baseGlyph(child.childNodes[0])):glyph;
+      // A low italic tail (notably f) can tuck under the operator. A
+      // script box must clear the full projected base. Fixed bars already
+      // have their own centred slot, independent of the font's bearings.
+      const halfGap=Math.max(0,P(19,ratio)??0)/2;
+      const minimum=scripted?-Infinity:binary?-halfGap:0;
+      // A digit that already shares its advance with the next close
+      // must not lose the same space again at its left.
+      const sharedDigit=after===1&&leftClasses[i+1]===8&&!children[i+1].attributes.get('stretchy');
+      const left=numericProduct?lead?.symbolLeft??lead?.left:lead?.left;
+      const curLead=lead&&!fixedBar(child)&&!sharedDigit?Math.max(minimum,left*ratio/1000):0;
+      const blank=scripted&&curLead<0?curLead:prevTrail+curLead;
+      const optical=!unary&&!product&&!ruleBoundary&&!fixedBar(previous)&&!fixedBar(child)&&after!==4&&
+       (before===5?!!lead||after===3:!!previousGlyph||previous?.kind==='msup'||after===6);
+      const uprightGreek=after===2&&glyphFace(child)?.font==='Symbol'&&!glyphFace(child).style;
+      const allowance=optical?Math.min(Math.max(0,blank),scripted||uprightGreek?halfGap/2:halfGap):0;
+      gap=Math.max(0,gap-blank+allowance);
+      // Retain the small trailing bearing of a real Monotype sign.
+      // Numeric equalities balance both edges later in balanceEqualities.
+      if(previousGlyph?.postscript==='SymbolMT'&&previousGlyph.thinSymbolOperator&&
+         (before===5&&binary&&!ruleBoundary||before===6&&equality))gap+=prevTrail;
+      if(optical&&glyph?.thinSymbolOperator&&rightClasses[i-2]!==2)gap+=Math.max(0,symbolShoulder(previous)-allowance);
+      // MT Extra F067 is a wide dot. G19 is the clearance between
+      // ink edges here, independent of the much smaller STIX dot.
+      if(product&&(after===5?glyph:previousGlyph)?.postscript==='MT-Extra'&&text(after===5?child:previous)==='⋅')
+       gap=Math.max(0,(P(19,ratio)??0)-blank);
+      if(unary&&previousGlyph?.thinSymbolOperator)gap=Math.max(0,gap-halfGap);
      }
+     // The short MT Extra tilde leaves a thin space to the next
+     // script or slanted letter. Explicit MTEF spaces still win below.
+     if(before===6&&previousGlyph?.postscript==='MT-Extra'&&text(previous)==='∼'&&
+        (script||glyphFace(child)?.syntheticItalic))gap+=spaceEm(7,ratio);
+     if(script&&unary&&after===1)gap=0;
+     if(script&&text(child)==="'"&&scriptNode(previous))gap+=P(5,ratio)??0;
+     if(script&&after===2&&fixedBar(previous)&&previousGlyph&&glyph)
+      gap=Math.max(0,gap-(previousGlyph.left+glyph.left)*ratio/1000);
+     if(script&&after===1&&before===5&&glyph)gap=Math.max(0,gap-Math.min(spaceEm(7,ratio),glyph.left*ratio/1000));
+     if(script&&before===1&&after===2&&glyph?.left<0&&previousGlyph&&glyphFace(previous)!==glyphFace(child))
+      gap=Math.max(gap,(P(19,ratio)??0)-glyph.left*ratio/1000);
      if(rightClasses[i]===2&&leftClasses[i+1]===2&&glyph){
       const next=children[i+1],nextLetter=baseGlyph(['msub','msup','msubsup'].includes(next.kind)?next.childNodes[0]:next);
       const nextGlyph=glyphMetrics(nextLetter);
@@ -1074,7 +1622,7 @@ function buildLayoutEngine(){
        // Use half the physical italic overhang as a minimum shoulder.
        // A synthetic shear has no matching italic advance table.
        const face=glyphFace(child);
-       if(face===glyphFace(nextLetter)&&(face.style&2)&&!face.syntheticItalic&&(glyph.right-glyph.advance)*ratio/1000>(P(19,ratio)??0))
+       if(!script&&face===glyphFace(nextLetter)&&(face.style&2)&&!face.syntheticItalic&&(glyph.right-glyph.advance)*ratio/1000>(P(19,ratio)??0))
         clearance=Math.max(clearance,(glyph.right-glyph.advance)/2);
        // Preserve the compact advance for same-face letters and primes.
        // Across faces or before scripts only widen a colliding pair.
@@ -1085,14 +1633,32 @@ function buildLayoutEngine(){
      // P and boundaryGap already return parent em. Only the glyph itself
      // carries a MathJax scale, so undo it once for these local lengths.
      const scale=child.getProperty('equationNativeSize')??1;
+     if(!script&&gap>0){
+      if(before===6||after===6)gap=relationGap(node,children,i,before,after,ratio,gap);
+      const sign=before===5?previous:child;
+      if(product&&text(sign)==='⋅'&&glyphFace(sign)?.font==='STIX Two Math')
+       gap=Math.max(0,gap-(P(19,ratio)??0));
+      if(after===4&&/^[+−]$/.test(text(child))&&leftClasses[i+1]===6)gap=P(19,ratio)??gap;
+      if(binary&&(text(child)==='⋯'||text(previous)==='⋯'))gap=Math.max(0,gap-spaceEm(7,ratio)/2);
+      if(before===5&&text(previous)==='−'&&glyphFace(children[i-2])?.syntheticItalic)
+       gap=Math.max(0,gap-symbolShoulder(child));
+      if(binary&&before===5&&after===1&&leftClasses[i+1]===8&&children[i+1].attributes.get('stretchy'))
+       gap=Math.max(0,gap-(P(19,ratio)??0));
+      if(before===9&&[1,2].includes(after)&&glyph?.left>0&&!glyphFace(child)?.mathCapital&&text(previous)===',')
+       gap=Math.max(0,gap-glyph.left*ratio/1000);
+     }
      // A face-24 space is itself a token (67bc0f). Adjacent atoms do
      // not also receive an automatic table gap through that space.
      child.setProperty('elGap',explicitBefore.has(i)?0:gap/scale);
      if(glyph){
       let width=(P(18,rawRatio)??0)/scale;
-      // At a line end there is no following digit to take the tabular
-      // advance. Preserve explicit trailing spaces and user CharWidth.
-      if(i===children.length-1&&node.childNodes.at(-1)===child&&after===1&&before===6&&!explicitBefore.has(i))
+      // Preserve the Symbol slot in scripts and unary prefixes. Enlarging
+      // either would offset every character in a run such as -2x.
+      if((script||after===4)&&glyph.symbolAdvance!==undefined)width+=(glyph.symbolAdvance-glyph.advance)/1000;
+      // A final tabular digit or Function-face ')' has no following
+      // character to take its advance. Keep trailing spaces and G18.
+      const terminal=after===1&&before===6||after===8&&before===2&&text(child)===')'&&glyphFace(child)===functionFace;
+      if(terminal&&i===children.length-1&&node.childNodes.at(-1)===child&&!explicitBefore.has(i))
        width-=Math.max(0,glyph.advance-glyph.right)/1000;
       if(width)child.setProperty('elCharWidth',width);
      }
@@ -1105,7 +1671,7 @@ function buildLayoutEngine(){
   prefs=nativeFaces=overlays=space=functionFace=metric=null;
   factory.jax=null;
  }
- function configure(preferences,size,faces,{functionFace:explicitFunctionFace,symbolFace:explicitSymbolFace,overlays:extraMarks}={}){
+ function configure(preferences,size,faces,{functionFace:explicitFunctionFace,symbolFace:explicitSymbolFace,overlays:extraMarks,hasMatrix}={}){
   overlays=extraMarks;
   prefs=preferences;
   full=size;
@@ -1127,7 +1693,12 @@ function buildLayoutEngine(){
   // LINE slots (fractions, roots, bars and scripts) have a minimum ascent
   // even for lowercase ink. Snap the Full probe before scaling a slot.
   templateAscent=Math.ceil(typoAscent*full/1000)/full;
-  const symbolGlyphs=(explicitSymbolFace??nativeFaces.find(f=>f.font===prefs.styles[5]?.font&&f.style===prefs.styles[5]?.style))?.glyphs,eqGlyph=symbolGlyphs?.[61],axis=eqGlyph?(eqGlyph.height+(eqGlyph.bottom??-eqGlyph.depth))/2000:undefined;
+  const symbolGlyphs=(explicitSymbolFace??nativeFaces.find(f=>f.font===prefs.styles[5]?.font&&f.style===prefs.styles[5]?.style))?.glyphs;
+  // GDI places the rule at 1/4 em. SymbolMT's outline centre is
+  // slightly higher, so use the line axis without moving the '=' ink.
+  const eqGlyph=symbolGlyphs?.[61];
+  const axis=(eqGlyph?.postscript==='SymbolMT'&&eqGlyph.thinSymbolOperator||eqGlyph?.postscript==='Symbol'&&prefs.styles[5].style===0&&prefs.styles[5].font==='Symbol'&&hasMatrix) ? .25 :
+   eqGlyph?(eqGlyph.height+(eqGlyph.bottom??-eqGlyph.depth))/2000:undefined;
   return {factory,postFilter,spacing:{get:G,em:P},lineMinAscent:M0,fontParameters:{axis_height:axis,x_height:metric?.xHeight?metric.xHeight/1000:undefined,extra_ic:0,scriptspace:0,big_op_spacing5:0,sup1:P(3),sup2:P(3),sup3:P(3),sub1:P(4),sub2:P(4),num1:P(9),num2:P(9),num3:P(9),denom1:P(10),denom2:P(10),big_op_spacing1:P(23),big_op_spacing2:P(23),big_op_spacing3:P(6),big_op_spacing4:P(7)}};
  }
  return {configure,clear};

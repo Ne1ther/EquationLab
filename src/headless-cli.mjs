@@ -12,16 +12,19 @@ import { arrangeDocx, assertDocxCopyWritable, createDocx, editDocxBatch, hash, i
 import { auditDocx, getReferenceTargets, readDocxInput, readOfficeFile } from './document-audit.mjs';
 import { preflightNumbering, applyNumbering } from './document-numbering-plan.mjs';
 import { preflightTypography, applyTypography } from './document-typography.mjs';
-import { renderNative, exportNativeGraphic, normalizeGraphicFormat } from './font-renderer.mjs';
+import * as renderer from './font-renderer.mjs';
 import { chapterBreak, previewNumberFormat } from './layout.mjs';
 import { inspectOle, oleLatex, wrapNative } from './native.mjs';
-import { makeNewOle } from './new-formula.mjs';
+import { makeNewOle, MATHTYPE_FACTORY_TYPOGRAPHY } from './new-formula.mjs';
 import { inspectPptx, MAX_PPTX_BYTES } from './ppt-document.mjs';
+import { userFontManager } from './native-text-fonts.mjs';
 import { TYPOGRAPHY_SPACES, TYPOGRAPHY_EXTRA_SIZES, TYPOGRAPHY_FONTS, prepareTypographyFonts } from './typography-native.mjs';
 import { scenePresets as presets, scenePresetID, userStylePreset, listUserPresets } from './user-presets.mjs';
 
 export const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version;
 const modes = ['inline', 'display', 'numbered-right', 'numbered-left'];
+const { renderNative, exportNativeGraphic, normalizeGraphicFormat } = renderer;
+const portable = existsSync(new URL('./portable-renderer.mjs', import.meta.url));
 
 function usageError(message) { throw Object.assign(Error(message), { exitCode: 2 }); }
 function conflict(message) { throw Object.assign(Error(message), { exitCode: 3 }); }
@@ -40,40 +43,67 @@ function checkBoolean(value, key) {
 async function typography({ preset, size, font }) {
   const base = presets[scenePresetID(preset)];
   let patch = {};
-  if (preset !== undefined && !base) {
+  if (base?.fullFactory) {
+    patch = structuredClone(MATHTYPE_FACTORY_TYPOGRAPHY);
+  } else if (base) {
+    size ??= base.size;
+    font ??= base.font;
+  } else if (preset !== undefined) {
     if (typeof preset !== 'string') usageError('Supply a preset name');
     patch = await userStylePreset(preset);
     if (!patch) usageError('Unknown style preset. Run equationlab format --list-presets.');
   }
-  const fullSize = size ?? base?.size;
-  const family = font ?? base?.font;
-  if (fullSize === undefined && family === undefined && preset === undefined) return undefined;
-  if (fullSize !== undefined && (!Number.isFinite(fullSize) || fullSize < 4 || fullSize > 96)) usageError('Use a size of 4–96 pt');
-  if (family !== undefined && (typeof family !== 'string' || !family.trim())) usageError('Supply a font family');
+  if (size === undefined && font === undefined && preset === undefined) return undefined;
+  if (size !== undefined && (!Number.isFinite(size) || size < 4 || size > 96)) usageError('Use a size of 4–96 pt');
+  if (font !== undefined && (typeof font !== 'string' || !font.trim())) usageError('Supply a font family');
   // Text, Function, Variable, Vector-Matrix and Number. Keep the Greek, Symbol,
   // user and MT Extra encodings, and all inherited italic / bold settings.
-  if (fullSize !== undefined) {
-    if (patch.sizes) patch.sizes[0] = { unit: 'pt', value: fullSize };
-    else patch.fullSize = fullSize;
+  if (size !== undefined) {
+    if (patch.sizes) patch.sizes[0] = { unit: 'pt', value: size };
+    else patch.fullSize = size;
   }
-  if (family) {
+  if (font) {
     patch.styles ??= {};
-    for (const id of [1, 2, 3, 7, 8]) patch.styles[id] = { ...patch.styles[id], font: family };
+    for (const id of [1, 2, 3, 7, 8]) patch.styles[id] = { ...patch.styles[id], font };
   }
   await prepareTypographyFonts(patch);
   return patch;
 }
 
+async function fontSummary() {
+  const manager = !portable && await userFontManager();
+  if (!manager) return null;
+  const { enabled, active, dir, fileCount, detectedGroups } = await manager.inspectUserFonts();
+  return { enabled, active, dir, fileCount, detectedGroups };
+}
+
+async function fonts({ action = 'status', paths = [] }) {
+  const manager = !portable && await userFontManager();
+  if (!manager) usageError('This build does not include local font management for macOS');
+  if (action === 'import') {
+    if (!paths.length || paths.some(path => !path.trim())) usageError('Use fonts import FILE_OR_DIRECTORY ...');
+  } else if (paths.length || !['status', 'enable', 'disable', 'clear'].includes(action)) {
+    usageError('Use fonts status, import, enable, disable or clear');
+  }
+  if (action === 'status') return { ok: true, ...await manager.inspectUserFonts() };
+  let result;
+  if (action === 'import') result = await manager.importUserFontFiles(paths);
+  else if (action === 'clear') result = await manager.clearUserFonts();
+  else result = await manager.setUserFontsEnabled(action === 'enable');
+  await Promise.all([renderer.reloadNativeFontRenderer(), manager.notifyFontReload()]);
+  return { ok: true, ...result };
+}
+
 async function doctor() {
-  const diagnostics = collectConnectionDiagnostics({}, { timeoutMs: 250 });
-  const probe = await validate('x', {});
-  const { service } = await diagnostics;
+  const [{ service }, probe, userFonts] = await Promise.all([
+    collectConnectionDiagnostics({}, { timeoutMs: 250 }), validate('x', {}), fontSummary(),
+  ]);
   return {
     ok: probe.ok, version, runtime: process.execPath, nodeVersion: process.version,
     platform: process.platform, arch: process.arch, engineReady: probe.ok, headless: true,
     cliPath: resolve(process.env.EQUATIONLAB_CLI_PATH || process.argv[1] || fileURLToPath(new URL('../bin/equationlab', import.meta.url))),
     skillInstalled: existsSync(resolve(homedir(), '.agents/skills/equation-lab/scripts/run')),
-    renderer: existsSync(new URL('./portable-renderer.mjs', import.meta.url)) ? 'mathjax-fallback' : 'EquationFontMetrics',
+    renderer: portable ? 'mathjax-fallback' : 'EquationFontMetrics', userFonts,
     wordLiveBridge: { connected: service.state === 'available' && service.workspaceConnected === true, state: service.state, version: service.version },
     ...(!probe.ok && { error: probe.error }),
   };
@@ -345,7 +375,7 @@ async function inspect({ input, summary, index, slide, query, errorsOnly, offset
 }
 
 async function create(options) {
-  keys(options, ['out', 'formulas', 'equations', 'mode', 'preset', 'font', 'compactInline', 'references', 'numberingFamily'], 'document spec');
+  keys(options, ['out', 'formulas', 'equations', 'mode', 'preset', 'size', 'font', 'compactInline', 'references', 'numberingFamily'], 'document spec');
   const { out, mode, references = [], numberingFamily = 'mathtype', compactInline = true } = options;
   await assertDistinctOutputPath(null, out);
   checkBoolean(compactInline, 'compactInline');
@@ -538,6 +568,7 @@ export async function execute(command, options = {}) {
   try {
     switch (command) {
       case 'doctor': return await doctor();
+      case 'fonts': return await fonts(options);
       case 'presets': {
         const builtins = await Promise.all(Object.entries(presets).map(async ([id, item]) =>
           ({ id, ...item, typography: await typography({ preset: id }) })));
@@ -575,15 +606,17 @@ export async function execute(command, options = {}) {
 
 const help = [
   'Equation Lab ' + version + ' — editable MathType formulas, saved documents and stdio MCP',
-  'Usage: equationlab COMMAND [arguments]',
+  'Usage: equationlab [--no-user-fonts] COMMAND [arguments]',
   '  doctor | presets | catalog | --help | --version | mcp',
+  '  fonts [status] | fonts import FILE_OR_DIRECTORY ... | fonts enable | fonts disable | fonts clear',
+  '  --no-user-fonts ignores imported fonts for this command only. The saved setting is unchanged.',
   '  validate --latex TEX | --stdin                   (plain text or JSON array)',
   '  render --latex TEX (--out FILE | --stdout [--format pdf|svg|eps|png|tiff|jpeg]) [--size PT] [--dpi 300] [--background transparent|white] [--quality 0.95]',
   '  convert --latex TEX --to mtef|ole --out FILE [--preset ID] [--size PT]',
   '  convert INPUT.bin --to latex|pdf|svg|eps|png|tiff|jpeg [--out FILE]',
   '  inspect FILE.docx|FILE.pptx [--summary | --index N | --query TEXT] [--slide N]',
   '    [--offset N] [--limit N] [--errors-only]       (also inspect-pptx FILE.pptx)',
-  '  create --out NEW.docx (--stdin | --latex TEX) [--mode ' + modes.join('|') + '] [--font NAME]',
+  '  create --out NEW.docx (--stdin | --latex TEX) [--mode ' + modes.join('|') + '] [--preset NAME] [--size PT] [--font NAME]',
   '  edit INPUT.docx --out NEW.docx (--stdin | --index N --sha NATIVE_SHA256 [--latex TEX]) [--font NAME]',
   '    edit/edit-batch: include sourceSha256 in a batch object or use --source-sha256 HASH with an array',
   '  format --list-presets                          (built-ins and custom style names)',
@@ -601,23 +634,23 @@ const inspection = 'summary index query slide offset limit errors-only';
 const display = 'preset size compact-inline no-compact-inline';
 const transactions = 'out source-sha256 allow-skipped dry-run';
 const accepted = {
-  doctor: '', presets: '', catalog: '', audit: '', references: 'query',
+  doctor: '', fonts: '', mcp: '', presets: '', catalog: '', audit: '', references: 'query',
   validate: 'latex stdin ' + display,
   render: 'latex out stdout format dpi background quality ' + display,
   convert: 'latex out to dpi background quality ' + display,
   inspect: inspection, 'inspect-pptx': inspection,
-  create: 'latex out stdin mode preset font compact-inline no-compact-inline',
+  create: 'latex out stdin mode font ' + display,
   edit: 'out stdin index sha latex font source-sha256 compact-inline no-compact-inline',
   format: transactions + ' preset size font compact-inline list-presets',
   number: transactions + ' format chapter section',
   'edit-batch': 'source-sha256', typography: '', numbering: '', 'arrange-copy': '',
 };
-const switches = new Set(['stdin', 'stdout', 'summary', 'errors-only', 'compact-inline', 'no-compact-inline', 'allow-skipped', 'dry-run', 'list-presets']);
+const switches = new Set(['stdin', 'stdout', 'summary', 'errors-only', 'compact-inline', 'no-compact-inline', 'allow-skipped', 'dry-run', 'list-presets', 'no-user-fonts']);
 const integers = new Set(['slide', 'chapter', 'section', 'index', 'offset', 'limit', 'dpi']);
 
 function parseFlags(command, args) {
   if (!Object.hasOwn(accepted, command)) usageError('Unknown command. Run equationlab --help.');
-  const allowed = accepted[command].split(' ');
+  const allowed = [...accepted[command].split(' '), 'no-user-fonts'];
   const flags = {}, paths = [];
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
@@ -694,10 +727,9 @@ function checkSpec(command, spec, sourceSha256) {
   return spec;
 }
 
-async function parseCommand(command, args) {
-  const { flags, paths } = parseFlags(command, args);
+async function parseCommand(command, flags, paths) {
   if (flags.listPresets) {
-    if (args.length !== 1) usageError('Use format --list-presets alone');
+    if (Object.keys(flags).length !== 1 || paths.length) usageError('Use format --list-presets alone');
     return { command: 'presets' };
   }
   const [input, second, third] = paths;
@@ -713,6 +745,9 @@ async function parseCommand(command, args) {
   }
   let options = flags;
   switch (command) {
+    case 'fonts':
+      options = { action: input, paths: paths.slice(1) };
+      break;
     case 'inspect':
     case 'inspect-pptx':
       arity(second === undefined ? 1 : 2);
@@ -789,16 +824,29 @@ async function parseCommand(command, args) {
 }
 
 export async function main([command, ...args]) {
+  const previous = process.env.EQUATIONLAB_USER_FONTS_ENABLED;
+  let override = false;
   try {
+    if (command === '--no-user-fonts') {
+      command = args.shift();
+      args.unshift('--no-user-fonts');
+    }
     if (!command || command === '--help' || command === '-h') return console.log(help);
     if (command === '--version' || command === '-v') return console.log(version);
+    const { flags, paths } = parseFlags(command, args);
+    if (flags.userFonts === false) {
+      delete flags.userFonts;
+      override = true;
+      process.env.EQUATIONLAB_USER_FONTS_ENABLED = '0';
+      await renderer.reloadNativeFontRenderer?.();
+    }
     if (command === 'mcp') {
-      if (args.length) usageError('Use equationlab mcp with no arguments');
+      if (paths.length) usageError('Use equationlab mcp with no arguments');
       const { startMcpServer } = await import('./mcp-server.mjs');
       await startMcpServer();
       return;
     }
-    const parsed = await parseCommand(command, args);
+    const parsed = await parseCommand(command, flags, paths);
     const result = await execute(parsed.command, parsed.options);
     const rawText = command === 'render' && parsed.options.stdout && (result.svg || result.eps);
     process.stdout.write((rawText || JSON.stringify(result)) + '\n');
@@ -807,6 +855,12 @@ export async function main([command, ...args]) {
   } catch (error) {
     process.exitCode = error.exitCode ?? 1;
     console.error(JSON.stringify({ ok: false, error: error.message, exitCode: process.exitCode }));
+  } finally {
+    if (override) {
+      if (previous === undefined) delete process.env.EQUATIONLAB_USER_FONTS_ENABLED;
+      else process.env.EQUATIONLAB_USER_FONTS_ENABLED = previous;
+      await renderer.reloadNativeFontRenderer?.();
+    }
   }
 }
 

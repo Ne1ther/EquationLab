@@ -359,10 +359,43 @@ final class WorkbenchBatch1UITests: XCTestCase {
             }
             XCTAssertNil(SceneSizePreset.matching(sizes: valid, activeCustomPreset: .init(kind: .style, name: "期刊")))
             XCTAssertEqual(SceneSizePreset.matching(sizes: valid, activeCustomPreset: .init(kind: .layout, name: "期刊")), preset)
+            XCTAssertNil(SceneSizePreset.matching(sizes: valid, matchesMathTypeFactory: true))
         }
         XCTAssertNil(SceneSizePreset.matching(sizes: standardSizes(full: "12.01")))
         XCTAssertNil(SceneSizePreset.matching(sizes: standardSizes(full: "12.0")))
         XCTAssertNil(SceneSizePreset.matching(sizes: standardSizes(full: "12", subValue: "57")))
+    }
+
+    func testMathTypeFactoryMatchIsIndependentOfSceneSizesAndTyping() throws {
+        let bridge = DesktopBridge()
+        let inspector = bridge.inspectorStore
+        XCTAssertFalse(inspector.snapshot.matchesMathTypeFactory)
+        XCTAssertFalse(inspector.snapshot.canApplyMathTypeFactory)
+        try bridge.applyWorkbenchStatePayload(["selected": 0, "canFactoryReset": true])
+        XCTAssertTrue(inspector.snapshot.canApplyMathTypeFactory)
+        let before = inspector.snapshot
+        try bridge.applyWorkbenchStatePayload(["matchesMathTypeFactory": true])
+        XCTAssertNotEqual(before, inspector.snapshot)
+        XCTAssertTrue(bridge.state.matchesMathTypeFactory)
+        XCTAssertTrue(inspector.snapshot.matchesMathTypeFactory)
+        XCTAssertTrue(bridge.editorActionStore.snapshot.matchesMathTypeFactory)
+        let matched = inspector.snapshot
+        try bridge.applyWorkbenchStatePayload(["latex": "x+1", "valid": true])
+        XCTAssertEqual(inspector.snapshot, matched)
+        try bridge.applyWorkbenchStatePayload(["matchesMathTypeFactory": false])
+        XCTAssertEqual(inspector.snapshot, before)
+        for flag in ["busy", "readOnly"] {
+            try bridge.applyWorkbenchStatePayload([flag: true])
+            XCTAssertFalse(inspector.snapshot.canApplyMathTypeFactory)
+            try bridge.applyWorkbenchStatePayload([flag: false])
+            XCTAssertTrue(inspector.snapshot.canApplyMathTypeFactory)
+        }
+        try bridge.applyWorkbenchStatePayload(["canFactoryReset": false])
+        XCTAssertFalse(inspector.snapshot.canApplyMathTypeFactory)
+        XCTAssertEqual(InterfaceLanguage.english.text("MathType 原版匹配"), "MathType 7.8 Match")
+        XCTAssertEqual(InterfaceLanguage.english.text("字体、字号与 30 项间距一键对齐"), "Exact fonts, sizes & 30 spacing rules")
+        XCTAssertEqual(InterfaceLanguage.english.text("已对齐 MathType 原版"), "Matches MathType 7.8")
+        XCTAssertEqual(InterfaceLanguage.english.text("恢复 MathType 默认"), "Restore MathType defaults")
     }
 
     func testPresetNamesRespectCategoryCollisionAndExplicitOverwrite() throws {
@@ -374,6 +407,13 @@ final class WorkbenchBatch1UITests: XCTestCase {
         XCTAssertFalse(check.canSave(overwrite: false))
         XCTAssertTrue(check.canSave(overwrite: true))
         XCTAssertFalse(UserPresetNameCheck(input: "Café", kind: .layout, catalog: catalog).existing)
+        for kind in [UserPresetKind.style, .layout] {
+            for reserved in [" mathtype ", "MathType 原版", "MATHTYPE 7.8"] {
+                let check = UserPresetNameCheck(input: reserved, kind: kind, catalog: catalog)
+                XCTAssertEqual(check.issue, "此名称已用于内置预设，请换一个名称。")
+                XCTAssertFalse(check.canSave(overwrite: true))
+            }
+        }
         for invalid in [" ", "x\n", "x\u{7f}y", "a\u{2028}b", "a\u{202e}b", " gb-thesis ", "cjk-5", "IEEE", "PPT", String(repeating: "数", count: 81)] +
             SceneSizePreset.allCases.flatMap({ [$0.titleKey, $0.title(english: true).uppercased()] }) {
             let name = UserPresetNameCheck(input: invalid, kind: .layout, catalog: catalog)

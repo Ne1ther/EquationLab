@@ -4,6 +4,7 @@ import {makeOle,inspectOle,wrapNative,oleLatex,replaceOleLatex,characters,editCh
 import {renderNative,nativePdf} from '../src/font-renderer.mjs';
 import {vectorPdfRequest,vectorInkBounds} from '../src/vector-pdf.mjs';
 import {createDocx,inspectDocx,replaceDocxEquation,hash} from '../src/document.mjs';
+import {windowsSymbol} from './helpers/math-font-profile.mjs';
 
 // An original synthetic expression, encoded with the old fixed-size Symbol
 // CHAR pair: MTCode 2329/232A and Symbol positions E1/F1. No document fixture.
@@ -36,9 +37,10 @@ test('Old and modern fixed angles use the same real Symbol outlines in vector SV
  const {modern,old}=oldFixedAngles('\\langle u+v\\rangle+\\frac{1}{3}'),before=Buffer.from(old);
  const oldPreview=await renderNative(old,{raster:false}),modernPreview=await renderNative(modern,{raster:false});
  assert.equal(oldPreview.svg,modernPreview.svg);assert.deepEqual(oldPreview.warnings,[]);
- assert.ok(oldPreview.faces.some(face=>face.font==='Symbol'&&face.postscript==='Symbol'));
+ assert.equal(oldPreview.faces.find(face=>face.font==='Symbol')?.postscript,windowsSymbol?'SymbolMT':'Symbol');
  assert.ok(oldPreview.faces.every(face=>face.font==='Symbol'||face.font==='Times New Roman'));
- assert.match(oldPreview.svg,/data-c="3008"/);assert.match(oldPreview.svg,/data-c="3009"/);
+ assert.match(oldPreview.svg,windowsSymbol?/data-c="2329"/:/data-c="3008"/);
+ assert.match(oldPreview.svg,windowsSymbol?/data-c="232A"/:/data-c="3009"/);
  assert.doesNotMatch(oldPreview.svg,/<(?:text|image)\b|data-mjx-error/);
  const box=/viewBox="([^"]+)"/.exec(oldPreview.svg)[1].split(/\s+/).map(Number),ink=vectorInkBounds(vectorPdfRequest(oldPreview.svg,1,1));
  assert.ok(ink[0]>=box[0]&&ink[1]>=box[1]&&ink[2]<=box[0]+box[2]&&ink[3]<=box[1]+box[3]);

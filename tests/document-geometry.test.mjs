@@ -8,6 +8,7 @@ import {documentGeometry} from '../src/document-geometry.mjs';
 import {renderNative,alignWordPreviewBaseline,nativeRendererStats} from '../src/font-renderer.mjs';
 import {wordPreviewBox} from '../src/word-preview.mjs';
 import {applyTypography,preflightTypography} from '../src/document-typography.mjs';
+import {windowsSymbol} from './helpers/math-font-profile.mjs';
 
 const parse=xml=>new DOMParser().parseFromString(xml,'application/xml');
 const serialize=node=>new XMLSerializer().serializeToString(node);
@@ -104,6 +105,9 @@ const headerRef='<w:headerReference w:type="default" r:id="rheader1"/>';
 const footerRef='<w:footerReference w:type="even" r:id="rfooter1"/>';
 const storySection=(width,refs='')=>section(width,1200,1400,200).replace('<w:sectPr>','<w:sectPr>'+refs);
 const enlarge={typography:{fullSize:36}};
+// Six plus signs use the selected Symbol face's own advances and bearings.
+// A character indent with no resolvable width must retain this original frame.
+const storyWidth=windowsSymbol?118:117;
 
 const indentCases=[
  ['EquationLab','',160],
@@ -113,14 +117,17 @@ const indentCases=[
  ['Derived','',130],
  ['Derived','w:firstLine="0"',160],
  ['Derived','w:left="200"',120],
- ['EquationLab','w:firstLineChars="200"',117],
- ['Chars','',117],
+ ['EquationLab','w:firstLineChars="200"',storyWidth],
+ ['Chars','',storyWidth],
  ['Chars','w:firstLineChars="0" w:firstLine="600"',130],
  ['EquationLab','w:firstLine="-200"',160],
  ['EquationLab','w:hanging="600"',160],
  ['Derived','w:hanging="200"',160],
  ['Hanging','w:firstLine="600"',130],
- ['EquationLab','w:firstLine="2000"',60]
+ ['EquationLab','w:firstLine="2000"',60],
+ ['Chars','w:firstLine="600"',130],
+ ['Chars','w:firstLine="600" w:firstLineChars="200"',storyWidth],
+ ['Chars','w:firstLine="600" w:leftChars="100"',storyWidth]
 ];
 async function indentFixture(){
  const zip=await JSZip.loadAsync(await storyFixture([storySection(6000)],[]));
@@ -142,7 +149,7 @@ function assertStoredWidth(object,width){
 }
 test('retained first-line indents fit each typography preview without extra renders',async()=>{
  const input=await indentFixture(),before=await inspectDocx(input,{wordPreviewLimits:true});
- assert.deepEqual(before.objects.map(o=>o.wordPreview.oldFrame.width),indentCases.map(()=>117));
+ assert.deepEqual(before.objects.map(o=>o.wordPreview.oldFrame.width),indentCases.map(()=>storyWidth));
  const start=nativeRendererStats().helperRequests,plan=await preflightTypography(input,enlarge);
  assert.deepEqual(plan.targets.map(t=>Number(t.preview.width.toFixed(3))),indentCases.map(c=>c[2]));
  const {buffer}=await applyTypography(input,plan);
@@ -174,7 +181,7 @@ test('retained character indents keep a frame bound even without usable section 
  zip.file(part,(await zip.file(part).async('string')).replace('w:firstLineChars="0"','w:firstLineChars="150"').replace(/style="width:[^"]+"/,''));
  const input=await zip.generateAsync({type:'nodebuffer'}),plan=await preflightTypography(input,enlarge);
  assert.deepEqual(plan.targets.map(t=>t.status),['ready','skipped']);
- assertStoredWidth((await inspectDocx((await applyTypography(input,plan)).buffer,{wordPreviewLimits:true})).objects[0],117);
+ assertStoredWidth((await inspectDocx((await applyTypography(input,plan)).buffer,{wordPreviewLimits:true})).objects[0],storyWidth);
  await assert.rejects(replaceDocxEquation(input,1,'x+y'),/preview layout/);
 });
 
@@ -213,7 +220,7 @@ test('related nested header keeps its own first-line indent, ZIP spelling and na
 test('header and footer fit the 160 pt body width at 36 pt in preflight and stored frames',async()=>{
  const input=await storyFixture([storySection(6000,headerRef+footerRef)],['header1','footer1']);
  const before=await inspectDocx(input,{wordPreviewLimits:true});
- assert.deepEqual(before.objects.map(o=>o.wordPreview.oldFrame.width),[117,117,117]);
+ assert.deepEqual(before.objects.map(o=>o.wordPreview.oldFrame.width),[storyWidth,storyWidth,storyWidth]);
  const start=nativeRendererStats().helperRequests;
  const plan=await preflightTypography(input,enlarge);
  assert.equal(plan.summary.ready,3);
@@ -256,9 +263,9 @@ test('unresolved headers and footers cannot grow past their own frame even with 
  const input=await storyFixture([storySection(9400,headerRef),invalid],['header1','footer1']);
  const plan=await preflightTypography(input,enlarge);
  assert.equal(plan.targets[0].preview.width,330);
- for(const {preview} of plan.targets.slice(1))assert.ok(preview.width<=117&&preview.width>116.999);
+ for(const {preview} of plan.targets.slice(1))assert.ok(preview.width<=storyWidth&&preview.width>storyWidth-.001);
  const after=await inspectDocx((await applyTypography(input,plan)).buffer,{wordPreviewLimits:true});
- assert.deepEqual(after.objects.map(o=>o.wordPreview.oldFrame.width),[330,117,117]);
+ assert.deepEqual(after.objects.map(o=>o.wordPreview.oldFrame.width),[330,storyWidth,storyWidth]);
 });
 
 test('unresolved headers without a measurable frame are skipped without blocking another target',async()=>{

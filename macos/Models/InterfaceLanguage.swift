@@ -23,12 +23,37 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         return text(advice) + (usesEnglish ? " " : "") + text("已保持单公式编辑模式并保留当前草稿。")
     }
 
-    func mathFontStatus(_ families: [String]) -> String {
-        guard !families.isEmpty else {
-            return text("当前使用开源 STIX Two Math 与系统字体排版。安装原版 Euclid 或 MT Extra 后将自动启用。")
+    func userFontsBadge(_ badge: UserFontsStatus.Badge) -> String {
+        switch badge {
+        case .empty: text("未导入")
+        case .disabled: text("已停用")
+        case .enabled(let count):
+            usesEnglish ? (count == 1 ? "Enabled · 1 set" : "Enabled · \(count) sets") : "已启用 · \(count) 套"
         }
-        let names = families.joined(separator: usesEnglish ? ", " : "、")
-        return String(format: text("已自动启用本机原版字体渲染（%@）。"), names)
+    }
+
+    func userFontFileCount(_ count: Int) -> String {
+        usesEnglish ? (count == 1 ? "1 font file imported" : "\(count) font files imported") : "已导入 \(count) 个字体文件"
+    }
+
+    func userFontsSkipped(_ files: [[String: Any]]) -> String? {
+        guard !files.isEmpty else { return nil }
+        let reasons = files.compactMap { $0["reason"] as? String }
+        if reasons.contains("file-limit") { return text("最多导入 64 个字体文件，已跳过超出部分。") }
+        if reasons.allSatisfy({ $0 == "already-exists" }) && reasons.count == files.count {
+            return text("已跳过同名文件，原有字体保持不变。")
+        }
+        return usesEnglish
+            ? "Some files were skipped. Check the file names, formats and sizes (up to 32 MB each)."
+            : "已跳过 \(files.count) 个文件，请检查名称、格式和大小（每个最多 32 MB）。"
+    }
+
+    var userFontGuide: [String] {
+        [
+            text("在你有字体授权的 Windows 电脑上，打开 C:\\Windows\\Fonts\\。"),
+            text("把 symbol.ttf、mtextra.ttf 和可选的 euclid*.ttf 复制到 Mac。"),
+            text("点“导入字体文件…”，选中这些文件。开关打开时立即生效。")
+        ]
     }
 
     @MainActor func localizeStandardMenu(_ menu: NSMenu) {
@@ -241,7 +266,7 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "MathType 兼容预览版 0.4":"MathType compatibility preview",
         "可读取原生 MathType 对象、保留结构替换字符，或重新编辑已支持的公式结构，并另存 Word 副本。字体、字号及已识别的原生间距可保存。":"Read native MathType objects, replace characters while preserving structure, or edit supported structures and save a Word copy. Fonts, type sizes and recognized native spacing are preserved.",
         "尚未达到原版全部功能：部分模板、精细排版及所有跨平台组合仍需验证；不支持的结构会明确阻止导出。重新编辑结构可能改变局部样式。":"Full MathType parity is still unverified. Some templates, detailed layout and cross-platform combinations need validation. Unsupported structures block export. Structural edits may change local styling.",
-        "原版默认：Times+Symbol 12；标准字号为 12 pt、58%、42%、150%、100%。已有公式沿用自身原生设置。":"Factory defaults: Times+Symbol 12; sizes 12 pt, 58%, 42%, 150% and 100%. Existing equations keep their own native settings.",
+        "已有公式保留原始设置。选择“MathType 原版匹配”可将当前公式的字体、字号和间距设为 Times+Symbol 12。":"Existing equations keep their original settings. Choose MathType 7.8 Match to apply Times+Symbol 12 fonts, sizes and spacing to the current equation.",
         "建议先用副本验证，并在 Word 与 Windows MathType 中保存、重开后确认可继续编辑。":"Validate a copy first. Save and reopen it in Word and Windows MathType to confirm that it remains editable.",
         "用户 1":"User 1",
         "用户 2":"User 2",
@@ -321,7 +346,10 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "Word 插件操作已完成。":"Word add-in operation completed.",
         "未能确认 Word 插件连接。":"Could not verify the Word add-in connection.",
         "当前 Word 插件需要更新。点击“安装 / 更新 Word 插件”即可自动完成。":"The Word add-in needs an update. Choose Install or update Word add-in.",
-        "当前新公式已恢复原厂 Times+Symbol 12 偏好；已保存的自定义默认未改动。如需以后使用此设置，请再点“设为新公式默认”。":"Factory Times+Symbol 12 settings restored for this equation. To use these settings for future equations, choose Use for new equations.",
+        "原厂偏好尚未载入。":"Factory settings are not ready.",
+        "请先选择可编辑的公式。":"Select an editable equation first.",
+        "已为此公式套用 MathType 原版 Times+Symbol 12，可恢复此公式原始设置。":"Applied MathType Times+Symbol 12. You can restore this equation’s original settings.",
+        "已为当前新公式套用 MathType 原版 Times+Symbol 12，已保存的默认设置未改动。":"Applied MathType Times+Symbol 12 to this equation. Your saved defaults are unchanged.",
         "只修改字符字节，保留原生结构、样式和伴随数据。支持数字、英文字母及已确认编码的希腊字母。":"Replace character bytes while preserving native structure, styles and companion data. Supports digits, Latin letters and verified Greek encodings.",
         "正在检查原生格式…":"Checking native format…",
         "行内公式":"Inline equation", "居中 · 右侧编号":"Centered · Number on right", "居中 · 左侧编号":"Centered · Number on left",
@@ -336,8 +364,22 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "保存并返回 Word":"Save to Word", "完成并插入":"Finish and insert", "更新公式":"Update equation", "另存副本":"Save a copy", "导出 Word":"Export to Word", "检查器":"Inspector", "显示或隐藏格式检查器":"Show or hide inspector", "隐藏检查器":"Hide inspector",
         "原版预设":"Presets", "原版默认与预设":"Defaults and presets", "恢复 MathType 默认":"Restore MathType defaults", "恢复此公式原始设置":"Restore equation settings", "设为新公式默认":"Use for new equations",
         "样式":"Style", "排版":"Layout", "文档":"Document", "字体与样式":"Font and style", "字体名称":"Font family", "字体预览":"Font sample", "选择字体或输入名称搜索":"Choose a font or type to search", "正体":"Regular", "粗体":"Bold", "斜体":"Italic", "粗斜体":"Bold italic",
-        "已自动启用本机原版字体渲染（%@）。":"Local MathType fonts enabled automatically for rendering (%@).",
-        "当前使用开源 STIX Two Math 与系统字体排版。安装原版 Euclid 或 MT Extra 后将自动启用。":"Using open-source STIX Two Math and system fonts. Euclid and MT Extra are enabled automatically when installed.",
+        "本地自备字体":"Local Fonts",
+        "仅在本应用内进程隔离加载，不安装到 macOS 系统字体册，零冲突":"Only this app loads these fonts. Font Book stays unchanged.",
+        "启用本地自备字体":"Enable local fonts",
+        "未导入":"Not imported", "已停用":"Disabled", "已就绪":"Ready", "Euclid 系列":"Euclid family",
+        "导入字体文件…":"Import Font Files…", "在访达中打开":"Open in Finder", "清空…":"Clear…", "清空":"Clear",
+        "清空本地自备字体？":"Clear local fonts?",
+        "仅删除 UserFonts 文件夹中的字体副本，保留原文件和其他文件。":"This deletes only the font copies in UserFonts. Originals and other files are kept.",
+        "Equation Lab 不内置也不分发任何商业字体（如 Windows Symbol、MT Extra、Euclid）。":"Equation Lab does not bundle or distribute commercial fonts such as Windows Symbol, MT Extra or Euclid.",
+        "在你有字体授权的 Windows 电脑上，打开 C:\\Windows\\Fonts\\。":"On your Windows PC with licensed fonts, open C:\\Windows\\Fonts\\.",
+        "把 symbol.ttf、mtextra.ttf 和可选的 euclid*.ttf 复制到 Mac。":"Copy symbol.ttf and mtextra.ttf to your Mac. You can also copy euclid*.ttf.",
+        "点“导入字体文件…”，选中这些文件。开关打开时立即生效。":"Click “Import Font Files…” and select the files. With local fonts enabled, they take effect immediately.",
+        "当前环境已强制停用本地自备字体。":"Local fonts are disabled by the current environment.",
+        "无法打开本地自备字体目录。":"Could not open the local fonts folder.",
+        "未能更新本地字体，请检查文件和文件夹权限后重试。":"Could not update local fonts. Check file and folder permissions and try again.",
+        "最多导入 64 个字体文件，已跳过超出部分。":"You can import up to 64 font files. Extra files were skipped.",
+        "已跳过同名文件，原有字体保持不变。":"Files with matching names were skipped. Your existing fonts are unchanged.",
         "每类字体与字形写入原生公式设置。":"Font roles and styles are saved in the native equation.", "标准字号":"Type sizes", "额外字号":"Additional sizes", "定义间距…":"Define spacing…", "矩阵与多行模板":"Matrices and multiline", "Word 位置与编号":"Word placement and numbering",
         "原生间距":"Native spacing", "30 项原版间距可分别定义；预览尚未完全复现所有间距。":"Edit the 30 native spacing values. Preview support varies by setting.", "矩阵与多行":"Matrices and multiline", "浏览矩阵与对齐模板":"Browse matrix and alignment templates", "选择模板后，在画布中逐格编辑；Tab 前往下一个位置。":"Choose a template and edit each cell. Tab moves to the next placeholder.",
         "Word 编排":"Word layout", "公式位置":"Placement", "编号格式":"Number format", "章":"Chapter", "节":"Section", "行内":"Inline", "独立居中":"Display, centered", "右侧编号":"Number on right", "左侧编号":"Number on left", "#C 为章、#S 为节、#E 为公式。编号与引用使用 Word 域。":"#C is chapter, #S section and #E equation. Numbers and references use Word fields.",
@@ -419,6 +461,11 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "文档或幻灯片中的 MathType 公式会显示在这里。":"MathType equations from Word or PowerPoint appear here.",
         "切换文档":"Switch document",
         "场景字号预设":"Size presets",
+        "MathType 原版匹配":"MathType 7.8 Match",
+        "字体、字号与 30 项间距一键对齐":"Exact fonts, sizes & 30 spacing rules",
+        "对齐 MathType 30 项原版间距":"Match all 30 MathType spacing rules",
+        "已对齐 MathType 原版":"Matches MathType 7.8",
+        "同时应用原版字体和字号":"Also applies MathType fonts and sizes",
         "当前文档或公式与打开时不一致。请切回原文档，选中原公式后重试。":"The document or equation no longer matches. Return to the original document, select the original equation and retry.",
         "缺少原公式的位置信息。请先保留改动，再从 Word 重新打开原公式。":"The original equation’s location is unavailable. Save your changes before reopening the equation from Word.",
         "读取 Word 文档超时。请等待 Word 响应后重试。":"Reading the document timed out. Wait for Word to respond and retry.",

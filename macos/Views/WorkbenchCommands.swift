@@ -382,7 +382,7 @@ struct WorkbenchCommands: Commands {
             Button(bridge.t("重新编辑公式结构")) { bridge.action("click", ["id": "mode-rebuild"]) }.disabled(bridge.state.selected == nil)
         }
         CommandMenu(bridge.t("预置")) {
-            Button(bridge.t("恢复 MathType 默认")) { bridge.action("click", ["id": "desktop-factory-fonts"]) }.disabled(!bridge.state.canFactoryReset || bridge.state.busy)
+            MathTypeFactoryCommand(bridge: bridge, snapshot: actions.snapshot)
             Button(bridge.t("恢复此公式原始设置")) { bridge.action("click", ["id": "desktop-reset-fonts"]) }.disabled(bridge.state.busy)
             Button(bridge.t("设为新公式默认")) { bridge.action("click", ["id": "desktop-default-fonts"]) }.disabled(!actions.snapshot.valid || bridge.state.busy)
         }
@@ -671,7 +671,7 @@ struct CompatibilitySheet: View {
             Text(bridge.t("可读取原生 MathType 对象、保留结构替换字符，或重新编辑已支持的公式结构，并另存 Word 副本。字体、字号及已识别的原生间距可保存。"))
             Text(bridge.t("尚未达到原版全部功能：部分模板、精细排版及所有跨平台组合仍需验证；不支持的结构会明确阻止导出。重新编辑结构可能改变局部样式。"))
                 .foregroundStyle(.secondary)
-            Text(bridge.t("原版默认：Times+Symbol 12；标准字号为 12 pt、58%、42%、150%、100%。已有公式沿用自身原生设置。"))
+            Text(bridge.t("已有公式保留原始设置。选择“MathType 原版匹配”可将当前公式的字体、字号和间距设为 Times+Symbol 12。"))
                 .font(.callout)
             Divider()
             Text(bridge.t("建议先用副本验证，并在 Word 与 Windows MathType 中保存、重开后确认可继续编辑。")).font(.callout)

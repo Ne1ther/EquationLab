@@ -9,6 +9,7 @@ import {MtefReader,characters} from '../src/native.mjs';
 import {makeNewOle} from '../src/new-formula.mjs';
 import {renderNative} from '../src/font-renderer.mjs';
 import {parseVectorSvg,vectorInkBounds} from '../src/vector-pdf.mjs';
+import {windowsSymbol} from './helpers/math-font-profile.mjs';
 import {localLegacyOptions} from './helpers/local-legacy-evidence.mjs';
 
 const read=path=>JSON.parse(readFileSync(new URL('../'+path,import.meta.url)));
@@ -125,9 +126,9 @@ test('Fixed bars preserve relation gaps and a binary plus between absolute value
  }
 });
 
-test('Side and stacked STIX integral limits use the line axis and native point space',async()=>{
+test('Side and stacked integral limits use the line axis and native point space',async()=>{
  // The old pass A stream lost EF08. These are the native pass C measurements.
- for(const [style,target] of [['nolimits',[37,26,17]],['limits',[34,37,21]]]){
+ for(const [style,target] of [['nolimits',[37,26,17]],['limits',[windowsSymbol?33:34,37,21]]]){
   const p=await render('\\int\\'+style+'_0^1 x^2\\,dx');
   assert.deepEqual(geometry(p),target);
   const [op,a,b,x]=items(p).map(ink);

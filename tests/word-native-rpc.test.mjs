@@ -339,6 +339,43 @@ test('PowerPoint ignores compactInline even with an inline staged owner',async()
  assert.equal(result.height,Math.round(18*2540/72));
 });
 
+test('a wider MathType display keeps its WMF display scale without fitting back into the previous width',async()=>{
+ // Match a Word snapshot with stripped pictures. The old image relationship,
+ // the original WMF dimensions and the scaled VML frame are still present.
+ const original=String.raw`\begin{matrix}relu(x)=\left\{\begin{matrix}0&x<0\\x&x\geq 0\end{matrix}\right.&rel\mtembD{u}\left(x\right)=\left\{\begin{matrix}0&x<0\\1&x\geq 0\end{matrix}\right.\end{matrix}`;
+ const edited=original.replace(String.raw`x<0\\1&x\geq 0`,String.raw`x<02\\1&x\geq 01`);
+ const bytes=await createDocx([{latex:original,layout:{mode:'numbered-right'}}],{fragment:true,numberingFamily:'mathtype'});
+ const zip=await JSZip.loadAsync(bytes);
+ const styles='word/styles.xml',main='word/document.xml',rels='word/_rels/document.xml.rels';
+ zip.file(styles,(await zip.file(styles).async('string')).replace('</w:styles>',
+  '<w:style w:type="paragraph" w:styleId="Body"><w:pPr><w:ind w:firstLineChars="200" w:firstLine="200"/></w:pPr></w:style>'+
+  '<w:style w:type="paragraph" w:styleId="Equations"><w:basedOn w:val="Body"/><w:pPr><w:ind w:firstLine="480"/></w:pPr></w:style></w:styles>'));
+ const xml=(await zip.file(main).async('string')).replace('w:val="EquationLab"','w:val="Equations"')
+  .replace(/<w:ind [^>]+\/>/,'').replace(/w:dxaOrig="\d+" w:dyaOrig="\d+"/,'w:dxaOrig="4140" w:dyaOrig="720"')
+  .replace(/width:[\d.]+pt;height:[\d.]+pt/,'width:205.8pt;height:38.55pt').replace(/<w:position w:val="[^"]+"/,'<w:position w:val="-30"');
+ zip.file(main,xml);
+ zip.remove('word/media/image1.png');
+ const links=await zip.file(rels).async('string');
+ for(const [extension,sidebar] of [['wmf',false],['WMF',true],['emf',false]]){
+  zip.file(rels,links.replace('image1.png','image1.'+extension));
+  const input=await zip.generateAsync({type:'nodebuffer'});
+  const {objects:[o]}=await inspectDocx(input,{wordPreviewLimits:true});
+  assert.equal(o.wordPreview.widthTwips,9026-480);
+  assert.deepEqual(o.wordPreview.oldFrame,{width:205.8,height:38.55});
+  const owner=await openDocument(input,0);
+  await save(owner,{mode:'rebuild',latex:edited,target:sidebar?targetOf(owner,0):undefined});
+  const result=await sessionOperation('native-poll',{ticket:owner.ticket});live.delete(owner.ticket);
+  const changed=wrapNative(Buffer.from(result.native,'base64'));
+  assert.deepEqual(inspectOle(changed).native,inspectOle(replaceOleLatex(o.ole,edited)).native);
+  const raw=await renderNative(changed,{raster:false});
+  const legacy=extension!=='emf',width=raw.width*(legacy?205.8/207:1),height=raw.height*(legacy?38.55/36:1);
+  assert.ok(width>205.8);
+  assert.deepEqual([result.width,result.height],[width,height].map(n=>Math.round(n*2540/72)));
+  const box=/\/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)/.exec(Buffer.from(result.pdf,'base64').toString('latin1'));
+  assert.ok(Math.abs(Number(box?.[1])-width)<.01&&Math.abs(Number(box?.[2])-height)<.01);
+ }
+});
+
 test('live owner and sidebar saves fit the selected page and the existing Word run position',async()=>{
  const bytes=await createDocx([{latex:'x'},{latex:'x'}],{fragment:true}),zip=await JSZip.loadAsync(bytes);
  const xml=await zip.file('word/document.xml').async('string');

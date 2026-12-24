@@ -96,7 +96,7 @@
  try{defaults=JSON.parse(localStorage.getItem('equationlab.native-defaults')||'null');}catch{}
  const styleLabels=['文本','函数','变量','小写希腊','大写希腊','符号','向量矩阵','数字','用户 1','用户 2','MT Extra','东亚文本'];
  const sizeLabels=['完整','上下标','次级上下标','符号','次级符号'];
- let cachedPatch,dirty;
+ let cachedPatch,cachedFactoryMatch,dirty;
  let userPresets={style:[],layout:[]},activeCustomPreset=null;
  function presetsChanged(){
   window.markWorkbenchDirty?.('presets');
@@ -111,7 +111,7 @@
   userPresets:{style:userPresets.style.map(({name})=>({name})),layout:userPresets.layout.map(({name})=>({name}))},
   activeCustomPreset
  });
- function invalidateTypography(){cachedPatch=undefined;dirty=undefined;}
+ function invalidateTypography(){cachedPatch=undefined;cachedFactoryMatch=undefined;dirty=undefined;}
  const typographyChanged=event=>{
   clearActivePreset(event.currentTarget.parentElement.dataset.kind==='spaces'?'layout':'style');
   invalidateTypography();window.markWorkbenchDirty?.('typography');changed();
@@ -139,7 +139,7 @@
   clearActivePreset();
   invalidateTypography();
   if(!profile)return;base=profile;window.markWorkbenchDirty?.('typography');$('desktop-fonts').replaceChildren();
-  $('desktop-factory-fonts').disabled=!!selected;
+  $('desktop-factory-fonts').disabled=!factory||!!selected?.error;
   profile.styles.forEach(style=>{
    const row=document.createElement('label');row.className='preference-font';row.dataset.id=style.id;
    const title=document.createElement('span');title.textContent=styleLabels[style.id-1]||style.label;
@@ -157,10 +157,42 @@
   for(const row of document.querySelectorAll('.preference-dimension')){if(row.querySelector('input').disabled)continue;({sizes,spaces,extraSizes})[row.dataset.kind][row.dataset.id]={unit:row.querySelector('select').value,value:row.querySelector('input').value};}
   return {styles,sizes,spaces,extraSizes};
  }
+ function profilePatch(profile,maxStyleID=12){
+  const supported=values=>Object.fromEntries(values.flatMap((v,i)=>v.unsupported?[]:[[i,v]]));
+  return {
+   styles:Object.fromEntries(profile.styles.filter(s=>s.id<=maxStyleID&&s.font).map(s=>[s.id,{font:s.font,style:s.style}])),
+   sizes:{...profile.sizes.slice(0,5)},spaces:supported(profile.spaces),extraSizes:supported(profile.extraSizes)
+  };
+ }
+ function factoryFullPatch(){return profilePatch(factory,11);}
+ // Native dimensions are decimal strings. Compare without rounding long inputs to a double.
+ function decimalValue(value){
+  const parts=/^(-?)(\d*)(?:\.(\d*))?$/.exec(value);
+  if(!parts||!parts[2]&&!parts[3])return null;
+  const whole=parts[2].replace(/^0+/,'')||'0',fraction=(parts[3]||'').replace(/0+$/,'');
+  return (whole==='0'&&!fraction?'':parts[1])+whole+(fraction?'.'+fraction:'');
+ }
+ function matchesMathTypeFactory(){
+  if(!base||!factory)return false;
+  if(cachedFactoryMatch!==undefined)return cachedFactoryMatch;
+  const current=snapshot(),expected=factoryFullPatch();
+  const stylesMatch=Object.entries(expected.styles).every(([id,{font,style}])=>
+   current.styles[id]?.font===font&&current.styles[id].style===style);
+  return cachedFactoryMatch=stylesMatch&&['sizes','spaces','extraSizes'].every(group=>
+   Object.entries(expected[group]).every(([id,{unit,value}])=>{
+    if(base[group][id]?.unsupported)return true;
+    const actual=current[group][id];
+    return actual?.unit===unit&&decimalValue(actual.value)===decimalValue(value);
+   }));
+ }
+ window.desktopTypographyMatchesFactory=matchesMathTypeFactory;
  function load(profile,preset=null){
   window.markWorkbenchDirty?.('typography');
-  if(!profile){clearActivePreset();base=null;original=null;return;}
+  if(!profile){clearActivePreset();invalidateTypography();base=null;original=null;$('desktop-factory-fonts').disabled=true;return;}
   render(profile,preset);original=base?snapshot():null;dirty=false;
+  // Imported native values can have a spelling or unit the controls cannot
+  // reproduce. A freshly loaded profile has no edits until a field changes.
+  if(!preset)cachedPatch=null;
  }
  window.desktopTypographyLoad=profile=>load(profile);
  window.desktopTypographySnapshot=()=>base?snapshot():null;
@@ -171,8 +203,7 @@
  window.desktopImportPreferences=async()=>{
   const result=await native('preferencesImport');if(!result)return;
   importedText=result.originalText;
-  const profile=result.profile,preset={styles:Object.fromEntries(profile.styles.filter(s=>s.font).map(s=>[s.id,{font:s.font,style:s.style}])),sizes:Object.fromEntries(profile.sizes.map((v,i)=>[i,v])),spaces:Object.fromEntries(profile.spaces.flatMap((v,i)=>v.unsupported?[]:[[i,v]])),extraSizes:Object.fromEntries(profile.extraSizes.flatMap((v,i)=>v.unsupported?[]:[[i,v]]))};
-  render(base||factory,preset);changed();message('已加载 MathType 偏好；可另存保留未识别字段。');
+  render(base||factory,profilePatch(result.profile));changed();message('已加载 MathType 偏好；可另存保留未识别字段。');
  };
  window.desktopExportPreferences=async()=>{
   const result=await native('preferencesExport',{typography:snapshot(),originalText:importedText});if(result)message('已保存 MathType 偏好：'+result.path);
@@ -205,14 +236,27 @@
  window.desktopStoredPreview=(url,stillCurrent)=>swapPreview(url,stillCurrent);
  window.desktopTypographyNew=(preset=defaults)=>{if(factory)load(factory,preset);};
  window.desktopTypographyDetach=()=>{if(base&&factory)load(factory,snapshot());};
- $('desktop-reset-fonts').onclick=()=>{render(base,original);changed();};
- $('desktop-factory-fonts').onclick=()=>perform(async()=>{if(selected)throw Error('请先新建公式；已有公式可恢复其原始设置');if(!factory)throw Error('原厂偏好尚未载入');render(factory);changed();message('当前新公式已恢复原厂 Times+Symbol 12 偏好；已保存的自定义默认未改动。如需以后使用此设置，请再点“设为新公式默认”。');});
+ $('desktop-reset-fonts').onclick=()=>{render(base,original);changed(true,{typing:false});};
+ $('desktop-factory-fonts').onclick=()=>perform(async()=>{
+  if(!factory)throw Error(presetText('原厂偏好尚未载入。','Factory settings are not ready.'));
+  if(selected){
+   if(selected.error||!base)throw Error(presetText('请先选择可编辑的公式。','Select an editable equation first.'));
+   const patch=factoryFullPatch();
+   // Keep any edits to East Asian text, outside the 11 factory styles.
+   patch.styles[12]=snapshot().styles[12];
+   render(base,patch);
+  }else render(factory);
+  changed(true,{typing:false});
+  message(selected
+   ?presetText('已为此公式套用 MathType 原版 Times+Symbol 12，可恢复此公式原始设置。','Applied MathType Times+Symbol 12. You can restore this equation’s original settings.')
+   :presetText('已为当前新公式套用 MathType 原版 Times+Symbol 12，已保存的默认设置未改动。','Applied MathType Times+Symbol 12 to this equation. Your saved defaults are unchanged.'));
+ });
  $('desktop-default-fonts').onclick=()=>perform(async()=>{
   if(!valid)throw Error('请先完成原生设置检查');
   const preset=snapshot();await native('validate',{latex:'x',typography:preset});
   localStorage.setItem('equationlab.native-defaults',JSON.stringify(preset));defaults=preset;message('已保存新公式的默认字体、字号与已知间距。');
  });
- window.desktopTypographyReady=native('typography-default').then(result=>{factory=result.profile;descriptors=result;if(selected?.typography)load(selected.typography);else load(factory,defaults);changed();}).catch(error=>message(error.message,true));
+ window.desktopTypographyReady=native('typography-default').then(result=>{factory=result.profile;descriptors=result;if(selected)load(selected.typography);else load(factory,defaults);changed();}).catch(error=>message(error.message,true));
 
  // Keep the full patches outside the workbench snapshots. Listing only reads
  // local data; the native engine verifies installed fonts when a preset is used.

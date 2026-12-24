@@ -1,7 +1,5 @@
 import {inBatchRender,withBatchRender} from './render-context.mjs';
-import {access} from 'node:fs/promises';
 import {spawn} from 'node:child_process';
-import {fileURLToPath} from 'node:url';
 import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {mathjax} from 'mathjax-full/js/mathjax.js';
@@ -11,14 +9,14 @@ import {TeXFont} from 'mathjax-full/js/output/svg/fonts/tex.js';
 import {liteAdaptor} from 'mathjax-full/js/adaptors/liteAdaptor.js';
 import {RegisterHTMLHandler} from 'mathjax-full/js/handlers/html.js';
 import {inspectOle,nativeRenderLatex,makeOle,nativeRgbColor,usesBundledMathOutline} from './native.mjs';
-import {readTypography} from './typography-native.mjs';
+import {readTypography,resetSystemTypographyFonts} from './typography-native.mjs';
 import {outlineCommands,parseNativeVector,vectorPdfRequest,vectorRequestForViewport,vectorInkBounds} from './vector-pdf.mjs';
 import {renderVectorEps} from './vector-eps.mjs';
 import {nativeDimension32} from './native-dimensions.mjs';
 import {withNativeLayout} from './native-layout.mjs';
-import {legacyGlyph,legacyOutline,mathFontPosition,mtExtraPosition} from './legacy-glyphs.mjs';
+import {isEuclidZeroWidth,legacyGlyph,legacyOutline,mathFontPosition,mtExtraPosition} from './legacy-glyphs.mjs';
 import {wordPreviewBox} from './word-preview.mjs';
-import {eastAsianTextFont,textFontFallbacks as textFallbacks,validTypographyFontName} from './native-text-fonts.mjs';
+import {eastAsianTextFont,textFontFallbacks as textFallbacks,validTypographyFontName,fontMetricsBinary,userFontManager} from './native-text-fonts.mjs';
 import {ByteCache,isStoredPreviewCandidate,pngPreviewDimensions,previewDataUrl} from './preview-images.mjs';
 
 const adaptor=liteAdaptor();RegisterHTMLHandler(adaptor);
@@ -46,7 +44,7 @@ function prepareNativeInput(){
  require('mathjax-full/js/input/tex/newcommand/NewcommandConfiguration.js');
  const {CommandMap}=require('mathjax-full/js/input/tex/SymbolMap.js');
  const {Configuration}=require('mathjax-full/js/input/tex/Configuration.js');
- new CommandMap('equation-native-glyphs',{elglyph:'Glyph',elpointspace:'PointSpace',elprime:'Prime',elroot:'Root',elmeta:'Metadata',elruler:'Ruler',elrows:'PileRows',elwhite:'WhiteFence',elbar:'Bar',elDoubleArrow:'DoubleArrow',elStretchIntegral:'StretchIntegral',elJstat:'Jstat',overrightharpoon:'Harpoon',underrightharpoon:'Harpoon'},{
+ new CommandMap('equation-native-glyphs',{elglyph:'Glyph',elpointspace:'PointSpace',elprime:'Prime',elinlinefrac:'InlineFraction',elroot:'Root',elmeta:'Metadata',elruler:'Ruler',elrows:'PileRows',elwhite:'WhiteFence',elbar:'Bar',elDoubleArrow:'DoubleArrow',elStretchIntegral:'StretchIntegral',elJstat:'Jstat',overrightharpoon:'Harpoon',underrightharpoon:'Harpoon'},{
 PointSpace(parser,name){
  // Defer G17 until the Function Full probe is available to the layout.
  const ef=Number(parser.GetArgument(name)),ratio=Number(parser.GetArgument(name));
@@ -67,6 +65,14 @@ PointSpace(parser,name){
  const base=parser.create('node','TeXAtom',[parser.ParseArg(name)]),marks=parser.create('node','TeXAtom',[parser.ParseArg(name)]);
  const node=parser.create('node','mrow',[base,marks]);
  node.setProperty('elNativePrime',true);parser.Push(node);
+},InlineFraction(parser,name){
+ const ratio=Number(parser.GetArgument(name));
+ if(!(ratio>0&&ratio<=100))throw Error('Invalid inline fraction size');
+ const slots=Array.from({length:2},()=>parser.create('node','TeXAtom',[parser.ParseArg(name)]));
+ const node=parser.create('node','mrow',slots);
+ node.setProperty('elNativeBoxRatio',ratio);
+ node.setProperty('elInlineFraction',true);
+ parser.Push(node);
 },Root(parser,name){
  const ratio=Number(parser.GetArgument(name)),node=parser.ParseArg(name);if(!Number.isFinite(ratio)||ratio<=0||ratio>100)throw Error('Invalid native root size');
  let root;node.walkTree(n=>{if(!root&&['msqrt','mroot'].includes(n.kind))root=n;});if(!root)throw Error('Missing native root');root.setProperty('elNativeBoxRatio',ratio);parser.Push(node);
@@ -113,11 +119,10 @@ PointSpace(parser,name){
 const faceCache=new ByteCache(64,256*1024);
 const glyphCache=new ByteCache(20_000,4*1024*1024);
 const renderCache=new ByteCache(16,4*1024*1024);
-let binaryPromise;
 // One outstanding request per pipe. Only a cache miss or an actual paint
 // request can start a process. Both pipes release their child after idle.
 const helperLane=()=>({worker:null,tail:Promise.resolve(),idle:null,pendingLayouts:new Map(),pendingRasters:new WeakMap()});
-const interactive=helperLane(),batch=helperLane();
+let interactive=helperLane(),batch=helperLane();
 const helperIdleMs=30_000;
 const activeLane=()=>inBatchRender()?batch:interactive;
 const stats={helperStarts:0,helperRequests:0,glyphMisses:0,glyphHits:0,renderHits:0,renderMisses:0,packedRequests:0};
@@ -125,9 +130,21 @@ export function nativeRendererStats(){
  return {...stats,interactiveActive:!!interactive.worker,batchActive:!!batch.worker,cachedFaces:faceCache.size,cachedGlyphs:glyphCache.size,cachedRenders:renderCache.size,
   faceBytes:faceCache.bytes,glyphBytes:glyphCache.bytes,renderBytes:renderCache.bytes};
 }
-async function fontBinary(){
- if(!binaryPromise)binaryPromise=(async()=>{for(const candidate of ['../bin/EquationFontMetrics','../.build/release/EquationFontMetrics','../.build/out/Products/Release/EquationFontMetrics','../.build/debug/EquationFontMetrics']){const path=fileURLToPath(new URL(candidate,import.meta.url));if(await access(path).then(()=>true,()=>false))return path;}throw Error('原生字体工具尚未构建，请运行项目构建脚本');})().catch(error=>{binaryPromise=undefined;throw error;});
- return binaryPromise;
+export async function reloadNativeFontRenderer(){
+ // Detach both pipes before yielding. New previews get fresh queues even
+ // when a previous batch is still drawing. EOF lets that child finish.
+ const retired=[interactive,batch];
+ interactive=helperLane();batch=helperLane();
+ faceCache.clear();glyphCache.clear();renderCache.clear();
+ systemFontsPromise=installedMathFonts=undefined; // includes integralOverlays
+ alignedSigns=new WeakMap();
+ resetSystemTypographyFonts();
+ await Promise.all(retired.map(async lane=>{
+  await lane.tail;
+  clearTimeout(lane.idle);
+  lane.worker?.child.stdin.end();
+  lane.worker=null;
+ }));
 }
 // The helper advertises this wire format in its first metrics response.
 // Float64 preserves the normalized SVG coordinates exactly. Do not send
@@ -161,8 +178,15 @@ function packedVector(request){
  const line=JSON.stringify({...request,vector,packedCommands});
  return line.length<=24_000_000&&Buffer.byteLength(line)<=24_000_000?line:null;
 }
-function startHelper(binary,lane){
- const child=spawn(binary,['--stdio'],{stdio:['pipe','pipe','pipe']});
+async function startHelper(lane){
+ const [binary,manager]=await Promise.all([fontMetricsBinary(),userFontManager()]);
+ const env={...process.env};
+ if(manager){
+  env.EQUATIONLAB_USER_FONTS_ENABLED||=manager.isUserFontsEnabled()?'1':'0';
+  env.EQUATIONLAB_USER_FONTS_DIR=manager.userFontsDir();
+  env.EQUATIONLAB_USER_FONTS_CONFIG=manager.userFontsConfigPath();
+ }
+ const child=spawn(binary,['--stdio'],{stdio:['pipe','pipe','pipe'],env});
  child.unref();child.stdin.unref?.();child.stdout.unref?.();child.stderr.unref?.();
  const current={child,pending:null,buffer:''};
  stats.helperStarts++;
@@ -193,7 +217,7 @@ function startHelper(binary,lane){
    }catch(error){pending.reject(Error('字体工具输出无效: '+error.message));}
   }
  });
- child.on('error',error=>{binaryPromise=undefined;fail(error);});
+ child.on('error',fail);
  child.stdin.on('error',fail);
  child.stdout.on('error',fail);
  child.on('exit',()=>fail(Error('原生字体工具已退出')));
@@ -203,8 +227,7 @@ function startHelper(binary,lane){
 }
 
 async function sendHelper(lane,request,prepare){
- const binary=await fontBinary();
- const current=lane.worker??=startHelper(binary,lane);
+ const current=lane.worker??=await startHelper(lane);
  stats.helperRequests++;
  const packed=current.packed&&request.vector?packedVector(request):null;
  if(packed)stats.packedRequests++;
@@ -245,10 +268,13 @@ const helperRequest=request=>enqueueHelper(send=>send(request));
 // read, and a failed read can be retried after the helper is rebuilt.
 let systemFontsPromise;
 export function availableSystemFonts(){
- return systemFontsPromise??=helperRequest({availableFonts:true}).then(({fonts})=>{
+ if(systemFontsPromise)return systemFontsPromise;
+ const lane=activeLane();
+ return systemFontsPromise=helperRequest({availableFonts:true}).then(({fonts})=>{
+  if(lane!==activeLane())return availableSystemFonts();
   if(!Array.isArray(fonts)||!fonts.every(validTypographyFontName))throw Error('Invalid CoreText font catalog');
   return Object.freeze(fonts);
- }).catch(error=>{systemFontsPromise=undefined;throw error;});
+ }).catch(error=>{if(lane===activeLane())systemFontsPromise=undefined;throw error;});
 }
 // Ask CoreText once, and only on encountering a font whose legacy encoding
 // can change the selected outline. An ordinary macOS Symbol has a Unicode
@@ -257,10 +283,12 @@ let installedMathFonts;
 async function mathFonts(){
  // Recheck only after entering this lane. Sharing the pending operation
  // could park the editor behind a batch rasterization.
+ const lane=activeLane();
  return installedMathFonts??enqueueHelper(async send=>{
   if(installedMathFonts)return installedMathFonts;
-  const {mathFonts=[],integralOverlays}=await send({faces:[],probeMathFonts:true});
-  return installedMathFonts={families:new Set(mathFonts.map(name=>name.toLowerCase())),integralOverlays};
+  const {mathFonts:names=[],integralOverlays}=await send({faces:[],probeMathFonts:true});
+  if(lane!==activeLane())return mathFonts();
+  return installedMathFonts={families:new Set(names.map(name=>name.toLowerCase())),integralOverlays};
  });
 }
 function textFontFallbacks(font){
@@ -283,7 +311,9 @@ function encodedGlyph(n,state,installed){
  };
  if(family==='symbol'||family==='euclid symbol'){
   const normalized=({0x2a:0x2217,0x2d:0x2212,0x27e8:0x2329,0x27e9:0x232a})[code]??code;
-  return tryFace(state.font,mathFontPosition('Symbol',normalized));
+  const bound=tryFace(state.font,mathFontPosition('Symbol',normalized));
+  if(bound)return {...bound,code:normalized};
+  return;
  }
  const extra=mathFontPosition('MT Extra',n.code)??mtExtraPosition(code);
  if(family==='cambria math'&&!n.explicitSelection&&extra!==undefined&&usesBundledMathOutline(n.code,state.font,state.encoding)){
@@ -325,6 +355,74 @@ function mathCapitalGlyph(texFont,code){
 function faceKey({font,style,fallbackFonts,stixIntegral,mathCapital,fontPositions}){
  return font.toLowerCase()+'\0'+style+'\0'+(fallbackFonts===undefined?'!':fallbackFonts.join('\0'))+(stixIntegral?'\0integral':mathCapital?'\0capital':fontPositions?'\0encoded':'');
 }
+// Rounded ink spans in 1/1000 em, measured against the Monotype Symbol
+// F0xx slots. Keep the Symbol cell: a full STIX relation advances .72 em
+// instead of .549, and repeated products would move the following terms.
+// At these spans STIX gives a closer stroke for crossed/wavy signs and
+// products. Times has the lighter angles and the matching baseline rules.
+const mathSigns=new Map([
+ ['+−=',{}], // Existing Times metrics also drive optical +, − and = gaps.
+ ['<>',{width:491,height:513}],
+ ['≤≥',{width:491,height:621,center:310.5,underline:true}],
+ ['±',{width:513,height:620,center:310}],
+ ['÷',{width:513,height:421}],
+ ['¬',{width:644,height:276,center:138}],
+ ['∂∞',{natural:true}], // Times already matches the F0B6 and F0A5 cells.
+ ['≠',{width:513,height:513,stix:true}],
+ ['≈',{width:499,height:350,stix:true}],
+ ['≡',{width:514,height:336,stix:true}],
+ ['≅',{width:513,height:510,stix:true}],
+ ['×',{width:431,height:430,stix:true}],
+ ['∧∨',{width:557,height:447,center:223.5,stix:true}]
+].flatMap(([chars,spec])=>[...chars].map(c=>[c.codePointAt(0),spec])));
+let alignedSigns=new WeakMap();
+function alignedOperator(glyph,original,{width,height,center=250,underline,natural}){
+ let result=alignedSigns.get(glyph);
+ if(result)return result;
+ // In the 12 pt Windows WMF the rule is 96/384 em above the baseline.
+ // Move the measured bounds with the path. A PDF text run would draw the
+ // unmodified glyph again at the original font's axis.
+ const advance=width?original.advance:glyph.advance,left=width?(advance-width)/2:glyph.left;
+ const sx=width?width/(glyph.right-glyph.left):1;
+ const span=height??(glyph.height-glyph.bottom),bottom=natural?glyph.bottom:center-span/2,top=bottom+span;
+ const commands=outlineCommands(glyph.path);
+ let sy=span/(glyph.height-glyph.bottom),rule=false;
+ // In Times ≤ and ≥ the separate rule is below zero. Fit the angle to
+ // the same height as < and >, and lift the rule to the baseline without
+ // compressing its stroke or leaving Times' large intervening gap.
+ if(underline&&glyph.bottom<0){
+  const ys=commands.flatMap(c=>c.values.filter((_,i)=>i%2));
+  const low=Math.min(...ys.filter(y=>y>=0)),high=Math.max(...ys.filter(y=>y<0));
+  if(low>0&&low<glyph.height&&high-glyph.bottom<span-513){
+   rule=true;
+   sy=513/(glyph.height-low);
+  }
+ }
+ const moveY=y=>rule&&y<0?y-glyph.bottom:top+(y-glyph.height)*sy;
+ const path=commands.map(({op,values})=>op+values.map((v,i)=>
+  (i%2?moveY(v):left+(v-glyph.left)*sx).toFixed(3)).join(' ')).join('');
+ result={...glyph,path,advance,left,right:width?left+width:glyph.right,bottom,height:top,depth:Math.max(0,-bottom),
+  trueType:false,glyphId:0,thinSymbolOperator:true,symbolAdvance:original.advance,
+  symbolLeft:original.left,symbolRight:original.right};
+ alignedSigns.set(glyph,result);
+ return result;
+}
+function alignAppleSymbol(symbol,codes,times,stix){
+ // CoreText can resolve two different fonts with PostScript name Symbol.
+ // In addition to excluding the F0xx face, positively identify Apple's
+ // short, heavy '=' by its measured bounds. Leave unknown faces alone.
+ const eq=symbol.glyphs[61];
+ if(eq?.postscript!=='Symbol'||Math.round(eq.advance)!==549||
+    Math.round(eq.right-eq.left)!==464||Math.round(eq.height)!==336||Math.round(eq.bottom)!==136)return;
+ for(const code of codes){
+  const spec=mathSigns.get(code),original=symbol.glyphs[code];
+  if(!spec||original?.postscript!=='Symbol')continue;
+  const source=(spec.stix?stix:times)?.glyphs[code];
+  if(source?.postscript===(spec.stix?'STIXTwoMath-Regular':'TimesNewRomanPSMT')&&
+     source.path&&!source.missingOutline&&source.right>source.left&&source.height>source.bottom)
+   symbol.glyphs[code]=alignedOperator(source,original,spec);
+ }
+}
 // Keep only requested characters in a live layout. Pin them locally across
 // the IPC await, even if concurrent requests evict their shared cache entries.
 function bundledGlyph(face,code,texFont){
@@ -346,6 +444,7 @@ function cacheGlyph(key,glyph){
  glyphCache.set(key,glyph,512+2*chars);
 }
 async function metrics(faces,texFont){
+ const lane=activeLane();
  const result=[],needed=[],pending=[];
  for(const face of faces){
   const key=faceKey(face),glyphs={},missing=[];
@@ -396,6 +495,7 @@ async function metrics(faces,texFont){
   }
   if(!delta.length)return;
   const response=await send({faces:delta},nativeInput?undefined:prepareNativeInput);
+  if(lane!==activeLane())return;
   if(!Array.isArray(response.faces)||response.faces.length!==delta.length)throw Error('Missing CoreText face response');
   for(const [i,{key,index,info}] of owners.entries()){
    const {glyphs,metrics,postscript,syntheticItalic,syntheticBold}=response.faces[i];
@@ -411,15 +511,19 @@ async function metrics(faces,texFont){
    }
   }
  });
- return result;
+ return lane===activeLane()?result:metrics(faces,texFont);
 }
 /** Explicit worker-start warmup; importing this module starts no processes. */
 export async function warmNativeRenderer({signal}={}){
  signal?.throwIfAborted();
+ const signs=[43,61,8721,8747];
  await metrics([
   {font:'Times New Roman',style:0,characters:[32,61,120,73,49,50]},
   {font:'Times New Roman',style:2,characters:[120,121]},
-  {font:'Symbol',style:0,characters:[43,61,8721,8747]},
+  // A private Windows Symbol may expose these only at F000 + byte.
+  // The helper ignores these positions for Apple's Unicode Symbol.
+  {font:'Symbol',style:0,characters:signs,fallbackFonts:['STIX Two Math'],
+   fontPositions:Object.fromEntries(signs.map(code=>[code,mathFontPosition('Symbol',code)]))},
   {font:'STIX Two Math',style:0,characters:[0x2a7e]}
  ]);
  // One tiny SVG initializes parser/wrapper code while the editor is loading;
@@ -446,6 +550,77 @@ function formulaFont(){
  return font;
 }
 
+// Above 2.2 em MathType uses two curved ends and a straight extender.
+// MathJax's two caps alone need 3.62 em. In the intervening range keep
+// the STIX contours, joining their halves at the two vertical tangents.
+function extendedParenthesis(path,h,d){
+ const commands=outlineCommands('M'+path);
+ if(commands.map(c=>c.op).join('')!=='MCLCCLCZ')return path;
+ const center=(h-d)*500,radius=(h+d)*500,cap=800;
+ const side=Math.sign(commands[1].values[1]-center);
+ const end=(y,sign)=>center+sign*(radius-cap)+(y-center)*cap/radius;
+ return commands.map(({op,values},i)=>{
+  const sign=i<4?side:-side;
+  const join=i===4?'L'+commands[3].values[4]+' '+end(center,sign):'';
+  return join+op+values.map((v,j)=>j%2?end(v,sign).toFixed(3):v).join(' ');
+ }).join('').slice(1);
+}
+
+// Full-sized Symbol components. Keep these outside the CHAR registry:
+// a template decoration has no semantic Unicode character in the PDF.
+// The public fallback uses parametric caps and stems in a 384-unit em.
+// Its pen and side bearings are independent of the number of extenders.
+function geometricFenceParts(){
+ const paths={},top=356,foot=-31,pen=18;
+ const add=(slot,d,axis,flip=false)=>{
+  for(const side of [0,1]){
+   const code=0xf000+slot+side*16;
+   let i=0;
+   paths[code]=d.replace(/-?\d+(?:\.\d+)?/g,t=>{
+    const y=i++%2,coordinate=y?(flip?top+foot-Number(t):Number(t)):side?axis-Number(t):Number(t);
+    return (coordinate*1000/384).toFixed(3);
+   });
+  }
+ };
+ const stem=x=>'M'+x+' '+foot+'L'+x+' '+top+'L'+(x+pen)+' '+top+'L'+(x+pen)+' '+foot+'Z';
+ const round='M16 -31L16 68C16 211 71 318 164 356L168 352C84 294 34 204 34 68L34 -31Z';
+ const square='M0 -31L0 356L132 356L132 338L18 338L18 -31Z';
+ const brace='M79 -31L79 246Q79 346 171 356L171 347Q97 331 97 232L97 -31Z';
+ for(const bottom of [false,true]){
+  add(bottom?0xe8:0xe6,round,148,bottom);
+  add(bottom?0xeb:0xe9,square,138,bottom);
+  add(bottom?0xee:0xec,brace,176,bottom);
+ }
+ add(0xe7,stem(16),148);
+ add(0xea,stem(0),138);
+ add(0xed,'M79 -31L79 48Q79 135 5 155L5 170Q79 190 79 277L79 356L97 356L97 277Q97 178 14 162Q97 146 97 48L97 -31Z',176);
+ paths[0xf0ef]=stem(79).replace(/-?\d+/g,t=>(Number(t)*1000/384).toFixed(3));
+ return paths;
+}
+const publicParts=geometricFenceParts();
+async function installFenceParts(font,symbol){
+ const codes=Object.keys(publicParts).map(Number);
+ let glyphs;
+ if(symbol?.style===0&&symbol.glyphs[61]?.postscript==='SymbolMT'){
+  // A local Symbol subset may have letters but no assembly slots. Never
+  // combine caps from one face with extenders from a different face.
+  try{
+   const [parts]=await metrics([{font:'Symbol',style:0,characters:codes}],font);
+   if(codes.every(c=>parts.glyphs[c]?.postscript==='SymbolMT'&&parts.glyphs[c].path&&!parts.glyphs[c].missingOutline))glyphs=parts.glyphs;
+  }catch(error){
+   if(!/Missing glyph/.test(error.message))throw error;
+  }
+ }
+ const variant='-fence-parts',chars={};
+ font.createVariant(variant,'normal');
+ font.variant[variant].cacheID=glyphs?'TEX-SymbolMT':'TEX-Geometric';
+ for(const code of codes){
+  const p=(glyphs?.[code]?.path??publicParts[code]).slice(1);
+  chars[code]=[356/384,31/384,0,{p}];
+ }
+ font.defineChars(variant,chars);
+}
+
 function createBaseFont(){
  const font=new TeXFont();
  // Use Times-matched STIX Two Math vertical delimiter variants (13 fine
@@ -461,7 +636,17 @@ function createBaseFont(){
  for(const [codeText,entries]of Object.entries(stixFences.delimiters)){
   const code=Number(codeText),sizes=[],variants=[];
   for(let s=0;s<entries.length;s++){
-   const [h,d,w,p]=entries[s];
+   const [h,d,w,path]=entries[s];
+   let p=path;
+   if(code===40||code===41){
+    if(h+d>2.2)p=extendedParenthesis(p,h,d);
+    // The ParBox advance measures ink. STIX includes blank bearings on
+    // both sides. Fit the contour once, before the native size transform.
+    const commands=outlineCommands('M'+p);
+    const [left,,right]=vectorInkBounds({vector:[{commands,matrix:[1,0,0,1,0,0]}]});
+    p=commands.map(({op,values})=>op+values.map((v,i)=>i%2?v:
+     ((v-left)*w*1000/(right-left)).toFixed(3)).join(' ')).join('').slice(1);
+   }
    font.defineChars(`-stix-s${s}`,{[code]:[h,d,w,{p}]});
    sizes.push(h+d);variants.push(stixBase+s);
   }
@@ -522,7 +707,7 @@ function nativeSvg(latex,font,layout,hasPreferences){
 }
 
 /** Actual CoreText outlines/advances drive MathJax's layout. This does not
- * claim pixel-identical MathType spacing or replace stretchy template pieces. */
+ * claim pixel-identical spacing across font families or rasterizers. */
 export async function renderNative(ole,{raster=true,scale,maxWidth,maxHeight,allowUnknownExtensions=false,compactInline=false}={}){
  const {preview,outlines}=await renderNativeInternal(ole,{allowUnknownExtensions,compactInline});
  // Raster options never enter the cache. Each consumer gets a fresh buffer
@@ -563,7 +748,7 @@ async function renderNativeInternal(ole,{allowUnknownExtensions=false,compactInl
  if(!layout){
   // Share completed scenes across lanes. Never let a pending scene behind
   // an export hold an interactive request for the same formula.
-  const {pendingLayouts}=activeLane();
+  const lane=activeLane(),{pendingLayouts}=lane;
   let pending=pendingLayouts.get(key);
   if(pending)stats.renderHits++;
   else{
@@ -573,6 +758,7 @@ async function renderNativeInternal(ole,{allowUnknownExtensions=false,compactInl
   }
   try{layout=await pending;}
   finally{if(pendingLayouts.get(key)===pending)pendingLayouts.delete(key);}
+  if(lane!==activeLane())return renderNativeInternal(ole,{allowUnknownExtensions,compactInline});
  }else stats.renderHits++;
  // Validation normally asks for the classic box even for a subsequent
  // compact inline save. The two share ink and paths but never geometry.
@@ -601,9 +787,11 @@ async function layoutNative(ole,allowUnknownExtensions){
  const sizes=prefs?[...prefs.sizes,...prefs.extraSizes].map(d=>pointValue(d,full)):[],fonts=[],encodings=[],styles=[],states=new Map(),layoutSizes=new Map(),layoutColors=new Map(),colors=[prefs?'#000000':undefined];
  const compoundDecorations=new Set();function compounds(nodes){for(const n of nodes){if(n.type===3&&n.selector===15){const decor=(n.children??[]).filter(c=>c.type===2);if(n.variation&256||decor.length>1)for(const c of decor)if(c.typeface===11||c.typeface===22)compoundDecorations.add(c.start);}if(n.children)compounds(n.children);}}compounds(parsed.records);
  const subordinateFractions=new Set();
+ let hasPartFence=false,hasMatrix=false;
  let size=sizes[0],logicalSize=0,color=colors[0],probeMathFonts=false;
  function walk(nodes,parentSize=0,fractionDepth=0){for(const n of nodes){
   if(!prefs&&[3,4,5,6,7].includes(n.type))throw Error('Preference-free template geometry is not supported');
+  if(n.type===5)hasMatrix=true;
   if(n.type===17)fonts.push(n);
   else if(n.type===19)encodings.push(n.name);
   else if(n.type===8)styles.push(n);
@@ -656,7 +844,9 @@ async function layoutNative(ole,allowUnknownExtensions){
  const installed=originals?.families;
  const faces=[],faceIds=new Map(),characterSets=[];
  const registeredGlyph=(code,font,style,{size,color,logicalSize},fallbackFonts=textFontFallbacks(font),{stixIntegral=false,mathCapital=false,position}={})=>{
-  const face={font,style,fallbackFonts,stixIntegral,mathCapital,fontPositions:position===undefined?undefined:{}},key=faceKey(face);let index=faceIds.get(key);
+  // Keep SIZE 3 separate from text occurrences of the same scalar.
+  const display=logicalSize===3&&style===0&&(code===0x2211||code===0x222b);
+  const face={font,style,fallbackFonts,stixIntegral,mathCapital,display,fontPositions:position===undefined?undefined:{}},key=faceKey(face)+(display?'\0display':'');let index=faceIds.get(key);
   if(index===undefined){index=faces.length;faceIds.set(key,index);faces.push({...face,characters:[]});characterSets.push(new Set());}
   if(!characterSets[index].has(code)){characterSets[index].add(code);faces[index].characters.push(code);}
   if(position!==undefined)faces[index].fontPositions[code]=position;
@@ -727,12 +917,14 @@ async function layoutNative(ole,allowUnknownExtensions){
     (lost||state.font.toLowerCase()==='symbol'||usesBundledMathOutline(glyph.code,state.font,state.encoding));
   },
   nativeSpace:n=>`\\elpointspace{${n.code-0xef00}}{${layoutSizes.get(n.start)??1}}`,
+  inlineFraction:(n,a,b)=>`\\elinlinefrac{${layoutSizes.get(n.start)??1}}{${a}}{${b}}`,
   prime:(base,mark,latex,count)=>{
    const {font,style}=prefs.styles[5],state=states.get(base.start);
    return `\\elprime{${latex}}{${registeredGlyph(0x2032,font,style,{...state,color:layoutColors.get(mark.start)??state.color}).repeat(count)}}`;
   },
   embellishment:(n,latex)=>[14,15,19,20,25,26,27,28,30,31,32,36,37].includes(n.embellishment)?`\\elmeta{200}{${n.embellishment}}{${latex}}`:latex,
   template:(n,latex)=>{
+   if(n.selector>=1&&n.selector<=3)hasPartFence=true;
    if(n.selector<=7||n.selector===9){
     const body=n.children.find(c=>c.type===1||c.type===4),alignment=body?.type===4?body.valign:body?.children?.find(c=>c.type===5)?.valign??1;
     if(n.templateOptions===1||alignment!==1)return `\\elmeta{102}{1}{${latex}}`;
@@ -771,17 +963,75 @@ async function layoutNative(ole,allowUnknownExtensions){
  }
  const latex=nativeRenderLatex(parsed,glyphToken,{...layoutCallbacks,allowUnknownExtensions});
  const usedFaceCount=faces.length;
+ // Inspect only actual CHARs, before adding the implicit '=' axis probe.
+ // The helper prefers Windows Symbol after checking its F061/F0F2 cmap.
+ const symbolIndex=installed&&!installed.has('symbol')?faces.findIndex(face=>
+  face.font.toLowerCase()==='symbol'&&face.style===0&&!face.fontPositions&&face.characters.some(c=>mathSigns.has(c))):-1;
+ const signs=faces[symbolIndex]?.characters.filter(c=>mathSigns.has(c))??[];
+ // Rule and relation signs share the equals axis with fractions and
+ // cases. A product on its own must not reposition surrounding fences.
+ if(!signs.includes(61)&&signs.some(c=>'+−±<>≤≥≠≈≡≅'.includes(String.fromCodePoint(c))))signs.push(61);
  // Function Full space advance drives the recovered token-gap arithmetic.
  // Request that face even when the formula contains only Variable glyphs.
  // Match by exact faceKey so fallback-tagged East Asian slots never hijack it.
- let functionFaceIndex=-1,symbolFaceIndex=-1;
- if(prefs?.styles[1]?.font){const definition=prefs.styles[1],probe={font:definition.font,style:definition.style,fallbackFonts:textFontFallbacks(definition.font)},probeKey=faceKey(probe);let index=faces.findIndex(f=>faceKey(f)===probeKey);if(index<0){index=faces.length;faces.push({...probe,characters:[32,61,120,73]});}else for(const code of [32,61,120,73])if(!faces[index].characters.includes(code))faces[index].characters.push(code);functionFaceIndex=index;}
+ function probeFace(definition,characters){
+  if(!definition?.font)return -1;
+  const {font,style}=definition,probe={font,style,fallbackFonts:textFontFallbacks(font)},key=faceKey(probe);
+  let index=faces.findIndex(face=>faceKey(face)===key);
+  if(index<0){index=faces.length;faces.push({...probe,characters:[]});}
+  for(const code of characters)if(!faces[index].characters.includes(code))faces[index].characters.push(code);
+  return index;
+ }
+ const functionFaceIndex=probeFace(prefs?.styles[1],[32,61,120,73]);
  // 677140 takes the mathematical axis from Symbol Full independently of the
  // Function Full ascent/x-height. Keep those two font probes separate.
- if(prefs?.styles[5]?.font){const definition=prefs.styles[5],probe={font:definition.font,style:definition.style,fallbackFonts:textFontFallbacks(definition.font)},probeKey=faceKey(probe);let index=faces.findIndex(f=>faceKey(f)===probeKey);if(index<0){index=faces.length;faces.push({...probe,characters:[61]});}else if(!faces[index].characters.includes(61))faces[index].characters.push(61);symbolFaceIndex=index;}
+ const symbolFaceIndex=probeFace(prefs?.styles[5],[61]);
+ let timesIndex=-1,stixIndex=-1;
+ if(symbolIndex>=0){
+  const codes=faces[symbolIndex].characters;
+  if(!codes.includes(61))codes.push(61);
+  const timesCodes=[],stixCodes=[];
+  for(const code of signs){
+   const spec=mathSigns.get(code);
+   (spec.stix?stixCodes:timesCodes).push(code);
+  }
+  if(timesCodes.length&&installed.has('times new roman'))
+   timesIndex=probeFace({font:'Times New Roman',style:0},timesCodes);
+  if(stixCodes.length)stixIndex=probeFace({font:'STIX Two Math',style:0},stixCodes);
+ }
  const font=formulaFont(),nativeFaces=await metrics(faces,font);
+ if(hasPartFence)await installFenceParts(font,nativeFaces[symbolFaceIndex]);
+ // Swap only in this layout's glyph map, never the shared CoreText cache,
+ // MTEF font declarations or the document's explicitly chosen Times face.
+ if(symbolIndex>=0)alignAppleSymbol(nativeFaces[symbolIndex],signs,nativeFaces[timesIndex],nativeFaces[stixIndex]);
+ // Monotype already has the thin outline and its native advance. Share
+ // optical spacing with the aligned Apple signs without substituting ink.
+ for(const face of nativeFaces){
+  if(face.style!==0||face.font.toLowerCase()!=='symbol')continue;
+  for(const code of face.characters){
+   const glyph=face.glyphs[code];
+   if(glyph?.postscript==='SymbolMT'&&mathSigns.has(code))
+    face.glyphs[code]={...glyph,thinSymbolOperator:true};
+  }
+ }
+ // The Apple sum and upright STIX integral have different baseline
+ // origins. Fit only the display outlines to the Windows Symbol cell,
+ // retaining their logical advance for stacked limits. These are
+ // unhinted SymbolMT bounds in thousandths of the enlarged glyph em.
+ for(const face of nativeFaces){
+  if(!face.display)continue;
+  for(const code of face.characters){
+   const glyph=face.glyphs[code];
+   const sum=code===0x2211&&glyph.postscript==='Symbol';
+   if(!sum&&!(code===0x222b&&face.stixIntegral))continue;
+   const target=sum?{width:672.36,height:840.33,center:320,advance:712.89}
+                   :{width:273.44,height:1017.09,center:401,advance:273.93};
+   const fitted=alignedOperator(glyph,{...glyph,advance:target.advance},target);
+   face.glyphs[code]={...fitted,advance:glyph.advance,thinSymbolOperator:false,nativeDisplayGeometry:true};
+  }
+ }
  const extra=prefs?.styles[10];
- const probes={overlays:extra?.font?.toLowerCase()==='mt extra'&&!extra.style?originals?.integralOverlays:undefined,functionFace:functionFaceIndex>=0?nativeFaces[functionFaceIndex]:undefined,symbolFace:symbolFaceIndex>=0?nativeFaces[symbolFaceIndex]:undefined};
+ const probes={hasMatrix,overlays:extra?.font?.toLowerCase()==='mt extra'&&!extra.style?originals?.integralOverlays:undefined,functionFace:functionFaceIndex>=0?nativeFaces[functionFaceIndex]:undefined,symbolFace:symbolFaceIndex>=0?nativeFaces[symbolFaceIndex]:undefined};
  for(let i=0;i<nativeFaces.length;i++){
   const name='el'+i; font.createVariant(name,'normal');font.variant[name].cacheID=name;
   const chars={};for(const [code,g]of Object.entries(nativeFaces[i].glyphs))chars[code]=[g.height/1000,g.depth/1000,g.advance/1000,{p:g.mathJaxPath??g.path.replace(/^M/,''),ic:Math.max(0,g.right-g.advance)/1000}];font.defineChars(name,chars);
@@ -791,7 +1041,7 @@ async function layoutNative(ole,allowUnknownExtensions){
   return {...nativeSvg(latex,font,layout,!!prefs),axis:layout.fontParameters?.axis_height,lineMinAscent:layout.lineMinAscent??0};
  });
  const ink=vectorInkBounds(outlines);
- const warnings=[];function missingGlyphs(nodes){for(const n of nodes){if(n.type===2&&n.code===0xf700&&!warnings.length)warnings.push('原公式含未映射字符，方框为占位显示；原始字符数据已保留。');if(n.children)missingGlyphs(n.children);}}missingGlyphs(parsed.records);
+ const warnings=[];function missingGlyphs(nodes){for(const n of nodes){if(n.type===2&&n.code===0xf700&&!isEuclidZeroWidth(n,states.get(n.start))&&!warnings.length)warnings.push('原公式含未映射字符，方框为占位显示；原始字符数据已保留。');if(n.children)missingGlyphs(n.children);}}missingGlyphs(parsed.records);
  const missingOutlineCodes=[];
  for(const face of nativeFaces.slice(0,usedFaceCount)){
   for(const [codeText,g]of Object.entries(face.glyphs)){
@@ -820,11 +1070,23 @@ async function layoutNative(ole,allowUnknownExtensions){
   n.typeface!==24&&!n.children&&!/\s/.test(String.fromCharCode(n.code)));
  const symbolEdge=n=>[4,5,6].includes(n.typeface)&&n.code!==0x7c&&n.code!==0x2223;
  const inkWidth=plain&&symbolEdge(chars[0])&&symbolEdge(chars.at(-1));
- const inkStart=inkWidth||plain&&chars[0].typeface===6&&[0x2212,43,0xb1,0x2213].includes(chars[0].code);
- return {inkStart,inkWidth,svg,outlines,ink,full,axis,lineMinAscent,textGlyphs,warnings,faces:usedFaces,fullSize:prefs?full:null,sizeSource:prefs?'equation-preferences':'explicit-native-glyph-state'};
+ // The opening variable's positive bearing belongs to the margin,
+ // including when a subsequent template makes this a compound line.
+ const first=line?.find(n=>n.type<=6);
+ const italicStart=first?.type===2&&first.typeface===3&&nativeFaces[0]?.style===2&&
+  nativeFaces[0].font==='Times New Roman'&&line.some(n=>n.type===3&&n.selector<=9);
+ // A lone letter retains the same viewport as its explicit style.
+ // A compound Greek line, like a plain run, starts at visible ink.
+ const greekStart=first?.type===2&&first.typeface===4&&nativeFaces[0]?.syntheticItalic&&nativeFaces[0].font==='Symbol'&&
+  (plain||line.some(n=>n.type===3));
+ const inkStart=inkWidth||italicStart||greekStart||plain&&chars[0].typeface===6&&[0x2212,43,0xb1,0x2213].includes(chars[0].code);
+ // A leading summation keeps the operator cell for the following
+ // operand, but the picture starts at the leftmost stroke of the stack.
+ const displayStart=first?.type===3&&first.selector===16;
+ return {displayStart,inkStart,inkWidth,svg,outlines,ink,full,axis,lineMinAscent,textGlyphs,warnings,faces:usedFaces,fullSize:prefs?full:null,sizeSource:prefs?'equation-preferences':'explicit-native-glyph-state'};
 }
 
-function boxNative({inkStart,inkWidth,svg,outlines,ink,full,axis,lineMinAscent,warnings,faces,fullSize,sizeSource},compactInline){
+function boxNative({displayStart,inkStart,inkWidth,svg,outlines,ink,full,axis,lineMinAscent,warnings,faces,fullSize,sizeSource},compactInline){
  const [x,y,w,h]=outlines.viewBox;
  // MathType 7.8 picture box contract (mathtype.ex_ 0x679aa0 -> 0x69a2a0 ->
  // 0x698380 PicturePadding default 2pt -> USER32!InflateRect(rc, +2pt, +2pt);
@@ -852,10 +1114,14 @@ function boxNative({inkStart,inkWidth,svg,outlines,ink,full,axis,lineMinAscent,w
   const picturePadding=2;
   const minX=inkStart&&ink?ink[0]:Math.min(x,ink?.[0]??x);
   const maxX=inkWidth&&ink?ink[2]:Math.max(x+w,ink?.[2]??x+w);
-  const minY=Math.min(y,ink?.[1]??y),maxY=Math.max(y+h,ink?.[3]??y+h);
-  // MathJax serializes the viewBox to 0.1/1000 em. Its two rounded
-  // edges can otherwise turn an exact 4 pt descent into 4.0008 pt.
-  const ceilPt=v=>Math.ceil(Math.max(0,v)-full/10000-1e-6);
+  // Assembly caps deliberately overlap the logical span at either end.
+  // Keep that small overshoot inside PicturePadding instead of adding a
+  // whole point to a line whose layout height is already integral.
+  const bleed=svg.includes('data-equation-fence')?2*1000/384+.1:0;
+  const minY=ink&&ink[1]<y-bleed?ink[1]:y,maxY=ink&&ink[3]>y+h+bleed?ink[3]:y+h;
+  // Account for independent 0.1/1000 em rounding of the viewBox and
+  // glyph translation so an exact 4 pt descent stays at 4 pt.
+  const ceilPt=v=>Math.ceil(Math.max(0,v)-2*full/10000-1e-6);
   const lineMinAscentPt=lineMinAscent*full;
   const rawWidthPt=Math.max(0,(maxX-minX)*full/1000);
   const rawAscentPt=Math.max(lineMinAscentPt,-minY*full/1000);
@@ -871,7 +1137,7 @@ function boxNative({inkStart,inkWidth,svg,outlines,ink,full,axis,lineMinAscent,w
   width=Math.max(2,ceilPt(fullSize?Math.trunc(rawWidthPt*32)/32:rawWidthPt))+2*picturePadding;
   height=ascent+descent;
   depth=descent;
-  boxMinX=minX-picturePadding*unitsPerPt;
+  boxMinX=(displayStart&&ink?ink[0]:minX)-picturePadding*unitsPerPt;
   boxMinY=-ascent*unitsPerPt;
  }
  // Rewrite only the opening tag. The original path data can stay shared
@@ -972,9 +1238,15 @@ export function alignWordPreviewBaseline(rendered,wordLayout){
 
 export async function nativePdf(ole,{forWord=false,wordLayout,thumbnail,compactInline=false}={}){
  const {preview:rawRendered,outlines,textGlyphs}=await renderNativeInternal(ole,{compactInline});
- const rendered=forWord?alignWordPreviewBaseline(rawRendered,wordLayout):rawRendered;
+ // Apply the imported picture's display scale to the new dimensions, not
+ // its old absolute width. Keep the same vector viewport, so both the PDF
+ // content and its MediaBox scale before baseline and page fitting.
+ const scale=forWord&&!compactInline&&!wordLayout?.pendingOwnerCapture&&wordLayout?.wmfScale;
+ const display=scale?{...rawRendered,width:rawRendered.width*scale.x,
+  height:rawRendered.height*scale.y,depth:rawRendered.depth*scale.y}:rawRendered;
+ const rendered=forWord?alignWordPreviewBaseline(display,wordLayout):display;
  const {width,height}=forWord?wordPreviewBox(rendered,wordLayout):rendered;
- const request=vectorRequestForViewport(outlines,width,height,{viewBox:rendered===rawRendered?rawRendered.viewBox:viewport(rendered.svg),textGlyphs});
+ const request=vectorRequestForViewport(outlines,width,height,{viewBox:rendered===display?rawRendered.viewBox:viewport(rendered.svg),textGlyphs});
  // PDF baseline padding can change its viewport. The thumbnail keeps the
  // original viewport and dimensions while sharing the same decoded outlines.
  let raster;

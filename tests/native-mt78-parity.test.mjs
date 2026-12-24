@@ -6,6 +6,7 @@ import {makeNewOle} from '../src/new-formula.mjs';
 import {editFormulaOle,readTypography} from '../src/typography-native.mjs';
 import {renderNative} from '../src/font-renderer.mjs';
 import {localLegacyOptions} from './helpers/local-legacy-evidence.mjs';
+import {euclidOne,euclidTwo,mtExtra} from './helpers/math-font-profile.mjs';
 
 const tex=String.raw;
 const flatten=nodes=>nodes.flatMap(n=>[n,...flatten(n.children??[])]);
@@ -74,7 +75,12 @@ test('All 52 capitals use Windows-compatible MTCode, encoding, font and glyph po
   }
   assert.deepEqual(wire(editAndRestore(ole)),wire(ole));
   const preview=await renderNative(ole,{raster:false});
-  assert.deepEqual(preview.faces.map(f=>f.font),[outline]);
+  const original=cmd==='mathbb'?euclidTwo:euclidOne;
+  const expected=[original?family:outline];
+  if(cmd==='mathbb'&&mtExtra)expected.push('MT Extra');
+  assert.deepEqual(preview.faces.map(f=>f.font),expected);
+  if(original)assert.equal(preview.faces[0].postscript,family.replaceAll(' ',''));
+  if(cmd==='mathbb'&&mtExtra)assert.equal(preview.faces[1].postscript,'MT-Extra');
   assert.deepEqual(preview.warnings,[]);
  }
 });

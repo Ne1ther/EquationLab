@@ -1,3 +1,21 @@
+import {constants,existsSync} from 'node:fs';
+import {access} from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
+
+// Standalone distributions can omit local font management. Their existing
+// render commands still work, and the native helper reads its own config.
+export function userFontManager(){
+ return existsSync(new URL('./user-fonts.mjs',import.meta.url))?import('./user-fonts.mjs'):null;
+}
+
+export async function fontMetricsBinary(){
+ for(const dir of ['../bin','../.build/release','../.build/out/Products/Release','../.build/debug']){
+  const path=fileURLToPath(new URL(dir+'/EquationFontMetrics',import.meta.url));
+  if(await access(path,constants.X_OK).then(()=>true,()=>false))return path;
+ }
+ throw Error('原生字体工具尚未构建，请运行项目构建脚本');
+}
+
 const eastAsianFonts=new Set(['SimSun','Yu Gothic','Malgun Gothic','Hiragino Sans','Apple SD Gothic Neo']);
 const legacyTextFont='Arial Unicode MS';
 const fallbackFonts=new Map([

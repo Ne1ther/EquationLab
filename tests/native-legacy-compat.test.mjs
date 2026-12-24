@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {MtefReader,makeOle,inspectOle,wrapNative,oleLatex,replaceOleLatex} from '../src/native.mjs';
+import {MtefReader,makeOle,inspectOle,wrapNative,oleLatex,replaceOleLatex,characters} from '../src/native.mjs';
 import {renderNative,nativePdf} from '../src/font-renderer.mjs';
+import {publicEquationLatex} from '../src/public-latex.mjs';
+import {euclidOne,euclidTwo,mtExtra,windowsSymbol} from './helpers/math-font-profile.mjs';
 
 function editRecords(ole,change){const s=inspectOle(ole),data=change(s),header=Buffer.from(s.header);header.writeUInt32LE(data.length,8);return wrapNative(Buffer.concat([header,data]),ole);}
 test('A Windows MathType ANSI SimSun FONT_DEF resolves without altering source bytes',()=>{
@@ -12,11 +14,13 @@ test('A Windows MathType ANSI SimSun FONT_DEF resolves without altering source b
  assert.equal(reader.b.subarray(font.start,font.end).toString('hex'),'1106cbcecce500');
 });
 
-test('MathType private capitals use MathJax outlines and the center dot keeps STIX without rewriting Native',async()=>{
+test('MathType private capitals and center dot use the bound outlines without rewriting Native',async()=>{
  const ole=makeOle('\\mathbb{E}+\\mathcal{N}+\\centerdot'),before=Buffer.from(ole),latex=oleLatex(ole);
  assert.match(latex,/\\mathbb\{E\}/);assert.match(latex,/\\mathcal\{N\}/);assert.match(latex,/\\centerdot/);
  const preview=await renderNative(ole,{raster:false});
- assert.deepEqual(preview.faces.map(f=>f.font),['MathJax AMS','Symbol','MathJax Calligraphic','STIX Two Math']);
+ assert.deepEqual(preview.faces.map(f=>f.font),[euclidTwo?'Euclid Math Two':'MathJax AMS','Symbol',euclidOne?'Euclid Math One':'MathJax Calligraphic',mtExtra?'MT Extra':'STIX Two Math']);
+ if(windowsSymbol)assert.equal(preview.faces[1].postscript,'SymbolMT');
+ if(mtExtra)assert.equal(preview.faces[3].postscript,'MT-Extra');
  assert.ok(preview.svg.includes('1D53C'));assert.ok(preview.svg.includes('1D4A9'));
  assert.deepEqual(replaceOleLatex(ole,latex),before);assert.deepEqual(ole,before);assert.ok((await nativePdf(ole)).pdf);
 });
@@ -39,7 +43,38 @@ test('Consecutive native scripts separated by SIZE records do not become invalid
 });
 
 test('An original unmapped glyph stays explicit and byte-preserved instead of blocking the entire formula',async()=>{
- const ole=makeOle('x+\\mtmissing{f700}{108}{Euclid Math One}{EuclidMath1}{0}+y'),before=Buffer.from(ole),latex=oleLatex(ole);
- assert.match(latex,/\\mtmissing\{f700\}\{108\}/);const preview=await renderNative(ole,{raster:false});assert.equal(preview.warnings.length,1);assert.ok(preview.svg.includes('25A1'));assert.deepEqual(replaceOleLatex(ole,latex),before);
- const changed=replaceOleLatex(ole,latex+'+1'),chars=[];function walk(ns){for(const n of ns){if(n.type===2&&n.code===0xf700)chars.push(n.fontPosition);if(n.children)walk(n.children);}}walk(inspectOle(changed).parsed.records);assert.deepEqual(chars,[108]);
+ for(const [slot,font,encoding] of [[109,'Euclid Math One','EuclidMath1'],[108,'Euclid Math Two','EuclidMath2'],[108,'Euclid Math One','MTCode']]){
+  const token='\\mtmissing{f700}{'+slot+'}{'+font+'}{'+encoding+'}{0}';
+  const ole=makeOle('x+'+token+'+y'),before=Buffer.from(ole),latex=oleLatex(ole);
+  assert.ok(latex.includes(token));
+  const preview=await renderNative(ole,{raster:false});
+  assert.equal(preview.warnings.length,1);
+  assert.ok(preview.svg.includes('25A1'));
+  assert.deepEqual(replaceOleLatex(ole,latex),before);
+  const changed=replaceOleLatex(ole,latex+'+1');
+  assert.deepEqual(characters(inspectOle(changed).parsed).filter(n=>n.code===0xf700).map(n=>n.fontPosition),[slot]);
+ }
+});
+
+test('Euclid Math One unencoded 6C has no ink or advance and survives structural edits',async()=>{
+ const token='\\mtmissing{f700}{108}{Euclid Math One}{EuclidMath1}{0}';
+ const ole=makeOle('\\mathcal{M}'+token+'_a+z'),before=Buffer.from(ole),latex=oleLatex(ole);
+ assert.ok(latex.includes('\\mtfont{Euclid Math One}{0}{\\text{\u200b}}'));
+ const copied=publicEquationLatex(latex);
+ assert.doesNotMatch(copied,/\\(?:mtmissing|square)/);
+ const preview=await renderNative(ole,{raster:false});
+ assert.deepEqual(preview.warnings,[]);
+ assert.equal(preview.svg,(await renderNative(makeOle('\\mathcal{M}_a+z'),{raster:false})).svg);
+ assert.equal(preview.svg,(await renderNative(makeOle(copied),{raster:false})).svg);
+ assert.deepEqual(replaceOleLatex(ole,latex),before);
+ const changed=replaceOleLatex(ole,latex+'+\\frac{1}{y}');
+ for(const result of [ole,changed]){
+  const {parsed}=inspectOle(result),glyphs=characters(parsed).filter(n=>n.code===0xf700);
+  assert.deepEqual(glyphs.map(n=>[n.fontPositionSize,n.fontPosition,n.encoding]),[[1,108,'EuclidMath1']]);
+  const style=parsed.records.filter(n=>n.type===8)[-glyphs[0].typeface-1];
+  assert.equal(parsed.records.filter(n=>n.type===17)[style.font-1].name,'Euclid Math One');
+  assert.ok((await nativePdf(result,{forWord:true})).pdf);
+ }
+ assert.ok((await nativePdf(makeOle(token),{forWord:true})).pdf);
+ assert.deepEqual(ole,before);
 });

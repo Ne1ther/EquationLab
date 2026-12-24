@@ -10,6 +10,8 @@ Prefer the local MCP tools when available. Otherwise run `equationlab` or this S
 | Task | MCP tool | CLI |
 | --- | --- | --- |
 | Check engine and Word connection | `equationlab_doctor` | `doctor` |
+| Manage local fonts on macOS | CLI only | `fonts status`, `fonts import`, `fonts enable`, `fonts disable`, `fonts clear` |
+| Ignore local fonts for one command | CLI only | `--no-user-fonts` |
 | Verify a formula round trip | `equationlab_validate_formula` | `validate` |
 | Export PDF, SVG, EPS, PNG, TIFF or JPEG | `equationlab_render_formula` | `render` |
 | Inventory a DOCX or read-only PPTX | `equationlab_inspect_document` | `inspect` or `inspect-pptx` |
@@ -24,12 +26,16 @@ For an unsaved document, insertion at a specific cursor, editing a slide or reca
 ## Quick recipes
 
 ```sh
+equationlab fonts status
+equationlab doctor --no-user-fonts
 equationlab validate --latex '\frac{a}{b}'
 equationlab render --latex 'x_i' --compact-inline --out formula.svg
 printf '%s\n' '{"formulas":["x_i","y_i"]}' | equationlab create --stdin --preset gb-thesis --out draft.docx
 equationlab inspect draft.docx --query 'x_{i}'
 equationlab format draft.docx --preset cjk-5 --compact-inline --dry-run
 ```
+
+Equation Lab does not bundle or distribute commercial fonts. On macOS you can [import your licensed Windows MathType fonts](references/installing.md#local-fonts-on-macos) for use inside the renderer without installing them system-wide.
 
 Run `presets` for font details. Choose `gb-thesis` (12 pt), `cjk-5` (10.5 pt), `ieee` (10 pt) or `ppt` (20 pt). New inline equations default to compact boxes.
 

@@ -177,6 +177,11 @@ export function createPptWorkspace({
 
  const deckCache=new Map(); // identity -> { identity, name, readOnly, slideCount, snapshotRevision, objects, capturedAt }
  const thumbnailCache=new ByteCache(MAX_THUMBNAIL_CACHE,MAX_THUMBNAIL_BYTES);
+ let fontRevision=0;
+ function clearThumbnails(){
+  fontRevision++;
+  thumbnailCache.clear();
+ }
 
  function cacheThumbnail(sha,dataUrl){
   if(!sha||!dataUrl)return dataUrl;
@@ -550,6 +555,7 @@ export function createPptWorkspace({
  }
 
  async function thumbnails(body){
+  const revision=fontRevision;
   if(!isRecord(body))throw protocolError('JSON object required');
   const identity=validIdentity(body.identity);
   if(!Array.isArray(body.indices)||body.indices.length===0||body.indices.length>16||
@@ -580,7 +586,7 @@ export function createPptWorkspace({
     const ole=Buffer.from(obj.oleBytes);
     try{
      const rendered=await render(ole,THUMBNAIL_SIZE);
-     if(deckCache.get(identity)!==deck)return {ok:true,stale:true,images:[]};
+     if(revision!==fontRevision||deckCache.get(identity)!==deck)return {ok:true,stale:true,images:[]};
      if(rendered?.png)image=cacheThumbnail(obj.nativeSha256,previewDataUrl(rendered.png));
      else retryable=true;
     }catch{
@@ -652,6 +658,7 @@ export function createPptWorkspace({
   result,
   openDocument,
   thumbnails,
+  clearThumbnails,
   activateEquation,
   cacheSize:()=>deckCache.size,
  };

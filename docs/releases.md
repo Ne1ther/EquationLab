@@ -1,5 +1,31 @@
 # 版本记录
 
+## 0.9.4 · build131
+
+- **内置「MathType 原版匹配（Times+Symbol 12）」全量预设**。在右侧「样式」检查器顶部（附高清矢量根号求和徽章）、「间距」页、格式菜单及无头 CLI（`--preset mathtype`）一键对齐 Windows MathType 7.8 原厂全部 11 类字体样式、5 项字号与 30 项间距；对已有可编辑公式同样可用（保留 Style 12 东亚字体与一键恢复原样），并修复与「国标论文 12 pt」同时高亮的冲突。
+- **对照真实 Windows MathType 7.8 WMF 矢量记录完成符号与排版像素级对齐**。
+  - **11 点楔形根号轮廓**：将 `src/radical-contour.mjs` 由瘦曲线改为还原 MathType 几何的 11 点闭合楔形多边形（左下加粗楔形、起笔挑钩、右上细斜线与 `G07` 顶横线），6 条全新 Windows 样本根号顶点最大单轴误差 `≤ 0.178 pt`，开源与自备模式同步受益。
+  - **伸缩围栏、矩阵列距、撇号与运算符留白校准**：自备 `SymbolMT` 下直接使用原版 `F0E6..F0FE` 拼装 `( ) [ ] { }`，开源模式同步校准围栏内距、矩阵列宽、大算子数学轴/上下限、导数撇号（`embPRIME` 与 `^{\prime}`）及 Apple Symbol 细运算符代理；`SymbolMT` 人工斜体对齐 Windows GDI `1/3` 切变；补齐 `Euclid Math One` `F700/6C` 零宽语义映射，消除原论文唯一残余大偏差（`#82`）。
+  - **Word 实时编辑尺寸保真修复**：修复在 Word 中编辑旧 MathType 公式写回时因段落缩进误限宽、丢失纵向缩放比例导致的约 13% 缩水问题，以及 MathLive `\textcolor` 分组误重建原生结构的问题（单字替换严格保持原字节长与原字体不变）。
+  - **实测结果**：112 条真实论文 MathType 公式在**纯开源模式**与**自备 18 字体模式**下均达到 **112/112（100% ≤ 2.2 pt，最大 2.037 pt）**，≤ 1.2 pt 命中率分别升至 **76.8%（86/112）** 与 **84.8%（95/112）**；6 条全新 Windows Word 16 + MathType 7.8 样本双模式均达 **6/6（≤ 0.20 pt）**。
+- **进程隔离「本地自备字体」管理面板、热重载与 CLI/Skill 完整收口**。
+  - **明确版权边界**：公开安装包与仓库绝不内置也不分发任何商业字体（Windows `Symbol`、`MT Extra`、`Euclid` 等）。
+  - **极简原生界面与即时热重载**：在右侧「样式 → 字体与样式」底部提供 1 个简洁单行入口，点击弹出独立原生管理面板（仅 1 个总开关、3 组字体检测状态、导入/打开目录/清空 3 按钮与 3 步 Windows 本地自备指南）。字体仅在 `EquationFontMetrics` 子进程内注册，**绝不安装到 macOS 系统字体册**；切开关、导入或清空立即热重载并同步通知 Word 桥接服务（`/api/reload-fonts`）刷新，无需重启软件。
+  - **无头 CLI 与 Skill**：新增 `equationlab fonts`（`status / import / enable / disable / clear`）、渲染命令全局 `--no-user-fonts` 开关、`doctor.userFonts` 状态汇报，并同步更新 `skills/equation-lab`。本版未改动 Word / PowerPoint 原生组件，升级后无需重装插件。
+
+- **Built-in “MathType 7.8 Match (Times+Symbol 12)” full preset.** One-click alignment of all 11 style fonts, 5 sizes, and 30 spacing rules from the Style inspector (with a crisp vector radical-sigma badge), Layout inspector, Format menu, and headless CLI (`--preset mathtype`). Works on existing editable equations while preserving Style 12 East Asian font and reset capability, and suppresses duplicate highlight with the 12 pt Standard Paper card.
+- **WMF-calibrated symbol & layout alignment against real Windows MathType 7.8.**
+  - **11-point wedge radical contour**: replaces slim curves in `src/radical-contour.mjs` with MathType’s geometric 11-point closed wedge polygon (max single-axis vertex error `≤ 0.178 pt` on fresh Windows samples) across both open-source and local-fonts modes.
+  - **Stretchy fences, matrices, primes, operators & Euclid mapping**: uses native `SymbolMT` built-up fence pieces (`F0E6..F0FE`) when present and aligns open-source fence padding, matrix column spacing, big-operator axis/limits, primes (`embPRIME` & `^{\prime}`), Apple Symbol slim operators, `1/3` GDI synthetic italic shear for `SymbolMT`, and `Euclid Math One` `F700/6C` zero-width semantics.
+  - **Word live-edit scale & structure preservation**: fixes ~13% shrinking when live-editing legacy Word MathType equations with inherited paragraph indents and prevents MathLive `\textcolor` regrouping from rebuilding native MTEF runs on single-character edits.
+  - **Verified accuracy**: **112/112 (100% ≤ 2.2 pt, max 2.037 pt)** across real thesis equations in both open-source (**86/112 ≤ 1.2 pt**) and local-fonts (**95/112 ≤ 1.2 pt**) modes, plus **6/6 (≤ 0.20 pt)** on freshly created Windows Word 16 + MathType 7.8 samples.
+- **Process-isolated Local Fonts manager, hot reload & CLI/Skill integration.**
+  - **Clear licensing boundary**: public installers and the repository never bundle or redistribute any commercial fonts.
+  - **Minimal native UI & hot reload**: adds a single compact row under **Style → Fonts & Styles → Local Fonts** opening a focused sheet (one master toggle, 3-group detection, Import / Reveal in Finder / Clear buttons, and a 3-step self-import guide). Fonts register strictly inside the `EquationFontMetrics` helper process (`~/Library/Application Support/Equation Lab/UserFonts/`) with zero macOS Font Book collision, and toggling or importing hot-reloads both the app and the Word bridge service (`/api/reload-fonts`) immediately without restarting.
+  - **CLI & Skill**: adds `equationlab fonts status/import/enable/disable/clear`, `--no-user-fonts`, `doctor.userFonts`, and updated `skills/equation-lab` docs. Word and PowerPoint native plugins are unchanged in this release.
+
+[下载 0.9.4 · Download 0.9.4](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.4)
+
 ## 0.9.3 · build130
 
 > 特别感谢社区贡献者 [@TonyHu0117](https://github.com/TonyHu0117)（`MathType-to-Mac`）提出的系统字体与自定义预设实践思路，本版本以原生 macOS / CoreText / MTEF 架构完成了全新落地。

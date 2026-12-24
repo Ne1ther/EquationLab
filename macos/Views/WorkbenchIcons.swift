@@ -570,6 +570,79 @@ struct CustomMatrixTileGlyph: View {
     }
 }
 
+/// Resolution-independent vector badge for the "MathType 7.8 Match" preset card.
+/// Drawn natively via SwiftUI Canvas (classic cobalt radical framing a crimson sigma)
+/// so it stays razor-sharp at 1×/2×/3× Retina in both light and dark appearances.
+struct MathTypeBadgeIcon: View {
+    var size: CGFloat = 24
+    var selected = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let tileShape = RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+        let radicalColor = isDark
+            ? Color(red: 0.38, green: 0.68, blue: 1.0)
+            : Color(red: 0.10, green: 0.42, blue: 0.88)
+        let sigmaColor = isDark
+            ? Color(red: 1.0, green: 0.40, blue: 0.36)
+            : Color(red: 0.85, green: 0.18, blue: 0.14)
+        let tileFill = isDark
+            ? Color.white.opacity(selected ? 0.12 : 0.08)
+            : Color.white.opacity(selected ? 0.92 : 0.86)
+        let tileBorder = isDark
+            ? Color.white.opacity(selected ? 0.22 : 0.14)
+            : Color.black.opacity(selected ? 0.12 : 0.09)
+
+        ZStack {
+            tileShape.fill(tileFill)
+            tileShape.strokeBorder(tileBorder, lineWidth: 0.75)
+
+            Canvas(opaque: false, rendersAsynchronously: false) { context, canvasSize in
+                let side = min(canvasSize.width, canvasSize.height)
+                guard side > 0 else { return }
+                let s = side / 16.0
+                let dx = (canvasSize.width - side) * 0.5
+                let dy = (canvasSize.height - side) * 0.5
+                func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                    CGPoint(x: dx + x * s, y: dy + y * s)
+                }
+
+                // Cobalt radical √ framing the top and left
+                var radical = Path()
+                radical.move(to: pt(1.9, 9.2))
+                radical.addLine(to: pt(3.2, 8.8))
+                radical.addLine(to: pt(4.8, 12.9))
+                radical.addLine(to: pt(7.2, 3.0))
+                radical.addLine(to: pt(14.1, 3.0))
+                context.stroke(
+                    radical,
+                    with: .color(radicalColor),
+                    style: StrokeStyle(lineWidth: 1.45 * s, lineCap: .round, lineJoin: .round)
+                )
+
+                // Crimson sigma Σ nestled cleanly beneath the radical bar
+                var sigma = Path()
+                sigma.move(to: pt(13.4, 6.7))
+                sigma.addLine(to: pt(13.4, 5.7))
+                sigma.addLine(to: pt(8.6, 5.7))
+                sigma.addLine(to: pt(11.3, 9.1))
+                sigma.addLine(to: pt(8.5, 12.6))
+                sigma.addLine(to: pt(13.5, 12.6))
+                sigma.addLine(to: pt(13.5, 11.6))
+                context.stroke(
+                    sigma,
+                    with: .color(sigmaColor),
+                    style: StrokeStyle(lineWidth: 1.3 * s, lineCap: .round, lineJoin: .round)
+                )
+            }
+            .padding(size * 0.11)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
 /// One-shot spring bounce for custom vector icons (zero timers, omitted under Reduce Motion).
 private struct WorkbenchIconBounce: ViewModifier {
     let trigger: Int

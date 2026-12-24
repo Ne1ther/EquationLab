@@ -700,6 +700,7 @@ struct WorkbenchState: Decodable {
     var canSaveEdit = false
     var canArrange = false
     var canFactoryReset = false
+    var matchesMathTypeFactory = false
     var arrangeAll = false
     var compactInlineBox = true
     var zoom = 0
@@ -858,6 +859,7 @@ struct WorkbenchState: Decodable {
         if let v = try value("canSaveEdit", Bool.self) { canSaveEdit = v }
         if let v = try value("canArrange", Bool.self) { canArrange = v }
         if let v = try value("canFactoryReset", Bool.self) { canFactoryReset = v }
+        if let v = try value("matchesMathTypeFactory", Bool.self) { matchesMathTypeFactory = v }
         if let v = try value("arrangeAll", Bool.self) { arrangeAll = v }
         if let v = try value("compactInlineBox", Bool.self) { compactInlineBox = v }
         if let v = try value("zoom", Int.self) { zoom = v }

@@ -3,6 +3,7 @@ import {readFile} from 'node:fs/promises';
 import test from 'node:test';
 import {setImmediate as settle} from 'node:timers/promises';
 import vm from 'node:vm';
+import {factoryTypography,MATHTYPE_FACTORY_TYPOGRAPHY} from '../src/new-formula.mjs';
 
 const app=await readFile(new URL('../desktop/app.js',import.meta.url),'utf8');
 const preferences=await readFile(new URL('../desktop/preferences.js',import.meta.url),'utf8');
@@ -15,11 +16,12 @@ function element(tag){
   replaceChildren(){this.children=[];},
   append(...items){for(const child of items){child.parentElement=this;this.children.push(child);}},
   querySelector(name){return this.children.find(child=>child.tagName===name.toUpperCase());},
+  click(){if(!this.disabled)this.onclick?.();},
   dispatchEvent(event){this['on'+event.type]?.({currentTarget:this});},
  };
 }
 
-async function editor(){
+async function editor(factory){
  const elements=new Map(),calls=[],messages=[];
  const $=id=>{
   if(!elements.has(id))elements.set(id,element('section'));
@@ -37,7 +39,7 @@ async function editor(){
  };
  const size=(value,unit='pt')=>({unit,value:String(value)});
  const descriptor={label:'A',units:['pt','%']};
- const profile={
+ const profile=factory??{
   styles:[{id:1,font:'Georgia',style:0}],sizes:[size(12),size(58,'%'),size(42,'%'),size(150,'%'),size(100,'%')],
   extraSizes:[size(8)],spaces:[size(105,'%')],
  };
@@ -53,7 +55,7 @@ async function editor(){
  let library=initial;
  context.native=async(action,payload)=>{
   calls.push({action,payload:structuredClone(payload)});
-  if(action==='typography-default')return {profile,spaces:[descriptor],extraSizes:[descriptor]};
+  if(action==='typography-default')return {profile,spaces:profile.spaces.map(()=>descriptor),extraSizes:profile.extraSizes.map(()=>descriptor)};
   if(action==='userPresetsList')return library;
   if(action==='validate')return {};
   if(action==='userPresetsSave'){
@@ -73,6 +75,102 @@ async function editor(){
  const {workbenchAction:run,desktopUserPresetsSnapshot:state,desktopTypographySnapshot:current}=context.window;
  return {context,calls,messages,run,state,current,initial};
 }
+
+test('A document equation can apply all factory rows and restore the original profile, including East Asian text',async()=>{
+ const {context,run,state,current}=await editor(factoryTypography());
+ const {desktopTypographyLoad:load,desktopTypographyMatchesFactory:matches,desktopTypographyPatch:patch,desktopTypographyChanged:dirty}=context.window;
+ const source=factoryTypography();
+ for(const row of source.styles){row.font=row.id===12?'SimSun':'Georgia';row.style=3;}
+ for(const group of ['sizes','spaces','extraSizes'])for(const row of source[group])row.value='15';
+ context.selected={typography:source};
+ load(source);
+ const original=structuredClone(current());
+ assert.equal(matches(),false);
+ await run('field',{id:'font-12',value:'PingFang SC'});
+ await run('userPresetsLoad',{kind:'layout',name:'Tight'});
+ const changes=[];
+ context.changed=(schedule,options)=>changes.push([schedule,options.typing]);
+ assert.equal(await run('click',{id:'desktop-factory-fonts'}),true);
+ assert.deepEqual(changes,[[true,false]]);
+ assert.equal(state().activeCustomPreset,null);
+ const expected=structuredClone(MATHTYPE_FACTORY_TYPOGRAPHY);
+ expected.styles[12]={font:'PingFang SC',style:3};
+ assert.deepEqual(structuredClone(current()),expected);
+ assert.deepEqual(structuredClone(patch()),expected);
+ assert.equal(matches(),true);
+ assert.equal(dirty(),true);
+ await run('click',{id:'desktop-reset-fonts'});
+ assert.deepEqual(structuredClone(current()),original);
+ assert.equal(matches(),false);
+ assert.equal(patch(),null);
+ assert.equal(dirty(),false);
+ context.selected.error='Read-only equation';
+ load(source);
+ assert.equal(await run('click',{id:'desktop-factory-fonts'}),false);
+ assert.deepEqual(structuredClone(current()),original);
+});
+
+test('Factory matching checks every style, size, spacing and extra size and caches both outcomes',async()=>{
+ const {context,run}=await editor(factoryTypography());
+ const matches=context.window.desktopTypographyMatchesFactory;
+ let reads=0;
+ const query=context.document.querySelectorAll;
+ context.document.querySelectorAll=selector=>{reads++;return query(selector);};
+ const check=expected=>{
+  const before=reads;
+  assert.equal(matches(),expected);
+  assert.equal(matches(),expected);
+  assert.equal(reads,before+1);
+ };
+ check(true);
+ const edit=async(action,id,value,expected)=>{
+  assert.equal(await run(action,{id,value}),true);
+  check(expected);
+ };
+ for(const [id,{font,style}] of Object.entries(MATHTYPE_FACTORY_TYPOGRAPHY.styles)){
+  await edit('field','font-'+id,'Georgia',false);
+  await edit('field','font-'+id,font,true);
+  await edit('fontStyle','font-'+id,3,false);
+  await edit('fontStyle','font-'+id,style,true);
+ }
+ for(const group of ['sizes','spaces','extraSizes']){
+  for(const [id,{value}] of Object.entries(MATHTYPE_FACTORY_TYPOGRAPHY[group])){
+   await edit('field',group+'-'+id,Number(value)+1,false);
+   await edit('field',group+'-'+id,Number(value).toFixed(2),true);
+  }
+ }
+ await edit('unit','sizes-1','pt',false);
+ await edit('unit','sizes-1','%',true);
+ await edit('field','sizes-0','12.0000000000000001',false);
+ await edit('field','sizes-0','012.0',true);
+ await edit('field','spaces-18','',false);
+ await edit('field','spaces-18','0',true);
+ const source=factoryTypography();
+ source.spaces[29]={unsupported:true};
+ source.extraSizes[2]={unsupported:true};
+ context.selected={typography:source};
+ context.window.desktopTypographyLoad(source);
+ check(true);
+ await run('click',{id:'desktop-factory-fonts'});
+ assert.equal(context.window.desktopTypographyPatch(),null);
+ check(true);
+ context.window.desktopTypographyLoad(null);
+ assert.equal(matches(),false);
+});
+
+test('Applying factory settings to a new equation leaves inherited defaults available for reset',async()=>{
+ const {context,run,current,messages}=await editor(factoryTypography());
+ context.window.workbenchEnglish=true;
+ context.window.desktopTypographyNew({sizes:{0:{unit:'pt',value:'16'}}});
+ assert.equal(context.window.desktopTypographyMatchesFactory(),false);
+ await run('click',{id:'desktop-factory-fonts'});
+ assert.equal(context.window.desktopTypographyMatchesFactory(),true);
+ assert.equal(context.window.desktopTypographyPatch(),null);
+ assert.match(messages.at(-1).text,/saved defaults are unchanged/);
+ await run('click',{id:'desktop-reset-fonts'});
+ assert.equal(current().sizes[0].value,'16');
+ assert.equal(context.window.desktopTypographyChanged(),false);
+});
 
 test('Loading partial presets overlays only the named settings and manual edits clear only the matching marker',async()=>{
  const {calls,run,state,current}=await editor();

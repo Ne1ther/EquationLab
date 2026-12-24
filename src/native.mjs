@@ -2,7 +2,7 @@ import CFB from 'cfb';
 import {createHash} from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {integralMacroName,integralMacroVariation,integralGlyphs,integralLoopPosition} from './integral-templates.mjs';
-import {legacyGlyph,mtExtraPosition} from './legacy-glyphs.mjs';
+import {euclidZeroWidth,isEuclidZeroWidth,legacyGlyph,mtExtraPosition} from './legacy-glyphs.mjs';
 import {writeCompoundStorage} from './compound-storage.mjs';
 import {patchTypography} from './typography-native.mjs';
 import {defaultTextEncoding,eastAsianRunFont,eastAsianTextFont,extendedTextFont,isLegacyTextFont,textFontFallbacks} from './native-text-fonts.mjs';
@@ -293,6 +293,10 @@ const isPileRelation=record=>record.type===2&&pileRelations.has(String.fromCharC
 /** A deliberately bounded LaTeX grammar. Unsupported commands are errors, never
  * ignored. It accepts the common MathLive output families used by the editor. */
 export function latexAst(input) {
+  return parseLatex(input);
+}
+
+function parseLatex(input,compareInk=false) {
   if (typeof input!=='string') throw Error('Formula must be LaTeX text');
   let text=input.trim();
   if ((text.startsWith('\\(')&&text.endsWith('\\)'))||(text.startsWith('\\[')&&text.endsWith('\\]'))) text=text.slice(2,-2);
@@ -538,6 +542,15 @@ export function latexAst(input) {
       let n=items[i];
       if(n.kind==='mathstyle'){displayStyle=n.style==='display';continue;}
       if(displayStyle)n={...n,displayStyle:true};
+      // MathLive can close a color run after a large operator's limits,
+      // then put its braced operand outside the run. Reconnect the slot
+      // for comparison only. A real structural edit uses the author's AST.
+      if(compareInk&&n.kind==='color'&&items[i+1]?.explicitGroup&&n.body.items?.length===1){
+        const op=n.body.items[0];
+        if(op.kind==='bigop'&&emptyNode(op.body)&&!op.body.explicitGroup){
+          op.body={kind:'color',color:null,body:items[++i]};
+        }
+      }
       if(n.explicitMathop&&n.limits===false&&Boolean(n.sub)!==Boolean(n.sup)&&items[i+1]?.explicitGroup){
         const [base,extra]=n.body.items??[],op=base?.kind==='bigop'?bigOperators[base.command]:null;
         // The public single-limit T21 spelling wraps just the integral in a
@@ -896,6 +909,10 @@ function emit(n,ctx,style){
   if(n.kind==='char')return authoredCharRecord(n.value,ctx,style);
   if(n.kind==='space')return charRecord(String.fromCharCode(n.code),{typeface:24});
   if(n.kind==='replacementGlyph')return charRecord('\ufffd',{typeface:11,fontPosition:0x6e});
+  // Keep the zero-width wire binding local to the explicit Euclid face.
+  // Ordinary Unicode text and the MT Extra script l use their normal paths.
+  if(n.kind==='text'&&n.value===euclidZeroWidth.unicode&&style?.font===euclidZeroWidth.font)
+    return charRecord('\uf700',{typeface:ctx.explicit({...style,encoding:euclidZeroWidth.encoding},'\uf700'),fontPosition:euclidZeroWidth.position});
   if(n.kind==='missingGlyph')return charRecord('\uf700',{typeface:ctx.explicit({font:n.font,encoding:n.encoding,bits:n.bits},'\uf700'),fontPosition:n.position});
   if(n.kind==='function'&&isSelectionStyle(style)||n.kind==='text'&&(isSelectionStyle(style)||style?.family==='sans'||style?.family==='mono'))
     return styledString(n,ctx,style);
@@ -909,7 +926,7 @@ function emit(n,ctx,style){
     return cat(...[...n.value].map(c=>charRecord(c,{typeface:ctx.textTypeface(c,eastAsianTextFont(c,runFont))})));
   }
   if(n.kind==='style')return emit(n.body,ctx,combineStyle(style,n.style));
-  if(n.kind==='color'){const color=ctx.color(n.color);return cat([15],uintRecord(color),emit(n.body,{...ctx,currentColor:color},style),[15],uintRecord(ctx.currentColor??0));}
+  if(n.kind==='color'){const color=n.color===null?0:ctx.color(n.color);return cat([15],uintRecord(color),emit(n.body,{...ctx,currentColor:color},style),[15],uintRecord(ctx.currentColor??0));}
   if(n.kind==='tabbedRow')throw Error('Native ruler rows must be inside a gathered pile');
   if(n.kind==='function')return cat(...[...n.value].map((c,i)=>charRecord(c,{typeface:2,options:i===0?2:0})));
   if(n.kind==='fraction')return tmpl(11,[slot(n.num,ctx,n.small?scriptSize(ctx):inheritedSize(ctx),style),slot(n.den,ctx,n.small?scriptSize(ctx):inheritedSize(ctx),style)],n.variation??(n.small?1:0));
@@ -1202,7 +1219,7 @@ export function replaceOleLatex(sourceOle,latex,prepareSource){
     return prepareSource?prepareSource(sourceOle,{inspected:original}):Buffer.from(sourceOle);
   }
   if(comparison&&!prepareSource&&!original.parsed.legacyAutomaticStix){
-    const exact=preserveCharacterEdits(sourceOle,original.parsed,comparison,latex);
+    const exact=preserveCharacterEdits(sourceOle,original.parsed,comparison,latex,current);
     if(exact)return exact;
   }
   if(prepareSource)sourceOle=prepareSource(sourceOle,{inspected:original,rebuildFrom:formulaOffset(original.parsed)});
@@ -1221,10 +1238,30 @@ function hasNestedComments(records){
   return records.some(n=>n.children?.some(child=>child.type===COMMENT_RECORD&&!child.selectionTag)||n.children&&hasNestedComments(n.children));
 }
 
-function encodeFormulaBody(parsed,text){
+function encodeFormulaBody(parsed,text,compareInk=false){
   const ctx=sourceContext(parsed,text.includes('\\mtstix')?undefined:sourceStixBindings(parsed));
-  const body=slot(latexAst(text),ctx);
+  const body=slot(parseLatex(text,compareInk),ctx);
   return {body,definitions:cat(...ctx.extras)};
+}
+
+// MathLive merges adjacent color runs and repeats a color inside a template.
+// Separate the switches from the body, keeping effective colors at each glyph
+// and each template that draws ink. Script containers have no ink of their own.
+function colorLayout({body,definitions}){
+  const parts=[],glyphs=[],templates=[];
+  let start=0,color=0;
+  function visit(nodes){
+    for(const n of nodes){
+      if(n.type===15){
+        parts.push(body.subarray(start,n.start));start=n.end;color=n.color;
+      }else if(n.type===2)glyphs.push(color);
+      else if(n.type===5||n.type===3&&![27,28,29].includes(n.selector))templates.push(color);
+      if(n.children)visit(n.children);
+    }
+  }
+  visit(new MtefReader(cat(body,[0])).list());
+  parts.push(body.subarray(start));
+  return {body:Buffer.concat(parts),definitions,glyphs,templates:templates.join(',')};
 }
 
 function compareFormulaBodies(parsed,current,latex){
@@ -1241,7 +1278,7 @@ function compareFormulaBodies(parsed,current,latex){
 // A character substitution in the structure editor can use the original
 // glyph map. Re-encoding every CHAR would also change punctuation and font
 // aliases that have the same editable LaTeX but different advances.
-function preserveCharacterEdits(sourceOle,parsed,comparison,latex){
+function preserveCharacterEdits(sourceOle,parsed,comparison,latex,current){
   if(hasNestedComments(parsed.records))return;
   function characterLayout({body}){
     const skeleton=Buffer.from(body);
@@ -1253,7 +1290,14 @@ function preserveCharacterEdits(sourceOle,parsed,comparison,latex){
     return {glyphs,skeleton};
   }
   try{
-    const before=characterLayout(comparison.before),after=characterLayout(comparison.after);
+    let before=characterLayout(comparison.before),after=characterLayout(comparison.after);
+    let compareInk=false;
+    if(!before.skeleton.equals(after.skeleton)&&current.includes('\\textcolor')&&latex.includes('\\textcolor')){
+      const original=colorLayout(comparison.before),candidate=colorLayout(encodeFormulaBody(parsed,latex,true));
+      if(original.templates!==candidate.templates||!original.definitions.equals(candidate.definitions))return;
+      before=characterLayout(original);after=characterLayout(candidate);
+      comparison={before:original,after:candidate};compareInk=true;
+    }
     if(!before.skeleton.equals(after.skeleton))return;
     const source=[...characterRecords(parsed.records)];
     if(source.length!==before.glyphs.length)return;
@@ -1262,15 +1306,20 @@ function preserveCharacterEdits(sourceOle,parsed,comparison,latex){
       // Structural edits still upgrade legacy expanding fence decorations.
       if(source[i].typeface===22&&source[i].code!==n.code)return;
       const code=after.glyphs[i].code;
+      // A newly typed glyph can lose its inherited color wrapper. A reset
+      // on any untouched glyph or an explicit new color must be written.
+      if(compareInk&&comparison.before.glyphs[i]!==comparison.after.glyphs[i]&&
+         (n.code===code||comparison.after.glyphs[i]!==0))return;
       if(n.code===code)continue;
       if(source[i].code!==n.code)return;
       replacements[source[i].codeOffset]=String.fromCharCode(code);
     }
-    if(!Object.keys(replacements).length)return;
+    if(!Object.keys(replacements).length)return compareInk?Buffer.from(sourceOle):undefined;
     const edited=editCharacters(sourceOle,replacements),decoded=oleLatex(edited);
     if(decoded===latex)return edited;
     // MathLive may serialize the same edit with different LaTeX grouping.
-    const verified=encodeFormulaBody(parsed,decoded);
+    const encoded=encodeFormulaBody(parsed,decoded),verified=compareInk?colorLayout(encoded):encoded;
+    if(compareInk&&(verified.templates!==comparison.before.templates||verified.glyphs.join(',')!==comparison.before.glyphs.join(',')))return;
     if(verified.body.equals(comparison.after.body)&&verified.definitions.equals(comparison.after.definitions))return edited;
   }catch{
     // The normal structural writer remains responsible for unsupported edits.
@@ -1567,7 +1616,14 @@ function characterStyle(n,ctx){
 }
 function escapedText(c){return /[{}%$#&_\\]/.test(c)?'\\'+c:c;}
 function isSelectionCommand(style){return typeof style==='string'&&style.startsWith('mt');}
-function renderChar(n,ctx){
+function zeroWidthBase(previous){
+  // Use the preceding letter's advance for a following script. At the
+  // start of a line or after another script retain a zero-area base.
+  // The vector writer requires a path even for an otherwise empty line.
+  if(previous?.type===2&&previous.typeface!==23&&previous.typeface!==24)return '';
+  return '\\textcolor{#000000}{\\rule{0em}{0em}}';
+}
+function renderChar(n,ctx,previous){
   // The prime renderer supplies a separate colored glyph. Other marks use
   // a wrapper around the whole accent and cannot represent independent ink.
   const baseColor=ctx.charColors.get(n.start);
@@ -1582,14 +1638,25 @@ function renderChar(n,ctx){
     return ctx.fontToken&&n.code===0xef08?ctx.fontToken(n,space):space;
   }
   if(n.code===undefined)previewError('Character has no MTCode mapping');
+  // A public copy of the Euclid atom has only the Unicode text left.
+  if(ctx.fontToken&&n.code===0x200b&&!n.options)return zeroWidthBase(previous);
   // A saved replacement no longer identifies the lost symbol. Preserve
   // the exact MT Extra CHAR as a visible, replaceable missing-glyph atom.
   if(n.code===0xfffd&&n.typeface===11&&n.options===4&&n.fontPosition===0x6e&&characterEncoding(n,ctx)==='MTExtra'&&!ctx.fontToken)
     return editableColor('\\mtmissing{fffd}{110}{MT Extra}{MTExtra}{0}',baseColor,ctx);
-  if(n.code===0xf700&&!ctx.fontToken){
+  if(n.code===0xf700){
     const definition=n.typeface<0?ctx.styles[-n.typeface-1]:ctx.preferences[n.typeface-1],font=ctx.fonts[definition?.font-1]?.name,encoding=characterEncoding(n,ctx);
-    if(!font||!encoding||n.fontPosition===undefined)previewError('Missing glyph has no recoverable font position');
-    return `\\mtmissing{f700}{${n.fontPosition}}{${font}}{${encoding}}{${definition.style}}`;
+    if(isEuclidZeroWidth(n,{font,encoding})){
+      if(ctx.fontToken)return zeroWidthBase(previous);
+      // MathLive strips an isolated U+200B in math mode. Its text group
+      // survives editing and preserves the font binding on a rebuild.
+      const text=preservedMacro('text',euclidZeroWidth.unicode);
+      return editableColor(preservedMacro('mtfont',font,definition.style,text),baseColor,ctx);
+    }
+    if(!ctx.fontToken){
+      if(!font||!encoding||n.fontPosition===undefined)previewError('Missing glyph has no recoverable font position');
+      return `\\mtmissing{f700}{${n.fontPosition}}{${font}}{${encoding}}{${definition.style}}`;
+    }
   }
   const style=ctx.fontToken?null:characterStyle(n,ctx);
   const value=String.fromCharCode(n.code);
@@ -1691,6 +1758,7 @@ function renderTemplateContents(n,ctx){
     if(![0,1,2,3,6].includes(variation))previewError('Unknown fraction variation');
     const {slots}=slotsFor(n,2),inside=ctx.fontToken?ctx:{...ctx,nonDisplayMath:true};
     const a=value(slots[0],inside),b=value(slots[1],inside);
+    if(variation===6&&ctx.fontToken&&ctx.inlineFraction)return ctx.inlineFraction(n,a,b);
     return variation&2?ctx.fontToken?`{${variation&1?'\\scriptstyle ':''}{}^{${a}}\\! /\\!{}_{${b}}}`:variation===2?preservedMacro('sfrac',a,b):preservedMacro('mtfrac',variation,a,b):`\\${variation?'tfrac':'frac'}{${a}}{${b}}`;
   }
   if([12,13].includes(selector)){if(variation&~1)previewError('Unknown bar variation');const {slots}=slotsFor(n,1),command=selector===12?'underline':'overline',body=value(slots[0]);return variation&&!ctx.fontToken?preservedMacro('mtdouble'+command,body):`\\${command}{${variation?`\\${command}{${body}}`:body}}`;}
@@ -1980,7 +2048,7 @@ function renderNodes(nodes,ctx,{top=false}={}){
           const color=ctx.charColors?.get(n.start);
           out.push(editableColor(expression,color,ctx));i=j-1;
         }else out.push(renderChar(n,ctx));
-      }else out.push(renderChar(n,ctx));
+      }else out.push(renderChar(n,ctx,previous));
     }
     else if(n.type===3){const script=[27,28,29].includes(n.selector)&&!n.variation,local=script?ctx:structureColorContext(n,ctx),latex=renderTemplate(n,local),rendered=ctx.template?ctx.template(n,latex,local):script?latex:editableColor(latex,local.inheritedColor,ctx),previousScript=previous?.type===3&&[27,28,29].includes(previous.selector)&&!previous.variation;
       if(script&&previousScript){let base=out.pop()??'';if(!lastScriptCombined)base=(out.pop()??'{}')+base;out.push(`{${base}}${rendered}`);lastScriptCombined=true;}

@@ -43,6 +43,14 @@ export function legacyGlyph(code){
  if(code>=0xf100&&code<=0xf119){const i=code-0xf100;return {unicode:scriptExceptions[i]??0x1d49c+i,latex:`\\mathcal{${String.fromCharCode(65+i)}}`,font:'Euclid Math One',encoding:'EuclidMath1',position:65+i};}
  return null;
 }
+// Euclid Math One has no 6C/F06C cmap entry. Windows 7.8 emits the
+// unencoded CHAR at the previous advance and starts its script at that
+// same edge plus the script gap. MT Extra's 6C (script l) is unrelated.
+export const euclidZeroWidth=Object.freeze({font:'Euclid Math One',encoding:'EuclidMath1',position:0x6c,unicode:'\u200b'});
+export function isEuclidZeroWidth(node,state){
+ return node.code===0xf700&&node.options===4&&node.fontPosition===euclidZeroWidth.position&&
+  state?.font===euclidZeroWidth.font&&state.encoding===euclidZeroWidth.encoding;
+}
 export function legacyOutline(code,font){
  const legacyFont=/^(Euclid Math (One|Two)|MT Extra)$/i.test(font);
  if(bmpCapitals.has(code))return legacyFont?code:null;

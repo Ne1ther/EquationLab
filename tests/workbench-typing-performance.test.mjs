@@ -581,10 +581,16 @@ test('Typing that starts after the image reply but before the scheduled frame al
 
 test('Pure typing publishWorkbenchState skips 50+ typography DOM scans and 150-row sidebar scans, while edits mark dirty immediately', async () => {
  const h = createTypingWorkbenchHarness({ equationCount: 150 });
+ let factoryChecks = 0;
+ h.win.desktopTypographyMatchesFactory = () => {
+  factoryChecks++;
+  return h.$('desktop-sizes').children[0].input.value === '12';
+ };
 
  // Initial full publish scans typography (4 containers), layout options, and sidebar snapshot once.
  h.context.publishWorkbenchState();
  assert.equal(h.workbenchFieldCalls.length, 4);
+ assert.equal(h.messages[0].payload.matchesMathTypeFactory, true);
  assert.equal(h.layoutOptionReads, 1);
  assert.equal(h.sidebarSnapshotCalls, 1);
 
@@ -597,6 +603,7 @@ test('Pure typing publishWorkbenchState skips 50+ typography DOM scans and 150-r
  }
 
  assert.equal(h.workbenchFieldCalls.length, 4, 'pure typing must not re-scan typography DOM rows');
+ assert.equal(factoryChecks, 1, 'pure typing must not request another factory comparison');
  assert.equal(h.layoutOptionReads, 1, 'pure typing must not re-scan layout <option> elements');
  assert.equal(h.sidebarSnapshotCalls, 1, 'pure typing must not re-scan 150 sidebar rows');
 
@@ -604,7 +611,7 @@ test('Pure typing publishWorkbenchState skips 50+ typography DOM scans and 150-r
  const typingPayloads = h.messages.slice(1).map(m => m.payload);
  assert.equal(typingPayloads.length, 20);
  for (const payload of typingPayloads) {
-  for (const heavyKey of ['fonts', 'sizes', 'extraSizes', 'spaces', 'layout', 'objects', 'objectsDelta', 'favorites']) {
+  for (const heavyKey of ['matchesMathTypeFactory', 'fonts', 'sizes', 'extraSizes', 'spaces', 'layout', 'objects', 'objectsDelta', 'favorites']) {
    assert.equal(Object.hasOwn(payload, heavyKey), false, `typing delta must not resend ${heavyKey}`);
   }
  }
@@ -614,6 +621,8 @@ test('Pure typing publishWorkbenchState skips 50+ typography DOM scans and 150-r
  h.context.publishWorkbenchState();
  assert.equal(h.workbenchFieldCalls.length, 8, 'editing a size field must re-scan typography');
  const sizeDelta = h.messages.at(-1).payload;
+ assert.equal(factoryChecks, 2);
+ assert.equal(sizeDelta.matchesMathTypeFactory, false);
  assert.ok(Array.isArray(sizeDelta.sizes), 'sizes change must be published immediately');
  assert.equal(sizeDelta.sizes[0].value, '20');
 

@@ -1832,7 +1832,7 @@ editorViewport=window.createEquationViewport(mf,{getZoom:()=>workbenchZoom,onSca
 window.nativeFocusCanvas=()=>mf.focus();
 window.nativeRefreshEditorSurface=()=>editorViewport.reveal();
 const workbenchLastFields=new Map();
-const workbenchFavoriteImages=new Map();
+let workbenchFavoriteImages=new Map();
 let workbenchFavoriteRenderRunning=false;
 function requestWorkbenchSync(){
  if(!window.workbenchAction||workbenchScheduled)return;
@@ -1939,6 +1939,7 @@ function publishWorkbenchState(){
   workbenchDirty.presets=false;
  }
  if(needTypography){
+  state.matchesMathTypeFactory=!!window.desktopTypographyMatchesFactory?.();
   state.fonts=workbenchFields('desktop-fonts','font',disable);
   state.sizes=workbenchFields('desktop-sizes','sizes',disable);
   state.extraSizes=workbenchFields('desktop-extra-sizes','extraSizes',disable);
@@ -2043,6 +2044,7 @@ function favoriteSourceImages(){
 }
 async function refreshFavoriteThumbnails(sourceImages){
  if(workbenchFavoriteRenderRunning)return;
+ const images=workbenchFavoriteImages;
  const currentFavorites=favorites,missing=currentFavorites.map(item=>item.latex??item).filter(latex=>!workbenchFavoriteImages.has(latex)&&!sourceImages?.has(latex));
  if(!missing.length)return;
  workbenchFavoriteRenderRunning=true;
@@ -2051,18 +2053,18 @@ async function refreshFavoriteThumbnails(sourceImages){
    if(favoriteThumbnailsPaused())break;
    await new Promise(resolve=>setTimeout(resolve,24));
    if(favoriteThumbnailsPaused())break;
-   if(favorites!==currentFavorites)break;
+   if(favorites!==currentFavorites||images!==workbenchFavoriteImages)break;
    // One preview process at a time; unsupported favorites get a stable fallback.
    let image='';
    try{const result=await native('preview',{latex,favoriteThumbnail:true});if(result?.png)image='data:image/png;base64,'+result.png;}
    catch{}
-   if(favorites!==currentFavorites)break;
+   if(favorites!==currentFavorites||images!==workbenchFavoriteImages)break;
    workbenchFavoriteImages.set(latex,image);
    window.markWorkbenchDirty?.('favorites');
    if(favoriteThumbnailsPaused())break;
    requestWorkbenchSync();
   }
- }finally{workbenchFavoriteRenderRunning=false;if(favorites!==currentFavorites&&!favoriteThumbnailsPaused())requestWorkbenchSync();}
+ }finally{workbenchFavoriteRenderRunning=false;if((favorites!==currentFavorites||images!==workbenchFavoriteImages)&&!favoriteThumbnailsPaused())requestWorkbenchSync();}
 }
 function favoriteThumbnailsPaused(){
  return validationPending||!!validationRunning||(typeof window!=='undefined'&&
@@ -2074,7 +2076,39 @@ function workbenchField(id){
  const [_,kind,index]=match;
  return document.querySelector(kind==='font'?`.preference-font[data-id="${index}"]`:`.preference-dimension[data-kind="${kind}"][data-id="${index}"]`);
 }
+function refreshFontPreviews(){
+ // Keep the current selection, unsaved patches and undo stack. A font
+ // change invalidates rendered images, not the underlying Office snapshot.
+ window.cancelWordBackgroundThumbnail?.();
+ window.wordThumbnailJob=null;
+ workbenchFavoriteImages=new Map();
+ const workspace=window.wordDocumentWorkspace;
+ for(const doc of new Set([source,workspace?.visibleSource(null),workspace?.visibleSource(source)])){
+  if(!doc||doc.pptCatalog)continue;
+  delete doc.favoriteThumbnailLookup;
+  for(const row of doc.objects??[]){
+   if(!row.error&&row.nativeSha256&&!row.savedAfterCapture)row.image=null;
+  }
+ }
+ window.pptWorkspace?.clearThumbnails();
+ window.sidebarPublisher?.reset();
+ window.markWorkbenchDirty(['sidebar','favorites','typography']);
+ requestWorkbenchSync();
+ clearTimeout(timer);
+ revision++;
+ void validateEditor().finally(()=>{
+  window.updateWordThumbnails?.();
+  window.pptWorkspace?.resumeThumbnails();
+ });
+}
 window.workbenchAction=async(action,payload={})=>{
+ if(action==='userFontsStatus')return native(action);
+ if(['userFontsImport','userFontsSetEnabled','userFontsClear'].includes(action)){
+  if(wordNavigating||busy)return false;
+  const result=await native(action,payload);
+  if(result)refreshFontPreviews();
+  return result;
+ }
  if(action.startsWith('userPresets'))return window.desktopUserPresetAction(action,payload);
  const passive=['language','category','zoom'].includes(action),editing=window.documentPreflightEditing&&(['template','insertCatalog','matrixInsert','editorCommand','operatorLimits','editorStructure','insertLetter'].includes(action)||action==='click'&&['undo','redo','keyboard'].includes(payload.id));
  if((wordNavigating||busy&&!editing)&&!passive)return false;

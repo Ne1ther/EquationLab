@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { desktopRequest } from '../src/desktop-rpc.mjs';
 import { createDocx, hash, inspectDocx } from '../src/document.mjs';
 import { nativeRendererStats } from '../src/font-renderer.mjs';
+import { scenePresetID } from '../src/user-presets.mjs';
 
 const entry = fileURLToPath(new URL('../bin/equationlab', import.meta.url));
 const rpc = (action, payload) => desktopRequest({ action, payload });
@@ -82,6 +83,18 @@ test('Preset package import merges or overwrites only matching names in the same
   assert.deepEqual(await call('Import', { input, mode: 'replace' }), pack([other, b, style('C')], [layout('A')]));
   await assert.rejects(call('Import', { input, mode: 'reset' }), /merge or replace/);
   await assert.rejects(call('Export', { output: path + '.docx' }), /json/);
+});
+
+test('MathType aliases are reserved for both style and layout presets', async t => {
+  const { input } = await fixture(t);
+  for (const name of ['mathtype', 'MathType 原版', 'MathType 7.8', ' MATHTYPE ']) {
+    assert.equal(scenePresetID(name), 'mathtype');
+    await assert.rejects(save(style(name), 'style', true), /read-only/);
+    await assert.rejects(save(layout(name), 'layout'), /read-only/);
+    await writeFile(input, JSON.stringify(pack([style(name)])));
+    await assert.rejects(call('Import', { input, mode: 'replace' }), /read-only/);
+  }
+  assert.deepEqual(await call('List'), pack());
 });
 
 test('Invalid or excessive entries, including skipped conflicts and native-only errors, reject the whole import', async t => {

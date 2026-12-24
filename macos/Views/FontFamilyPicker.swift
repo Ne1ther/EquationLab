@@ -1,14 +1,14 @@
 import SwiftUI
 import AppKit
 
-/// AppKit owns editing, completion and keyboard navigation. The installed-font
-/// catalog is read once, and changing the interface never changes font names.
+/// Keep the system catalog stable. Only the helper registers private fonts.
 struct FontFamilyPicker: NSViewRepresentable {
     @Binding var value: String
     var placeholder: String
     var accessibilityLabel: String
     var invalidFamily: Binding<Bool> = .constant(false)
-    private static let families = NSFontManager.shared.availableFontFamilies
+    @ObservedObject var userFonts: RenderStore<UserFontsStatus?>
+    private static let systemFamilies = NSFontManager.shared.availableFontFamilies
         .filter(SelectionStyleStore.validFamily)
         .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
 
@@ -31,6 +31,7 @@ struct FontFamilyPicker: NSViewRepresentable {
     }
     func updateNSView(_ view: NSComboBox, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.updateFamilies(in: view)
         if context.coordinator.committedValue != value {
             view.stringValue = value
             context.coordinator.committedValue = value
@@ -45,26 +46,46 @@ struct FontFamilyPicker: NSViewRepresentable {
             view.setAccessibilityLabel(accessibilityLabel)
         }
     }
-    final class Coordinator: NSObject, NSComboBoxDataSource, NSComboBoxDelegate {
+    @MainActor final class Coordinator: NSObject, NSComboBoxDataSource, NSComboBoxDelegate {
         var parent: FontFamilyPicker
         var committedValue: String
-        private var visible = FontFamilyPicker.families
-        init(_ parent: FontFamilyPicker) { self.parent = parent; committedValue = parent.value }
+        private var additional: [String] = []
+        private var families = FontFamilyPicker.systemFamilies
+        private var visible = FontFamilyPicker.systemFamilies
+        init(_ parent: FontFamilyPicker) {
+            self.parent = parent
+            committedValue = parent.value
+            super.init()
+            updateFamilies(in: nil)
+        }
+        func updateFamilies(in view: NSComboBox?) {
+            let local = parent.userFonts.snapshot?.pickerFamilies ?? []
+            guard local != additional else { return }
+            additional = local
+            families = FontFamilyPicker.systemFamilies
+            if !local.isEmpty {
+                var seen = Set(families.map { $0.lowercased() })
+                families += local.filter { SelectionStyleStore.validFamily($0) && seen.insert($0.lowercased()).inserted }
+                families.sort { $0.localizedStandardCompare($1) == .orderedAscending }
+            }
+            visible = families
+            view?.reloadData()
+        }
         func numberOfItems(in comboBox: NSComboBox) -> Int { visible.count }
         func comboBox(_ comboBox: NSComboBox, objectValueForItemAt index: Int) -> Any? {
             visible.indices.contains(index) ? visible[index] : nil
         }
         func comboBox(_ comboBox: NSComboBox, completedString string: String) -> String? {
-            FontFamilyPicker.families.first { $0.range(of: string, options: [.anchored, .caseInsensitive]) != nil }
+            families.first { $0.range(of: string, options: [.anchored, .caseInsensitive]) != nil }
         }
         func controlTextDidBeginEditing(_ notification: Notification) {
-            visible = FontFamilyPicker.families
+            visible = families
             (notification.object as? NSComboBox)?.reloadData()
         }
         func controlTextDidChange(_ notification: Notification) {
             guard let view = notification.object as? NSComboBox else { return }
             let query = view.stringValue
-            visible = query.isEmpty ? FontFamilyPicker.families : FontFamilyPicker.families.filter { $0.localizedCaseInsensitiveContains(query) }
+            visible = query.isEmpty ? families : families.filter { $0.localizedCaseInsensitiveContains(query) }
             view.reloadData()
         }
         func controlTextDidEndEditing(_ notification: Notification) {
@@ -81,7 +102,7 @@ struct FontFamilyPicker: NSViewRepresentable {
                 return
             }
             let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let chosen = FontFamilyPicker.families.first { $0.caseInsensitiveCompare(text) == .orderedSame } ?? text
+            let chosen = families.first { $0.caseInsensitiveCompare(text) == .orderedSame } ?? text
             if view.stringValue != chosen { view.stringValue = chosen }
             guard chosen != committedValue else { return }
             committedValue = chosen

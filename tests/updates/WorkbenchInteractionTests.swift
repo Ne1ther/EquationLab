@@ -68,25 +68,95 @@ final class WorkbenchInteractionTests: XCTestCase {
         XCTAssertNil(results.firstEnabledMatch(commandAvailable: { _ in true }, letterAvailable: { _ in true }, canInsertTemplates: true))
     }
 
-    func testMathFontStatusIgnoresSubstitutionAndReusesDetectedNamesAcrossLanguages() {
-        let fallback = MathFontStatus { _ in "Symbol" }
-        XCTAssertTrue(fallback.families.isEmpty)
-        XCTAssertTrue(InterfaceLanguage.simplifiedChinese.mathFontStatus(fallback.families).contains("开源 STIX Two Math"))
-        XCTAssertTrue(InterfaceLanguage.english.mathFontStatus(fallback.families).contains("system fonts"))
+    private func userFonts(enabled: Bool, imported: Bool) throws -> UserFontsStatus {
+        let groups = ["windowsSymbol": imported, "mtExtra": imported, "euclid": imported]
+        let payload: [String: Any] = [
+            "enabled": enabled, "active": enabled && imported, "dir": "/tmp/isolated/UserFonts",
+            "fileCount": imported ? 18 : 0, "detectedGroups": groups,
+            "detectedFamilies": imported ? ["Symbol", "MT Extra", "Euclid", "Euclid Symbol", "Euclid Math Two"] : []
+        ]
+        return try XCTUnwrap(UserFontsStatus.decode(imported ? ["status": payload] : payload))
+    }
 
-        var requests: [String] = []
-        let installed = MathFontStatus { name in
-            requests.append(name)
-            return name == "Euclid" ? "Times New Roman" : name.lowercased()
+    func testUserFontsBadgeSeparatesDetectedSetsFromFilesAndActiveFonts() throws {
+        let empty = try userFonts(enabled: true, imported: false)
+        let enabled = try userFonts(enabled: true, imported: true)
+        let disabled = try userFonts(enabled: false, imported: true)
+        XCTAssertEqual(empty.badge, .empty)
+        XCTAssertEqual(enabled.badge, .enabled(3))
+        XCTAssertEqual(disabled.badge, .disabled)
+        XCTAssertTrue(empty.pickerFamilies.isEmpty)
+        XCTAssertTrue(disabled.pickerFamilies.isEmpty)
+        XCTAssertEqual(enabled.pickerFamilies, enabled.detectedFamilies)
+        XCTAssertEqual(enabled.detectedGroups, disabled.detectedGroups)
+        XCTAssertEqual(enabled.fileCount, disabled.fileCount)
+        let zh = InterfaceLanguage.simplifiedChinese, en = InterfaceLanguage.english
+        XCTAssertEqual(zh.userFontsBadge(empty.badge), "未导入")
+        XCTAssertEqual(zh.userFontsBadge(enabled.badge), "已启用 · 3 套")
+        XCTAssertEqual(zh.userFontsBadge(disabled.badge), "已停用")
+        XCTAssertEqual(en.userFontsBadge(empty.badge), "Not imported")
+        XCTAssertEqual(en.userFontsBadge(enabled.badge), "Enabled · 3 sets")
+        XCTAssertEqual(en.userFontsBadge(disabled.badge), "Disabled")
+        XCTAssertEqual(zh.userFontFileCount(enabled.fileCount), "已导入 18 个字体文件")
+        XCTAssertEqual(en.userFontFileCount(1), "1 font file imported")
+        XCTAssertEqual(try userFonts(enabled: false, imported: false).badge, .empty)
+        let forced = try XCTUnwrap(UserFontsStatus.decode([
+            "dir": "/tmp/isolated", "enabled": false, "forcedDisabled": true, "active": false, "fileCount": 1,
+            "detectedGroups": ["windowsSymbol": false, "mtExtra": true, "euclid": false], "detectedFamilies": ["MT Extra"]
+        ]))
+        XCTAssertEqual(forced.forcedDisabled, true)
+        XCTAssertEqual(forced.badge, .disabled)
+        XCTAssertTrue(forced.detectedGroups.mtExtra)
+        XCTAssertTrue(forced.pickerFamilies.isEmpty)
+        XCTAssertNil(UserFontsStatus.decode(["error": "offline"]))
+    }
+
+    func testUserFontsSheetUsesLocalInstructionsInBothLanguages() {
+        let en = InterfaceLanguage.english
+        XCTAssertEqual(en.text("本地自备字体"), "Local Fonts")
+        XCTAssertEqual(en.text("启用本地自备字体"), "Enable local fonts")
+        XCTAssertEqual(en.text("已就绪"), "Ready")
+        XCTAssertEqual(en.text("导入字体文件…"), "Import Font Files…")
+        XCTAssertEqual(en.text("在访达中打开"), "Open in Finder")
+        XCTAssertEqual(en.text("清空…"), "Clear…")
+        XCTAssertNil(en.userFontsSkipped([]))
+        XCTAssertTrue(en.userFontsSkipped([["reason": "file-limit"]])?.contains("64") == true)
+        XCTAssertTrue(en.userFontsSkipped([["reason": "already-exists"]])?.contains("unchanged") == true)
+        XCTAssertTrue(en.text("Equation Lab 不内置也不分发任何商业字体（如 Windows Symbol、MT Extra、Euclid）。").contains("does not bundle or distribute"))
+        for language in [InterfaceLanguage.simplifiedChinese, .english] {
+            let guide = language.userFontGuide
+            XCTAssertEqual(guide.count, 3)
+            XCTAssertTrue(guide[0].contains("C:\\Windows\\Fonts\\"))
+            XCTAssertTrue(guide[1].contains("symbol.ttf"))
+            XCTAssertTrue(guide[1].contains("mtextra.ttf"))
+            XCTAssertTrue(guide[1].contains("euclid*.ttf"))
+            XCTAssertTrue(guide[2].contains(language.text("导入字体文件…")))
         }
-        XCTAssertEqual(installed.families, ["Euclid Symbol", "Euclid Math One", "Euclid Math Two", "MT Extra"])
-        let zh = InterfaceLanguage.simplifiedChinese.mathFontStatus(installed.families)
-        let en = InterfaceLanguage.english.mathFontStatus(installed.families)
-        XCTAssertTrue(zh.contains("已自动启用本机原版字体渲染"))
-        XCTAssertTrue(zh.contains("Euclid Math Two、MT Extra"))
-        XCTAssertTrue(en.contains("enabled automatically"))
-        XCTAssertTrue(en.contains("Euclid Math Two, MT Extra"))
-        XCTAssertEqual(requests, ["Euclid", "Euclid Symbol", "Euclid Math One", "Euclid Math Two", "MT Extra"])
+    }
+
+    func testUserFontsRefreshPickerWithoutRegisteringOrChangingTheValue() throws {
+        let family = "ELPrivateFamilyFixture"
+        let groups = ["windowsSymbol": false, "mtExtra": false, "euclid": false]
+        let imported = try XCTUnwrap(UserFontsStatus.decode([
+            "dir": "/tmp/isolated", "enabled": true, "active": true, "fileCount": 2,
+            "detectedGroups": groups, "detectedFamilies": [family, family.lowercased()]
+        ]))
+        XCTAssertEqual(imported.badge, .enabled(1))
+        let store = RenderStore<UserFontsStatus?>(nil)
+        let picker = FontFamilyPicker(value: .constant("Original"), placeholder: "", accessibilityLabel: "", userFonts: store)
+        let coordinator = picker.makeCoordinator()
+        let view = NSComboBox()
+        let count = coordinator.numberOfItems(in: view)
+        store.update(imported)
+        coordinator.updateFamilies(in: view)
+        XCTAssertEqual(coordinator.numberOfItems(in: view), count + 1)
+        XCTAssertEqual(coordinator.comboBox(view, completedString: family.lowercased()), family)
+        XCTAssertFalse(NSFontManager.shared.availableFontFamilies.contains(family))
+        store.update(try userFonts(enabled: false, imported: true))
+        coordinator.updateFamilies(in: view)
+        XCTAssertEqual(coordinator.numberOfItems(in: view), count)
+        XCTAssertNil(coordinator.comboBox(view, completedString: family))
+        XCTAssertEqual(coordinator.committedValue, "Original")
     }
 
     func testFontFamilyFieldRestoresBlankAndCommitsCanonicalFamilyOnce() throws {
@@ -94,7 +164,7 @@ final class WorkbenchInteractionTests: XCTestCase {
         var value = "Existing Word Font"
         var writes: [String] = []
         let picker = FontFamilyPicker(value: Binding(get: { value }, set: { value = $0; writes.append($0) }),
-                                     placeholder: "Font family", accessibilityLabel: "Font family")
+                                     placeholder: "Font family", accessibilityLabel: "Font family", userFonts: RenderStore(nil))
         let coordinator = picker.makeCoordinator()
         let comboBox = NSComboBox()
         let endEditing = Notification(name: NSControl.textDidEndEditingNotification, object: comboBox)
@@ -124,7 +194,7 @@ final class WorkbenchInteractionTests: XCTestCase {
         var invalid = false
         let picker = FontFamilyPicker(value: Binding(get: { value }, set: { value = $0 }),
                                       placeholder: "Font family", accessibilityLabel: "Font family",
-                                      invalidFamily: Binding(get: { invalid }, set: { invalid = $0 }))
+                                      invalidFamily: Binding(get: { invalid }, set: { invalid = $0 }), userFonts: RenderStore(nil))
         let coordinator = picker.makeCoordinator()
         let comboBox = NSComboBox()
         let endEditing = Notification(name: NSControl.textDidEndEditingNotification, object: comboBox)

@@ -128,8 +128,8 @@ enum SceneSizePreset: String, CaseIterable, Identifiable {
         return value
     }
 
-    static func matching(sizes: [EditorField], activeCustomPreset: UserPresetReference? = nil) -> SceneSizePreset? {
-        guard activeCustomPreset?.kind != .style, let current = currentFullPointSize(in: sizes) else { return nil }
+    static func matching(sizes: [EditorField], activeCustomPreset: UserPresetReference? = nil, matchesMathTypeFactory: Bool = false) -> SceneSizePreset? {
+        guard !matchesMathTypeFactory, activeCustomPreset?.kind != .style, let current = currentFullPointSize(in: sizes) else { return nil }
         return allCases.first { preset in
             preset.fullPointSize == current && preset.targetFields.allSatisfy { target in
                 guard let field = sizes.first(where: { $0.id == target.fieldID }), !field.disabled else { return false }
@@ -196,23 +196,6 @@ private struct InspectorFocusAnchor: NSViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
         proposal.replacingUnspecifiedDimensions()
-    }
-}
-
-struct MathFontStatus {
-    // Match the font helper's family check. CoreText can silently substitute
-    // a missing name, and the system Symbol face alone is not a MathType font.
-    static let local = MathFontStatus { name in
-        let font = CTFontCreateWithName(name as CFString, 1000, nil)
-        return CTFontCopyFamilyName(font) as String
-    }
-
-    let families: [String]
-
-    init(resolveFamily: (String) -> String) {
-        families = ["Euclid", "Euclid Symbol", "Euclid Math One", "Euclid Math Two", "MT Extra"].filter {
-            resolveFamily($0).caseInsensitiveCompare($0) == .orderedSame
-        }
     }
 }
 
@@ -390,9 +373,76 @@ struct FormatInspector: View {
         }
     }
 
+    private func mathTypeFactoryButton(compact: Bool) -> some View {
+        let matched = snapshot.matchesMathTypeFactory
+        let tint = Color.accentColor
+        return Button {
+            bridge.action("click", ["id": "desktop-factory-fonts"])
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                if compact {
+                    HStack(spacing: 7) {
+                        MathTypeBadgeIcon(size: 18, selected: matched)
+                        Text(t(matched ? "已对齐 MathType 原版" : "对齐 MathType 30 项原版间距"))
+                            .foregroundStyle(tint)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Spacer(minLength: 0)
+                        if matched {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(tint)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    if !matched {
+                        Text(t("同时应用原版字体和字号"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    HStack(alignment: .center, spacing: 8) {
+                        MathTypeBadgeIcon(size: 26, selected: matched)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 4) {
+                                Text(t("MathType 原版匹配"))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                Spacer(minLength: 0)
+                                HStack(spacing: 3) {
+                                    if matched { Image(systemName: "checkmark.circle.fill").accessibilityHidden(true) }
+                                    Text(verbatim: "Times+Symbol 12")
+                                }
+                                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                .fixedSize()
+                                .foregroundStyle(matched ? tint : Color.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(matched ? tint.opacity(0.13) : WorkbenchSurface.recessedFill(colorScheme), in: Capsule())
+                            }
+                            Text(t("字体、字号与 30 项间距一键对齐"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .font(.system(size: 11.5, weight: .semibold))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 7)
+        }
+        .buttonStyle(WorkbenchButtonStyle(selected: matched, surface: true, horizontalPadding: 8))
+        .disabled(!snapshot.canApplyMathTypeFactory)
+        .accessibilityAddTraits(matched ? .isSelected : [])
+        .help(t("字体、字号与 30 项间距一键对齐"))
+    }
+
     @ViewBuilder
     private var sceneSizePresetSection: some View {
-        let matchedPreset = SceneSizePreset.matching(sizes: snapshot.sizes, activeCustomPreset: snapshot.activeCustomPreset)
+        let matchedPreset = SceneSizePreset.matching(
+            sizes: snapshot.sizes,
+            activeCustomPreset: snapshot.activeCustomPreset,
+            matchesMathTypeFactory: snapshot.matchesMathTypeFactory
+        )
         let showPowerPointHint = SceneSizePreset.shouldShowPowerPointSizeHint(
             effectiveHost: snapshot.effectiveOfficeHost,
             sizes: snapshot.sizes,
@@ -401,6 +451,7 @@ struct FormatInspector: View {
         let coralTint = WorkbenchIconPalette.color(for: .presetSlide, colorScheme: colorScheme)
 
         InspectorSection("场景字号预设", icon: "textformat.size.larger", tint: .accentColor, language: snapshot.language) {
+            mathTypeFactoryButton(compact: false)
             activePresetBadge(.style)
             if showPowerPointHint {
                 let bannerShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
@@ -554,10 +605,8 @@ struct FormatInspector: View {
                 Text(t("每类字体与字形写入原生公式设置。"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                Text(verbatim: snapshot.language.mathFontStatus(MathFontStatus.local.families))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                UserFontsButton(bridge: bridge, store: bridge.userFonts, language: snapshot.language)
+                    .disabled(snapshot.busy)
             }
 
             InspectorSection("标准字号", icon: "textformat.size", tint: .blue, language: snapshot.language) {
@@ -589,6 +638,7 @@ struct FormatInspector: View {
     private var spacingSections: some View {
         Group {
             InspectorSection("原生间距", icon: "arrow.left.and.right", tint: .teal, lazy: true, language: snapshot.language) {
+                mathTypeFactoryButton(compact: true)
                 activePresetBadge(.layout)
                 Text(t("30 项原版间距可分别定义；预览尚未完全复现所有间距。"))
                     .font(.caption)
@@ -826,6 +876,25 @@ struct FormatInspector: View {
     }
 }
 
+struct MathTypeFactoryCommand: View {
+    let bridge: DesktopBridge
+    let snapshot: EditorActionSnapshot
+
+    var body: some View {
+        let title = snapshot.language.text("MathType 原版匹配") + " (Times+Symbol 12)"
+        Button {
+            bridge.action("click", ["id": "desktop-factory-fonts"])
+        } label: {
+            if snapshot.matchesMathTypeFactory {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
+        }
+        .disabled(!snapshot.canFactoryReset || snapshot.busy)
+    }
+}
+
 // Only the original default commands depend on per-edit validation. Keep
 // their subscription out of the menu that renders up to 100 custom names.
 private struct InspectorDefaultCommands: View {
@@ -834,8 +903,7 @@ private struct InspectorDefaultCommands: View {
 
     var body: some View {
         let snapshot = store.snapshot
-        Button(snapshot.language.text("恢复 MathType 默认")) { bridge.action("click", ["id": "desktop-factory-fonts"]) }
-            .disabled(!snapshot.canFactoryReset)
+        MathTypeFactoryCommand(bridge: bridge, snapshot: snapshot)
         Button(snapshot.language.text("恢复此公式原始设置")) { bridge.action("click", ["id": "desktop-reset-fonts"]) }
         Button(snapshot.language.text("设为新公式默认")) { bridge.action("click", ["id": "desktop-default-fonts"]) }
             .disabled(!snapshot.valid)
@@ -1441,7 +1509,7 @@ private struct SelectionDialog: View {
             if dialog == .font {
                 Text(bridge.t("选中字符样式")).font(.headline)
                 FontFamilyPicker(value: $family, placeholder: bridge.t("选择字体或输入名称搜索"),
-                                 accessibilityLabel: bridge.t("字体名称"), invalidFamily: $invalidFamily).frame(height: 28)
+                                 accessibilityLabel: bridge.t("字体名称"), invalidFamily: $invalidFamily, userFonts: bridge.userFonts).frame(height: 28)
                 Picker(bridge.t("样式"), selection: $bits) {
                     ForEach(EquationSelectionStyle.faces.indices, id: \.self) { index in
                         Text(bridge.t(EquationSelectionStyle.faces[index].titleKey)).tag(index)
@@ -1516,7 +1584,7 @@ private struct FontEditorRow: View, Equatable {
                 value: bridge.fieldBinding(field.id, fallback: field.value),
                 placeholder: language.text("选择字体或输入名称搜索"),
                 accessibilityLabel: language.text(field.label) + " · " + language.text("字体名称"),
-                invalidFamily: $invalidFamily
+                invalidFamily: $invalidFamily, userFonts: bridge.userFonts
             )
             .frame(height: 28)
             .onChange(of: field) { _, _ in invalidFamily = false }

@@ -32,18 +32,28 @@ AI & Agent Integration Hub: one-click Skill sync across 5 clients, headless `equ
 
 Export Equation Graphic (`⌥⌘E`): vector PDF / SVG / EPS and up to 1200 DPI PNG / TIFF / JPEG with transparent/white backdrop and compact bounds.
 
-## 同文档 12 pt 真机三方实拍对比 · Same-document 12 pt layout comparison
+## 同文档 12 pt 真机实拍对比（v0.9.4）· Same-document 12 pt layout comparison (v0.9.4)
 
-![同文档 12 pt 真机三方实拍对比（0.9.3）](word-comparison-0.9.3.png)
+![同文档 12 pt 真机三方实拍对比（v0.9.4 纯开源模式）](word-comparison-0.9.4.png)
 
-同文档 12 pt Word 原生 PDF（300 DPI）实拍对比（`v0.9.3`）：左为 Word 原生公式（OMML · Cambria Math），中为 Windows 原版 MathType 7.8（WMF+OLE），右为 Equation Lab v0.9.3（对齐 MathType 7.8 间距表、对称等号间距与 STIXTwoMath 直立光学积分号，底层标准 `Equation.DSMT4` 原生对象，可发给 Windows MathType 双击继续编辑）。
+公开版默认纯开源渲染（零商业字体，Word 原生 PDF 300 DPI，6 类常见与复合公式）：左为 Word 原生公式（OMML · Cambria Math），中为真实 Windows Word 16 + MathType 7.8 使用原厂 `Times+Symbol 12.eqp` 全新新建并直接传回 macOS 的原生 WMF+OLE，右为 Equation Lab v0.9.4 使用内置「MathType 原版匹配（Times+Symbol 12）」预设生成，采用 WMF 校准的 11 点楔形根号与围栏/间距规则，6 类公式宽高误差均在 `0.20 pt` 以内。
 
-Same-document 12 pt Word native PDF (300 DPI) comparison (`v0.9.3`): Word native OMML (Cambria Math) on the left, Windows MathType 7.8 (WMF+OLE) in the middle, and Equation Lab v0.9.3 on the right (aligned MathType 7.8 spacing tables, symmetric equals spacing, and bundled STIXTwoMath upright optical integrals; standard `Equation.DSMT4` native objects editable in Windows MathType).
+Public open-source default (zero commercial fonts, Word native PDF at 300 DPI across 6 equations): Word native OMML (Cambria Math) on the left, freshly created Windows Word 16 + MathType 7.8 (`Times+Symbol 12.eqp`) WMF+OLE transferred untouched to macOS in the middle, and Equation Lab v0.9.4 using its built-in MathType 7.8 Match preset with WMF-calibrated wedge radicals and fence/spacing rules on the right (all 6 equations within `0.20 pt`).
+
+![同文档 12 pt 真机四方实拍对比（v0.9.4 含本地自备原版字体）](word-comparison-4way-0.9.4.png)
+
+同文档 12 pt 四方对比：额外加入第 4 列展示用户在本地 `UserFonts` 目录进程隔离导入本人已授权 Windows 字体后的渲染效果（原生 `SymbolMT` 积分号、拼装括号与 `1/3` GDI 人工斜体切变，不安装到 macOS 系统字体册）。
+
+Same-document 12 pt 4-way comparison adding a 4th column showing optional process-isolated local user-supplied Windows fonts (native `SymbolMT` integrals, built-up fences, and `1/3` GDI italic shear without touching macOS Font Book).
 
 [下载演示所用的 30 公式 Word 文档](../examples/equation-lab-30-formulas.docx) · [PDF](../examples/equation-lab-30-formulas.pdf)
 
 <details>
 <summary>旧版截图与视频 · Earlier screenshots and video</summary>
+
+## Equation Lab 0.9.3 · build 130
+
+![同文档 12 pt 真机三方实拍对比（0.9.3）](word-comparison-0.9.3.png)
 
 ## Equation Lab 0.8.3 · build 121
 

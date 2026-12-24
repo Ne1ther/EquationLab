@@ -12,6 +12,7 @@ export class ByteCache {
  }
  get bytes(){return this.#bytes;}
  get size(){return this.#entries.size;}
+ clear(){this.#entries.clear();this.#bytes=0;}
  has(key){return this.#entries.has(key);}
  peek(key){return this.#entries.get(key)?.value;}
  get(key){

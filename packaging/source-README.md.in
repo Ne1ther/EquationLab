@@ -9,18 +9,20 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.3"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.4"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-2f3437?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Office-Word%20%2B%20Optional%20PowerPoint-1f6feb?style=flat-square" alt="Word and optional PowerPoint for Mac">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.3/Equation-Lab-0.9.3.pkg"><strong>⬇ 下载 v0.9.3 安装包（build 130）</strong></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/Equation-Lab-0.9.4.pkg"><strong>⬇ 下载 v0.9.4 安装包（build 131）</strong></a>
+  &nbsp;·&nbsp;
+  <a href="#排版效果实拍对比">📐 实拍对比</a>
+  &nbsp;·&nbsp;
+  <a href="#本地自备原版字体不污染系统字体册">🔤 本地自备字体</a>
   &nbsp;·&nbsp;
   <a href="#搭配无头-climcp-server-与本地-ai-skill-使用">⌨ 无头 CLI / MCP</a>
-  &nbsp;·&nbsp;
-  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4">▶ 29 秒演示</a>
   &nbsp;·&nbsp;
   <a href="docs/examples/equation-lab-30-formulas.docx">30 公式示例</a>
   &nbsp;·&nbsp;
@@ -32,26 +34,26 @@
 </p>
 
 <p align="center">
-  <img src="docs/preview/workbench-0.9.0.png" alt="Equation Lab 0.9.0 深色模式工作台：横纹字标、双色组件库图标、2×2 场景字号预设、底部 4 模式视图切换与 30 公式实时侧栏" width="100%">
+  <img src="docs/preview/workbench-0.9.0.png" alt="Equation Lab 深色模式工作台：横纹字标、双色组件库图标、场景字号预设、底部 4 模式视图切换与 30 公式实时侧栏" width="100%">
 </p>
 
 > [!NOTE]
-> 适用 **Apple Silicon（M 系列）Mac，macOS 14 及以上**，联动需要**桌面版 Word / PowerPoint for Mac**。安装包内置 App、Word 插件、可选 PowerPoint 插件、字体与运行时，无需另装 MathType。**默认安装包只装 App 和 Word 插件，PowerPoint 插件需在 App 内确认权限与风险后按需开启。**
+> 适用 **Apple Silicon（M 系列）Mac，macOS 14 及以上**，联动需要**桌面版 Word / PowerPoint for Mac**。安装包内置 App、Word 插件、可选 PowerPoint 插件、开源字体与运行时，无需另装 MathType。**默认安装包只装 App 和 Word 插件，PowerPoint 插件需在 App 内确认权限与风险后按需开启。**
 
 > [!TIP]
-> **v0.9.3 亮点（感谢 [@TonyHu0117](https://github.com/TonyHu0117) 提供的社区思路）**：在 macOS Word 里双击修改 Windows MathType 原稿公式（如局部标色、改字或调整结构）再写回，可稳稳守住原公式的字体、字号与排版结构不再走样（已有公式默认沿用自身字体，新建默认 `Times New Roman`）；同时新增**全局 12 类样式支持任意已安装 macOS 字体**、**纯原生命名自定义样式/排版预设**（支持导入导出 JSON 预设包、一键批量应用到 Word 副本与 CLI `--preset` 复用），以及更贴合的上/下标选区上色与虚线定位框。查看 [完整更新记录](docs/releases.md)。
+> **v0.9.4 核心升级**：对照真实 Windows Word 16 + MathType 7.8 原始 WMF 矢量记录完成**符号与排版深度像素对齐**——新增内置 **「MathType 原版匹配（Times+Symbol 12）」** 一键全量预设、11 点楔形根号轮廓、精准伸缩围栏与矩阵间距、以及 Word 原地编辑尺寸保真修复（实测 112 条真机论文公式 **112/112 误差 ≤ 2.2 pt**，6 条全新 Windows 样本 **6/6 误差 ≤ 0.20 pt**）；同时新增**进程隔离「本地自备字体」管理面板与热重载**（软件不内置不分发商业字体，但支持你安全导入本人授权的 Windows 字体且零污染 macOS 系统字体册）。查看 [完整更新记录](docs/releases.md)。
 
 ---
 
 ## 一眼看懂：它能做什么
 
-做这个项目，是因为在 M 系列 Mac 的 Word 里没办法直接接着改以前用 MathType 写的论文公式。现在在 Word 里双击公式就能打开编辑器，改完直接写回原位置；也可以单独打开 App，用模板或 LaTeX 写公式并导出。
+做这个项目，是因为换到 M 系列 Mac 后，Word 里没办法直接接着改以前在 Windows 上用 MathType 写的论文公式。现在在 Word 里双击公式就能打开编辑器，改完直接写回原位，不再改坏原公式的字体、字号和尺寸；也可以单独打开 App，用模板或 LaTeX 写公式并导出高清图。
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>Word 原地编辑、本机字体预设 &amp; 6 格式图像导出</strong><br><br>
-      在 Word 顶部 <strong>Equation Lab</strong> 功能区插入行内、居中或左右编号公式，或直接<strong>双击已有 MathType 公式</strong>写回原位，默认忠实沿用原公式自身的字体、字号与排版；全局 12 类样式现已全面支持选用<strong>任意已安装 macOS 字体</strong>，并可将常用字体字号与 30 项间距保存为<strong>命名自定义预设</strong>一键复用或导入/导出。支持选中公式里任意单个字母或片段（含整段上/下标）独立切换正斜体、<strong>MathType 样式槽位</strong>（向量-矩阵 / 文本 / 函数 / 用户 1–2）、<strong>本机自定义字体</strong>、文字颜色及一键方框 / 删除线 / 向量箭头包裹，也提供 <strong>导出公式图像（⌥⌘E）</strong> 弹窗，一键导出 PDF、SVG、纯矢量 EPS、PNG、TIFF、JPEG（最高 1200 DPI）。内置开源 STIX Two Math 与系统字体排版，分式、根式、基线与间距表进一步贴齐 Windows MathType 7.8；可在 <strong>Office 插件</strong> 面板按需开启可选 <strong>PowerPoint 插件</strong>。<br><br>
+      <strong>Word 原地编辑、MathType 原版预设 &amp; 6 格式导出</strong><br><br>
+      在 Word 顶部 <strong>Equation Lab</strong> 功能区插入行内、居中或左右编号公式，或直接<strong>双击已有 MathType 公式</strong>原位编辑写回，完整沿用原公式自身的字体、字号、显示尺寸与排版结构。新增内置 <strong>MathType 原版匹配（Times+Symbol 12）</strong> 一键对齐 11 类样式、5 项字号与 30 项间距；全局 12 类样式支持选用<strong>任意已安装 macOS 字体</strong>，并可保存、导入/导出<strong>命名自定义预设</strong>。支持单字符/局部选区独立切换正斜体、<strong>MathType 样式槽位</strong>（向量-矩阵 / 文本 / 函数 / 用户 1–2）、本机自定义字体、选区颜色及方框 / 删除线 / 向量箭头包裹；按 <strong>⌥⌘E</strong> 可一键导出 PDF、SVG、纯矢量 EPS、PNG、TIFF、JPEG（最高 1200 DPI）。可在 <strong>Office 插件</strong> 面板按需开启可选 <strong>PowerPoint 插件</strong>。<br><br>
       <a href="docs/features.md">编辑与样式说明</a> · <a href="docs/draft-recovery.md">草稿恢复说明</a>
     </td>
     <td width="50%" valign="top">
@@ -67,7 +69,7 @@
     </td>
     <td width="50%" valign="top">
       <strong>无头 CLI、MCP Server 与本地 AI Skill</strong><br><br>
-      除了桌面 App，现在还提供独立无头命令行 <code>equationlab</code> 与标准 <code>stdio</code> <strong>MCP Server</strong>（Release 页面同步提供免装 GUI 的原生 / 便携无头包）。从工具栏 <strong>AI → AI 与 Agent 集成…</strong> 可一键安装或同步共享 Skill（<code>~/.agents/skills/equation-lab</code>）与生成 MCP 配置，让 Codex、Claude Code、Antigravity、DeepSeek Harness、WorkBuddy 等 Agent 直接检查、批改 <code>.docx</code>、盘点 <code>.pptx</code> 或批量导出公式图片。<br><br>
+      除了桌面 App，还提供独立无头命令行 <code>equationlab</code> 与标准 <code>stdio</code> <strong>MCP Server</strong>（Release 页面同步提供免装 GUI 的原生 / 便携无头包）。从工具栏 <strong>AI → AI 与 Agent 接入中心…</strong> 可一键安装 CLI、同步共享 Skill（<code>~/.agents/skills/equation-lab</code>）并复制 MCP 配置，让 Codex、Claude Code、Antigravity、DeepSeek Harness、WorkBuddy 等直接批改 <code>.docx</code>、盘点 <code>.pptx</code>、管理本地字体或批量导出图片。<br><br>
       <a href="skills/equation-lab/SKILL.md">Skill 说明</a> · <a href="skills/equation-lab/references/installing.md">客户端配置</a>
     </td>
   </tr>
@@ -75,39 +77,65 @@
 
 ---
 
-## 排版效果实拍对比（Word 原生公式 vs 原版 MathType vs Equation Lab）
+## 排版效果实拍对比
+
+下面两张对比图均来自**同一份 12 pt Word 文档**，经 Word for Mac 原生导出 300 DPI PDF 实拍（6 类常见与复合公式）。其中「Windows 原版 MathType 7.8」列直接在真实 Windows Word 16 + MathType 7.8（原厂 `Times+Symbol 12.eqp`）全新新建并原封不动传回 macOS；Equation Lab 使用内置 **「MathType 原版匹配（Times+Symbol 12）」** 预设生成，底层均为标准 `Equation.DSMT4` 原生对象。
+
+### 1. 开箱即用（公开版纯开源渲染，零商业字体）
 
 <p align="center">
-  <a href="docs/preview/word-comparison-0.9.3.png"><img src="docs/preview/word-comparison-0.9.3.png" alt="同文档 12 pt 真机三方对比：Word 原生公式 OMML (Cambria Math) vs Windows 原版 MathType 7.8 (WMF+OLE) vs Equation Lab v0.9.3" width="100%"></a><br>
-  <sub>同文档 12 pt 实拍（Word 原生 PDF 300 DPI）：左为 Word 原生公式（OMML · Cambria Math），中为 Windows 原版 MathType 7.8（WMF+OLE），右为 Equation Lab v0.9.3</sub>
+  <a href="docs/preview/word-comparison-0.9.4.png"><img src="docs/preview/word-comparison-0.9.4.png" alt="同文档 12 pt 真机三方对比：Word 原生 OMML vs Windows MathType 7.8 vs Equation Lab v0.9.4 纯开源模式" width="100%"></a><br>
+  <sub>公开版默认效果（不依赖任何商业字体）：内置开源 <strong>STIX Two Math</strong> + macOS 系统字体 + WMF 校准楔形根号与围栏/间距规则，6 类公式宽高与基线误差均在 <strong>0.20 pt</strong> 以内</sub>
 </p>
 
-- Word 自带公式走 **Cambria Math**，字重更粗、偏现代风格；原版 MathType 与 Equation Lab 遵循传统论文常见的 **Times New Roman + Symbol / STIX Two Math** 比例，底层写入的都是标准 `Equation.DSMT4` 原生对象，发给 Windows MathType 7.8 实测可正常双向打开并继续编辑。
-- **关于字体的实话实说**：想让 Mac 端字体跟原版 MathType **100% 完全一致是不太现实的**——原版 MathType 依赖的 Euclid、MT Extra 以及 Windows 商业字库受版权限制，开源项目没法直接打包分发。Equation Lab 会尽量把底层 MTEF 字体语义、字号与间距参数贴齐 Windows MathType 7.8，在 Mac 上默认用内置开源 **STIX Two Math** 与系统字体渲染（若你本机自行安装了原版 Euclid / MT Extra 字体，软件会自动识别并优先启用原厂字位直出），细微字形和间距仍会有差别；另外 Word for Mac 本地「另存为 PDF」会对 OLE 对象做光栅化，如果终稿需要纯矢量 PDF，建议改用微软云端导出或在 Windows Word 里导出（单条公式也可以直接用 App 里的 `⌥⌘E` 导出纯矢量 PDF / SVG / EPS）。
+### 2. 四方对照（含本地自备原版 Windows 字体）
+
+<p align="center">
+  <a href="docs/preview/word-comparison-4way-0.9.4.png"><img src="docs/preview/word-comparison-4way-0.9.4.png" alt="同文档 12 pt 真机四方对比：Word 原生 OMML vs Windows MathType 7.8 vs Equation Lab 纯开源 vs Equation Lab 自备原版字体" width="100%"></a><br>
+  <sub>四方同文档对比：从左到右为 Word 原生（OMML · Cambria Math）、Windows MathType 7.8 原版、Equation Lab 纯开源模式、以及用户本地自备 Windows 字体后的隔离渲染效果（原生 <code>SymbolMT</code> 积分号、拼装括号与 <code>1/3</code> GDI 斜体切变）</sub>
+</p>
+
+- 在 112 条真实论文 MathType 公式实测中，相对原版 Windows WMF `dxaOrig/dyaOrig` 尺寸，**纯开源模式**与**本地自备字体模式**双双达到 **112/112（100% ≤ 2.2 pt）**，≤ 1.2 pt 命中率分别达到 **76.8%（86/112）** 与 **84.8%（95/112）**。
+- 另外提醒：Word for Mac 本地「另存为 PDF」会对 OLE 对象做光栅化，如果终稿需要纯矢量 PDF，建议用微软云端导出或在 Windows Word 中导出（单条公式可直接用 App 的 `⌥⌘E` 导出纯矢量 PDF / SVG / EPS）。
+
+---
+
+## 本地自备原版字体（不污染系统字体册）
+
+先说清楚版权边界：**Equation Lab 是开源项目，安装包与代码仓库绝不内置也不分发任何商业字体**（包括 Windows `Symbol`、`MT Extra`、`Euclid` 系列等）。
+
+如果你手头原本就有**本人已授权的 Windows 电脑**，又希望 Mac 上连积分号 `∫`、求和 `∑`、拼装括号和 `Euclid` 字形都尽可能贴近 Windows 原版，v0.9.4 提供了**进程隔离的「本地自备字体」入口**：
+
+1. **为什么不会和 macOS 冲突**：macOS 自带受保护的系统版 `Symbol.ttf`，直接装进「字体册」往往会冲突或被系统忽略。Equation Lab 仅在渲染子进程内部从 `~/Library/Application Support/Equation Lab/UserFonts/` 加载字体，**绝不安装到系统字体册，也不影响其他软件**；写回 Word 的底层 MTEF 字体名保持标准 MathType 规范，发回 Windows 无缝互开。
+2. **三步导入，热重载免重启**：
+   - 从你本人已授权的 Windows 电脑打开 `C:\Windows\Fonts\`；
+   - 复制 `symbol.ttf`、`mtextra.ttf` 以及可选的 `euclid*.ttf` 到 Mac；
+   - 打开 Equation Lab 右侧 **样式 → 字体与样式 → 本地自备字体**，点击 **「导入字体文件…」** 选中导入即可**立即热重载生效**（面板里只有一个总开关，随时关闭就能瞬切回纯开源模式，不需要重启软件）。
+3. **命令行同样支持**：可通过 `equationlab fonts status / import / enable / disable / clear` 管理，或在任意渲染命令后加 `--no-user-fonts` 临时切回纯开源模式。
 
 ---
 
 ## 界面与演示
 
 <p align="center">
-  <a href="docs/preview/workbench-light-0.9.0.png"><img src="docs/preview/workbench-light-0.9.0.png" alt="Equation Lab 0.9.0 浅色模式工作台与新版文档面板" width="100%"></a><br>
+  <a href="docs/preview/workbench-light-0.9.0.png"><img src="docs/preview/workbench-light-0.9.0.png" alt="Equation Lab 浅色模式工作台与文档编排面板" width="100%"></a><br>
   <sub><strong>浅色模式工作台 &amp; 文档编排面板</strong> · 支持跟随系统 / 浅色 / 深色三态外观，右侧集成公式编号、行内紧凑防撑行与批量文档工具</sub>
 </p>
 
 <table>
   <tr>
     <td width="50%" valign="top" align="center">
-      <a href="docs/preview/word-ribbon-0.9.0.png"><img src="docs/preview/word-ribbon-0.9.0.png" alt="Equation Lab 0.9.0 在 Word for Mac 中的 Kubai 线性双色功能区" width="100%"></a><br>
-      <sub><strong>Word for Mac 功能区（新版 Kubai 线性双色）</strong> · 7 大 13 小齐整排版，插入公式、交叉引用与一键更新编号</sub>
+      <a href="docs/preview/word-ribbon-0.9.0.png"><img src="docs/preview/word-ribbon-0.9.0.png" alt="Equation Lab 在 Word for Mac 中的 Kubai 线性双色功能区" width="100%"></a><br>
+      <sub><strong>Word for Mac 功能区（Kubai 线性双色）</strong> · 7 大 13 小齐整排版，插入公式、交叉引用与一键更新编号</sub>
     </td>
     <td width="50%" valign="top" align="center">
-      <a href="docs/preview/ai-integration-0.9.0.png"><img src="docs/preview/ai-integration-0.9.0.png" alt="Equation Lab 0.9.0 AI 与 Agent 接入中心" width="100%"></a><br>
+      <a href="docs/preview/ai-integration-0.9.0.png"><img src="docs/preview/ai-integration-0.9.0.png" alt="Equation Lab AI 与 Agent 接入中心" width="100%"></a><br>
       <sub><strong>AI 与 Agent 接入中心</strong> · 一键同步 5 家客户端 Skill、安装无头 CLI 与复制标准 MCP 配置</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top" align="center">
-      <a href="docs/preview/export-image-0.9.0.png"><img src="docs/preview/export-image-0.9.0.png" alt="Equation Lab 0.9.0 导出公式图像弹窗（6 格式）" width="100%"></a><br>
+      <a href="docs/preview/export-image-0.9.0.png"><img src="docs/preview/export-image-0.9.0.png" alt="Equation Lab 导出公式图像弹窗（6 格式）" width="100%"></a><br>
       <sub><strong>导出公式图像（⌥⌘E）</strong> · 矢量 PDF / SVG / EPS 与高分 PNG / TIFF / JPEG，支持透明底与紧凑边框</sub>
     </td>
     <td width="50%" valign="top" align="center">
@@ -118,7 +146,7 @@
 </table>
 
 <p align="center">
-  <a href="docs/preview/README.md">查看更多实际截图（v0.9.0 全套、三方实拍对比、模板库、字母库、历史版本）→</a>
+  <a href="docs/preview/README.md">查看更多实际截图（三方/四方实拍对比、工作台、模板库、字母库、历史版本）→</a>
 </p>
 
 ---
@@ -126,7 +154,7 @@
 ## 快速上手
 
 1. 保存正在写的文档，完全退出 **Word** 和 **Equation Lab**。
-2. 从 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases) 下载 `Equation-Lab-0.9.3.pkg`（可对照同版本 `SHA256SUMS.txt` 核对校验和）并双击安装。如只需命令行批处理或接 AI / MCP，也可以在同页面下载独立的无头版压缩包。
+2. 从 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.4) 下载 `Equation-Lab-0.9.4.pkg`（可对照同版本 `SHA256SUMS.txt` 核对校验和）并双击安装。如只需命令行批处理或接 AI / MCP，也可以在同页面下载独立的无头版压缩包。
 3. 先打开 **Equation Lab**，按提示授予 Office 文件夹访问权限并完成 **安装 / 更新 Word 插件**。
 4. 重新打开 **Word**，顶部即出现 **Equation Lab** 功能区，可直接插入或双击编辑已有 MathType 公式。如需搭配 **PowerPoint**，可在右上角 **Office 插件** 面板阅读权限与风险说明后按需单独开启（详见 [安装与排查](docs/install.md)）。
 
@@ -137,24 +165,25 @@
 
 ## 搭配无头 CLI、MCP Server 与本地 AI Skill 使用
 
-无头命令行 `equationlab` 与标准 `stdio` **MCP Server** 随桌面 App 内置，也同步托管在 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.3) 的独立压缩包里，无需打开桌面窗口即可批量处理已保存的 `.docx` / `.pptx` 或导出 6 种格式公式图片：
+无头命令行 `equationlab` 与标准 `stdio` **MCP Server** 随桌面 App 内置，也同步托管在 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.4) 的独立压缩包里，无需打开桌面窗口即可批量处理已保存的 `.docx` / `.pptx` 或导出 6 种格式公式图片：
 
 - **已装桌面版（最省事）**：在工具栏打开 **AI → AI 与 Agent 接入中心…**，一键安装 `~/.local/bin/equationlab`、同步共享 Skill（`~/.agents/skills/equation-lab`）并复制各客户端 MCP 配置。
 - **免装 GUI 独立下载（托管于 GitHub Releases，需 Node.js 24+）**：
-  - [⬇ macOS Apple Silicon 原生无头包（含原生渲染与 6 格式导出）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.3/equation-lab-headless-0.9.3-darwin-arm64.tar.gz)
-  - [⬇ 跨平台便携无头包（Linux / Windows / CI 检查与批改）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.3/equation-lab-headless-0.9.3-portable.tar.gz)
+  - [⬇ macOS Apple Silicon 原生无头包（含原生渲染与 6 格式导出）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/equation-lab-headless-0.9.4-darwin-arm64.tar.gz)
+  - [⬇ 跨平台便携无头包（Linux / Windows / CI 检查与批改）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/equation-lab-headless-0.9.4-portable.tar.gz)
 
 ```sh
 # 1. 下载并解压 macOS 原生无头包（跨平台请换成 portable.tar.gz）
 mkdir -p ~/.local/share/equationlab ~/.local/bin
-curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.3/equation-lab-headless-0.9.3-darwin-arm64.tar.gz \
+curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/equation-lab-headless-0.9.4-darwin-arm64.tar.gz \
   | tar -xz --strip-components=1 -C ~/.local/share/equationlab
 ln -sf ~/.local/share/equationlab/bin/equationlab ~/.local/bin/equationlab
 
-# 2. 自检、查看文档公式、批量统一字号并瘦身行内公式，或启动 stdio MCP Server
+# 2. 自检、按 MathType 原版预设创建/排版文档、管理本地字体，或启动 stdio MCP Server
 equationlab doctor
 equationlab inspect paper.docx --summary
-equationlab format paper.docx --preset gb-thesis --compact-inline --out paper-12pt.docx
+equationlab format paper.docx --preset mathtype --compact-inline --out paper-mt.docx
+equationlab fonts status
 equationlab mcp
 ```
 
@@ -170,7 +199,7 @@ equationlab mcp
 **试一句：**
 
 ```text
-请用 equation-lab 检查 /path/to/paper.docx 的公式、编号和交叉引用，把全部公式字号统一成 12 pt，结果另存为新副本。
+请用 equation-lab 检查 /path/to/paper.docx 的公式、编号和交叉引用，把全部公式按 MathType 原版 12 pt 统一排版，结果另存为新副本。
 ```
 
 更多命令与参数见 [Skill 说明](skills/equation-lab/SKILL.md) 和 [客户端配置](skills/equation-lab/references/installing.md)。

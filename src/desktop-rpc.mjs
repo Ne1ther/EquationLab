@@ -200,6 +200,7 @@ async function verifyWordThumbnailSession(payload,expected=null){
 // A thumbnail is identified by ALL native bytes, including fonts, sizes,
 // spacing and rulers. Never reuse Word's stale image or cache document paths.
 const thumbnailCache=new ByteCache(256,8_000_000);
+let fontRevision=0;
 const backgroundThumbnailJobs=new Map();
 function cacheThumbnail(key,image){
  thumbnailCache.set(key,image,2*image.length);
@@ -209,7 +210,9 @@ function canRenderProtectedThumbnail(object){
  return !!object.previewLatex&&['native-extension','native-layout'].includes(object.previewIssue?.code);
 }
 async function renderNativeThumbnail(object){
+ const revision=fontRevision;
  const {png}=await renderNative(object.ole,{...thumbnailSize,allowUnknownExtensions:object.previewIssue?.code==='native-extension'});
+ if(revision!==fontRevision)throw abortedThumbnailError();
  return cacheThumbnail(object.nativeSha256,previewDataUrl(png));
 }
 async function checkedStoredThumbnail(object,sourceSha256){
@@ -341,6 +344,17 @@ export async function desktopRequest(request,execution={}) {
   return {ok:true,warmed:true};
  }
  if(action==='cancelRender')return {cancelled:execution.cancel?.(payload.requestId)??false};
+ if(['userFontsStatus','userFontsSetEnabled','userFontsImport','userFontsClear'].includes(action)){
+  const fonts=await import('./user-fonts.mjs');
+  if(action==='userFontsStatus')return fonts.inspectUserFonts();
+  const result=action==='userFontsImport'?await fonts.importUserFontFiles(payload.paths):
+   action==='userFontsSetEnabled'?await fonts.setUserFontsEnabled(payload.enabled):await fonts.clearUserFonts();
+  const {reloadNativeFontRenderer}=await import('./font-renderer.mjs');
+  fontRevision++;
+  thumbnailCache.clear();
+  await Promise.all([reloadNativeFontRenderer(),fonts.notifyFontReload()]);
+  return result;
+ }
  if(['userPresetsList','userPresetsSave','userPresetsDelete','userPresetsImport','userPresetsExport'].includes(action)){
   return (await import('./user-presets.mjs')).userPresetsRequest(action,payload);
  }
@@ -610,6 +624,7 @@ export async function desktopRequest(request,execution={}) {
   try{submittedNative=editedNative.toString('base64');nativeSha256=hash(editedNative);}finally{editedNative.fill(0);}
   if(existingNumberOnly&&submittedNative!==session.native)throw Error('仅改编号时不能修改公式内容');
   async function prepareCompletion(document){
+   const revision=fontRevision;
    const needsThumbnail=session.acknowledgement===true&&(!!document?.identity||session.host==='powerpoint')&&!thumbnailCache.has(nativeSha256);
    let png,preview,binding;
    if(existingNumberOnly){
@@ -628,7 +643,7 @@ export async function desktopRequest(request,execution={}) {
     const compactInline=session.host!=='powerpoint'&&!numbering&&await (await import('./document.mjs')).compactInlineForEdit(layoutObject,payload.compactInline);
     ({png,...preview}=await nativePdf(ole,{forWord:true,wordLayout,compactInline,thumbnail:needsThumbnail?thumbnailSize:undefined}));
    }
-   if(png)cacheThumbnail(nativeSha256,previewDataUrl(png));
+   if(png&&revision===fontRevision)cacheThumbnail(nativeSha256,previewDataUrl(png));
    return {ticket:payload.ticket,session:session.session,native:submittedNative,...preview,...binding,...target?{target}:{},...numbering?{numbering}:{}};
   }
   const completion=await prepareCompletion(session.document);

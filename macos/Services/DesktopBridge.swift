@@ -131,6 +131,9 @@ final class SidebarRenderStore: ObservableObject {
 }
 
 struct InspectorRenderSnapshot: Equatable {
+    var canFactoryReset = false
+    var matchesMathTypeFactory = false
+    var canApplyMathTypeFactory: Bool { !readOnly && !busy && canFactoryReset }
     var userPresets = UserPresetCatalog()
     var activeCustomPreset: UserPresetReference?
     var fonts: [EditorField] = []
@@ -162,6 +165,8 @@ struct InspectorRenderSnapshot: Equatable {
     var installationRunning = false
 
     static func == (lhs: InspectorRenderSnapshot, rhs: InspectorRenderSnapshot) -> Bool {
+        lhs.canFactoryReset == rhs.canFactoryReset &&
+        lhs.matchesMathTypeFactory == rhs.matchesMathTypeFactory &&
         lhs.activeCustomPreset == rhs.activeCustomPreset &&
         lhs.userPresets == rhs.userPresets &&
         lhs.fontRole == rhs.fontRole &&
@@ -273,6 +278,7 @@ struct EditorActionSnapshot: Equatable {
     var canExport = false
     var busy = false
     var canFactoryReset = false
+    var matchesMathTypeFactory = false
     var wordSessionActive = false
     var language: InterfaceLanguage = .system
 }
@@ -465,6 +471,9 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     var updateInstallInputSuspended = false
     let sidebarStore = SidebarRenderStore()
     let inspectorStore = InspectorRenderStore()
+    let userFonts = RenderStore<UserFontsStatus?>(nil)
+    private var userFontsRequest: UUID?
+    private var approvedFontChange: (action: String, payload: [String: Any])?
     let selectionStyleStore = SelectionStyleStore()
     let editorActionStore = EditorActionStore()
     let statusStore = RenderStore(StatusSnapshot(WorkbenchState()))
@@ -550,6 +559,8 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             return disabled
         }
         inspectorStore.updateIfNeeded(InspectorRenderSnapshot(
+            canFactoryReset: state.canFactoryReset,
+            matchesMathTypeFactory: state.matchesMathTypeFactory,
             userPresets: state.userPresets,
             activeCustomPreset: state.activeCustomPreset,
             fonts: editorFields(state.fonts),
@@ -620,7 +631,8 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             valid: state.valid,
             canExport: state.canExport,
             busy: state.busy,
-            canFactoryReset: state.canFactoryReset,
+            canFactoryReset: state.canFactoryReset && !state.readOnly,
+            matchesMathTypeFactory: state.matchesMathTypeFactory,
             wordSessionActive: wordSessionActive,
             language: language
         ))
@@ -1645,6 +1657,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         (webView as? EquationWKWebView)?.syncAppearance(override: appearance.nsAppearance)
         syncInterfaceLanguage(); deliverWordSession()
         if refreshWordDocumentAfterLoad { refreshVisibleWordDocumentIfNeeded() }
+        userFontsAction("userFontsStatus")
     }
     struct ThumbnailTarget: Hashable {
         let index: Int
@@ -1846,6 +1859,41 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             completion?((try? result.get()) as? [String: Any])
         }
     }
+    func userFontsAction(_ name: String, _ payload: [String: Any] = [:], completion: ((String?) -> Void)? = nil) {
+        let failure = t("未能更新本地字体，请检查文件和文件夹权限后重试。")
+        guard editorReady, approvedFontChange == nil else { completion?(failure); return }
+        let request = UUID()
+        userFontsRequest = request
+        if name != "userFontsStatus" { approvedFontChange = (name, payload) }
+        action(name, payload) { [weak self] result in
+            guard let self, request == self.userFontsRequest else { completion?(nil); return }
+            self.approvedFontChange = nil
+            guard let result, let status = UserFontsStatus.decode(result) else { completion?(failure); return }
+            self.userFonts.update(status)
+            completion?(self.language.userFontsSkipped(result["skipped"] as? [[String: Any]] ?? []))
+        }
+    }
+
+    func chooseUserFontFiles(completion: @escaping ([String]) -> Void) {
+        guard !filePanelPending else { completion([]); return }
+        let panel = NSOpenPanel()
+        panel.title = t("导入字体文件…")
+        panel.allowedContentTypes = ["ttf", "otf", "ttc"].compactMap { UTType(filenameExtension: $0) }
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.resolvesAliases = false
+        filePanelPending = true
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            self?.filePanelPending = false
+            completion(response == .OK ? panel.urls.map(\.path) : [])
+        }
+        if let window = editorWindow?.attachedSheet ?? editorWindow {
+            panel.beginSheetModal(for: window, completionHandler: finish)
+        } else {
+            panel.begin(completionHandler: finish)
+        }
+    }
+
     func previewNumbering(_ pattern: String, chapter: Int, section: Int, equation: Int, completion: @escaping (String?) -> Void) {
         guard let root = Bundle.main.resourceURL?.appendingPathComponent("engine"), let node = bundledNodeURL() else { completion(nil); return }
         engine.request(id: UUID().uuidString, action: "numberingPreview", payload: ["pattern": pattern, "values": ["chapter": chapter, "section": section, "equation": equation]], node: node, root: root) { result in
@@ -1934,6 +1982,25 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         }
         guard let id = body["id"] as? String else { return }
         var payload = body["payload"] as? [String: Any] ?? [:]
+        if action.hasPrefix("userFonts") {
+            guard message.webView === webView, message.frameInfo.isMainFrame,
+                  message.frameInfo.request.url?.isFileURL == true else {
+                reply(id, ["ok": false, "cancelled": true], to: message)
+                return
+            }
+            // Only a native selection, switch or confirmed clear can grant a
+            // single change. Never accept arbitrary import paths from WebKit.
+            if action != "userFontsStatus" {
+                guard let approvedFontChange, approvedFontChange.action == action else {
+                    reply(id, ["ok": false, "cancelled": true], to: message)
+                    return
+                }
+                self.approvedFontChange = nil
+                payload = approvedFontChange.payload
+            } else {
+                payload = [:]
+            }
+        }
         if action.hasPrefix("userPresets") {
             guard message.webView === webView, message.frameInfo.isMainFrame,
                   message.frameInfo.request.url?.isFileURL == true else {

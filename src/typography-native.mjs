@@ -21,6 +21,7 @@ const mathEncodings=new Map([
  ['euclid math one','EuclidMath1'],['euclid math two','EuclidMath2']
 ]);
 let systemFonts;
+export function resetSystemTypographyFonts(){systemFonts=undefined;}
 export function setSystemTypographyFonts(names){
  const fonts=new Map();
  for(const name of names)if(validTypographyFontName(name))fonts.set(fontKey(name),name);

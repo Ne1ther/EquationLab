@@ -16,7 +16,7 @@ struct UserPresetNameCheck {
             }
         }) {
             issue = "名称限 1–80 个字符，不能含控制字符。"
-        } else if ["gb-thesis", "cjk-5", "ieee", "ppt"].contains(key) || SceneSizePreset.allCases.contains(where: {
+        } else if ["mathtype", "mathtype 原版", "mathtype 7.8", "gb-thesis", "cjk-5", "ieee", "ppt"].contains(key) || SceneSizePreset.allCases.contains(where: {
             $0.titleKey.lowercased() == key || $0.title(english: true).lowercased() == key
         }) {
             issue = "此名称已用于内置预设，请换一个名称。"

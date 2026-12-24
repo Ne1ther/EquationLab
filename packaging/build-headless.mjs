@@ -33,7 +33,7 @@ const engineFiles = [
   'native-spacing-tables.json', 'native-template-pieces.json', 'native-text-fonts.mjs', 'native.mjs',
   'new-formula.mjs', 'outline-clearance.mjs', 'ppt-document.mjs', 'preview-images.mjs', 'public-latex.mjs',
   'radical-contour.mjs', 'render-context.mjs', 'resources/ole-template.json', 'stix-fences.json', 'stix-integrals.json',
-  'template-catalog.json', 'typography-native.mjs', 'user-presets.mjs', 'vector-eps.mjs', 'vector-pdf.mjs', 'version.mjs', 'word-preview.mjs'
+  'template-catalog.json', 'typography-native.mjs', 'user-fonts.mjs', 'user-presets.mjs', 'vector-eps.mjs', 'vector-pdf.mjs', 'version.mjs', 'word-preview.mjs'
 ];
 
 async function installHelper(stage) {

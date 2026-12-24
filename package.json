@@ -1,13 +1,13 @@
 {
   "name": "equationlab",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "private": true,
   "type": "module",
   "bin": {
     "equationlab": "./bin/equationlab"
   },
   "scripts": {
-    "test": "node --test tests/*.test.mjs",
+    "test": "node --import ./tests/helpers/isolate-user-fonts.mjs --test tests/*.test.mjs",
     "demo": "node src/cli.mjs demo",
     "start": "node src/server.mjs"
   },

@@ -11,6 +11,8 @@ import {hash} from '../src/document.mjs';
 import {makeNewOle} from '../src/new-formula.mjs';
 import {renderNative,nativePdf} from '../src/font-renderer.mjs';
 import {outlineCommands,vectorInkBounds,vectorPdfRequest} from '../src/vector-pdf.mjs';
+import {fontMetricsBinary} from '../src/native-text-fonts.mjs';
+import {euclidOne,euclidTwo,mtExtra,windowsSymbol} from './helpers/math-font-profile.mjs';
 
 test('Replacement operators and parametric marks render as SVG and vector PDF without changing native data',async()=>{
  const samples=[String.raw`\coprod_i^n x_i+\bigcap_i^n A_i+\bigcup_i^n B_i`,
@@ -42,7 +44,18 @@ async function checkPaintedCapitals(image,boxes,[x,,width],label){
  }
 }
 
-test('All 52 regular math capitals share their TeX outlines across SVG, PNG and Word vector PDF',async t=>{
+// Request the Windows slots directly, independently of the renderer's
+// MTCode decoder. Only the locally installed font supplies the outlines.
+async function originalGlyphs(font,slots){
+ const face={font,style:0,characters:Object.keys(slots).map(Number),fontPositions:slots};
+ const response=JSON.parse(execFileSync(await fontMetricsBinary(),{input:JSON.stringify({faces:[face]})}));
+ assert.equal(response.error,undefined);
+ const result=response.faces[0];
+ assert.equal(result.postscript,font==='MT Extra'?'MT-Extra':font==='Symbol'?'SymbolMT':font.replaceAll(' ',''));
+ return result.glyphs;
+}
+
+test('All 52 regular math capitals retain the selected outlines across SVG, PNG and Word vector PDF',async t=>{
  const directory=await mkdtemp(join(tmpdir(),'equationlab-capitals-'));
  t.after(()=>rm(directory,{recursive:true,force:true}));
  const font=new TeXFont();
@@ -72,35 +85,50 @@ test('All 52 regular math capitals share their TeX outlines across SVG, PNG and 
  ]){
   const ole=wrapNative(Buffer.from(historical[macro],'base64')),before=Buffer.from(ole);
   assert.equal(hash(inspectOle(ole).native),sha);
-  const preview=await renderNative(ole);
+  const preview=await renderNative(ole),bb=macro==='mathbb';
   const current=makeNewOle('\\'+macro+'{ABCDEFGHIJKLMNOPQRSTUVWXYZ}');
-  assert.deepEqual(await renderNative(current),preview,macro+' old and new outlines, raster and geometry');
+  const modern=await renderNative(current);
+  const original=bb?euclidTwo:euclidOne,face=bb?'Euclid Math Two':'Euclid Math One';
+  const slots=Object.fromEntries(Array.from({length:26},(_,i)=>[65+i,65+i]));
+  const primary=original?await originalGlyphs(face,slots):null;
+  const extra=bb&&mtExtra?await originalGlyphs('MT Extra',{67:0xa3,78:0xa5,81:0xa4,82:0xa1,90:0xa2}):null;
+  // Current MTEF uses MT Extra for five sets, while the original streams
+  // select Euclid Math Two throughout. The N counter differs in the two fonts.
+  const distinct=original&&!!extra;
+  if(!distinct)assert.deepEqual(modern,preview,macro+' old and new outlines, raster and geometry');
+  else assert.deepEqual([modern.width,modern.height,modern.depth],[preview.width,preview.height,preview.depth]);
   assert.deepEqual(replaceOleLatex(current,oleLatex(current)),current);
-  assert.deepEqual(preview.faces.map(f=>f.font),[family]);
-  assert.deepEqual(preview.warnings,[]);
-  assert.doesNotMatch(preview.svg,/<text\b|data-mjx-error/);
-  const {vector,viewBox}=vectorPdfRequest(preview.svg,preview.width,preview.height);
-  assert.equal(vector.length,26);
-  const boxes=vector.map((item,i)=>{
-   const code=65+i,bb=macro==='mathbb';
-   const entry=bb?font.getChar('normal',font.getChar('double-struck',code)[3].smp):font.getChar('-tex-calligraphic',code);
-   assert.deepEqual(item.commands,outlineCommands('M'+entry[3].p+'Z'),macro+' '+String.fromCharCode(code));
-   assert.equal(item.matrix[5],0,'shared baseline');
-   const box=vectorInkBounds({vector:[item]}),top=-box[1];
-   assert.ok(top>=680&&top<=(bb?705:790),macro+' cap height '+top);
-   assert.ok(box[0]>viewBox[0]&&box[1]>viewBox[1]&&box[2]<viewBox[0]+viewBox[2]&&box[3]<viewBox[1]+viewBox[3]);
-   return box;
-  });
-  await checkPaintedCapitals(preview.png,boxes,viewBox,macro+' PNG');
-  const pdf=Buffer.from((await nativePdf(ole,{forWord:true})).pdf,'base64');
-  assert.match(pdf.toString('latin1'),/^%PDF-/);
-  assert.doesNotMatch(pdf.toString('latin1'),/\/Subtype\s*\/Image|\/FontFile\d?\b/);
-  // Reopen the PDF independently. A thumbnail alone cannot prove that
-  // vectorPDF painted every outline on the actual Word page.
-  const file=join(directory,macro+'.pdf'),raster=join(directory,macro+'.png');
-  await writeFile(file,pdf);
-  execFileSync('/usr/bin/sips',['-s','format','png','-Z',String(preview.width*8),file,'--out',raster]);
-  await checkPaintedCapitals(raster,boxes,viewBox,macro+' PDF');
+  for(const [source,p] of distinct?[[ole,preview],[current,modern]]:[[ole,preview]]){
+   const sets=extra&&(source===current||!original)?extra:null;
+   const expected=[original?face:family];
+   if(sets)expected.push('MT Extra');
+   assert.deepEqual(p.faces.map(f=>f.font),expected);
+   assert.deepEqual(p.warnings,[]);
+   assert.doesNotMatch(p.svg,/<text\b|data-mjx-error/);
+   const {vector,viewBox}=vectorPdfRequest(p.svg,p.width,p.height);
+   assert.equal(vector.length,26);
+   const boxes=vector.map((item,i)=>{
+    const code=65+i,glyph=sets?.[code]??primary?.[code];
+    const entry=bb?font.getChar('normal',font.getChar('double-struck',code)[3].smp):font.getChar('-tex-calligraphic',code);
+    const path=glyph?glyph.path:'M'+entry[3].p;
+    assert.deepEqual(item.commands,outlineCommands(path+'Z'),macro+' '+String.fromCharCode(code));
+    assert.equal(item.matrix[5],0,'shared baseline');
+    const box=vectorInkBounds({vector:[item]}),top=-box[1];
+    assert.ok(top>=680&&top<=(bb?705:790),macro+' cap height '+top);
+    assert.ok(box[0]>viewBox[0]&&box[1]>viewBox[1]&&box[2]<viewBox[0]+viewBox[2]&&box[3]<viewBox[1]+viewBox[3]);
+    return box;
+   });
+   await checkPaintedCapitals(p.png,boxes,viewBox,macro+' PNG');
+   const pdf=Buffer.from((await nativePdf(source,{forWord:true})).pdf,'base64');
+   assert.match(pdf.toString('latin1'),/^%PDF-/);
+   assert.doesNotMatch(pdf.toString('latin1'),/\/Subtype\s*\/Image|\/FontFile\d?\b/);
+   // Reopen the PDF independently. A thumbnail alone cannot prove that
+   // vectorPDF painted every outline on the actual Word page.
+   const file=join(directory,macro+'.pdf'),raster=join(directory,macro+'.png');
+   await writeFile(file,pdf);
+   execFileSync('/usr/bin/sips',['-s','format','png','-Z',String(p.width*8),file,'--out',raster]);
+   await checkPaintedCapitals(raster,boxes,viewBox,macro+' PDF');
+  }
   assert.deepEqual(replaceOleLatex(ole,oleLatex(ole)),before);
   assert.deepEqual(ole,before);
  }
@@ -111,7 +139,14 @@ test('The expectation symbol clears its square bracket in a mixed Word formula',
  const preview=await renderNative(ole),{vector}=vectorPdfRequest(preview.svg,preview.width,preview.height);
  const [e,bracket]=vector.slice(0,2).map(item=>vectorInkBounds({vector:[item]}));
  const gap=bracket[0]-e[2];
- assert.ok(gap>=120&&gap<=180,'E to [ ink gap '+gap+'/1000 em');
+ if(windowsSymbol||euclidTwo){
+  // Half a thin space separates the two cells. The visible gap also
+  // includes the trailing bearing of E and the leading bearing of [.
+  const left=windowsSymbol?(await originalGlyphs('Symbol',{91:91}))[91].left:41.016;
+  const capital=euclidTwo?(await originalGlyphs('Euclid Math Two',{69:69}))[69]:{advance:677,right:640};
+  const expected=1000/12+left+capital.advance-capital.right;
+  assert.ok(Math.abs(gap-expected)<.1,'E to [ ink gap '+gap+'/1000 em, expected '+expected);
+ }else assert.ok(gap>=120&&gap<=180,'E to [ ink gap '+gap+'/1000 em');
  assert.deepEqual(preview.warnings,[]);
  const pdf=Buffer.from((await nativePdf(ole,{forWord:true})).pdf,'base64').toString('latin1');
  assert.match(pdf,/\/FontFile2\b/);

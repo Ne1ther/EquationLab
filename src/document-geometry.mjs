@@ -28,6 +28,14 @@ function retainedIndent(layers){
   // A more specific first-line setting replaces inherited hanging and vice
   // versa. A hanging indent never grants additional space to a preview.
   const first=attr(ind,'firstLine'),hanging=attr(ind,'hanging');
+  // A display style can specify its own first line in twips over a body
+  // style measured in characters. Only inherit the character setting when
+  // the more specific layer leaves this indent alone. Character attributes
+  // on this same layer still take precedence below.
+  if(first!==null||Number(hanging)>0){
+   chars.delete('firstLineChars');
+   chars.delete('hangingChars');
+  }
   if(first!==null)firstLine=/^[-+]?\d+$/.test(first)?Math.max(0,Number(first)):NaN;
   if(hanging!==null&&Number(hanging)>0)firstLine=0;
   for(const name of ['leftChars','rightChars','startChars','endChars','firstLineChars','hangingChars']){

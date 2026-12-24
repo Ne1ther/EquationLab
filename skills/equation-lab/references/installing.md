@@ -32,6 +32,25 @@ equationlab validate --latex 'x^2'
 
 On Windows invoke Node directly, e.g. `node "C:\Tools\EquationLab\bin\equationlab" doctor`. Check `cliPath`, `version`, `runtime`, `engineReady` and `renderer`. A fallback renderer can use different glyphs and metrics. `skillInstalled` checks the shared user location. `wordLiveBridge.connected` can be false during normal headless work.
 
+## Local fonts on macOS
+
+Equation Lab does not bundle or distribute commercial fonts. You can import Windows Symbol, MT Extra and Euclid from your own licensed Windows or MathType installation for use in the macOS renderer without adding them to Font Book.
+
+```sh
+equationlab fonts status
+equationlab fonts import "/path/to/symbol.ttf" "/path/to/MathType Fonts"
+equationlab doctor
+equationlab render --no-user-fonts --latex '\int x' --out fallback.svg
+```
+
+`fonts import` copies individual files or the top-level `.ttf`, `.otf` and `.ttc` files in a folder. Imported fonts are enabled by default. Check `doctor` → `userFonts` for the setting, active state, folder, file count and detected groups. Use `--no-user-fonts` on a single command such as `doctor`, `render`, `create`, `edit` or `format` to leave the saved setting unchanged.
+
+| Command | Effect |
+| --- | --- |
+| `equationlab fonts disable` | Stop using imported fonts and keep their files. |
+| `equationlab fonts enable` | Resume using imported fonts. |
+| `equationlab fonts clear` | Delete the font copies in the local folder. Check `fonts status` first. |
+
 ## Connect a stdio MCP client
 
 Launch `equationlab mcp` as a child process. Give the client an absolute executable path, since GUI apps may have a different PATH. Replace the sample path with the launcher above. Use the format your client accepts.

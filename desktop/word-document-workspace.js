@@ -1370,7 +1370,7 @@ window.createPowerPointWorkspace = api => {
  // Permit a second batch only when the entire previous viewport went away.
  async function loadThumbnails(deck){
   const flights=deck.thumbnailFlights;
-  while(deck===cachedDeck&&activeDeckIdentity===deck.documentIdentity&&deck.thumbnailQueue.size){
+  while(flights===deck.thumbnailFlights&&deck===cachedDeck&&activeDeckIdentity===deck.documentIdentity&&deck.thumbnailQueue.size){
     if(api.isTypingActive?.()||flights.size>=2)return;
     for(const batch of flights)for(const index of batch.keys())if(deck.visibleIndices.has(index)&&!deck.estimatedRows.has(index))return;
     const requested=new Map();
@@ -1387,7 +1387,7 @@ window.createPowerPointWorkspace = api => {
      try{
       res=await api.native('pptDocumentThumbnails',{identity:deck.documentIdentity,snapshotRevision:deck.snapshotRevision,indices:[...requested.keys()]});
      }catch{
-      if(deck!==cachedDeck||activeDeckIdentity!==deck.documentIdentity)return;
+      if(flights!==deck.thumbnailFlights||deck!==cachedDeck||activeDeckIdentity!==deck.documentIdentity)return;
       for(const index of requested.keys()){
        const attempts=(deck.thumbnailRetries.get(index)??0)+1;
        deck.thumbnailRetries.set(index,attempts);
@@ -1398,7 +1398,7 @@ window.createPowerPointWorkspace = api => {
       if(typeof api.pause==='function'&&deck.thumbnailQueue.size)await api.pause(150);
       continue;
      }
-     if(deck!==cachedDeck||activeDeckIdentity!==deck.documentIdentity)return;
+     if(flights!==deck.thumbnailFlights||deck!==cachedDeck||activeDeckIdentity!==deck.documentIdentity)return;
      if(res?.stale||res?.unavailable)return;
      if(!res?.images)continue;
      let requeued=false;
@@ -1832,6 +1832,18 @@ window.createPowerPointWorkspace = api => {
   refreshCurrentPresentation,
   refreshAfterSave,
   thumbnailVisibility,
+  clearThumbnails(){
+   thumbnailCache.clear();thumbnailCacheBytes=0;
+   const deck=cachedDeck;
+   if(!deck)return;
+   deck.thumbnailFlights=new Set();
+   deck.thumbnailUpdates.clear();
+   deck.thumbnailRetries.clear();
+   for(const row of deck.objects){
+    if(!row.readOnly&&!row.savedAfterCapture&&row.nativeSha256)row.image=null;
+   }
+   deck.thumbnailQueue=new Set(deck.visibleIndices);
+  },
   resumeThumbnails(){
    if(!cachedDeck||activeDeckIdentity!==cachedDeck.documentIdentity||api.isTypingActive?.())return;
    publishThumbnails(cachedDeck);

@@ -6,6 +6,7 @@ import {renderNative,nativePdf} from '../src/font-renderer.mjs';
 import {createDocx,inspectDocx,replaceDocxEquation} from '../src/document.mjs';
 import {desktopRequest} from '../src/desktop-rpc.mjs';
 import {patchTypography,readTypography} from '../src/typography-native.mjs';
+import {windowsSymbol} from './helpers/math-font-profile.mjs';
 
 function nativeFont(parsed,character){
  const definitions=parsed.records.filter(n=>n.type===17);
@@ -236,7 +237,11 @@ test('ASCII text, variables, Greek and mathematical symbols retain their native 
  assert.deepEqual(preview.warnings,[]);
  assert.ok(preview.faces.some(f=>f.font==='Times New Roman'&&f.style===0&&f.postscript==='TimesNewRomanPSMT'));
  assert.ok(preview.faces.some(f=>f.font==='Times New Roman'&&f.style===2&&f.postscript==='TimesNewRomanPS-ItalicMT'));
- assert.ok(preview.faces.some(f=>f.font==='Symbol'&&f.postscript==='Symbol'));
+ for(const style of [0,2]){
+  const face=preview.faces.find(f=>f.font==='Symbol'&&f.style===style);
+  assert.equal(face?.postscript,windowsSymbol?'SymbolMT':'Symbol');
+  assert.equal(face.syntheticItalic,style===2);
+ }
  assert.ok(!preview.faces.some(f=>f.font==='Arial Unicode MS'));
  const decoded=oleLatex(ole);for(const char of 'Hello')assert.ok(decoded.includes(`\\text{${char}}`));
  assert.match(decoded,/\\alpha/);assert.match(decoded,/\\sum/);

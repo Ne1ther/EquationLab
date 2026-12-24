@@ -69,6 +69,22 @@ test('Horizontal braces fit short bodies and leave visible clearance on both sid
  assert.deepEqual(size(p).slice(1),[28,12]);
 });
 
+test('The fraction denominator exports the native radical on the original 12 pt picture grid',async()=>{
+ const p=await preview('\\frac{a+c}{\\sqrt{x^2+y^2}}');
+ assert.deepEqual(size(p),[49,37,19]);
+ const {vector,viewBox}=parseVectorSvg(p.svg);
+ const {commands,matrix:[a,b,c,d,e,f]}=vector[3];
+ assert.equal(commands.map(c=>c.op).join(''),'M'+'L'.repeat(10)+'Z');
+ // Native WMF image1. Include the placement of the parent fraction and
+ // the width of the radicand when measuring the final exported contour.
+ const ref=[[94,922],[147,884],[229,1052],[324,560],[1464,560],[1464,579],[339,579],[239,1099],[220,1099],[126,912],[101,932]];
+ for(const [i,[x,y]] of ref.entries()){
+  const [u,v]=commands[i].values;
+  const dx=(a*u+c*v+e-viewBox[0])*.384-x,dy=(b*u+d*v+f-viewBox[1])*.384-y;
+  assert.ok(Math.max(Math.abs(dx),Math.abs(dy))<=8,'radical vertex '+i+' differs by more than a quarter point');
+ }
+});
+
 test('Indexed roots reserve a native line, retain degree clearance and honour radical spacing',async()=>{
  const expr='\\sqrt[n]{1+x}',p=await preview(expr);
  assert.deepEqual(size(p),[34,18,14]);

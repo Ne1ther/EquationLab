@@ -14,7 +14,8 @@ const cases=[
  ['cases-spacing',String.raw`g(x)=\begin{cases}x^2&x>0\\[4pt]0&x=0\end{cases}`],
  ['local-style',String.raw`\textcolor{#3344aa}{\mathbf{v}}+\mathit{x}`],
  ['ruler',String.raw`p\eltab q=3`,[{position:1152,type:0}]],
- ['unmapped',String.raw`x+\mtmissing{f700}{108}{Euclid Math One}{EuclidMath1}{0}`,undefined,true]
+ ['zero-width',String.raw`x\mtmissing{f700}{108}{Euclid Math One}{EuclidMath1}{0}_i`],
+ ['unmapped',String.raw`x+\mtmissing{f700}{109}{Euclid Math One}{EuclidMath1}{0}`,undefined,true]
 ];
 test('fixed generated native corpus preserves no-op bytes, rulers, preview geometry and DOCX readback',async()=>{
  const originals=[];

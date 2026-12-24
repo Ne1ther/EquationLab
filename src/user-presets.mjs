@@ -15,6 +15,7 @@ const storagePath = () => resolve(process.env.EQUATIONLAB_USER_PRESETS_PATH ||
   join(homedir(), 'Library', 'Application Support', 'Equation Lab', 'user-presets.json'));
 
 export const scenePresets = {
+  mathtype: { name: 'MathType 原版', english: 'MathType 7.8', size: 12, font: 'Times New Roman', fullFactory: true },
   'gb-thesis': { name: '国标论文', english: 'Standard Paper', size: 12, font: 'Times New Roman' },
   'cjk-5': { name: '中文五号', english: 'Compact 10.5', size: 10.5, font: 'Times New Roman' },
   ieee: { name: 'IEEE 双栏', english: 'IEEE Two-Col', size: 10, font: 'Times New Roman' },

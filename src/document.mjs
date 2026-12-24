@@ -600,7 +600,7 @@ function retainedPreviewLimits(object,geometry,styles,owner){
   if(!uncertain&&owner.blocks.length>1&&narrowest.widthTwips>1)owner.blocks=[narrowestBlock];
   return narrowest;
  };
- const limits=wordObjectPreviewLimits(object.element.parentNode,resolve,styles);
+ const limits=wordObjectPreviewLimits(object.element.parentNode,resolve,styles,object.imagePath);
  if(uncertain){
   // Still respect a narrower valid owner or table cell. Without a measurable
   // frame, neither copy writer can safely fall back to a blank page.
