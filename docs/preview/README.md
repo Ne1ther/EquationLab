@@ -1,4 +1,57 @@
-# 演示与实际截图 · Demo and screenshots
+# Equation Lab 0.9.4 · build 131
+
+[![在 Word 里接着改公式 · Edit an equation in Word](demo-0.9.4.jpg)](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/EquationLab-0.9.4-demo-zh.mp4)
+
+[下载 34 秒中文演示](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/EquationLab-0.9.4-demo-zh.mp4) · [Download the walkthrough](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/EquationLab-0.9.4-demo-zh.mp4) · 1920 × 1080 · 30 fps · H.264
+
+在 Word for Mac 中选中式（1.5），点「编辑选中」。从 30 条公式里切换回来，套用原版预设，给根号里的判别式标红，再核对编号并写回 Word。视频无声，配中文字幕。
+
+This silent walkthrough has Chinese captions. It follows equation (1.5) from the Word ribbon through the 30-equation sidebar, preset selection, local color change and numbering check, then back to the same paragraph in Word.
+
+## 工作台与字体 · Workbench and fonts
+
+![深色工作台，选中判别式并预览红色排版 · Dark workbench and live preview](workbench-0.9.4.png)
+
+「样式」页顶部选中的是 **MathType 原版匹配（Times+Symbol 12）**。选区颜色可以在下方的 Word 排版预览里核对。
+
+The Style tab has **MathType 7.8 Match (Times+Symbol 12)** selected. The Word preview shows the discriminant in red.
+
+![浅色工作台，编号、行内紧凑和文档检查 · Light workbench and document checks](workbench-light-0.9.4.png)
+
+在「文档」页查看当前编号、交叉引用、行内紧凑防撑行设置和批量工具。
+
+Use the Document tab to check numbering, cross-references, compact inline boxes and batch tools.
+
+<p align="center">
+  <a href="user-fonts-0.9.4.png"><img src="user-fonts-0.9.4.png" width="456" alt="本地自备字体 · Local Fonts showing three groups ready"></a>
+</p>
+
+这台 Mac 上有 18 个自备字体文件。字体只在渲染进程里加载，安装包不含商业字体。[三步导入指南](../install.md#本地自备字体可选)
+
+The 18 files shown here are local to the demo Mac. Only the rendering subprocess loads them. The installer contains no commercial fonts. [Setup guide](../install.md#local-fonts-optional)
+
+## 同文档 12 pt 真机实拍对比（v0.9.4）· Same-document 12 pt layout comparison (v0.9.4)
+
+![同文档 12 pt 真机三方实拍对比（v0.9.4 纯开源模式）](word-comparison-0.9.4.png)
+
+公开版默认纯开源渲染（零商业字体，Word 原生 PDF 300 DPI，6 类常见与复合公式）：左为 Word 原生公式（OMML · Cambria Math），中为真实 Windows Word 16 + MathType 7.8 使用原厂 `Times+Symbol 12.eqp` 全新新建并直接传回 macOS 的原生 WMF+OLE，右为 Equation Lab v0.9.4 使用内置「MathType 原版匹配（Times+Symbol 12）」预设生成，采用 WMF 校准的 11 点楔形根号与围栏/间距规则，6 类公式宽高误差均在 `0.20 pt` 以内。
+
+Public open-source default (zero commercial fonts, Word native PDF at 300 DPI across 6 equations): Word native OMML (Cambria Math) on the left, freshly created Windows Word 16 + MathType 7.8 (`Times+Symbol 12.eqp`) WMF+OLE transferred untouched to macOS in the middle, and Equation Lab v0.9.4 using its built-in MathType 7.8 Match preset with WMF-calibrated wedge radicals and fence/spacing rules on the right (all 6 equations within `0.20 pt`).
+
+![同文档 12 pt 真机四方实拍对比（v0.9.4 含本地自备原版字体）](word-comparison-4way-0.9.4.png)
+
+同文档 12 pt 四方对比：额外加入第 4 列展示用户在本地 `UserFonts` 目录进程隔离导入本人已授权 Windows 字体后的渲染效果（原生 `SymbolMT` 积分号、拼装括号与 `1/3` GDI 人工斜体切变，不安装到 macOS 系统字体册）。
+
+Same-document 12 pt 4-way comparison adding a 4th column showing optional process-isolated local user-supplied Windows fonts (native `SymbolMT` integrals, built-up fences, and `1/3` GDI italic shear without touching macOS Font Book).
+
+[下载演示所用的 30 公式 Word 文档](../examples/equation-lab-30-formulas.docx) · [PDF](../examples/equation-lab-30-formulas.pdf)
+
+<details>
+<summary>旧版截图与视频 · Earlier screenshots and video</summary>
+
+## Equation Lab 0.9.3 · build 130
+
+![同文档 12 pt 真机三方实拍对比（0.9.3）](word-comparison-0.9.3.png)
 
 ## Equation Lab 0.9.0 · build 127
 
@@ -32,29 +85,6 @@ AI & Agent Integration Hub: one-click Skill sync across 5 clients, headless `equ
 
 Export Equation Graphic (`⌥⌘E`): vector PDF / SVG / EPS and up to 1200 DPI PNG / TIFF / JPEG with transparent/white backdrop and compact bounds.
 
-## 同文档 12 pt 真机实拍对比（v0.9.4）· Same-document 12 pt layout comparison (v0.9.4)
-
-![同文档 12 pt 真机三方实拍对比（v0.9.4 纯开源模式）](word-comparison-0.9.4.png)
-
-公开版默认纯开源渲染（零商业字体，Word 原生 PDF 300 DPI，6 类常见与复合公式）：左为 Word 原生公式（OMML · Cambria Math），中为真实 Windows Word 16 + MathType 7.8 使用原厂 `Times+Symbol 12.eqp` 全新新建并直接传回 macOS 的原生 WMF+OLE，右为 Equation Lab v0.9.4 使用内置「MathType 原版匹配（Times+Symbol 12）」预设生成，采用 WMF 校准的 11 点楔形根号与围栏/间距规则，6 类公式宽高误差均在 `0.20 pt` 以内。
-
-Public open-source default (zero commercial fonts, Word native PDF at 300 DPI across 6 equations): Word native OMML (Cambria Math) on the left, freshly created Windows Word 16 + MathType 7.8 (`Times+Symbol 12.eqp`) WMF+OLE transferred untouched to macOS in the middle, and Equation Lab v0.9.4 using its built-in MathType 7.8 Match preset with WMF-calibrated wedge radicals and fence/spacing rules on the right (all 6 equations within `0.20 pt`).
-
-![同文档 12 pt 真机四方实拍对比（v0.9.4 含本地自备原版字体）](word-comparison-4way-0.9.4.png)
-
-同文档 12 pt 四方对比：额外加入第 4 列展示用户在本地 `UserFonts` 目录进程隔离导入本人已授权 Windows 字体后的渲染效果（原生 `SymbolMT` 积分号、拼装括号与 `1/3` GDI 人工斜体切变，不安装到 macOS 系统字体册）。
-
-Same-document 12 pt 4-way comparison adding a 4th column showing optional process-isolated local user-supplied Windows fonts (native `SymbolMT` integrals, built-up fences, and `1/3` GDI italic shear without touching macOS Font Book).
-
-[下载演示所用的 30 公式 Word 文档](../examples/equation-lab-30-formulas.docx) · [PDF](../examples/equation-lab-30-formulas.pdf)
-
-<details>
-<summary>旧版截图与视频 · Earlier screenshots and video</summary>
-
-## Equation Lab 0.9.3 · build 130
-
-![同文档 12 pt 真机三方实拍对比（0.9.3）](word-comparison-0.9.3.png)
-
 ## Equation Lab 0.8.3 · build 121
 
 ![同文档 12 pt 真机三方实拍对比（0.8.3）](word-comparison-0.8.3.png)
@@ -77,9 +107,9 @@ Same-document 12 pt comparison (v0.8.2): Word native OMML (Cambria Math) on the 
 
 ## Equation Lab 0.7.4 · build 108
 
-[![新版演示，从 Word 打开、修改并写回公式](demo-0.7.4.jpg)](https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4)
+[![0.7.4 演示，从 Word 打开、修改并写回公式](demo-0.7.4.jpg)](https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4)
 
-[下载新版演示](https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4) · 29 秒，1080p，无声，带中文字幕。画面来自 0.7.4 和 Word for Mac 的实际操作，按步骤剪辑。可以看见打开公式、切换条目、预览修改，以及更新回 Word 的结果。
+[下载 0.7.4 演示](https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4) · 29 秒，1080p，无声，带中文字幕。画面来自 0.7.4 和 Word for Mac 的实际操作，按步骤剪辑。可以看见打开公式、切换条目、预览修改，以及更新回 Word 的结果。
 
 [Download the walkthrough](https://github.com/Ne1ther/EquationLab/releases/download/v0.7.4/EquationLab-0.7.4-demo-zh.mp4) · 29 seconds, 1080p, with Chinese captions. The walkthrough uses step-by-step captures of opening an equation, switching rows, previewing an edit, and saving it back to Word.
 

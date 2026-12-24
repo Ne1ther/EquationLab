@@ -1,10 +1,10 @@
 # GitHub 反馈处理记录
 
-2026-10-31。当前公开安装包是 **0.6.12（build100）**。各条反馈的定位、修复版本和待确认结果如下。
+当前版本的安装和连接排查见 [0.9.4（build 131）安装指南](install.md)。以下记录截至 2026-10-31，当时的公开版本是 0.6.12（build 100）。表中结论只对应当时的复测。
 
-| Issue | 核对结果 | 当前处理 |
+| Issue | 核对结果 | 当时的处理 |
 | --- | --- | --- |
-| [#2 行内公式插入后选不中](https://github.com/Ne1ther/EquationLab/issues/2) | 旧插入流程中的提示。当前版本支持新建公式，也支持编辑已有 MathType 原生对象。 | 本轮用 0.6.11 正式安装版完成行内插入、修改、保存及再次打开，DOCX 保留 `Equation.DSMT4` 和更新后的 Equation Native 内容。尚未收到反馈者对更新版本的复测结果。 |
+| [#2 行内公式插入后选不中](https://github.com/Ne1ther/EquationLab/issues/2) | 旧插入流程中的提示。当时的版本支持新建公式，也支持编辑已有 MathType 原生对象。 | 本轮用 0.6.11 正式安装版完成行内插入、修改、保存及再次打开，DOCX 保留 `Equation.DSMT4` 和更新后的 Equation Native 内容。尚未收到反馈者对更新版本的复测结果。 |
 | [#3 M2 安装失败](https://github.com/Ne1ther/EquationLab/issues/3) | 附件日志显示 `preinstall` 因 Office 文件夹访问权限被拒绝而退出，随后出现 `PKInstallErrorDomain 112`。这份日志没有指向 M2 或 WPS 冲突。 | **0.6.12 已发布此修复。** 完整安装包遇到该权限错误时先装好 App，保留现有 Word 组件；打开 App 后按提示授权并完成用户级插件安装。其他安装错误仍正常报告。 |
 | [#4 双击无法确认 Word 文档](https://github.com/Ne1ther/EquationLab/issues/4) | 原报告为 0.6.6，后续确认 0.6.9 仍无法打开。弹窗表示插件没有拿到可验证的文档／公式上下文。 | 0.6.11 修复了自动启动入口，并已在本机验证真实冷启动、原生公式打开和保存。本轮公开样例也读取到 30 个公式及匹配的编号。尚未确认报告中的 macOS 15.7.4 环境，因此继续跟踪，不将它标为已解决。 |
 | [#5 中文输入被打断](https://github.com/Ne1ther/EquationLab/issues/5) | 附件动图能看到长拼音被拆开，但没有应用版本或输入法信息。 | 0.6.11 已发布组字保护：组字时延后 Word 宏轮询，提交后恢复。发布所用 Word 组件在本机正文的六秒长拼音实测中通过；编辑器修复也在发布前通过 LaTeX 区和公式画布实测。仍需确认反馈者使用的版本及更新后的结果。 |
@@ -21,7 +21,7 @@
 
 # GitHub issue status
 
-Checked on 2026-10-31. The public installer is **0.6.12 (build100)**.
+For 0.9.4 (build 131), see the [installation and troubleshooting guide](install.md). The notes below record the checks performed by October 31, 2026, when the public installer was 0.6.12 (build 100).
 
 - **[#2](https://github.com/Ne1ther/EquationLab/issues/2):** This warning came from the older insertion flow. The installed 0.6.11 release passed an inline insert, edit, save and reopen test on our Mac, with the native `Equation.DSMT4` object intact. Creating new equations is supported. Reporter confirmation on the updated version is still pending.
 - **[#3](https://github.com/Ne1ther/EquationLab/issues/3):** The attached log identifies denied Office-folder access in `preinstall`, followed by installer error 112. The fix in 0.6.12 lets the full package install the app first and finish Word setup from the app after folder consent. Existing Word components are left intact until then. **This change ships in 0.6.12.**

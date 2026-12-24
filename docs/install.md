@@ -1,8 +1,8 @@
 # 安装与使用
 
-**[下载 Equation Lab 0.8.3（build121）](https://github.com/Ne1ther/EquationLab/releases/download/v0.8.3/Equation-Lab-0.8.3.pkg)**
+**[下载 Equation Lab v0.9.4（build 131）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/Equation-Lab-0.9.4.pkg)** · [SHA256SUMS.txt](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/SHA256SUMS.txt)
 
-适用 M 系列 Mac、macOS 14 及以上；Word 联动需要桌面版 Word for Mac（可选 PowerPoint 联动需要桌面版 PowerPoint for Mac）。App、插件、字体资源和运行时已打包在一起，不用另外安装开发工具。
+适用 M 系列 Mac、macOS 14 及以上；Word 联动需要桌面版 Word for Mac（可选 PowerPoint 联动需要桌面版 PowerPoint for Mac）。App、插件、开源字体和运行时已打包在一起，不用另外安装开发工具。
 
 此安装包中的 App 使用 ad-hoc 签名，未经过 Apple 公证；macOS 可能提示无法验证开发者。请从本项目的 GitHub Releases 获取安装包，并先核对同一版本提供的 SHA256SUMS。
 
@@ -22,11 +22,32 @@
 
 > 注意：PowerPoint 插件注册的是 `Equation.DSMT4` 类标识，若本机同时安装了 MathType 或 MathCapture 的 PowerPoint 插件可能存在冲突；仅需 Word 时无需安装。
 
-## 在 AI 客户端中使用 Skill
+## 本地自备字体（可选）
 
-在工具栏点 **AI → 安装或导出 Skill…**。点 **安装共享 Skill**，即可安装到 `~/.agents/skills/equation-lab`。在 AI 会话里试一句：`请用 equation-lab 检查这份 Word 的公式、编号和交叉引用。`
+默认就能编辑和导出公式。Equation Lab 不附带或分发商业字体。如果你有相应授权，可以导入自己的字体，让积分号、括号等字形更接近 Windows 上的原稿。
 
-每台 Mac 都从本机安装的 Equation Lab 安装一次 Skill。Codex 和 DeepSeek Harness 默认读取共享目录，Claude Code、Antigravity、WorkBuddy 和其他客户端可连接到同一份 Skill。 [各客户端设置](../skills/equation-lab/references/installing.md)
+1. 在有相应字体授权的 Windows 电脑上打开 `C:\Windows\Fonts\`。
+2. 将 `symbol.ttf`、`mtextra.ttf` 和需要的 `euclid*.ttf` 复制到 Mac。
+3. 在右侧 **样式 → 字体与样式 → 本地自备字体** 点 **导入字体文件…**，选中这些文件。打开 **启用本地自备字体**，分别查看 Symbol (Windows)、MT Extra 和 Euclid 系列的识别状态。
+
+App 将副本放在 `~/Library/Application Support/Equation Lab/UserFonts/`。只有渲染子进程会加载这些副本，macOS 字体册和其他应用的字体保持原样。导入或切换开关时，App 会即时重载字体并通知 Word 桥接服务刷新，无需重启。关闭开关会保留文件，点 **清空…** 并确认才会删除这里的字体副本。
+
+## AI 与 Agent 接入中心
+
+在工具栏点 **AI → 打开接入中心…**，按需要选择功能。
+
+- **命令行**　在 **无头 CLI 与 MCP** 点 **安装 CLI**，App 会创建 `~/.local/bin/equationlab`。点 **复制自检命令**，在终端运行。若提示设置 PATH，按面板说明操作后重新打开终端。
+- **MCP**　在同一卡片选择客户端，点 **复制配置**。在客户端添加配置并重新连接，用 `equationlab_doctor` 检查连接。
+- **Skill**　点 **安装共享 Skill** 将说明放到 `~/.agents/skills/equation-lab`，也可从对应客户端卡片安装或链接。在新会话里试试“请用 equation-lab 检查这份 Word 的公式、编号和交叉引用”。[各客户端设置](../skills/equation-lab/references/installing.md)
+
+## 单独下载无头 CLI
+
+只处理已保存的文件时，可直接使用独立包，无需安装桌面版或打开 Word。两种独立包都需要 **Node.js 20 或更高版本**。已用接入中心安装 CLI 的用户可直接使用 App 自带的运行时。
+
+- [Apple Silicon Mac 原生包](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/equation-lab-headless-0.9.4-darwin-arm64.tar.gz) 使用 macOS 原生渲染器，支持本地字体。
+- [跨平台便携包](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/equation-lab-headless-0.9.4-portable.tar.gz) 适合 Linux、Windows 或持续集成环境。便携渲染器的字形和间距可能与 Mac 原生版有差异。
+
+解压后保留完整目录。在包的根目录运行 `./bin/equationlab doctor`，Windows 下运行 `node .\bin\equationlab doctor`。查看 `version`、`engineReady` 和 `renderer`，再按[命令行示例](document-tools.md#无头-cli)操作。若未将 `bin` 加入 PATH，请用上述启动路径替换示例中的 `equationlab`。
 
 ## 开始编辑
 
@@ -36,15 +57,15 @@
 
 正在编辑已有公式时，新公式插在它所在段落之后；独立草稿使用所选文档在 Word 中的空光标位置。**文件 → 新建独立草稿**和**打开文件副本…**可用于单独写公式或编辑文件副本。
 
-新建草稿、打开文件副本或切换公式时，App 会提示处理未保存的编辑。重开 App 后，可在编辑区上方恢复留在本机的草稿。[草稿恢复说明](draft-recovery.md)
+如需在切换公式或返回 Word 时确认未保存的修改，可在 **文档 → 编辑提醒** 开启 **草稿与未保存提醒**，默认关闭。开启后，若有可恢复的草稿，点编辑区上方的「恢复」即可继续。[草稿恢复说明](draft-recovery.md)
 
-左侧文件名菜单列出 Word 打开的文档，并区分同名文件。切换前会提示处理未保存的草稿。菜单刷新更新文档列表；公式区刷新重新读取当前文档公式。支持的长文档可先显示可点选的公式目录，编号、内容和缩略图随后载入。
+左侧文件名菜单列出 Word 打开的文档，并区分同名文件。菜单刷新更新文档列表；公式区刷新重新读取当前文档公式。支持的长文档可先显示可点选的公式目录，编号、内容和缩略图随后载入。
 
 ## 编号和引用
 
 在 Word 正文中选中一个公式对象，点功能区的“右侧编号”或“左侧编号”，给它添加编号或移动编号位置。这项操作用于每段一个公式的普通正文段落；“独立编号”会在公式右侧添加编号。
 
-在 App 的 **文档 → Word 编排** 中调整编号格式、章和节，点“更新公式”应用到当前公式；新公式在“完成并插入”时采用这些设置。格式也会用于后续新增编号。修改章或节会从当前公式重新起号，后面的公式沿用该设置，直到下一处章／节标记。
+在 App 的 **文档 → 位置与编号** 中调整编号格式、章和节，点“更新公式”应用到当前公式；新公式在“完成并插入”时采用这些设置。格式也会用于后续新增编号。修改章或节会从当前公式重新起号，后面的公式沿用该设置，直到下一处章／节标记。
 
 如果文档仍采用旧 Equation Lab 编号，首次保存编号格式前会提示确认将全文编号字段转换为共享 MathType 编号。取消后可继续编辑编号草稿。
 
@@ -88,9 +109,9 @@
 
 # Installation and use
 
-**[Download Equation Lab 0.8.3 (build121)](https://github.com/Ne1ther/EquationLab/releases/download/v0.8.3/Equation-Lab-0.8.3.pkg)**
+**[Download Equation Lab v0.9.4 (build 131)](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/Equation-Lab-0.9.4.pkg)** · [SHA256SUMS.txt](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/SHA256SUMS.txt)
 
-Use an Apple Silicon Mac with macOS 14 or later. Word integration requires desktop Word for Mac (optional PowerPoint integration requires desktop PowerPoint for Mac). The package includes the app, plugin, fonts, and runtime.
+Use an Apple Silicon Mac with macOS 14 or later. Word integration requires desktop Word for Mac (optional PowerPoint integration requires desktop PowerPoint for Mac). The package includes the app, plugin, open-source fonts, and runtime.
 
 The app uses ad-hoc signing and has not been notarized by Apple, so macOS may report that it cannot verify the developer. Download the package from this project's GitHub Releases and check it against the matching SHA256SUMS first.
 
@@ -110,11 +131,32 @@ The main installer does **not** install the PowerPoint plugin by default. If you
 
 > Note: The PowerPoint plugin registers the `Equation.DSMT4` class and may conflict if another MathType or MathCapture PowerPoint add-in is installed. Skip it if you only use Word.
 
-## Use the Skill in your AI client
+## Local Fonts (optional)
 
-Choose **AI → Install or Export Skill…** in the toolbar. **Install Shared Skill** puts the Skill in the shared folder at `~/.agents/skills/equation-lab`. In your AI session, try `Use the equation-lab skill to check this Word file’s equations, numbers, and cross-references.`
+You can edit and export equations with the bundled fonts. Equation Lab does not distribute commercial fonts. If your license allows it, you can import your own fonts to match integral signs, brackets, and other glyphs more closely to a Windows original.
 
-Install the Skill once from Equation Lab on each Mac. Codex and DeepSeek Harness read the shared folder by default. Claude Code, Antigravity, WorkBuddy and other local clients can link to the same Skill. [Client setup](../skills/equation-lab/references/installing.md)
+1. On your licensed Windows PC, open `C:\Windows\Fonts\`.
+2. Copy `symbol.ttf`, `mtextra.ttf`, and any optional `euclid*.ttf` files to your Mac.
+3. Choose **Style → Font and style → Local Fonts → Import Font Files…** and select the files. Turn on **Enable local fonts** and check the status of Symbol (Windows), MT Extra, and the Euclid family.
+
+Only the renderer subprocess loads the copies in `~/Library/Application Support/Equation Lab/UserFonts/`. Font Book and other apps keep their existing fonts. Importing files or changing the switch reloads fonts immediately and notifies the Word bridge. Turning the switch off keeps the files. Confirming **Clear…** deletes only the local copies.
+
+## AI & Agent Integrations
+
+Choose **AI → Set Up Integrations…** in the toolbar.
+
+- **CLI** — Choose **Install CLI** under **Headless CLI & MCP** to create `~/.local/bin/equationlab`. Click **Copy doctor command** and run it in Terminal. If prompted, follow the PATH instructions and open a new terminal.
+- **MCP** — Select your client on the same card and click **Copy MCP**. Add the configuration to the client, reconnect, and call `equationlab_doctor`.
+- **Skill** — Choose **Install shared Skill** to install it at `~/.agents/skills/equation-lab`, or install or link it from your client's card. In a new session, try “Use equation-lab to check equations, numbers, and cross-references in this Word file.” [Client setup](../skills/equation-lab/references/installing.md)
+
+## Standalone headless CLI
+
+To work with saved files without installing the app or opening Word, choose a standalone archive. Both require **Node.js 20 or later**. The CLI installed through the app uses the bundled runtime.
+
+- [Apple Silicon Mac](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/equation-lab-headless-0.9.4-darwin-arm64.tar.gz) uses the native macOS renderer and supports local fonts.
+- [Portable](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/equation-lab-headless-0.9.4-portable.tar.gz) works on Linux, Windows, and CI systems. Glyphs and spacing may differ from the native Mac renderer.
+
+Keep the extracted directory intact. From its root, run `./bin/equationlab doctor` or, on Windows, `node .\bin\equationlab doctor`. Check `version`, `engineReady`, and `renderer`. Use this launcher in the [CLI examples](document-tools.md#headless-cli) if you haven't added `bin` to PATH.
 
 ## Start editing
 
@@ -124,15 +166,15 @@ To add an equation, choose a Word document at the top of the sidebar and use Ins
 
 While editing an existing equation, insertion goes after its paragraph. A standalone draft uses the selected document’s empty Word cursor. **File → New standalone draft** and **Open a file copy…** let you write independently or edit a file copy.
 
-The app prompts you before replacing unsaved edits when you start a draft, open a file copy, or switch equations. After reopening the app, use Restore draft above the editor to continue an unfinished local draft. [Draft recovery](draft-recovery.md)
+To confirm unsaved edits when switching equations or returning to Word, turn on **Unsaved draft prompts** under **Document → Draft prompts**. This is off by default. With prompts enabled, choose **Restore** above the editor when a previous draft is available. [Draft recovery](draft-recovery.md)
 
-The filename menu lists open Word documents and distinguishes matching names. Switching prompts you to handle unsaved drafts. The menu refresh updates the document list; the formula-area refresh reloads the current document’s equations. Supported long documents can show a selectable equation directory first, then fill in numbers and formula text. Thumbnails load as you browse.
+The filename menu lists open Word documents and distinguishes matching names. The menu refresh updates the document list; the formula-area refresh reloads the current document’s equations. Supported long documents can show a selectable equation directory first, then fill in numbers and formula text. Thumbnails load as you browse.
 
 ## Numbering and references
 
 Select an equation object in Word and choose Right Number or Left Number to add a number or move it to that side. This action is for plain body paragraphs containing one equation each. Independent Number adds a right-side number.
 
-Under **Document → Word layout** in the app, adjust the number format, chapter, and section, then choose Update equation. New equations use these settings at Finish and insert. The format also becomes the default for later numbered insertions. Changing the chapter or section restarts numbering at the current equation; later equations follow it until the next chapter/section marker.
+Under **Document → Placement & numbering** in the app, adjust the number format, chapter, and section, then choose Update equation. New equations use these settings at Finish and insert. The format also becomes the default for later numbered insertions. Changing the chapter or section restarts numbering at the current equation; later equations follow it until the next chapter/section marker.
 
 If a document still uses legacy Equation Lab numbering, the app asks for confirmation before the first format save converts its numbering fields to shared MathType numbering. Cancel to keep editing the numbering draft.
 

@@ -6,10 +6,10 @@
 EQUATIONLAB_NATIVE_WORD_ARTIFACTS_DIR="/path/to/accepted-native-artifacts" \
 EQUATIONLAB_NATIVE_PPT_ARTIFACTS_DIR="/path/to/accepted-ppt-artifacts" \
 EQUATIONLAB_UPDATE_PRIVATE_KEY="$PWD/.local/update-signing/ed25519-private.pem" \
-./scripts/package_release.sh --app-only --output dist/0.9.3-build130
+./scripts/package_release.sh --app-only --output dist/0.9.4-build131
 ```
 
-版本和构建号默认读取配置；输出目录须为空。本地功能迭代用 `./scripts/build_and_run.sh --word-test run`，不运行安装器。
+版本和构建号默认读取配置；输出目录须为空。如果已经保留了该构建的产物，请给新构建指定另一个空目录。本地功能迭代用 `./scripts/build_and_run.sh --word-test run`，不运行安装器。
 
 上述原生组件目录需要按后文流程预先准备好，不能直接拿旧版模板替代。参数 `--app-only` 会跳过 ZIP 和 DMG 的生成；只要提供了有效的原生组件，仍会完整输出 PKG 安装包与已签名的更新清单。
 
@@ -21,7 +21,9 @@ Word 模板在真实 Word 中编译、保存，并通过冷启动加载检查。
 
 安装器从 Word 设置中检测 Startup 目录，只管理本产品登记过的文件。安装前检查 Word 与 App 是否已退出。安装完成后，还要分别核对用户安装记录、后台服务和新 Word 进程的加载记录。
 
-完整发布上传对应版本的 `Equation-Lab-<version>.pkg`、`EquationLab-update.json`、`SHA256SUMS.txt`。更新密钥只保存在本地，公共验证密钥在 `updater/UpdateTrust.swift`；不要把私钥放进 Git 或 App。
+0.9.4（build 131）的 [Release](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.4) 包含安装包、Apple Silicon 原生无头包、跨平台便携无头包、`EquationLab-update.json` 和 `SHA256SUMS.txt`。两个无头包分别用 `./scripts/package_headless.sh --output <空目录>` 和 `./scripts/package_headless.sh --portable --output <另一空目录>` 构建。独立包需要外部 Node.js 20 或更高版本。演示视频作为单独附件上传。
+
+更新密钥只保存在本地，公共验证密钥在 `updater/UpdateTrust.swift`；不要把私钥放进 Git 或 App。
 
 如需导出源码包，可运行 `node packaging/export-source.mjs --review --output dist/source-review`（目标输出目录必须事先不存在）。主仓库只保留源码、文档与演示材料，正式安装包统一发布到 GitHub Releases。
 

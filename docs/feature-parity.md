@@ -6,6 +6,8 @@
 | --- | --- |
 | 公式结构、原生数据、多行与矩阵 | `src/native.mjs`、`src/native-layout.mjs`；`tests/native-layout.test.mjs`、`tests/native-complex-inputs.test.mjs` |
 | 字体、字号、间距与矢量导出 | `src/font-renderer.mjs`、`src/typography-native.mjs`、`src/vector-pdf.mjs` |
+| 0.9.4 原版预设、命名预设和本地自备字体 | `macos/Views/FormatInspector.swift`、`macos/Views/UserFontsSheet.swift`、`src/user-presets.mjs`、`src/user-fonts.mjs`、`tests/user-presets.test.mjs`、`tests/user-fonts.test.mjs` |
+| 行内紧凑盒、图像导出和无头 CLI | `tests/compact-inline-box.test.mjs`、`tests/graphic-export-formats.test.mjs`、`tests/headless-cli.test.mjs` |
 | Word 编辑、空白插入、保存确认 | `src/word-native-session.mjs`；`tests/word-native-insertion.test.mjs`、`tests/desktop-word-insertion.test.mjs` |
 | 文档列表、Dock 重开、草稿保护 | `desktop/word-document-workspace.js`、`src/word-document-requests.mjs`；`tests/desktop-word-workspace.test.mjs`、`tests/word-document-requests.test.mjs` |
 | Word 选区、双击与原位置回存 | `native-word-probe/automatic-loader/`、`native-word-probe/src/`；`tests/word-ribbon.test.mjs` 及原生测试 |

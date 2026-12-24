@@ -2,7 +2,7 @@
 
 日常开发、文档维护和推送都在当前 [Ne1ther/EquationLab](https://github.com/Ne1ther/EquationLab) 仓库完成，`main` 跟踪 `origin/main`。不再创建另一份上传仓库。
 
-源码、公开演示和真实截图进入 Git。安装包、更新清单和校验值放在同一个仓库的 [Releases](https://github.com/Ne1ther/EquationLab/releases)。版本和构建号在 `packaging/release.json`，中英文更新内容在 `packaging/update-notes.json`。
+源码、公开示例文档、截图和视频封面进入 Git。安装包、无头包、更新清单、校验值和演示视频放在同一个仓库的 [Releases](https://github.com/Ne1ther/EquationLab/releases)。版本和构建号在 `packaging/release.json`，中英文更新内容在 `packaging/update-notes.json`。
 
 ## 更新一次版本
 
@@ -10,9 +10,11 @@
 2. 更新中英文 README、`packaging/source-README*.md.in`、使用说明及版本记录。
 3. 运行相关测试，使用在 Word 中编译并验证过的模板构建正式包，见[打包说明](../packaging/README.md)。
 4. 核对包内版本、原生组件、更新清单和安装包校验值，完成对应的 Word 验证。
-5. 提交并推送源码和版本标签，发布同一构建的 PKG、`EquationLab-update.json`、`SHA256SUMS.txt`，再检查公开下载和自动更新。
+5. 提交并推送源码和版本标签，发布同一版本的 PKG、原生与便携无头包、`EquationLab-update.json`、`SHA256SUMS.txt`，再检查公开下载和自动更新。
 
-`docs/preview/` 保存实际截图，`docs/examples/` 保存公开的 30 公式 Word/PDF 演示。历史开发记录在 `docs/history/`，不当作当前使用说明。
+[预览页](preview/README.md)收录 0.9.4（build 131）的实拍截图和封面。拍摄副本、视频和剪辑工程留在 `.local/`，MP4 单独上传到对应版本的 Release。更新演示不需要重打标签或替换原有发布文件。
+
+`docs/preview/` 保存实际截图和封面，`docs/examples/` 保存公开的 30 公式 Word/PDF 演示。历史开发记录在 `docs/history/`，不当作当前使用说明。
 
 ## 自动检查
 
@@ -36,7 +38,7 @@
 
 ---
 
-Maintain and push the source from this checkout. Publish the installer, signed update metadata, and checksums through GitHub Releases. Keep both README languages and their export templates in sync. Original inputs, host-compiled templates, validation records, private keys, and active Git checkpoints stay local; only replaceable old builds are cleaned up.
+Maintain and push the source from this checkout. Publish the installer, both headless archives, signed update metadata and checksums through GitHub Releases. Commit screenshots and the poster. Keep recordings and editing files local and upload the MP4 separately to the existing release without moving the tag. Keep both README languages and their export templates in sync. Original inputs, host-compiled templates, validation records, private keys, and active Git checkpoints stay local; only replaceable old builds are cleaned up.
 
 After a release, update the local index with the package, Word components, and validation records. Preserve compiled inputs and metadata before removing old bundles. Keep video exports and project sources; dependencies and render caches can be rebuilt.
 

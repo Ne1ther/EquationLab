@@ -40,6 +40,8 @@
 | `src/render-scheduler.mjs` | 预览合并、排队计时和只读预检的协作让出 / Preview coalescing, queue timing and cooperative preflights |
 | `src/app-services.mjs / src/server.mjs` | 本机后台服务和 Word 通信 / Local services |
 | `src/cli.mjs / src/cli-entry.mjs` | 命令行入口与路径识别 / CLI entry points |
+| `src/headless-cli.mjs / src/mcp-server.mjs` | 独立命令行与 MCP 服务 / Headless CLI and MCP server |
+| `src/user-fonts.mjs / src/user-presets.mjs` | 本地自备字体和命名预设 / Local fonts and named presets |
 | `src/eqp.mjs` | 公式偏好文件的读写 / Preference files |
 | `src/version.mjs` | 引擎版本 / Engine version |
 | `src/*-catalog.json` | 符号、字母和模板目录 / Catalog data |
@@ -61,6 +63,9 @@
 | `macos/Views/` | 编辑窗口、侧栏、工具栏和各类检查器 / App views |
 | `macos/Views/NumberingFormatEditor.swift` | 编号预设、自定义格式、预览和文档详情 / Number format editor |
 | `macos/Views/FormulaThumbnailVisibility.swift` | 只为可见公式行加载缩略图 / Visible-row thumbnail loading |
+| `macos/Views/UserFontsSheet.swift` | 本地自备字体管理 / Local Fonts panel |
+| `macos/Views/ExportGraphicSheet.swift` | 六格式图像导出 / Graphic export |
+| `macos/Views/AICoordinationControl.swift` | AI 与 Agent 接入中心入口 / AI integration menu |
 | `desktop/app.js` | 公式编辑、Word 会话和界面交互 / Editor behavior |
 | `desktop/word-document-workspace.js` | 文档列表缓存、Dock 恢复、草稿保护和新会话关联 / Document workspace restoration and draft protection |
 | `desktop/document-tools.js` | 可继续输入的只读预检、固定选项及报告来源核对 / Editable preflights, captured options and report bindings |
@@ -101,6 +106,7 @@
 | `scripts/build/` | 生成模板预览、渲染资源和演示文档 / Build-time resources |
 | `packaging/release.json / packaging/update-notes.json` | 发布版本、构建号和中英文更新内容 / Release settings and notes |
 | `packaging/build-release.mjs` | 组装 App、运行时、依赖和 PKG / App and package builder |
+| `packaging/build-headless.mjs` | 原生与便携无头包 / Native and portable headless archives |
 | `packaging/mathlive-editor.mjs` | 校验 MathLive 版本并构建编辑区适配 / Pinned editor build |
 | `packaging/word-native-installer/` | 原生插件产物校验、安装、修复与卸载 / Plugin installer |
 | `packaging/word-service.mjs` | 用户后台服务的安装与管理 / User background service |
@@ -121,6 +127,7 @@
 | `design/workbench-concepts/` | 工作台使用的品牌图形 / Workbench identity assets |
 | `scripts/build/build-template-previews.mjs` | 构建时生成模板预览；生成目录不进 Git / Generates previews during builds |
 | `docs/install.md / docs/features.md` | 安装、使用、编号及间距设置 / User guides |
+| `docs/new-formula-defaults.md / docs/document-tools.md` | 新建默认设置、文档预检和批量处理 / Defaults, preflight and batch editing |
 | `docs/development.md / packaging/README.md` | 编译、测试和完整打包 / Developer guides |
 | `docs/updates.md / docs/releases.md` | 更新方式和当前版本记录 / Update and release notes |
 | `docs/draft-recovery.md` | 找回本机未完成的公式 / Recovering unfinished equations |
@@ -129,7 +136,7 @@
 | `docs/compatibility-regression.md` | 公开样例、可选宿主语料和 CI 的验证边界 / Public fixtures, optional host corpus and CI boundaries |
 | `docs/ocr.md` | 图片识别的后续计划 / OCR plan |
 | `docs/examples/` | 三节三十公式的 Word 和 PDF 演示 / Public demo documents |
-| `docs/preview/` | 真实 App 截图和演示预览 / Actual screenshots |
+| `docs/preview/` | 实机截图、封面与 Release 视频链接 / Screenshots, poster and release video links |
 
 本地的 `research/`、`.local/`、`evidence/` 和 `output/` 用于存放私钥、当前已验收组件与回归测试夹具，已配置在忽略列表中；`dist/` 保留当前 PKG、签名更新清单、校验值和打包报告，展开的 App 可从包内恢复。`.local/README.md` 与 `.local/external-history-20261113.json` 记录当前生效组件及外部历史目录 `~/Documents/Archive/EquationLab-History/` 的位置。历史 DOCX、大型文本及早期验证资料按原相对路径保存在外部历史目录与 `20261109-evidence/`、`20261113-evidence/` 归档中，可用本机 `research/tools/restore-local-archive.mjs` 或 `restore-research-archive.mjs` 随时按需校验和还原。这些本地内容不提交到 GitHub 仓库。
 
