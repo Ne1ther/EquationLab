@@ -431,9 +431,24 @@ final class FormulaImageCache {
         result.countLimit = 128
         return result
     }()
-    private let decodeQueue = DispatchQueue(label: "app.equationlab.formula-image-cache", qos: .utility)
+    enum DecodeResult {
+        case ready(FormulaThumbnail), busy, invalid, cancelled
+    }
+
+    private final class DecodeJob {
+        let dataURI: String
+        var started = false
+        var listeners: [UUID: (DecodeResult) -> Void] = [:]
+        init(_ dataURI: String) { self.dataURI = dataURI }
+    }
+
+    private let decodeQueue: DispatchQueue
     private let lock = NSLock()
-    private var pendingKeys = [NSString: DispatchGroup]()
+    private var pendingKeys = [String: DecodeJob]()
+
+    init(decodeQueue: DispatchQueue = DispatchQueue(label: "app.equationlab.formula-image-cache", qos: .utility)) {
+        self.decodeQueue = decodeQueue
+    }
 
     // Cryptographic SHA-256 over the full data URI ensures compact cache keys
     // never cross-contaminate thumbnails that share headers or byte lengths.
@@ -491,41 +506,82 @@ final class FormulaImageCache {
         cachedThumbnail(for: dataURI, cacheKey: cacheKey)?.image
     }
 
+    // Join an existing decode even at capacity. Do not let a busy queue
+    // masquerade as a permanently undecodable image.
+    func requestThumbnail(_ dataURI: String, key: String, listener: UUID,
+                          completion: @escaping (DecodeResult) -> Void) {
+        lock.lock()
+        if let hit = cache.object(forKey: key as NSString) {
+            lock.unlock()
+            completion(.ready(hit))
+            return
+        }
+        if let job = pendingKeys[key] {
+            job.listeners[listener] = completion
+            lock.unlock()
+            return
+        }
+        guard pendingKeys.count < Self.maxPendingPrewarms else {
+            lock.unlock()
+            completion(.busy)
+            return
+        }
+        let job = DecodeJob(dataURI)
+        job.listeners[listener] = completion
+        pendingKeys[key] = job
+        lock.unlock()
+        // Dropping the last off-screen listener releases the URI immediately.
+        decodeQueue.async { [self, weak job] in
+            guard let job, lock.withLock({
+                guard pendingKeys[key] === job else { return false }
+                job.started = true
+                return true
+            }) else { return }
+            let decoded = autoreleasepool { thumbnail(for: job.dataURI, cacheKey: key as NSString) }
+            let result = decoded.map(DecodeResult.ready) ?? .invalid
+            let listeners = lock.withLock { pendingKeys.removeValue(forKey: key)?.listeners ?? [:] }
+            for receive in listeners.values { receive(result) }
+        }
+    }
+
+    func cancelThumbnail(key: String, listener: UUID) {
+        let receive = lock.withLock { () -> ((DecodeResult) -> Void)? in
+            guard let job = pendingKeys[key] else { return nil }
+            let receive = job.listeners.removeValue(forKey: listener)
+            if !job.started && job.listeners.isEmpty { pendingKeys.removeValue(forKey: key) }
+            return receive
+        }
+        receive?(.cancelled)
+    }
+
+    func visibleThumbnail(for dataURI: String, key: String) async -> DecodeResult {
+        for delay in [0, 50, 100, 200, 400] {
+            if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+            guard !Task.isCancelled else { return .cancelled }
+            let listener = UUID()
+            let result: DecodeResult = await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    requestThumbnail(dataURI, key: key, listener: listener) { continuation.resume(returning: $0) }
+                    // Cancellation may have raced registration.
+                    if Task.isCancelled { cancelThumbnail(key: key, listener: listener) }
+                }
+            } onCancel: {
+                self.cancelThumbnail(key: key, listener: listener)
+            }
+            if case .busy = result { continue }
+            return result
+        }
+        return .busy
+    }
+
     func prewarm(_ items: [(dataURI: String, cacheKey: NSString)], limit: Int = maxPrewarmBatch, completion: (() -> Void)? = nil) {
         guard limit > 0, !items.isEmpty else { completion?(); return }
         let batch = DispatchGroup()
-        var scheduled: [(dataURI: String, cacheKey: NSString, group: DispatchGroup)] = []
-        lock.lock()
         for item in items.prefix(min(limit, Self.maxPrewarmBatch)) {
-            if cache.object(forKey: item.cacheKey) != nil { continue }
-            if let pending = pendingKeys[item.cacheKey] {
-                // A second visible view must wait for the shared decode too.
-                batch.enter()
-                pending.notify(queue: decodeQueue) { batch.leave() }
-                continue
-            }
-            guard pendingKeys.count < Self.maxPendingPrewarms else { continue }
-            let pending = DispatchGroup()
-            pending.enter()
-            pendingKeys[item.cacheKey] = pending
             batch.enter()
-            scheduled.append((item.dataURI, item.cacheKey, pending))
+            requestThumbnail(item.dataURI, key: item.cacheKey as String, listener: UUID()) { _ in batch.leave() }
         }
-        lock.unlock()
         if let completion { batch.notify(queue: decodeQueue, execute: completion) }
-        guard !scheduled.isEmpty else { return }
-        decodeQueue.async { [self, scheduled] in
-            for item in scheduled {
-                autoreleasepool {
-                    _ = thumbnail(for: item.dataURI, cacheKey: item.cacheKey)
-                }
-                lock.lock()
-                pendingKeys.removeValue(forKey: item.cacheKey)
-                lock.unlock()
-                item.group.leave()
-                batch.leave()
-            }
-        }
     }
 
     func removeAllObjects() {
@@ -641,12 +697,16 @@ struct WorkbenchState: Decodable {
     private var fontAllowed = true
     private var colorAllowed = true
     private var wrapAllowed = true
-    private var editableSelection: Bool { hasSelection && !readOnly && !busy && mode == "rebuild" }
+    var canInsertStructure: Bool { !readOnly && !busy && !selectedCharactersOnly && mode == "rebuild" }
+    private var editableSelection: Bool { hasSelection && canInsertStructure }
     var canStyleFont: Bool { editableSelection && fontAllowed }
     var canStyleColor: Bool { editableSelection && colorAllowed }
     var canWrapSelection: Bool { editableSelection && wrapAllowed }
     var canStyleSelection: Bool { canStyleFont || canStyleColor || canWrapSelection }
     var selected: Int? = nil
+    var selectedCharactersOnly = false
+    var selectedFormulaMessages: [String: String]?
+    var canRebuildSelectedFormula: Bool { selected != nil && !selectedCharactersOnly }
     var wordInsertionEquation: Int? = nil
     var objects: [SidebarFormula] = [] {
         didSet { hasStaleNumbers = objects.contains(where: { $0.numberStatus == "stale" }) }
@@ -694,6 +754,7 @@ struct WorkbenchState: Decodable {
     var wordDocumentReadState: WordDocumentReadState? = nil
     var wordCatalogAvailable = false
     var wordDocumentTotal = 0
+    var ommlCount = 0
     var busy = false
     var mode = "rebuild"
     var readOnly = false
@@ -728,6 +789,7 @@ struct WorkbenchState: Decodable {
                let scalar = number as? T { return scalar }
             return try decoder.decode(type, from: JSONSerialization.data(withJSONObject: raw, options: [.fragmentsAllowed]))
         }
+        let previousIdentity = wordDocumentIdentity, previousPath = documentPath
         if let v = try value("activeHost", String.self) { activeHost = v }
         if let v = try value("documentName", String.self) { documentName = v }
         if payload["otherWordDocumentName"] is NSNull { otherWordDocumentName = nil } else if let v = try value("otherWordDocumentName", String.self) { otherWordDocumentName = v }
@@ -753,6 +815,10 @@ struct WorkbenchState: Decodable {
             selectionStyle = style
         }
         if payload["selected"] is NSNull { selected = nil } else if let v = try value("selected", Int.self) { selected = v }
+        if let v = try value("selectedCharactersOnly", Bool.self) { selectedCharactersOnly = v }
+        if selected == nil { selectedCharactersOnly = false }
+        if !selectedCharactersOnly || payload["selectedFormulaMessages"] is NSNull { selectedFormulaMessages = nil }
+        else if let v = try value("selectedFormulaMessages", [String: String].self) { selectedFormulaMessages = v }
         if payload["wordInsertionEquation"] is NSNull { wordInsertionEquation = nil } else if let v = try value("wordInsertionEquation", Int.self) { wordInsertionEquation = v }
         var thumbnailUpdates: [(SidebarThumbnailStore, SidebarThumbnailStore.Asset)] = []
         if let v = try value("objects", [SidebarFormula].self) {
@@ -810,6 +876,10 @@ struct WorkbenchState: Decodable {
         else if let v = try value("wordDocumentReadState", WordDocumentReadState.self) { wordDocumentReadState = v }
         if let v = try value("wordCatalogAvailable", Bool.self) { wordCatalogAvailable = v }
         if let v = try value("wordDocumentTotal", Int.self) { wordDocumentTotal = v }
+        if payload["ommlCount"] is NSNull { ommlCount = 0 }
+        else if let v = try value("ommlCount", Int.self) { ommlCount = max(0, v) }
+        else if previousIdentity != wordDocumentIdentity || previousPath != documentPath ||
+                    payload["wordDocumentTotal"] != nil || payload["objects"] != nil { ommlCount = 0 }
         if let v = try value("favorites", [SidebarFormula].self) {
             favorites = v
             favoriteRevision = 0

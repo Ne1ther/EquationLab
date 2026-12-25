@@ -1,6 +1,6 @@
 # 安装与使用
 
-**[下载 Equation Lab v0.9.4（build 131）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/Equation-Lab-0.9.4.pkg)** · [SHA256SUMS.txt](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/SHA256SUMS.txt)
+**[下载 Equation Lab v0.9.5（build 132）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.5/Equation-Lab-0.9.5.pkg)** · [SHA256SUMS.txt](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.5/SHA256SUMS.txt)
 
 适用 M 系列 Mac、macOS 14 及以上；Word 联动需要桌面版 Word for Mac（可选 PowerPoint 联动需要桌面版 PowerPoint for Mac）。App、插件、开源字体和运行时已打包在一起，不用另外安装开发工具。
 
@@ -44,8 +44,8 @@ App 将副本放在 `~/Library/Application Support/Equation Lab/UserFonts/`。�
 
 只处理已保存的文件时，可直接使用独立包，无需安装桌面版或打开 Word。两种独立包都需要 **Node.js 20 或更高版本**。已用接入中心安装 CLI 的用户可直接使用 App 自带的运行时。
 
-- [Apple Silicon Mac 原生包](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/equation-lab-headless-0.9.4-darwin-arm64.tar.gz) 使用 macOS 原生渲染器，支持本地字体。
-- [跨平台便携包](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/equation-lab-headless-0.9.4-portable.tar.gz) 适合 Linux、Windows 或持续集成环境。便携渲染器的字形和间距可能与 Mac 原生版有差异。
+- [Apple Silicon Mac 原生包](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.5/equation-lab-headless-0.9.5-darwin-arm64.tar.gz) 使用 macOS 原生渲染器，支持本地字体。
+- [跨平台便携包](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.5/equation-lab-headless-0.9.5-portable.tar.gz) 适合 Linux、Windows 或持续集成环境。便携渲染器的字形和间距可能与 Mac 原生版有差异。
 
 解压后保留完整目录。在包的根目录运行 `./bin/equationlab doctor`，Windows 下运行 `node .\bin\equationlab doctor`。查看 `version`、`engineReady` 和 `renderer`，再按[命令行示例](document-tools.md#无头-cli)操作。若未将 `bin` 加入 PATH，请用上述启动路径替换示例中的 `equationlab`。
 
@@ -109,7 +109,7 @@ App 将副本放在 `~/Library/Application Support/Equation Lab/UserFonts/`。�
 
 # Installation and use
 
-**[Download Equation Lab v0.9.4 (build 131)](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/Equation-Lab-0.9.4.pkg)** · [SHA256SUMS.txt](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/SHA256SUMS.txt)
+**[Download Equation Lab v0.9.5 (build 132)](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.5/Equation-Lab-0.9.5.pkg)** · [SHA256SUMS.txt](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.5/SHA256SUMS.txt)
 
 Use an Apple Silicon Mac with macOS 14 or later. Word integration requires desktop Word for Mac (optional PowerPoint integration requires desktop PowerPoint for Mac). The package includes the app, plugin, open-source fonts, and runtime.
 
@@ -153,8 +153,8 @@ Choose **AI → Set Up Integrations…** in the toolbar.
 
 To work with saved files without installing the app or opening Word, choose a standalone archive. Both require **Node.js 20 or later**. The CLI installed through the app uses the bundled runtime.
 
-- [Apple Silicon Mac](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/equation-lab-headless-0.9.4-darwin-arm64.tar.gz) uses the native macOS renderer and supports local fonts.
-- [Portable](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/equation-lab-headless-0.9.4-portable.tar.gz) works on Linux, Windows, and CI systems. Glyphs and spacing may differ from the native Mac renderer.
+- [Apple Silicon Mac](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.5/equation-lab-headless-0.9.5-darwin-arm64.tar.gz) uses the native macOS renderer and supports local fonts.
+- [Portable](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.5/equation-lab-headless-0.9.5-portable.tar.gz) works on Linux, Windows, and CI systems. Glyphs and spacing may differ from the native Mac renderer.
 
 Keep the extracted directory intact. From its root, run `./bin/equationlab doctor` or, on Windows, `node .\bin\equationlab doctor`. Check `version`, `engineReady`, and `renderer`. Use this launcher in the [CLI examples](document-tools.md#headless-cli) if you haven't added `bin` to PATH.
 

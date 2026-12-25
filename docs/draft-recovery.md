@@ -1,6 +1,6 @@
 # 恢复未保存的公式草稿
 
-Equation Lab 0.9.4（build 131）会在本机备份草稿。**文档 → 编辑提醒 → 草稿与未保存提醒** 默认关闭。想在切换公式或返回 Word 前收到提醒，可以打开这个开关。
+Equation Lab 0.9.5（build 132）会在本机备份草稿。**文档 → 编辑提醒 → 草稿与未保存提醒** 默认关闭。想在切换公式或返回 Word 前收到提醒，可以打开这个开关。
 
 编辑公式时，App 会在停下输入后把草稿存到本机。除了公式内容，还会保存字体、字号、标尺和编号设置。“保留结构 · 替换字符”模式也会保留原生基底和替换内容。中文组字期间不会读取或改写输入框。
 
@@ -14,7 +14,7 @@ Equation Lab 0.9.4（build 131）会在本机备份草稿。**文档 → 编辑�
 
 # Recover an unsaved equation draft
 
-Equation Lab 0.9.4 (build 131) backs up drafts locally. **Document → Draft prompts → Unsaved draft prompts** is off by default. Turn it on for reminders before switching equations or returning to Word.
+Equation Lab 0.9.5 (build 132) backs up drafts locally. **Document → Draft prompts → Unsaved draft prompts** is off by default. Turn it on for reminders before switching equations or returning to Word.
 
 After you pause typing, the app saves a local draft with its content, fonts, sizes, ruler and numbering settings. Character-only editing also retains the original native structure and replacements. Backup waits until input-method composition ends.
 

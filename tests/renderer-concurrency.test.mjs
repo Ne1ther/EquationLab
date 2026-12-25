@@ -94,15 +94,18 @@ test('stdio warmup can be cancelled by request id without cancelling a following
 });
 
 test('the production worker answers validation while a document export is suspended',{timeout:10000},async t=>{
+ const dir=await fs.mkdtemp(new URL('./helpers/suspended-',import.meta.url));
+ t.after(()=>fs.rm(dir,{recursive:true,force:true}));
  const hook=`
   import fs from 'node:fs/promises';
   import {syncBuiltinESMExports} from 'node:module';
   const original=fs.writeFile;
   fs.writeFile=async function(path,...args){
-   if(path!=='hold-export.docx')return original.call(this,path,...args);
+   if(!path.startsWith(${JSON.stringify(dir)}+'/'))return original.call(this,path,...args);
    const released=new Promise(resolve=>process.once('message',resolve));
    process.send('held');
    await released;
+   return original.call(this,path,...args);
   };
   syncBuiltinESMExports();
  `;
@@ -112,7 +115,7 @@ test('the production worker answers validation while a document export is suspen
  const exited=once(child,'close'),held=once(child,'message');
  const {createInterface}=await import('node:readline');
  const responses=createInterface({input:child.stdout})[Symbol.asyncIterator]();
- child.stdin.write(JSON.stringify({id:'export',action:'export',payload:{output:'hold-export.docx',equations:[{latex:'x'}]}})+'\n');
+ child.stdin.write(JSON.stringify({id:'export',action:'export',payload:{output:dir+'/hold-export.docx',equations:[{latex:'x'}]}})+'\n');
  await held;
  child.stdin.write(JSON.stringify({id:'validate',action:'validate',payload:{latex:'z+2'}})+'\n');
  const first=JSON.parse((await responses.next()).value);

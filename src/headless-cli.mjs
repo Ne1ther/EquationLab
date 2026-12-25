@@ -1,10 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { link, lstat, open, readFile, realpath, unlink } from 'node:fs/promises';
+import { link, open, realpath, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { XMLSerializer } from '@xmldom/xmldom';
+import { JSON_BYTES, readBoundedFile } from './bounded-input.mjs';
+import { withFontGeneration, checkFontGeneration } from './render-transaction.mjs';
 import { withBatchRender } from './render-context.mjs';
 import { isMainModule } from './cli-entry.mjs';
 import { collectConnectionDiagnostics } from './connection-diagnostics.mjs';
@@ -13,7 +14,7 @@ import { auditDocx, getReferenceTargets, readDocxInput, readOfficeFile } from '.
 import { preflightNumbering, applyNumbering } from './document-numbering-plan.mjs';
 import { preflightTypography, applyTypography } from './document-typography.mjs';
 import * as renderer from './font-renderer.mjs';
-import { chapterBreak, previewNumberFormat } from './layout.mjs';
+import { previewNumberFormat } from './layout.mjs';
 import { inspectOle, oleLatex, wrapNative } from './native.mjs';
 import { makeNewOle, MATHTYPE_FACTORY_TYPOGRAPHY } from './new-formula.mjs';
 import { inspectPptx, MAX_PPTX_BYTES } from './ppt-document.mjs';
@@ -87,11 +88,11 @@ async function fonts({ action = 'status', paths = [] }) {
   }
   if (action === 'status') return { ok: true, ...await manager.inspectUserFonts() };
   let result;
-  if (action === 'import') result = await manager.importUserFontFiles(paths);
+  if (action === 'import') result = await manager.importUserFontFiles(paths.map(path => resolve(path)));
   else if (action === 'clear') result = await manager.clearUserFonts();
   else result = await manager.setUserFontsEnabled(action === 'enable');
-  await Promise.all([renderer.reloadNativeFontRenderer(), manager.notifyFontReload()]);
-  return { ok: true, ...result };
+  const sync = await manager.notifyFontReload();
+  return { ok: true, ...result, ...(sync.reason !== 'disabled' && { sync }) };
 }
 
 async function doctor() {
@@ -177,7 +178,7 @@ async function convert(options) {
   }
   const targetFormat = to === 'latex' ? 'latex' : normalizeGraphicFormat(to);
   if (!input || !targetFormat) usageError('Use INPUT.bin --to latex|pdf|svg|eps|png|tiff|jpeg [--out FILE]');
-  const bytes = await readFile(input);
+  const bytes = await readBoundedFile(input, 128 * 1024 * 1024, 'Native input exceeds 128 MiB');
   // Accept CFB/OLE, a full Equation Native stream, or the raw MTEF v5 payload.
   let ole = bytes;
   if (bytes[0] === 5) {
@@ -191,19 +192,28 @@ async function convert(options) {
   return { ok: true, format: 'latex', latex: text, nativeSha256: hash(inspectOle(ole).native), ...(out && { output: out }) };
 }
 
-async function publishCopy(tmpPath, path) {
+async function publishCopy(tmpPath, path, bytes) {
+  checkFontGeneration();
   try {
     await link(tmpPath, path);
   } catch (error) {
     if (!['EXDEV', 'EPERM', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(error.code)) throw error;
-    // A rename can overwrite a concurrent file and a copy can expose partial
-    // bytes. On volumes without hard links, only diagnose the failure.
-    const existing = await lstat(path).catch(cause => {
-      if (cause.code !== 'ENOENT') throw cause;
-    });
-    if (existing) conflict('Output already exists. Choose a new copy path.');
-    throw Object.assign(Error('Cannot publish safely. Choose an output folder that permits hard links.', { cause: error }),
-      { code: error.code });
+    // Filesystems without hard links still support exclusive creation. A
+    // concurrent destination wins. Only clean up our own failed creation.
+    checkFontGeneration();
+    const target = await open(path, 'wx');
+    try {
+      try {
+        await target.writeFile(bytes);
+        await target.sync();
+        checkFontGeneration();
+      } finally {
+        await target.close();
+      }
+    } catch (cause) {
+      await unlink(path).catch(() => {});
+      throw cause;
+    }
   }
 }
 
@@ -217,7 +227,7 @@ async function saveCopy(path, bytes) {
     } finally {
       await file.close();
     }
-    await publishCopy(tmpPath, path);
+    await publishCopy(tmpPath, path, bytes);
   } finally {
     await unlink(tmpPath);
   }
@@ -333,7 +343,7 @@ async function inspect({ input, summary, index, slide, query, errorsOnly, offset
   }
   const bytes = pptx ? await readOfficeFile(input, MAX_PPTX_BYTES, 'PowerPoint file exceeds size limit') : await readDocxInput(input);
   const doc = await (pptx ? inspectPptx(bytes) : inspectDocx(bytes));
-  const meta = { sourceSha256: hash(bytes), ...(pptx ? { slideCount: doc.slideCount } : {}) };
+  const meta = { sourceSha256: hash(bytes), ...(pptx ? { slideCount: doc.slideCount } : { ommlCount: doc.ommlCount }) };
   if (index !== undefined) {
     const item = doc.objects[index];
     if (!item) usageError('Equation index not found');
@@ -427,13 +437,15 @@ async function arrange(bytes, { indices, layout }) {
   keys(layout, ['mode', 'numberFormat'], 'arrangement layout');
   if (!modes.includes(layout.mode)) usageError('Supply a supported equation layout mode');
   for (const index of indices) assertPlainTarget(source.objects[index]);
-  const buffer = await arrangeDocx(bytes, { indices, layout, defaultNumberingFamily: 'mathtype' });
+  let references;
+  const buffer = await arrangeDocx(bytes, { indices, layout, defaultNumberingFamily: 'mathtype',
+    onReferences: counts => { references = counts; } });
   if (JSON.stringify(referenceIdentity(await auditDocx(bytes))) !== JSON.stringify(referenceIdentity(await auditDocx(buffer)))) {
     conflict('Readback changed an existing reference or its resolution');
   }
   const result = await inspectDocx(buffer);
   compareReadback(source.objects, result.objects);
-  return { buffer, report: { equations: indices.map(index => row(result.objects[index])) } };
+  return { buffer, report: { references, equations: indices.map(index => row(result.objects[index])) } };
 }
 
 async function edit(bytes, { edits, compactInline, font }) {
@@ -455,63 +467,6 @@ async function edit(bytes, { edits, compactInline, font }) {
   return { buffer: result.bytes, report: { results: result.results } };
 }
 
-// Updating a global counter is safe only for one unambiguous, generated
-// chapter marker. The numbering engine already checked each visible range.
-async function updateCounters(bytes, plan, { chapter, section }) {
-  const { zip, mainPart, doc, objects } = await inspectDocx(bytes);
-  const numbered = plan.targets.filter(t => t.status !== 'skipped').map(t => objects[t.index]);
-  const unsafe = () => conflict('Chapter/section changes need one standard unlocked numbering context. Use Word for custom or multiple contexts.');
-  if (!numbered.length || objects.some(o => o.layout.numberFormat && !numbered.includes(o))) unsafe();
-  const fields = Array.from(doc.getElementsByTagNameNS(NS.w, 'fldSimple'));
-  const code = node => node.getAttributeNS(NS.w, 'instr');
-  const resets = fields.filter(f => /^SEQ (MTChap|MTSec|ELChapter|ELSection) \\r \d+ \\h$/.test(code(f)));
-  if (resets.length !== 2 || resets[0].parentNode !== resets[1].parentNode) unsafe();
-  const marker = resets[0].parentNode;
-  if (marker.parentNode.localName !== 'body' || marker.localName !== 'p') unsafe();
-  const first = numbered[0].layout;
-  const family = first.numberingFamily === 'mathtype' ? 'mathtype' : 'equationlab';
-  const before = { chapter: first.chapter, section: first.section, numberingFamily: family };
-  if (!first.chapter || !first.section || numbered.some(o => !o.layout.bookmarkName
-    || o.layout.chapter !== first.chapter || o.layout.section !== first.section)) unsafe();
-  const after = { ...before, chapter: chapter ?? first.chapter, section: section ?? first.section };
-  const original = await zip.file(mainPart).async('string');
-  const oldMarker = chapterBreak(before);
-  if (!original.includes(oldMarker)) unsafe();
-  if (before.chapter === after.chapter && before.section === after.section) return { buffer: bytes };
-
-  for (const object of numbered) {
-    const paragraph = object.element.parentNode.parentNode.parentNode;
-    for (const field of Array.from(paragraph.getElementsByTagNameNS(NS.w, 'fldSimple'))) {
-      const match = /^SEQ (MTChap|MTSec|ELChapter|ELSection) \\c \\\* (ARABIC|ALPHABETIC|alphabetic|ROMAN|roman)$/.exec(code(field));
-      if (!match) continue;
-      const format = { ARABIC: '1', ALPHABETIC: 'A', alphabetic: 'a', ROMAN: 'I', roman: 'i' }[match[2]];
-      const values = Array.from(field.getElementsByTagNameNS(NS.w, '*')).filter(n => ['t', 'instrText'].includes(n.localName));
-      if (values.length !== 1) unsafe();
-      const equation = match[1].includes('Chap') ? after.chapter : after.section;
-      values[0].textContent = previewNumberFormat('#E' + format, { equation });
-      field.setAttributeNS(NS.w, 'w:dirty', 'true');
-    }
-  }
-  const xml = new XMLSerializer().serializeToString(doc);
-  if (!xml.includes(oldMarker)) unsafe();
-  zip.file(mainPart, xml.replace(oldMarker, chapterBreak(after)));
-  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-  const readback = await inspectDocx(buffer);
-  compareReadback(objects, readback.objects);
-  for (const item of numbered) {
-    const layout = readback.objects[item.index].layout;
-    if (layout.chapter !== after.chapter || layout.section !== after.section ||
-      layout.numberText !== previewNumberFormat(plan.options.numberFormat, { ...after, equation: item.layout.equation })) unsafe();
-  }
-  const targets = plan.targets.map(target => {
-    if (target.status === 'skipped') return target;
-    const afterNumber = readback.objects[target.index].layout.numberText;
-    return { ...target, afterNumber, status: 'ready' };
-  });
-  const summary = { ...plan.summary, ready: numbered.length, unchanged: 0 };
-  return { buffer, targets, summary };
-}
-
 async function transaction(bytes, command, opts) {
   const { allowSkipped, dryRun, chapter, section, format, size, font, ...options } = opts;
   checkBoolean(allowSkipped, 'allowSkipped');
@@ -528,24 +483,23 @@ async function transaction(bytes, command, opts) {
   } else if (!options.compactInline && options.typography === undefined && options.preset === undefined) {
     usageError('Choose a preset, size, font or --compact-inline');
   }
-  const plan = numbering ? await preflightNumbering(bytes, options)
+  const hasCounters = chapter !== undefined || section !== undefined;
+  const plan = numbering ? await preflightNumbering(bytes, options, { reuseDocument: !dryRun || hasCounters })
     : await preflightTypography(bytes, options, { reuseDocument: !dryRun });
   const skipped = formatSkippedTargets(plan);
-  const hasCounters = chapter !== undefined || section !== undefined;
   const planSha256 = hasCounters ? hash(JSON.stringify([plan.planSha256, chapter, section])) : plan.planSha256;
   const report = { planSha256, summary: plan.summary, skipped };
   const notices = plan.targets.filter(target => target.previewNotice).map(({ index, previewNotice }) => ({ index, previewNotice }));
   if (notices.length) report.previewNotices = notices;
   if (!dryRun) assertAllowedSkipped(skipped, allowSkipped);
   if (dryRun && !hasCounters) return { report: { ...report, dryRun, targets: plan.targets } };
-  const result = await (numbering ? applyNumbering : applyTypography)(bytes, plan);
-  const { buffer, targets = plan.targets, summary = plan.summary } = hasCounters
-    ? await updateCounters(result.buffer, plan, { chapter, section }) : result;
+  const result = numbering ? await applyNumbering(bytes, plan, { chapter, section }) : await applyTypography(bytes, plan);
+  const { buffer, targets = plan.targets, summary = plan.summary } = result;
   const { documentDefaultChanged, requiresWordFieldUpdate, references, presetChanged } = result.report;
   return { buffer, report: {
     ...report, summary, changed: !bytes.equals(buffer),
     ...(dryRun && { dryRun, targets }),
-    ...(numbering ? { documentDefaultChanged, requiresWordFieldUpdate: requiresWordFieldUpdate || buffer !== result.buffer, references }
+    ...(numbering ? { documentDefaultChanged, requiresWordFieldUpdate, references }
       : { presetChanged }),
   } };
 }
@@ -565,6 +519,15 @@ async function changeDocument(command, { input, out, sourceSha256, ...opts }) {
 
 // Shared in-process API. Transport-specific parsing and output stay outside it.
 export async function execute(command, options = {}) {
+  if (!['validate', 'create', 'edit', 'render', 'convert', 'format', 'arrange-copy'].includes(command)) return runCommand(command, options);
+  return withFontGeneration(renderer.syncFontGeneration, async () => {
+    const result = await runCommand(command, options);
+    if (!result.output) checkFontGeneration();
+    return result;
+  });
+}
+
+async function runCommand(command, options) {
   try {
     switch (command) {
       case 'doctor': return await doctor();
@@ -596,6 +559,7 @@ export async function execute(command, options = {}) {
       default: usageError('Unknown command. Run equationlab --help.');
     }
   } catch (error) {
+    if (error.code === 'NUMBERING_CONTEXT') conflict(error.message);
     if (error.code === 'EEXIST') conflict('Output already exists. Choose a new copy path.');
     if (/^native-/.test(error.code)) conflict(error.message);
     if (error.exitCode || error.code || /字体工具|helper|runtime/i.test(error.message)) throw error;
@@ -695,12 +659,21 @@ function validationInput(raw) {
   return value.map(item => item?.latex ?? item);
 }
 
+async function jsonFile(path) {
+  try {
+    return json((await readBoundedFile(path, JSON_BYTES, 'JSON input exceeds 16 MiB')).toString('utf8'));
+  } catch (error) {
+    if (error.message === 'JSON input exceeds 16 MiB') usageError(error.message);
+    throw error;
+  }
+}
+
 async function stdin() {
   const chunks = [];
   let length = 0;
   for await (const chunk of process.stdin) {
     length += chunk.length;
-    if (length > 16 * 1024 * 1024) usageError('stdin exceeds 16 MiB');
+    if (length > JSON_BYTES) usageError('stdin exceeds 16 MiB');
     chunks.push(chunk);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
@@ -738,7 +711,7 @@ async function parseCommand(command, flags, paths) {
   };
   if (Object.hasOwn(legacy, command)) {
     arity(3);
-    const spec = json(await readFile(second, 'utf8'));
+    const spec = await jsonFile(second);
     command = legacy[command];
     const options = checkSpec(command, spec, flags.sourceSha256);
     return { command, options: { ...options, input, out: third } };
@@ -794,7 +767,7 @@ async function parseCommand(command, flags, paths) {
         if (pipe || latex || out) usageError('Use positional files or --out with --stdin/--latex');
         const reversed = extname(input).toLowerCase() === '.docx';
         out = reversed ? input : second;
-        spec = json(await readFile(reversed ? second : input, 'utf8'));
+        spec = await jsonFile(reversed ? second : input);
       } else {
         if (!out || !!pipe === !!latex) usageError('Use --out with either --stdin or --latex');
         spec = pipe ? json(await stdin()) : [latex];

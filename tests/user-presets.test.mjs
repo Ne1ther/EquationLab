@@ -187,3 +187,16 @@ test('Desktop validation, graphics, save and whole-document copy use installed f
   for (const item of (await inspectDocx(await readFile(output))).objects) assert.equal(item.typography.styles[2].font, 'Avenir Next');
   assert.deepEqual(await readFile(input), bytes);
 });
+
+test('JSON backup preserves styles even if their fonts can no longer be activated', async t => {
+  const { path, dir } = await fixture(t);
+  const data = pack([style('旧字体', 'Absent Fixture Family 095')]);
+  await mkdir(join(dir, 'data'));
+  await writeFile(path, JSON.stringify(data));
+  const output = join(dir, 'backup.json');
+  const before = nativeRendererStats().helperRequests;
+  await call('Export', { output });
+  assert.equal(nativeRendererStats().helperRequests, before);
+  assert.deepEqual(JSON.parse(await readFile(output, 'utf8')), data);
+  await assert.rejects(call('Import', { input: output, mode: 'replace' }), /Cannot apply preset/);
+});

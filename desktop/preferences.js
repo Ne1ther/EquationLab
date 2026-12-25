@@ -96,9 +96,10 @@
  try{defaults=JSON.parse(localStorage.getItem('equationlab.native-defaults')||'null');}catch{}
  const styleLabels=['文本','函数','变量','小写希腊','大写希腊','符号','向量矩阵','数字','用户 1','用户 2','MT Extra','东亚文本'];
  const sizeLabels=['完整','上下标','次级上下标','符号','次级符号'];
- let cachedPatch,cachedFactoryMatch,dirty;
+ let cachedPatch,cachedFactoryMatch,dirty,historyState;
  let userPresets={style:[],layout:[]},activeCustomPreset=null;
  function presetsChanged(){
+  historyState=undefined;
   window.markWorkbenchDirty?.('presets');
   requestWorkbenchSync();
  }
@@ -111,7 +112,7 @@
   userPresets:{style:userPresets.style.map(({name})=>({name})),layout:userPresets.layout.map(({name})=>({name}))},
   activeCustomPreset
  });
- function invalidateTypography(){cachedPatch=undefined;cachedFactoryMatch=undefined;dirty=undefined;}
+ function invalidateTypography(){historyState=undefined;cachedPatch=undefined;cachedFactoryMatch=undefined;dirty=undefined;}
  const typographyChanged=event=>{
   clearActivePreset(event.currentTarget.parentElement.dataset.kind==='spaces'?'layout':'style');
   invalidateTypography();window.markWorkbenchDirty?.('typography');changed();
@@ -187,6 +188,7 @@
  }
  window.desktopTypographyMatchesFactory=matchesMathTypeFactory;
  function load(profile,preset=null){
+  importedText=null;
   window.markWorkbenchDirty?.('typography');
   if(!profile){clearActivePreset();invalidateTypography();base=null;original=null;$('desktop-factory-fonts').disabled=true;return;}
   render(profile,preset);original=base?snapshot():null;dirty=false;
@@ -196,6 +198,32 @@
  }
  window.desktopTypographyLoad=profile=>load(profile);
  window.desktopTypographySnapshot=()=>base?snapshot():null;
+ // Typing does not touch the inspector. Share one immutable snapshot between
+ // keystrokes and only traverse the controls after a preference change.
+ window.desktopTypographyHistory=()=>base?(historyState??={values:snapshot(),activeCustomPreset}):null;
+ window.restoreTypographyHistory=state=>{
+  if(!base||!state||state===historyState)return;
+  render(base,state.values);
+  const key=state.activeCustomPreset;
+  activeCustomPreset=key&&findPreset(key)?key:null;
+  presetsChanged();
+  historyState={values:state.values,activeCustomPreset};
+ };
+ window.applySceneSizePreset=steps=>{
+  if(!base||!Array.isArray(steps)||selected?.error||mf.readOnly)return false;
+  const current=snapshot();
+  for(const {action,id,value} of steps){
+   const match=/^sizes-([0-4])$/.exec(id),row=match&&current.sizes[match[1]];
+   if(!row)return false;
+   if(action==='field'&&Number.isFinite(Number(value))&&Number(value)>0)row.value=String(value);
+   else if(action==='unit'&&(value==='pt'||value==='%'&&match[1]!=='0'))row.unit=value;
+   else return false;
+  }
+  const layout=activeCustomPreset?.kind==='layout'?activeCustomPreset:null;
+  render(base,current);
+  if(layout){activeCustomPreset=layout;presetsChanged();}
+  changed(true,{typing:false});return true;
+ };
  // Export compares with the native profile. Dirty state compares with what
  // the editor actually loaded, including any inherited app or Word preset.
  window.desktopTypographyChanged=()=>!!base&&(dirty??=JSON.stringify(snapshot())!==JSON.stringify(original));
@@ -239,8 +267,8 @@
  $('desktop-reset-fonts').onclick=()=>{render(base,original);changed(true,{typing:false});};
  $('desktop-factory-fonts').onclick=()=>perform(async()=>{
   if(!factory)throw Error(presetText('原厂偏好尚未载入。','Factory settings are not ready.'));
-  if(selected){
-   if(selected.error||!base)throw Error(presetText('请先选择可编辑的公式。','Select an editable equation first.'));
+  if(selected||base){
+   if(selected?.error||!base)throw Error(presetText('请先选择可编辑的公式。','Select an editable equation first.'));
    const patch=factoryFullPatch();
    // Keep any edits to East Asian text, outside the 11 factory styles.
    patch.styles[12]=snapshot().styles[12];
@@ -256,7 +284,7 @@
   const preset=snapshot();await native('validate',{latex:'x',typography:preset});
   localStorage.setItem('equationlab.native-defaults',JSON.stringify(preset));defaults=preset;message('已保存新公式的默认字体、字号与已知间距。');
  });
- window.desktopTypographyReady=native('typography-default').then(result=>{factory=result.profile;descriptors=result;if(selected)load(selected.typography);else load(factory,defaults);changed();}).catch(error=>message(error.message,true));
+ window.desktopTypographyReady=native('typography-default').then(result=>{factory=result.profile;descriptors=result;if(selected)load(selected.typography);else load(factory,defaults);window.initializeTypographyHistory?.();changed();}).catch(error=>message(error.message,true));
 
  // Keep the full patches outside the workbench snapshots. Listing only reads
  // local data; the native engine verifies installed fonts when a preset is used.
@@ -281,7 +309,7 @@
   if(!preset)throw Error(presetText('找不到该预设。','Preset not found.'));
   return preset.typography;
  }
- async function loadPreset(typography){
+ async function loadPreset(typography,key){
   const profile=base,owner=selected,current=snapshot();
   // Overlay each field independently. Imported presets may omit entire rows
   // or specify only the style bits of a font.
@@ -294,6 +322,7 @@
   await native('validate',{latex:'x',typography});
   if(base!==profile||selected!==owner)throw Error(presetText('公式已切换，请重新载入预设。','The equation changed. Load the preset again.'));
   render(profile,current);
+  activeCustomPreset=key;presetsChanged();
   changed(true,{typing:false});
  }
  async function performPreset(action,{kind,name,overwrite,mode}){
@@ -314,7 +343,7 @@
    if(!await updatePresets(action,{kind,name,overwrite:overwrite===true,typography}))return false;
    if(base!==profile||selected!==owner)return true;
   }else if(action==='userPresetsLoad'){
-   await loadPreset(presetPatch(key));
+   await loadPreset(presetPatch(key),key);return true;
   }else throw Error(presetText('未知预设操作。','Unknown preset action.'));
   activeCustomPreset=key;
   presetsChanged();

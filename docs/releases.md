@@ -1,5 +1,31 @@
 # 版本记录
 
+## 0.9.5 · build132
+
+- **引擎、文档、字体与插件链路 30+ 项稳定性修复**。
+  - **Word 与 DOCX 引擎**：修复中文 Word 段落首行字符缩进（`firstLineChars`）误缩可用行宽的问题；修复多部件快照 `styles.xml` 合并与 `<w:numPr>` / 隐藏书签（`_GoBack`/`_Toc*`/`OLE_LINK*`）行内判定；修复章节起号与公式重排漏标交叉引用 `REF` 脏标记、DOM `SEQ` 计数解析及跨卷另存 `publishCopy` 回退；Word 单公式重绑改用原子暂存与超时中止/代次保护。
+  - **`.eqp` 偏好文件、字体事务与 PowerPoint**：修复 `.eqp` 样式键位映射、`,BI` 粗斜体、`in`/`cm`/`pc` 单位换算、含 Style 12 东亚字体导出及原子写盘；引入跨进程 `fontGeneration` 原子代次与 64 文件写锁，拦截渲染中途切字体导致的旧帧串入与缓存污染；修复 PowerPoint 只读文档保护、POSIX 路径规范化与按幻灯片宽画幅渲染；统一 CLI/MCP 16 MiB 输入边界、MCP 控制快车道与完整工具 Schema。
+  - **编辑器画布与 macOS 原生界面**：修复 `#latex` 源码框输入跳光标/吞空格，统一画布/字号排版/字符模式的撤销栈并保护可编辑宏锚点；修复 300 pt 右侧检查器卡名截断、`DimensionEditorRow` 提示、深浅色弹窗对比度、隐藏检查器 `Tab` 焦点陷阱、无边框文件弹窗附着与关窗超时保护；保持「草稿与未保存提醒」默认关闭的同时加固静默切稿双槽备份与关窗落盘，并解耦 `EquationEngine` 有界写入队列与超时状态队列（消除管道阻塞与 `SIGPIPE`）。
+- **并发调度、渲染与批量处理实测提速**。
+  - **交互车道预留**：为前台校验/编辑保留独立渲染车道，32 路并发请求压测下前台校验延迟由 `180.74 ms` 降至 `18.89 ms`（**-89.5%**），并补齐取消信号透传与快照缓存错误隔离。
+  - **大文档批量基准（300 公式，3 次中位数）**：缩略图同向复扫由 `384.56 ms` 降至 `0.57 ms`（**-99.9%**），编号预检+应用由 `361.41 ms` 降至 `222.18 ms`（**-38.5%**），批量排版应用由 `530.45 ms` 降至 `264.15 ms`（**-50.2%**）；修复 Node 小 Buffer 共享内存池导致的缓存字节误算，500 公式批量排版 Helper 调用恢复稳定 `500 / 500`（原为 `872`）。
+- **MathType 经典快捷键、粘贴规整与原生格式能力拓展**。
+  - **经典快捷键与空选区样式切换**：支持 `⌘F` / `⌃F`（分式）、`⌘/`（斜分式）、`⌘R` / `⌃R`（平方根）、`⌃⌥R`（n 次根）、`⌘L`（下标）、`⌘E` / `⌃H`（上标）、`⌘J`（上下标）、`⌃I` / `⇧⌘I`（积分）、`⇧⌘M`（矩阵，31 列上限保护）、`⌘(` / `[` / `{`（伸缩括号）、`⌘+`/`-`/`0`（缩放）、`⌃G` 单次希腊字母前缀（底部状态栏即时提示，支持 `Esc` 或 3 秒自动退出）以及空光标下直接切换正体/粗体/斜体/粗斜体输入态；所有快捷键与顶栏菜单单次消费不重复触发，同步提供中英文入口。
+  - **粘贴规整与原生 MathType 7.8 拓展**：粘贴时自动将 Unicode 数学字母（`U+1D400..1D7FF`）与常见 `\bm`/`\textbf`/`\substack`/`\pmod`/`\big..\Bigg`/`\middle|`/`\textstyle` 规整为可编辑原生结构；新增含微调（`nudge`）公式的矢量渲染与字节安全「保留结构替换字符」模式（自动锁定结构与标尺、展示双语提示）；支持 CMYK 颜色（`\mtcmyk`）、虚线/点线矩阵分隔线（`\mtpartition`）、控制空白（`\mtspace`）及 `⋰ ∡ ∢ ○ ⊄ ⊅ ″ ≙ ♦ ♥ Ϝ` 等增补字形；`inspect` / `audit` 与侧栏空态新增只读 Word 原生 OMML 公式计数（`ommlCount`）。本版未改动 Word / PowerPoint 原生组件，升级后无需重装插件。
+
+- **30+ reliability fixes across Engine, DOCX, Fonts, PowerPoint, CLI/MCP, and macOS GUI.**
+  - **Word & DOCX engine**: fixes Chinese Word `firstLineChars` paragraph indent squashing usable width, multi-part `styles.xml` merging, `<w:numPr>` and hidden bookmark (`_GoBack`/`_Toc*`/`OLE_LINK*`) inline detection, missing `REF` dirty flags on chapter/section and arrange runs, DOM `SEQ` counter parsing, cross-volume `publishCopy` fallback, and atomic Word rebind staging with timeout/generation guards.
+  - **`.eqp`, font transactions & PowerPoint**: fixes `.eqp` key mapping, `,BI` bold-italic, `in`/`cm`/`pc` units, Style 12 export skipping, and atomic writes; introduces cross-process `fontGeneration` versioning and write locks to prevent stale preview frames across live font switches; fixes PowerPoint read-only guards, POSIX path normalization, and slide-width rendering; unifies 16 MiB CLI/MCP bounds, MCP control fast-lanes, and full tool schemas.
+  - **Canvas & native macOS UI**: fixes `#latex` caret jumps and swallowed spaces, unifies undo history across canvas/typography/character-mode edits, and protects editable macro anchors; fixes 300 pt Inspector truncation, hidden-inspector `Tab` focus traps, sheet-modal file pickers, dark/light sheet contrast, and close-timeout guards; preserves silent draft switching (`defaultDraftPromptsEnabled == false`) with mandatory dual-slot backup before replacement and decouples `EquationEngine` bounded writes from timeout handling (`F_SETNOSIGPIPE`).
+- **Measured concurrency, rendering & batch-processing speedups.**
+  - **Interactive lane reservation**: cuts foreground validation latency under 32 concurrent in-flight requests from `180.74 ms` to `18.89 ms` (**-89.5%**), with cancel-signal propagation and snapshot-cache error isolation.
+  - **300-equation batch benchmarks (3-run median)**: same-direction thumbnail rescan drops from `384.56 ms` to `0.57 ms` (**-99.9%**), numbering preflight + apply from `361.41 ms` to `222.18 ms` (**-38.5%**), and batch format apply from `530.45 ms` to `264.15 ms` (**-50.2%**); fixes Node small-Buffer slab-pool cache over-counting so 500-equation typography runs stay at a steady `500 / 500` helper calls (down from `872`).
+- **MathType classic shortcuts, paste normalization & native format breakthroughs.**
+  - **Classic shortcuts & empty-caret styles**: adds `⌘F`/`⌃F` (fraction), `⌘/` (slash fraction), `⌘R`/`⌃R` (square root), `⌃⌥R` (nth root), `⌘L` (subscript), `⌘E`/`⌃H` (superscript), `⌘J` (sub+sup), `⌃I`/`⇧⌘I` (integral), `⇧⌘M` (matrix with 31-column guard), `⌘(`/`[`/`{` (stretchy fences), `⌘+`/`-`/`0` (zoom), `⌃G` one-shot Greek prefix (with status-bar notice and `Esc`/3 s timeout), and empty-caret typing style toggles—deduplicated with top menus and localized in Chinese & English.
+  - **Paste normalization & MathType 7.8 extensions**: normalizes pasted Unicode math letters (`U+1D400..1D7FF`) and common `\bm`/`\textbf`/`\substack`/`\pmod`/`\big..\Bigg`/`\middle|`/`\textstyle` constructs; adds vector rendering and byte-safe character-only editing for `nudge` formulas (automatically locking structure & ruler with bilingual guidance); supports CMYK colors (`\mtcmyk`), dashed/dotted matrix partitions (`\mtpartition`), control spaces (`\mtspace`), and additional `Symbol`/`MT Extra` glyphs (`⋰ ∡ ∢ ○ ⊄ ⊅ ″ ≙ ♦ ♥ Ϝ`); reports read-only native Word OMML equation counts (`ommlCount`) in `inspect`, `audit`, and the sidebar empty state. Word and PowerPoint native plugins are unchanged in this release.
+
+[下载 0.9.5 · Download 0.9.5](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.5)
+
 ## 0.9.4 · build131
 
 - **内置「MathType 原版匹配（Times+Symbol 12）」全量预设**。在右侧「样式」检查器顶部（附高清矢量根号求和徽章）、「间距」页、格式菜单及无头 CLI（`--preset mathtype`）一键对齐 Windows MathType 7.8 原厂全部 11 类字体样式、5 项字号与 30 项间距；对已有可编辑公式同样可用（保留 Style 12 东亚字体与一键恢复原样），并修复与「国标论文 12 pt」同时高亮的冲突。

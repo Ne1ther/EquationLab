@@ -1,3 +1,4 @@
+import {editorDependencies} from './helpers/editor-dependencies.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
@@ -59,7 +60,7 @@ function createEditor(native){
  const reset='function resetNewFormula(){source=null;selected=null;mf.value="";mf.readOnly=false;}';
  const open=appSource.slice(appSource.indexOf('window.nativeOpenWordSession=async'),appSource.indexOf('async function loadWordThumbnails'));
  const cancel=appSource.slice(appSource.indexOf('window.nativeCancelWordSession=async()=>{'),appSource.indexOf("$('word-session-save').onclick="));
- vm.runInContext([perform,idle,reset,open,cancel].join('\n'),context);
+ vm.runInContext([editorDependencies(appSource),perform,idle,reset,open,cancel].join('\n'),context);
  return {context,calls,messages};
 }
 
@@ -563,7 +564,7 @@ test('Cross-formula character mode, typography and ruler drafts are submitted wi
   return {};
  };
  editor=createEditor(native);const context=editor.context;context.$=element;context.favorites=[];
- context.document={createElement(tag){return {tagName:tag,children:[],dataset:{},setAttribute(){},append(child){this.children.push(child);}};}};
+ context.document={body:element('body'),createElement(tag){return {tagName:tag,children:[],dataset:{},setAttribute(){},append(child){this.children.push(child);}};}};
  const renderModes=appSource.slice(appSource.indexOf('function renderModes()'),appSource.indexOf("$('mode-characters').onclick="));
  vm.runInContext(renderModes,context);
  const objects=sourceDocument.objects.map((object,index)=>({...object,index}));

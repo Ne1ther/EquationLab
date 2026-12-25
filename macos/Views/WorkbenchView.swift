@@ -14,10 +14,49 @@ struct DraftRecoveryBannerPresentation: Equatable {
     }
 }
 
+extension DesktopBridge {
+    func presentUserPresets(_ mode: UserPresetsSheet.Mode, kind: UserPresetKind) {
+        userPresetKind = kind
+        showUserPresetsSheet = mode
+    }
+
+    var hasWorkbenchPresentation: Bool {
+        showCommands || pendingSearchAction != nil || showLetterLibrary || showFeatureLibrary ||
+        showCompatibility || showMatrixBuilder || showExportGraphic || showDocumentTools ||
+        showUserFontsSheet || showUserPresetsSheet != nil || showOfficePlugins ||
+        selectionStyleStore.dialog != nil || !installationMessage.isEmpty
+    }
+
+    func canRestoreCanvasFocus(windowIsKey: Bool, hasAttachedSheet: Bool) -> Bool {
+        windowIsKey && !hasAttachedSheet && !hasWorkbenchPresentation &&
+            !filePanelPending && !updateInstallInputSuspended
+    }
+
+    func restoreCanvasFocusIfPossible() {
+        // Wait for the dismissing sheet/popover to release first responder. Re-check
+        // the destination on that turn in case the command presented a new sheet.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.editorWindow,
+                  self.canRestoreCanvasFocus(windowIsKey: window.isKeyWindow, hasAttachedSheet: window.attachedSheet != nil),
+                  let web = self.webView as? EquationWKWebView, web.window === window,
+                  window.makeFirstResponder(web) else { return }
+            self.invoke("nativeFocusCanvas")
+        }
+    }
+
+    func finishCommandSearch() {
+        let action = pendingSearchAction
+        pendingSearchAction = nil
+        action?(self)
+        restoreCanvasFocusIfPossible()
+    }
+}
+
 struct WorkbenchView: View {
     @ObservedObject var bridge: DesktopBridge
     @ObservedObject var updater: AppUpdater
     @State private var columns: NavigationSplitViewVisibility = .all
+    @State private var pendingPresetPlan: UserPresetReference?
     @StateObject private var skillStatus = SkillToolbarStatusMonitor()
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -40,6 +79,7 @@ struct WorkbenchView: View {
                     .frame(width: 300)
                     .frame(width: bridge.showInspector ? 300 : 0, alignment: .leading)
                     .clipped()
+                    .disabled(!bridge.showInspector)
                     .allowsHitTesting(bridge.showInspector)
                     .accessibilityHidden(!bridge.showInspector)
             }
@@ -110,19 +150,15 @@ struct WorkbenchView: View {
                 .accessibilityValue(bridge.language.usesEnglish ? (bridge.showInspector ? "Expanded" : "Collapsed") : (bridge.showInspector ? "已展开" : "已收起"))
             }
         }
-        .sheet(isPresented: $bridge.showCommands, onDismiss: {
-            if bridge.matrixBuilderPending { bridge.matrixBuilderPending = false; bridge.showMatrixBuilder = true }
-            else if bridge.exportGraphicPending { bridge.exportGraphicPending = false; bridge.showExportGraphic = true }
-            else if let dialog = bridge.selectionStyleStore.pendingDialog {
-                bridge.selectionStyleStore.pendingDialog = nil
-                if SelectionCommand.dialog(dialog).isAvailable(in: bridge.state) { bridge.selectionStyleStore.dialog = dialog }
-            }
-        }) { CommandSearch(bridge: bridge) }
+        .sheet(isPresented: $bridge.showCommands, onDismiss: bridge.finishCommandSearch) {
+            CommandSearch(bridge: bridge)
+        }
         .background(SelectionDialogPresenter(bridge: bridge, store: bridge.selectionStyleStore))
-        .sheet(isPresented: $bridge.showCompatibility) { CompatibilitySheet(bridge: bridge) }
-        .sheet(isPresented: $updater.showPanel) { AppUpdateSheet(updater: updater, bridge: bridge) }
+        .sheet(isPresented: $bridge.showCompatibility, onDismiss: bridge.restoreCanvasFocusIfPossible) { CompatibilitySheet(bridge: bridge) }
+        .sheet(isPresented: $updater.showPanel, onDismiss: bridge.restoreCanvasFocusIfPossible) { AppUpdateSheet(updater: updater, bridge: bridge) }
         .modifier(OfficePluginSheetPresenter(bridge: bridge, presentation: bridge.officePluginPresentation) {
             skillStatus.refresh()
+            bridge.restoreCanvasFocusIfPossible()
         })
         .task {
             await skillStatus.refreshNow()
@@ -133,9 +169,25 @@ struct WorkbenchView: View {
         .onDisappear {
             skillStatus.cancelRefresh()
         }
-        .sheet(isPresented: $bridge.showDocumentTools) { DocumentToolsSheet(bridge: bridge) }
-        .sheet(isPresented: $bridge.showMatrixBuilder) { MatrixBuilder(bridge: bridge) }
-        .sheet(isPresented: $bridge.showExportGraphic) { ExportGraphicSheet(bridge: bridge) }
+        .sheet(isPresented: $bridge.showUserFontsSheet, onDismiss: bridge.restoreCanvasFocusIfPossible) {
+            UserFontsSheet(bridge: bridge, store: bridge.userFonts, language: bridge.language)
+        }
+        .sheet(item: $bridge.showUserPresetsSheet, onDismiss: {
+            // A plan opens Document Tools. First let the preset sheet release its window.
+            if let preset = pendingPresetPlan {
+                pendingPresetPlan = nil
+                bridge.action("userPresetsPlan", preset.payload)
+            } else {
+                bridge.restoreCanvasFocusIfPossible()
+            }
+        }) { mode in
+            UserPresetsSheet(bridge: bridge, store: bridge.inspectorStore, mode: mode, kind: bridge.userPresetKind) {
+                pendingPresetPlan = $0
+            }
+        }
+        .sheet(isPresented: $bridge.showDocumentTools, onDismiss: bridge.restoreCanvasFocusIfPossible) { DocumentToolsSheet(bridge: bridge) }
+        .sheet(isPresented: $bridge.showMatrixBuilder, onDismiss: bridge.restoreCanvasFocusIfPossible) { MatrixBuilder(bridge: bridge) }
+        .sheet(isPresented: $bridge.showExportGraphic, onDismiss: bridge.restoreCanvasFocusIfPossible) { ExportGraphicSheet(bridge: bridge) }
         .alert(bridge.t("Office 插件"), isPresented: Binding(get: { !bridge.showOfficePlugins && !bridge.installationMessage.isEmpty }, set: { if !$0 { bridge.installationMessage = "" } })) {
             Button(bridge.t("好"), role: .cancel) { bridge.installationMessage = "" }
         } message: { Text(bridge.t(bridge.installationMessage)) }
@@ -315,6 +367,23 @@ private struct WorkbenchExportButton: View {
     }
 }
 
+extension StatusSnapshot {
+    var awaitingGreekLetter: Bool {
+        message == "希腊字母前缀 (G)：等待按键…" || message == "Greek prefix (G): Waiting for a key…"
+    }
+
+    var hasAlert: Bool {
+        !awaitingGreekLetter && (statusError || statusWarning || messageError)
+    }
+
+    var displayedStatusText: String {
+        if awaitingGreekLetter { return message }
+        if statusError || (statusWarning && !messageError) { return statusDetail }
+        if !messageError, !busy, let formulaNotice { return formulaNotice }
+        return message.isEmpty ? statusTitle : message
+    }
+}
+
 struct WorkbenchStatusBar: View {
     private static let copiedLatexMessage = "已复制 LaTeX"
     private static let copiedPNGMessage = "已复制当前原生偏好的预览图片；提交可编辑公式请使用“导出 MathType Word”。"
@@ -346,37 +415,27 @@ struct WorkbenchStatusBar: View {
     @State private var latexCopySuccess = 0
     @State private var pngCopySuccess = 0
 
-    private var hasAlert: Bool {
-        status.snapshot.statusError || status.snapshot.statusWarning || status.snapshot.messageError
-    }
+    private var hasAlert: Bool { status.snapshot.hasAlert }
 
     private var isReady: Bool {
         !hasAlert && actions.snapshot.valid
     }
 
     private var statusSymbol: String {
+        if status.snapshot.awaitingGreekLetter { return "character.cursor.ibeam" }
         if hasAlert { return "exclamationmark.triangle.fill" }
         if isReady { return "checkmark.circle.fill" }
         return "clock"
     }
 
     private var statusTint: Color {
+        if status.snapshot.awaitingGreekLetter { return .accentColor }
         if hasAlert { return .orange }
         if isReady { return .green }
         return .secondary
     }
 
-    private var displayedStatusText: String {
-        let raw: String
-        if status.snapshot.statusError || (status.snapshot.statusWarning && !status.snapshot.messageError) {
-            raw = status.snapshot.statusDetail
-        } else if status.snapshot.message.isEmpty {
-            raw = status.snapshot.statusTitle
-        } else {
-            raw = status.snapshot.message
-        }
-        return bridge.t(raw)
-    }
+    private var displayedStatusText: String { bridge.t(status.snapshot.displayedStatusText) }
 
     var body: some View {
         let latexEmpty = !actions.snapshot.hasLatex
@@ -402,9 +461,9 @@ struct WorkbenchStatusBar: View {
                     .font(.system(size: 11.5))
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .foregroundStyle(hasAlert ? Color.orange : Color.secondary)
+                    .foregroundStyle(status.snapshot.awaitingGreekLetter || hasAlert ? statusTint : Color.secondary)
             }
-            .help(bridge.t(status.snapshot.statusDetail))
+            .help(status.snapshot.awaitingGreekLetter || status.snapshot.formulaNotice != nil ? displayedStatusText : bridge.t(status.snapshot.statusDetail))
 
             Spacer(minLength: 10)
 

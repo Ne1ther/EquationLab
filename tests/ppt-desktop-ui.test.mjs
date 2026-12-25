@@ -1,3 +1,4 @@
+import {editorDependencies} from './helpers/editor-dependencies.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
@@ -173,6 +174,7 @@ function createHarness({storage}={}){
  });
 
  const code=[
+  editorDependencies(app),
   app.split('\n').find(l=>l.startsWith('function wordSourceUnavailable(')),
   app.split('\n').find(l=>l.startsWith('function syncSidebar(')),
   app.split('\n').find(l=>l.startsWith('function resetNewFormula(')),
@@ -799,7 +801,7 @@ test('Actual editor actions cancel Word A, load copy B, then Update only the fre
  };
  vm.runInContext(await readFile(new URL('../desktop/word-document-workspace.js',import.meta.url),'utf8'),c);
  vm.runInContext(slice('window.wordDocumentWorkspace=window.createWordDocumentWorkspace','window.nativeResumeWordDocument=')+
-  slice('let fileCopyGeneration=0;','function renderObjects('),c);
+  slice('let fileCopyGeneration=0','function renderObjects('),c);
  assert.equal(await c.window.nativeOpenWordSession(oldTicket),true);
  assert.equal(await c.window.nativeCancelWordSession(),true);
  assert.equal(await c.window.nativeOpen(),true);

@@ -281,6 +281,12 @@ struct TemplateShelf: View, Equatable {
         )
     }
     private func templateHelp(_ item: FormulaTemplate) -> String {
+        let title = templateDescription(item)
+        guard let shortcut = ClassicShortcut.template(item) else { return title }
+        return title + "  " + shortcut.hint
+    }
+
+    private func templateDescription(_ item: FormulaTemplate) -> String {
         if isWordInlineInsertion {
             if TemplateShelfOrder.isSmallFraction(item) {
                 return snapshot.language.usesEnglish
@@ -353,7 +359,7 @@ struct TemplateShelf: View, Equatable {
             .font(.system(size: 11, weight: .medium))
             .buttonStyle(WorkbenchButtonStyle(tint: catalogTint, selected: snapshot.showLetterLibrary || snapshot.showFeatureLibrary, surface: true, horizontalPadding: actionPadding))
             .fixedSize()
-            .help(catalogTitle)
+            .help(snapshot.activeCategory == "希腊字母" ? catalogTitle + " · " + t("希腊字母前缀") + " ⌃G" : catalogTitle)
             .accessibilityLabel(catalogTitle)
 
             Rectangle()
@@ -433,6 +439,12 @@ struct TemplateShelf: View, Equatable {
             }
             .popover(isPresented: Binding(get: { snapshot.showLetterLibrary }, set: { bridge.showLetterLibrary = $0 }), arrowEdge: .bottom) { LetterLibrary(bridge: bridge) }
             .popover(isPresented: Binding(get: { snapshot.showFeatureLibrary }, set: { bridge.showFeatureLibrary = $0 }), arrowEdge: .bottom) { FeatureLibrary(bridge: bridge) }
+            .onChange(of: snapshot.showLetterLibrary) { _, shown in
+                if !shown { bridge.restoreCanvasFocusIfPossible() }
+            }
+            .onChange(of: snapshot.showFeatureLibrary) { _, shown in
+                if !shown { bridge.restoreCanvasFocusIfPossible() }
+            }
             if shelf == "收藏" {
                 FavoriteShelf(bridge: bridge, store: bridge.favoriteListStore, language: snapshot.language,
                               disabled: snapshot.favoritesDisabled)
@@ -496,8 +508,7 @@ struct TemplateShelf: View, Equatable {
                                         previousLabel: t("向左翻页"), nextLabel: t("向右翻页")) { item in
                             let prioritizedInlineFraction = isWordInlineInsertion && TemplateShelfOrder.isSmallFraction(item)
                             Button {
-                                if item.id == "matrix:custom" { bridge.openMatrixBuilder() }
-                                else { bridge.action("template", ["id": item.id]) }
+                                bridge.runTemplate(item)
                             } label: {
                                 VStack(spacing: 0) {
                                     Group {
@@ -510,7 +521,7 @@ struct TemplateShelf: View, Equatable {
                                     .frame(width: 64, height: 44, alignment: .center)
                                     .padding(.top, 5)
 
-                                    Text(t(item.hint.isEmpty ? item.label : item.hint))
+                                    Text(snapshot.language.compactTemplateTitle(item.hint.isEmpty ? item.label : item.hint))
                                         .font(.system(size: 10.8, weight: prioritizedInlineFraction ? .semibold : .regular))
                                         .foregroundStyle(prioritizedInlineFraction ? Color.accentColor : Color.primary.opacity(colorScheme == .dark ? 0.78 : 0.72))
                                         .lineLimit(1)

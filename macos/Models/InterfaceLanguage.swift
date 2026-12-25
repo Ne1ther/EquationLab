@@ -23,6 +23,33 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         return text(advice) + (usesEnglish ? " " : "") + text("已保持单公式编辑模式并保留当前草稿。")
     }
 
+    func compactTemplateTitle(_ title: String) -> String {
+        guard usesEnglish else { return title }
+        switch title {
+        case "上下标": return "Scripts"
+        case "斜分式": return "Slash frac."
+        case "小分式": return "Small frac."
+        case "圆括号": return "Parens"
+        case "绝对值": return "Abs. value"
+        case "尖括号": return "Angles"
+        case "二重积分": return "Double int."
+        case "三重积分": return "Triple int."
+        case "不定积分": return "Indef. int."
+        case "围道积分": return "Contour int."
+        case "求和 · 上下限": return "Sum above"
+        case "求和 · 右侧上下限": return "Sum at side"
+        case "上极限": return "Lim sup"
+        case "列向量": return "Col. vector"
+        case "增广矩阵": return "Augmented"
+        case "自定义矩阵": return "Custom…"
+        default: return text(title)
+        }
+    }
+
+    func compactStyleTitle(_ style: EquationSelectionStyle) -> String {
+        usesEnglish && style == .boldsymbol ? "B+I" : text(style.titleKey)
+    }
+
     func userFontsBadge(_ badge: UserFontsStatus.Badge) -> String {
         switch badge {
         case .empty: text("未导入")
@@ -175,6 +202,8 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "这些变体将在完成兼容性验证后开放。":"These variants will become available after compatibility validation.",
         "小分式":"Small fraction",
         "斜分式":"Slanted fraction",
+        "求和 · 上下限":"Sum with limits above and below",
+        "求和 · 右侧上下限":"Sum with limits on the right",
         "尖括号":"Angle brackets",
         "范数":"Norm",
         "向下取整":"Floor",
@@ -383,9 +412,9 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "每类字体与字形写入原生公式设置。":"Font roles and styles are saved in the native equation.", "标准字号":"Type sizes", "额外字号":"Additional sizes", "定义间距…":"Define spacing…", "矩阵与多行模板":"Matrices and multiline", "Word 位置与编号":"Word placement and numbering",
         "原生间距":"Native spacing", "30 项原版间距可分别定义；预览尚未完全复现所有间距。":"Edit the 30 native spacing values. Preview support varies by setting.", "矩阵与多行":"Matrices and multiline", "浏览矩阵与对齐模板":"Browse matrix and alignment templates", "选择模板后，在画布中逐格编辑；Tab 前往下一个位置。":"Choose a template and edit each cell. Tab moves to the next placeholder.",
         "Word 编排":"Word layout", "公式位置":"Placement", "编号格式":"Number format", "章":"Chapter", "节":"Section", "行内":"Inline", "独立居中":"Display, centered", "右侧编号":"Number on right", "左侧编号":"Number on left", "#C 为章、#S 为节、#E 为公式。编号与引用使用 Word 域。":"#C is chapter, #S section and #E equation. Numbers and references use Word fields.",
-        "应用到文档全部独立公式":"Apply to all display equations", "另存编排后的 Word 副本…":"Save a Word layout copy…", "复制与导出":"Copy and export", "复制 LaTeX":"Copy LaTeX", "复制公式图片":"Copy equation image", "导出 MathType Word…":"Export MathType Word…", "查看兼容性说明…":"Compatibility notes…",
+        "应用到文档全部独立公式":"Apply to all display equations", "另存编排后的 Word 副本…":"Save a Word layout copy…", "复制与导出":"Copy and export", "复制 LaTeX":"Copy LaTeX", "复制公式图片":"Copy Image", "导出 MathType Word…":"Export MathType Word…", "查看兼容性说明…":"Compatibility notes…",
         "尚未安装 Word 插件":"Word add-in not installed",
-        "正在安装…":"Installing…", "安装 Word 插件…":"Install Word add-in…", "检查连接":"Check connection", "Word 插件安装":"Word add-in installation", "公式仍在载入，请稍后关闭窗口。":"The equation is loading. Please wait before closing.",
+        "正在安装…":"Installing…", "安装 Word 插件…":"Install Add-in…", "检查连接":"Test Connection", "Word 插件安装":"Word add-in installation", "公式仍在载入，请稍后关闭窗口。":"The equation is loading. Please wait before closing.",
         "打开文档":"Open document", "打开 Word…":"Open Word…", "打开 Word 文档":"Open Word document", "文档公式":"Document equations", "当前文档的公式":"Document equations", "这里会列出 Word 文档中的 MathType 公式。":"MathType equations from your Word document appear here.", "新公式与收藏":"New equations and favorites", "新建":"New", "收藏":"Favorites", "收藏夹":"Favorites", "收藏公式":"Save favorite", "收藏当前公式":"Save current equation", "收藏常用公式后，可在这里快速插入。":"Save equations to insert them quickly here.", "空白公式":"Blank equation", "独立公式":"Standalone equation", "未打开 Word 文档":"No Word document open", "打开含 MathType 公式的 Word 文档，或从空白公式开始。":"Open a Word document with MathType equations, or start with a blank equation.",
         "工具类型":"Tools", "符号":"Symbols", "模板":"Templates", "全部模板":"All templates", "常用结构":"Common", "积分与求和":"Calculus", "矩阵":"Matrices", "希腊字母":"Greek", "运算与关系":"Operators", "标记与函数":"Accents and functions", "分式":"Fraction", "上标":"Superscript", "下标":"Subscript", "根号":"Square root", "n次根":"Nth root", "圆括号":"Parentheses", "方括号":"Brackets", "绝对值":"Absolute value", "积分":"Integral", "二重积分":"Double integral", "求和":"Sum", "乘积":"Product", "极限":"Limit", "行列式":"Determinant", "分段":"Cases", "对齐":"Aligned", "上划线":"Overline", "帽子":"Hat", "向量":"Vector", "点":"Dot",
         "编辑公式":"Edit equation", "缩放":"Zoom", "数学键盘":"Math keyboard", "Word 排版预览":"Word preview", "LaTeX 源码":"LaTeX source", "正在载入公式引擎…":"Loading equation engine…", "正在检查原生数据…":"Checking native data…", "原生 MathType 数据检查通过":"Native MathType data verified", "原公式含未映射字符":"The original equation contains an unmapped character", "原公式含未映射字符，方框为占位显示；原始字符数据已保留。":"An unmapped character is shown as a box; its original data is preserved.", "公式为空":"Equation is empty", "此结构暂不能写入原生 MathType":"This structure cannot be saved as native MathType yet", "正在处理…":"Working…",
@@ -461,6 +490,23 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "文档或幻灯片中的 MathType 公式会显示在这里。":"MathType equations from Word or PowerPoint appear here.",
         "切换文档":"Switch document",
         "场景字号预设":"Size presets",
+        "Times+Symbol 12 · 字体、字号与 30 项间距":"Times+Symbol 12 · Fonts, sizes & 30 spacing settings",
+        "工具":"Tools",
+        "本地自备字体…":"Local Fonts…",
+        "保存自定义预设…":"Save Custom Preset…",
+        "保存排版预设…":"Save Layout Preset…",
+        "检查编号与引用…":"Check Numbering and References…",
+        "AI 与 Agent 接入中心…":"AI and Agent Integration…",
+        "放大画布":"Zoom In",
+        "缩小画布":"Zoom Out",
+        "重置画布缩放":"Reset Zoom",
+        "希腊字母前缀":"Greek Letter Prefix",
+        "希腊字母前缀 (G)：等待按键…":"Greek prefix (G): Waiting for a key…",
+        "插入文本槽":"Insert Text Slot",
+        "选区转文本":"Convert Selection to Text",
+        "明暗衬底仅影响预览":"Backdrop changes apply only to the preview.",
+        "切换到深色衬底":"Use Dark Preview Backdrop",
+        "切换到浅色衬底":"Use Light Preview Backdrop",
         "MathType 原版匹配":"MathType 7.8 Match",
         "字体、字号与 30 项间距一键对齐":"Exact fonts, sizes & 30 spacing rules",
         "对齐 MathType 30 项原版间距":"Match all 30 MathType spacing rules",
@@ -520,6 +566,7 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable {
         "此行内公式已是紧凑盒尺寸。":"Inline spacing is already compact",
         "编辑提醒":"Draft prompts",
         "草稿与未保存提醒":"Unsaved draft prompts",
+        "恢复草稿…":"Restore Draft…",
         "默认关闭：切换公式或返回 Word 时直接执行，不再弹出草稿确认提示。":"Off by default: switching equations or returning to Word proceeds directly without draft confirmation popups."
     ]
 }

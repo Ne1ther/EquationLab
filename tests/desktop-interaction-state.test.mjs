@@ -1,3 +1,4 @@
+import {editorDependencies} from './helpers/editor-dependencies.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
@@ -43,7 +44,7 @@ test('Reverting the ruler restores the open equation’s own tab stops without c
 test('A busy New action is blocked; Word completion waits for the native window to hide before clearing the editor',async()=>{
  const names=['function retireStandaloneDraft()','function resetNewFormula()','window.nativeNew='];
  const finish=source.slice(source.indexOf('async function finishWordSave('),source.indexOf('function releaseWordSaveLock()'));
- const code=[...names.map(name=>source.split('\n').find(line=>line.startsWith(name))),finish].join('\n');
+ const code=[editorDependencies(source),...names.map(name=>source.split('\n').find(line=>line.startsWith(name))),finish].join('\n');
  assert.ok(names.every(name=>code.includes(name)));
  const elements=new Map(),element=id=>{if(!elements.has(id))elements.set(id,{hidden:false,textContent:'',querySelectorAll:()=>[]});return elements.get(id);};
  let hide;const hidden=new Promise(resolve=>{hide=resolve;});
@@ -80,7 +81,7 @@ test('Standalone row selection, New and favorites preserve the current draft whe
   loadObjectLayout(){},renderModes(){},renderObjects(){},$:()=>({}),
   selectObject(index){context.selected=document.objects[index];mf.value='other equation';}
  });
- vm.runInContext([perform,transitions,browsing].join('\n'),context);
+ vm.runInContext([editorDependencies(source),perform,transitions,browsing].join('\n'),context);
  assert.equal(await window.nativeSelectObject(0),undefined);
  for(const leave of [()=>window.nativeSelectObject(1),()=>window.nativeNew(),()=>window.nativeFavorite(0)]){
   assert.equal(await leave(),false);assert.equal(context.selected,document.objects[0]);assert.equal(mf.value,'draft');

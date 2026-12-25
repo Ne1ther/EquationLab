@@ -37,10 +37,13 @@ globalThis.ready=(async()=>{
  stage='second';n=window.imeRequests.filter(x=>x.action==='validate').length;comp(t,'compositionstart');t.value='\\text{中文二}';input(t,'二');comp(t,'compositionend','二');await validated(n);state('second-final');
  stage='ruler-undo';window.resetEditorHistory();const formula=f.value;
  const tabs=[{position:768,type:2}];check(await window.workbenchAction('ruler',{tabs}),'ruler action rejected');
- const key=(element,shiftKey)=>element.dispatchEvent(new KeyboardEvent('keydown',{key:shiftKey?'Z':'z',metaKey:true,shiftKey,bubbles:true,cancelable:true}));
- t.focus();key(t,false);check(!rulerPatch().ruler,'undo in LaTeX editor did not remove the ruler mark');
- check(f.value===formula&&document.activeElement===t,'undo of a ruler edit moved focus or rewrote the formula');
- key(t,true);check(rulerPatch().ruler?.[0]?.position===768,'redo in LaTeX editor did not restore the ruler mark');
+ const key=(element,shiftKey)=>element.dispatchEvent(new KeyboardEvent('keydown',{key:shiftKey?'Z':'z',code:'KeyZ',metaKey:true,shiftKey,bubbles:true,cancelable:true}));
+ t.focus();check(key(t,false),'LaTeX editor must retain its native text undo');
+ check(f.value===formula&&document.activeElement===t&&rulerPatch().ruler?.[0]?.position===768,'source undo changed the canvas, focus or ruler');
+ t.blur();f.focus();await wait(50);
+ check(!key(f,false)&&!rulerPatch().ruler,'canvas undo did not remove the ruler mark');
+ check(f.value===formula,'undo of a ruler edit rewrote the formula');
+ key(f,true);check(rulerPatch().ruler?.[0]?.position===768,'canvas redo did not restore the ruler mark');
  check(await window.workbenchAction('editorCommand',{command:'undo'}),'native toolbar undo rejected');
  check(!rulerPatch().ruler&&f.value===formula,'native toolbar undo did not remove only the ruler mark');
  check(await window.workbenchAction('ruler',{tabs}),'ruler change rejected');

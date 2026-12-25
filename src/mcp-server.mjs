@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import { JSON_BYTES } from './bounded-input.mjs';
 import { isMainModule } from './cli-entry.mjs';
 import { execute, version } from './headless-cli.mjs';
 
@@ -13,9 +14,31 @@ const mode = { type: 'string', enum: ['inline', 'display', 'numbered-right', 'nu
 const preset = string('Built-in gb-thesis, cjk-5, ieee, ppt or a saved custom style name.');
 const font = string('Font family on this Mac or a supported portable family.');
 const style = object({ font, style: { type: 'integer', minimum: 0, maximum: 3 } });
-const typography = object({
-  styles: object(Object.fromEntries(Array.from({ length: 12 }, (_, i) => [i + 1, style]))),
-}, ['styles']);
+const slots = (count, schema, start = 0) => object(Object.fromEntries(
+  Array.from({ length: count }, (_, i) => [i + start, schema])));
+const dimension = units => object({
+  unit: { type: 'string', enum: units },
+  value: { oneOf: [{ type: 'number' }, string('A decimal value.', '^-?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)$')] },
+}, ['unit', 'value']);
+const extended = dimension(['pt', '%', 'in', 'cm', 'pc']);
+const typography = {
+  ...object({
+    styles: slots(12, { ...style, minProperties: 1 }, 1),
+    sizes: slots(5, dimension(['pt', '%'])),
+    spaces: slots(30, extended),
+    extraSizes: slots(3, extended),
+    fullSize: { type: 'number', minimum: 2, maximum: 127 },
+  }),
+  minProperties: 1,
+};
+const replacements = {
+  ...object({}), minProperties: 1, description: 'Map character codeOffset from inspect to one replacement character.',
+  patternProperties: { '^(0|[1-9][0-9]*)$': string('A single BMP character.', '^[^\\uD800-\\uDFFF]$') },
+};
+const ruler = { type: 'array', minItems: 0, maxItems: 255, items: object({
+  position: { type: 'integer', minimum: 0, maximum: 32767 },
+  type: { type: 'integer', minimum: 0, maximum: 4 },
+}, ['position', 'type']) };
 const size = { type: 'number', minimum: 4, maximum: 96, description: 'Full font size in points.' };
 const compactInline = flag('Use tighter padding for inline equations.');
 const index = { type: 'integer', minimum: 0, description: 'Zero-based equation index from inspect.' };
@@ -29,7 +52,7 @@ const transaction = {
 };
 const formula = object({ latex, mode, compactInline, typography }, ['latex']);
 const edit = object({
-  index, nativeSha256: hash('Native hash for this index from the same inspection.'), latex, compactInline, typography,
+  index, nativeSha256: hash('Native hash for this index from the same inspection.'), latex, compactInline, typography, replacements, ruler,
 }, ['index', 'nativeSha256']);
 const counter = { type: 'integer', minimum: 1, maximum: 32767 };
 
@@ -56,7 +79,7 @@ const tools = [
     errorsOnly: flag('List only equations with issues.'),
   }, ['input']),
   tool('create', 'create_docx', 'Create a new DOCX containing editable MathType equations in array order.', {
-    out, mode, preset, compactInline, font,
+    out, mode, preset, size, compactInline, font,
     formulas: { type: 'array', minItems: 1, maxItems: 500, items: { oneOf: [latex, formula] } },
   }, ['out', 'formulas']),
   tool('edit', 'edit_docx', 'Change formulas, fonts or inline padding in a new DOCX. Bind the source and every edit to one inspection.', {
@@ -76,18 +99,21 @@ const publicTools = tools.map(({ command, ...definition }) => definition);
 // Validate the schema subset used above. Only objects with declared keys reach the engine.
 function check(schema, value, path = 'arguments') {
   if (schema.oneOf) {
-    // Formula alternatives have disjoint JSON types.
+    // Alternatives have disjoint JSON types.
     const choice = schema.oneOf.find(option => typeof value === option.type);
-    return choice ? check(choice, value, path) : path + ' must be LaTeX text or a formula object';
+    return choice ? check(choice, value, path) : path + ' has an invalid value type';
   }
   if (schema.type === 'object') {
     if (!isObject(value)) return path + ' must be an object';
+    if (Object.keys(value).length < schema.minProperties) return path + ' must not be empty';
     for (const key of schema.required) {
       if (!Object.hasOwn(value, key)) return path + '.' + key + ' is required';
     }
     for (const [key, child] of Object.entries(value)) {
-      if (!Object.hasOwn(schema.properties, key)) return 'Remove unsupported field ' + path + '.' + key;
-      const error = check(schema.properties[key], child, path + '.' + key);
+      const property = Object.hasOwn(schema.properties, key) ? schema.properties[key]
+        : Object.entries(schema.patternProperties ?? {}).find(([pattern]) => new RegExp(pattern).test(key))?.[1];
+      if (!property) return 'Remove unsupported field ' + path + '.' + key;
+      const error = check(property, child, path + '.' + key);
       if (error) return error;
     }
   } else if (schema.type === 'array') {
@@ -144,7 +170,7 @@ function toolQueue() {
       pending++;
       const task = () => execute(command, args);
       let work;
-      if (command === 'validate' || command === 'doctor') work = read(task);
+      if (command === 'validate' || command === 'doctor') work = task();
       else if (command === 'inspect' || command === 'audit' || args.dryRun) {
         work = writing.then(() => read(task));
       } else {
@@ -199,8 +225,9 @@ function session(queue) {
       return invalid('Give an unused out path or set dryRun to true.');
     }
     if (selected.command === 'edit' && !args.font && args.edits.some(item =>
-      item.latex === undefined && item.compactInline === undefined && item.typography === undefined)) {
-      return invalid('Each edit needs latex, font, typography or compactInline.');
+      item.latex === undefined && item.compactInline === undefined && item.typography === undefined &&
+      item.replacements === undefined && item.ruler === undefined)) {
+      return invalid('Each edit needs latex, replacements, ruler, font, typography or compactInline.');
     }
     try {
       return result(toolResult(protocol, await queue.run(selected.command, args)));
@@ -218,10 +245,17 @@ function session(queue) {
   return async message => {
     if (!Array.isArray(message)) return request(message);
     if (protocol !== '2025-03-26' || !message.length) return failure(null, -32600, 'Send individual requests');
+    if (message.length > 32) return failure(null, -32600, 'Batch exceeds 32 requests');
     const replies = [];
+    let remaining = JSON_BYTES - 2;
     for (const item of message) {
       const reply = await request(item);
-      if (reply) replies.push(reply);
+      if (!reply) continue;
+      remaining -= Buffer.byteLength(JSON.stringify(reply)) + (replies.length > 0 ? 1 : 0);
+      if (remaining < 0) {
+        return failure(null, -32001, 'Batch response exceeds 16 MiB. Check completed writes before retrying.');
+      }
+      replies.push(reply);
     }
     return replies.length ? replies : undefined;
   };
@@ -230,7 +264,7 @@ function session(queue) {
 // MCP stdio uses UTF-8 lines. For clients using headers, count bytes up to
 // Content-Length before decoding. A single read can contain either or both.
 async function* frames(input) {
-  const maxBytes = 16 * 1024 * 1024;
+  const maxBytes = JSON_BYTES;
   let parts = [], size = 0, headers = [], length = 0;
   for await (const data of input) {
     let chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
@@ -306,17 +340,27 @@ export async function startMcpServer({ input = process.stdin, output = process.s
     const control = ['initialize', 'ping', 'tools/list'].includes(message?.method);
     // Bound queued frames and results without making a control request wait
     // behind a full set of ordinary calls.
-    if (!control && outstanding.size >= 16) await Promise.race(outstanding);
+    const interactive = message?.method === 'tools/call' &&
+      ['equationlab_validate_formula', 'equationlab_doctor'].includes(message.params?.name);
+    if (!control && outstanding.size >= (interactive ? 20 : 16)) {
+      if (Array.isArray(message) || message?.id !== undefined) {
+        await publish(failure(message?.id ?? null, -32000, 'Server busy. Retry later.'), framed);
+      }
+      continue;
+    }
     const response = reply ?? dispatch(message);
     if (control || (!queue.pending && !outstanding.size)) {
       await publish(await response, framed);
       continue;
     }
-    const sent = ordered = ordered.then(() => response).then(value => publish(value, framed));
+    const bypass = interactive && outstanding.size >= 16;
+    const sent = (bypass ? Promise.resolve() : ordered).then(() => response).then(value => publish(value, framed));
+    if (!bypass) ordered = sent;
     outstanding.add(sent);
     sent.then(() => outstanding.delete(sent), () => outstanding.delete(sent));
-    if (Array.isArray(message)) await sent;
+
   }
+  await Promise.all(outstanding);
   await ordered;
   await outputTail;
 }

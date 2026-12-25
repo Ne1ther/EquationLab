@@ -49,7 +49,13 @@
    line.classes=line.classes.replace(/\bML__sqrt-line\b/g,'EL__radical-rule-layout');
    line.setStyle('display','inline-block');line.setStyle('width','100%');line.setStyle('height',line.height+'em');line.setStyle('position','relative');
    const lineMarkup=line.toMarkup;
-   line.toMarkup=function(){const span=lineMarkup.call(this),at=span.indexOf('>'),end=span.lastIndexOf('</span>');
+   line.toMarkup=function(){
+    // Match .ML__contains-caret .EL__radical-rule-layout inside the shadow
+    // tree, including radicals nested in a highlighted outer radical.
+    for(let box=this.parent;box;box=box.parent)if(hasClass(box,'ML__contains-caret')){
+     this.setStyle('color','var(--_contains-highlight-color)');break;
+    }
+    const span=lineMarkup.call(this),at=span.indexOf('>'),end=span.lastIndexOf('</span>');
     // The original :before is one rule above this line box. Use the same
     // anchor, with an SVG rect rather than the pixel-clamped CSS pseudo-line.
     const svg=`<svg aria-hidden="true" data-equation-radical-rule="continuous" width="100%" height="${rule}em" style="position:absolute;left:0;top:${-rule}em;width:100%;height:${rule}em;overflow:visible;pointer-events:none"><rect width="100%" height="100%" fill="currentColor"></rect></svg>`;

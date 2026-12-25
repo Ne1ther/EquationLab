@@ -1,13 +1,13 @@
 import {createRequire} from 'node:module';
-import {constants} from 'node:fs';
-import {lstat,readFile,stat} from 'node:fs/promises';
+import {readDocxFile} from './bounded-input.mjs';
+import {lstat,stat} from 'node:fs/promises';
 import {serialize,deserialize} from 'node:v8';
 
 const OBJECT_FIELDS=['index','path','part','mainDocument','progId','ole','latex','previewLatex','previewIssue','previewError','parseError','layout','directoryLayout','directoryReferenceCount','typography','typographyError','ruler','nativeSha256','characters','application','imagePath','wordPreview'];
 const require=createRequire(import.meta.url);
 export const digest=bytes=>require('node:crypto').createHash('sha256').update(bytes).digest('hex');
 const identity=info=>[info.dev,info.ino,info.size,info.mtimeNs,info.ctimeNs].join(':');
-const privateRead={flag:constants.O_RDONLY|constants.O_NOFOLLOW};
+const privateRead={noFollow:true};
 async function privateFileInfo(path,label){
  const info=await lstat(path,{bigint:true});
  if(info.isSymbolicLink()||!info.isFile())throw Error(`Word snapshot ${label} is unsafe`);
@@ -32,6 +32,7 @@ export function projectDocumentSnapshot(document,typographyPreset){
   numberFormat:copyData(document.numberFormat),numberingRevision:copyData(document.numberingRevision),
   hasLegacyNumbering:document.hasLegacyNumbering===true,
   typographyPreset:copyData(typographyPreset),
+  ...document.ommlCount!==undefined?{ommlCount:document.ommlCount}:{},
  };
 }
 
@@ -47,7 +48,7 @@ async function readWordProjection(path,contentHash,projectionSha256){
  const projection=path+'.snapshot';
  await privateFileInfo(projection,'projection');
  // Also reject a link swapped in between lstat and open.
- const bytes=await readFile(projection,privateRead);
+ const bytes=await readDocxFile(projection,privateRead);
  try{
   if(digest(bytes)!==projectionSha256)throw Error('Word snapshot projection changed while reading');
   const data=deserialize(bytes);
@@ -86,11 +87,11 @@ export function createDocumentSnapshotCache({inspect,readTypographyPreset=async(
   while(entries.size>maxEntries||retainedBytes>maxBytes){const key=entries.keys().next().value;retainedBytes-=entries.get(key).size;entries.delete(key);}
  };
  async function readStable(path,id,wordBound){
-  const bytes=await readFile(path,wordBound?privateRead:undefined);
+  const bytes=await readDocxFile(path,wordBound?privateRead:undefined);
   if(await fileIdentity(path,wordBound)!==id)throw Error('Document changed while reading');
   return bytes;
  }
- async function parse(bytes,key,{checkpoint,projectionSha256,path}){
+ async function parse(bytes,key,{checkpoint,projectionSha256,path,contentHash}){
   let entry=entries.get(key);
   if(entry){hits++;touch(key,entry);return entry.document;}
   let promise=pendingContent.get(key);
@@ -98,14 +99,14 @@ export function createDocumentSnapshotCache({inspect,readTypographyPreset=async(
    misses++;
    promise=(async()=>{
     let document;
-    if(projectionSha256)document=await readWordProjection(path,key,projectionSha256);
+    if(projectionSha256)document=await readWordProjection(path,contentHash,projectionSha256);
     else{
      const inspected=await inspect(bytes,{checkpoint});
      let preset;try{preset=await readTypographyPreset(inspected);}catch{preset=null;}
      document=projectDocumentSnapshot(inspected,preset);
     }
     const size=estimateSnapshotBytes(document);
-    if(size<=maxBytes&&maxEntries>0){entry={document,size};entries.set(key,entry);retainedBytes+=size;evict();}
+    if(size<=maxBytes&&maxEntries>0){entry={document,size,contentHash};entries.set(key,entry);retainedBytes+=size;evict();}
     return document;
    })();
    pendingContent.set(key,promise);
@@ -121,32 +122,37 @@ export function createDocumentSnapshotCache({inspect,readTypographyPreset=async(
    if(expected!=null&&key!==expected)throw Error('Word 保存目标已变化，请重新打开文档');
   };
   const wordBound=Boolean(binding),id=await fileIdentity(path,wordBound),previous=files.get(path);
+  const projectionSha256=expected&&binding?.projectionSha256;
+  const cacheKey=hash=>projectionSha256?JSON.stringify([hash,path,id,projectionSha256]):hash;
   if(previous?.id===id){
    check(previous.key);
-   const entry=entries.get(previous.key);
-   if(entry){hits++;touch(previous.key,entry);rememberFile(path,id,previous.key,wordBound);return {document:entry.document,contentHash:previous.key};}
+   const key=cacheKey(previous.key),entry=entries.get(key);
+   if(entry){hits++;touch(key,entry);rememberFile(path,id,previous.key,wordBound);return {document:entry.document,contentHash:previous.key};}
   }
-  // A bound read must never join a file-copy open that follows links.
+  // A private read may not follow a file-copy symlink. The shared operation
+  // knows nothing of a caller's expected digest or companion projection.
   const inflightKey=JSON.stringify([path,id,wordBound]);
-  let promise=pendingPaths.get(inflightKey);
-  if(!promise){
-   promise=(async()=>{
-    const bytes=await readStable(path,id,wordBound),key=digest(bytes);
-    check(key);
-    const document=await parse(bytes,key,{checkpoint,path,projectionSha256:expected&&binding?.projectionSha256});
-    if(await fileIdentity(path,wordBound)!==id)throw Error('Document changed while inspecting');
-    rememberFile(path,id,key,wordBound);
-    return {document,contentHash:key};
-   })();
-   pendingPaths.set(inflightKey,promise);
-   promise.finally(()=>{if(pendingPaths.get(inflightKey)===promise)pendingPaths.delete(inflightKey);}).catch(()=>{});
+  let pending=pendingPaths.get(inflightKey);
+  if(!pending){
+   pending={read:readStable(path,id,wordBound).then(bytes=>({bytes,contentHash:digest(bytes)})),users:0};
+   pendingPaths.set(inflightKey,pending);
   }
-  const result=await promise;
-  check(result.contentHash);
-  return result;
+  pending.users++;
+  try{
+   const {bytes,contentHash}=await pending.read;
+   check(contentHash);
+   const document=await parse(bytes,cacheKey(contentHash),{checkpoint,path,projectionSha256,contentHash});
+   if(await fileIdentity(path,wordBound)!==id)throw Error('Document changed while inspecting');
+   rememberFile(path,id,contentHash,wordBound);
+   return {document,contentHash};
+  }finally{if(!--pending.users)pendingPaths.delete(inflightKey);}
  }
- function getContent(key){
-  const entry=entries.get(key);
+ function contentKey(hash){
+  if(entries.has(hash))return hash;
+  for(const [key,entry] of entries)if(entry.contentHash===hash)return key;
+ }
+ function getContent(hash){
+  const key=contentKey(hash),entry=entries.get(key);
   if(!entry)return null;
   hits++;touch(key,entry);
   return entry.document;
@@ -222,5 +228,5 @@ export function createDocumentSnapshotCache({inspect,readTypographyPreset=async(
   }
   return null;
  }
- return {get,getContent,getStoredPreviews,getStoredPreviewsForContent,hasContent:key=>entries.has(key),stats:()=>({entries:entries.size,files:files.size,retainedBytes,hits,misses,pendingPaths:pendingPaths.size,pendingContent:pendingContent.size,pendingPreviews:pendingPreviews.size,previewEntries:previews.size,previewRetainedBytes,previewHits,previewMisses})};
+ return {get,getContent,getStoredPreviews,getStoredPreviewsForContent,hasContent:key=>contentKey(key)!==undefined,stats:()=>({entries:entries.size,files:files.size,retainedBytes,hits,misses,pendingPaths:pendingPaths.size,pendingContent:pendingContent.size,pendingPreviews:pendingPreviews.size,previewEntries:previews.size,previewRetainedBytes,previewHits,previewMisses})};
 }

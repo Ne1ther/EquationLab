@@ -1,10 +1,16 @@
 import Foundation
 import OSLog
+import Darwin
 
 /// A private stdio worker owned by this app. No port, daemon or extra runtime.
 /// All process I/O and response framing stay off the main thread.
 final class EquationEngine: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "app.equationlab.engine", qos: .userInitiated)
+    // Only queue owns process state, reply framing and timers. A full stdin
+    // pipe must never stop this queue from settling another request.
+    private let queue = DispatchQueue(label: "app.equationlab.engine.state", qos: .userInitiated)
+    private var writer = DispatchQueue(label: "app.equationlab.engine.stdin", qos: .userInitiated)
+    static let writeLimit = 16
+    private let writeSlots = DispatchSemaphore(value: writeLimit)
     private let logger = Logger(subsystem: "app.equationlab.mac", category: "EnginePerformance")
     private var process: Process?
     private var input: FileHandle?
@@ -16,7 +22,34 @@ final class EquationEngine: @unchecked Sendable {
         let elapsedMs: Double?
     }
     private let decoder = JSONDecoder()
-    private var pending: [String: (completion: ([String: Any]) -> Void, forwardJSON: ((String) -> Void)?, timeout: DispatchWorkItem, start: UInt64, action: String)] = [:]
+    private struct Request {
+        let token: UUID
+        let completion: ([String: Any]) -> Void
+        let forwardJSON: ((String) -> Void)?
+        let timeout: DispatchWorkItem
+        let start: UInt64
+        let action: String
+        var writeStarted = false
+
+        func fail(_ message: String) {
+            let mayWrite = [
+                "wordSessionInsert", "wordSessionSave", "wordSessionCancel", "wordDocumentOpen",
+                "export", "edit", "save", "saveEdit", "saveBatch", "arrange", "exportGraphic",
+                "documentTypographyApply", "documentNumberingApply", "preferencesExport",
+                "draftSave", "draftClear", "userPresetsImport", "userPresetsExport", "userPresetsSave", "userPresetsDelete",
+                "userFontsImport", "userFontsSetEnabled", "userFontsClear"
+            ].contains(action)
+            if writeStarted && mayWrite {
+                completion(["ok": false, "error": message + "，写入结果待核实，请先检查目标再决定是否重试",
+                            "submissionState": "unconfirmed"])
+            } else if !writeStarted {
+                completion(["ok": false, "error": message, "submissionState": "not-submitted"])
+            } else {
+                completion(["ok": false, "error": message])
+            }
+        }
+    }
+    private var pending: [String: Request] = [:]
     private var timedOutIDs = Set<String>()
 
     /// Start the same private worker while WebKit loads its local editor.
@@ -32,34 +65,73 @@ final class EquationEngine: @unchecked Sendable {
                  timeoutInterval: TimeInterval = 60,
                  forwardJSON: ((String) -> Void)? = nil,
                  completion: @escaping ([String: Any]) -> Void) {
+        // Take a slot before retaining a payload on either queue. A caller
+        // that times out cannot free the slot while its pipe write is blocked.
+        guard writeSlots.wait(timeout: .now()) == .success else {
+            queue.async { completion(["ok": false, "error": "公式引擎繁忙，请稍后重试", "submissionState": "not-submitted"]) }
+            return
+        }
+        let startTime = DispatchTime.now()
+        let deadline = startTime + timeoutInterval
         queue.async { [self] in
-            var bytes: Data
+            let handle: FileHandle
             do {
                 guard id.utf16.count <= 100 else { throw failure("无效的请求标识") }
-                bytes = try JSONSerialization.data(withJSONObject: ["id": id, "action": action, "payload": payload, "coalescePreview": ["validate", "editPreview"].contains(action) && payload["previewOnly"] as? Bool == true])
-                guard bytes.count <= 5_000_000 else { throw failure("请求过大") }
-                bytes.append(10)
                 try start(node: node, root: root)
                 guard pending[id] == nil, !timedOutIDs.contains(id) else { throw failure("请求标识重复") }
+                guard let input else { throw failure("公式引擎已退出，请重试") }
+                handle = input
             } catch {
-                completion(["ok": false, "error": error.localizedDescription])
+                writeSlots.signal()
+                completion(["ok": false, "error": error.localizedDescription, "submissionState": "not-submitted"])
                 return
             }
+            let worker = generation, token = UUID()
             let timeout = DispatchWorkItem { [weak self] in
-                guard let self, let request = self.pending.removeValue(forKey: id) else { return }
-                // The worker can still finish. Reserve this id until its late
-                // reply arrives so it cannot complete a subsequent request.
-                self.timedOutIDs.insert(id)
-                request.completion(["ok": false, "error": "公式引擎处理超时，请重试"])
+                guard let self, self.generation == worker, self.pending[id]?.token == token,
+                      let request = self.pending.removeValue(forKey: id) else { return }
+                if request.writeStarted { self.timedOutIDs.insert(id) }
+                request.fail("公式引擎处理超时")
             }
-            pending[id] = (completion, forwardJSON, timeout, DispatchTime.now().uptimeNanoseconds, action)
-            queue.asyncAfter(deadline: .now() + timeoutInterval, execute: timeout)
-            do {
-                guard let input else { throw failure("公式引擎已退出，请重试") }
-                try input.write(contentsOf: bytes)
-                logger.info("request sent action=\(action, privacy: .public) bytes=\(bytes.count)")
-            } catch {
-                failAll(error.localizedDescription)
+            pending[id] = Request(token: token, completion: completion, forwardJSON: forwardJSON,
+                                  timeout: timeout, start: startTime.uptimeNanoseconds, action: action)
+            queue.asyncAfter(deadline: deadline, execute: timeout)
+            writer.async { [self] in
+                defer { writeSlots.signal() }
+                guard queue.sync(execute: { generation == worker && pending[id]?.token == token }) else { return }
+                var bytes: Data
+                do {
+                    bytes = try JSONSerialization.data(withJSONObject: [
+                        "id": id, "action": action, "payload": payload,
+                        "coalescePreview": ["validate", "editPreview"].contains(action) && payload["previewOnly"] as? Bool == true
+                    ])
+                    guard bytes.count <= 5_000_000 else { throw failure("请求过大") }
+                    bytes.append(10)
+                } catch {
+                    queue.async { [self] in
+                        guard generation == worker, pending[id]?.token == token,
+                              let request = pending.removeValue(forKey: id) else { return }
+                        request.timeout.cancel()
+                        request.fail(error.localizedDescription)
+                    }
+                    return
+                }
+                // A queued save that expired before transmission must not run.
+                let send = queue.sync { () -> Bool in
+                    guard generation == worker, pending[id]?.token == token, DispatchTime.now() < deadline else { return false }
+                    pending[id]?.writeStarted = true
+                    return true
+                }
+                guard send else { return }
+                do {
+                    try handle.write(contentsOf: bytes)
+                    logger.info("request sent action=\(action, privacy: .public) bytes=\(bytes.count)")
+                } catch {
+                    queue.async { [self] in
+                        guard generation == worker else { return }
+                        failAll(error.localizedDescription)
+                    }
+                }
             }
         }
     }
@@ -88,6 +160,8 @@ final class EquationEngine: @unchecked Sendable {
                 self.failAll("公式引擎已退出，请重试")
             }
         }
+        // A failed pipe write should report EPIPE, never terminate the app.
+        _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         try child.run(); process = child; input = stdin.fileHandleForWriting
         logger.info("worker started pid=\(child.processIdentifier)")
     }
@@ -135,12 +209,14 @@ final class EquationEngine: @unchecked Sendable {
         logger.error("worker reset: \(message, privacy: .private)")
         generation = UUID()
         let child = process; process = nil
-        try? input?.close(); input = nil
+        if let handle = input { writer.async { try? handle.close() } }
+        input = nil
+        writer = DispatchQueue(label: "app.equationlab.engine.stdin", qos: .userInitiated)
         if child?.isRunning == true { child?.terminate() }
         buffer.removeAll(keepingCapacity: false)
         timedOutIDs.removeAll()
         let failed = pending; pending.removeAll()
-        for item in failed.values { item.timeout.cancel(); item.completion(["ok": false, "error": message]) }
+        for item in failed.values { item.timeout.cancel(); item.fail(message) }
     }
-    func stop() { queue.async { [weak self] in self?.failAll("公式引擎已关闭") } }
+    func stop() { queue.async { [self] in failAll("公式引擎已关闭") } }
 }

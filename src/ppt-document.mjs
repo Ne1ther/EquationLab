@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import {posix} from 'node:path';
 import {DOMParser} from '@xmldom/xmldom';
 import {createHash} from 'node:crypto';
 import {inspectOle,nativeLatex,nativePreviewLatex} from './native.mjs';
@@ -101,8 +102,11 @@ async function readXmlPart(entry,xmlBudget){
 
 function resolvePart(target,source){
  if(typeof target!=='string'||!target||/^[a-z][a-z\d+.-]*:/i.test(target)||target.startsWith('//'))throw Error('Invalid PowerPoint relationship target');
- const resolved=new URL(target,'https://local/'+source).pathname.slice(1);
- if(!resolved||resolved.includes('..')||resolved.startsWith('/'))throw Error('Invalid PowerPoint package path');
+ if(/[\\%?#\x00-\x1f]/.test(target))throw Error('Invalid PowerPoint relationship target');
+ // Normalize a relative path so excess parents stay visible. URL resolution
+ // silently clamps ../../.. at the root and could bind a different object.
+ const resolved=posix.normalize(target.startsWith('/')?target.slice(1):posix.dirname(source)+'/'+target);
+ if(!resolved||resolved==='.'||resolved==='..'||resolved.startsWith('../')||resolved.endsWith('/'))throw Error('Invalid PowerPoint package path');
  return resolved;
 }
 
@@ -211,8 +215,17 @@ export async function inspectPptx(bytes){
  const entryNames=Object.keys(zip.files);
  if(entryNames.length>MAX_PPTX_ENTRIES)throw Error('PowerPoint archive contains too many entries');
 
- const presEntry=zip.file('ppt/presentation.xml');
- const presRelsEntry=zip.file('ppt/_rels/presentation.xml.rels');
+ const parts=new Map();
+ const key=name=>name.replace(/[A-Z]+/g,letters=>letters.toLowerCase());
+ for(const name of entryNames){
+  if(zip.files[name].dir)continue;
+  const id=key(name);
+  if(parts.has(id))throw Error('Duplicate PowerPoint package path');
+  parts.set(id,name);
+ }
+ const lookup=name=>parts.get(key(name))??name;
+ const presEntry=zip.file(lookup('ppt/presentation.xml'));
+ const presRelsEntry=zip.file(lookup('ppt/_rels/presentation.xml.rels'));
  if(!presEntry||!presRelsEntry)throw Error('PowerPoint package is missing presentation metadata');
 
  const xmlBudget={used:0,limit:MAX_TOTAL_XML_BYTES};
@@ -227,7 +240,7 @@ export async function inspectPptx(bytes){
    const rId=sldId.getAttributeNS(NS.r,'id')||sldId.getAttribute('r:id');
    const rel=rId?presRels.get(rId):null;
    if(!rel||rel.getAttribute('TargetMode')==='External')continue;
-   const slidePath=resolvePart(rel.getAttribute('Target'),'ppt/presentation.xml');
+   const slidePath=lookup(resolvePart(rel.getAttribute('Target'),presEntry.name));
    const rawSlideId=sldId.getAttribute('id');
    const parsedSlideId=rawSlideId!==null&&/^\d+$/.test(rawSlideId)?Number(rawSlideId):null;
    const slideId=parsedSlideId!==null&&Number.isSafeInteger(parsedSlideId)&&parsedSlideId>0?parsedSlideId:null;
@@ -242,7 +255,7 @@ export async function inspectPptx(bytes){
    const {slidePath,slideId}=slides[i];
    const slideEntry=zip.file(slidePath);
    const relPath=slidePath.replace(/([^/]+)$/,'_rels/$1.rels');
-   const relEntry=zip.file(relPath);
+   const relEntry=zip.file(lookup(relPath));
    if(!slideEntry||!relEntry)continue;
 
    const slideDoc=await readXmlPart(slideEntry,xmlBudget);
@@ -266,8 +279,7 @@ export async function inspectPptx(bytes){
       const rId=oleNode.getAttributeNS(NS.r,'id')||oleNode.getAttribute('r:id');
       const rel=rId?slideRels.get(rId):null;
       if(!rel||rel.getAttribute('TargetMode')==='External')continue;
-      let part;
-      try{part=resolvePart(rel.getAttribute('Target'),slidePath);}catch{continue;}
+      const part=lookup(resolvePart(rel.getAttribute('Target'),slidePath));
       const partEntry=zip.file(part);
       if(!partEntry)continue;
 
@@ -338,7 +350,7 @@ export async function inspectPptx(bytes){
       pushSlideEquation({
        slideIndex,slideId,shapeId,shapeName,part,progId:progId||'Equation.DSMT4',
        nativeSha256,oleBytes,latex:effectiveLatex,publicLatex,
-       readOnly:false,error:previewError,
+       readOnly:Boolean(previewError||previewIssue),error:previewError,
        ...(previewIssue?{formulaIssue:previewIssue,formulaMessages:messages}:{}),
        application:inspected.parsed?.application||'MathType',
       });

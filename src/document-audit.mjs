@@ -1,5 +1,6 @@
-import {readFile,stat} from 'node:fs/promises';
+import {readBoundedFile,DOCX_BYTES} from './bounded-input.mjs';
 import {createHash} from 'node:crypto';
+import {Readable} from 'node:stream';
 import {posix} from 'node:path';
 import JSZip from 'jszip';
 import {DOMParser} from '@xmldom/xmldom';
@@ -16,22 +17,33 @@ const enabled=value=>value!==null&&!['false','0','off'].includes(value.toLowerCa
 // Keys only. Unicode lowercasing would also map e.g. the Kelvin sign to k.
 export const asciiLower=value=>value.replace(/[A-Z]+/g,letters=>letters.toLowerCase());
 
-export async function readOfficeFile(path,maxBytes,limitMessage){
- const info=await stat(path);
- if(!info.isFile())throw Error('Office input must be a regular file');
- if(info.size>maxBytes)throw Error(limitMessage);
- const bytes=await readFile(path);
- if(bytes.length>maxBytes)throw Error(limitMessage);
- return bytes;
-}
+export const readOfficeFile=readBoundedFile;
 
 /** Shared byte reader: no mutation, host activation or network access. */
 export async function readDocxInput(input){
- const maxBytes=128*1024*1024,message='DOCX input exceeds 128 MiB';
+ const maxBytes=DOCX_BYTES,message='DOCX input exceeds 128 MiB';
  if(typeof input==='string')return readOfficeFile(input,maxBytes,message);
  if(!(input instanceof Uint8Array))throw Error('DOCX input must be a file path or byte buffer');
  if(input.byteLength>maxBytes)throw Error(message);
  return Buffer.from(input);
+}
+// Charge actual output, not only the ZIP directory's declared size. Keep
+// the budget per inspection, including relationships and repeated OLEs.
+export async function readBoundedPart(entry,type,budget={remaining:DOCX_BYTES}){
+ const xml=type==='string',limit=(xml?64:16)*1024*1024;
+ const chunks=[];
+ let length=0;
+ const exceeded=()=>Object.assign(Error('DOCX expanded data exceeds size limit'),{code:'DOCX_PART_LIMIT'});
+ const declared=entry._data?.uncompressedSize;
+ if(declared>limit||declared>budget.remaining)throw exceeded();
+ for await(const chunk of Readable.wrap(entry.nodeStream('nodebuffer'))){
+  length+=chunk.length;
+  budget.remaining-=chunk.length;
+  if(length>limit||budget.remaining<0)throw exceeded();
+  chunks.push(chunk);
+ }
+ const data=Buffer.concat(chunks,length);
+ return xml?data.toString('utf8'):data;
 }
 export function parseDocxXml(text){
  if(/<!DOCTYPE|<!ENTITY/i.test(text))throw Error('DOCX XML declarations are not supported');
@@ -73,9 +85,9 @@ export function docxRelationshipsPart(zip,part,lookup){
 }
 
 const storyTypes=new Map(['header','footer','footnotes','endnotes','comments'].map(kind=>[R+'/'+kind,kind]));
-export async function docxStories(zip,mainPart,lookup,mainStoryOnly){
+export async function docxStories(zip,mainPart,lookup,mainStoryOnly,budget){
  const file=zip.file(docxRelationshipsPart(zip,mainPart,lookup));
- const mainRelationships=file?parseDocxXml(await file.async('string')):null;
+ const mainRelationships=file?parseDocxXml(await readBoundedPart(file,'string',budget)):null;
  const parts=[mainPart],kinds=new Map(),links=new Map();
  if(!mainStoryOnly){
   for(const rel of Array.from(mainRelationships?.getElementsByTagNameNS(REL,'Relationship')??[])){
@@ -104,11 +116,11 @@ export async function docxStories(zip,mainPart,lookup,mainStoryOnly){
  }
  return {mainRelationships,parts,kinds,links};
 }
-export async function openDocxPackage(input){
+export async function openDocxPackage(input,budget){
  const bytes=await readDocxInput(input),zip=await JSZip.loadAsync(bytes);
  const lookup=docxPartLookup(zip);
  const root=zip.file(lookup('_rels/.rels'));if(!root)throw Error('DOCX package relationships are missing');
- const matches=Array.from(parseDocxXml(await root.async('string')).getElementsByTagNameNS(REL,'Relationship')).filter(n=>n.getAttribute('Type')===R+'/officeDocument');
+ const matches=Array.from(parseDocxXml(await readBoundedPart(root,'string',budget)).getElementsByTagNameNS(REL,'Relationship')).filter(n=>n.getAttribute('Type')===R+'/officeDocument');
  if(matches.length!==1||matches[0].getAttribute('TargetMode')==='External')throw Error('DOCX main document relationship is invalid');
  const mainPart=lookup(resolveDocxPart(matches[0].getAttribute('Target'),'_root.xml'));
  if(!zip.file(mainPart))throw Error('DOCX main document part is missing');
@@ -172,7 +184,7 @@ function hasInterior(records,key,range){
 const placeRef=/^\s*MACROBUTTON\s+MTPlaceRef\b/i;
 
 export function scanWordNumberingPart(doc,part){
- let ordinal=0,paragraph=-1,fieldOrdinal=0,bookmarkOrdinal=0;
+ let ommlCount=0,ordinal=0,paragraph=-1,fieldOrdinal=0,bookmarkOrdinal=0;
  const fields=[],bookmarks=[],openBookmarks=new Map(),texts=[],objects=[],structural=[],stack=[];
  const bookmarkEnds=[],parentAtStart=new Map();
  const location=()=>({part,paragraph});
@@ -184,6 +196,7 @@ export function scanWordNumberingPart(doc,part){
  }
  function visit(node,hidden=false){
   if(node.nodeType!==1)return;
+  if(node.localName==='oMath'&&node.namespaceURI==='http://schemas.openxmlformats.org/officeDocument/2006/math')ommlCount++;
   ordinal++;
   if(node.namespaceURI===W&&node.localName==='p')paragraph++;
   if(node.namespaceURI===W&&node.localName==='r'){
@@ -323,7 +336,7 @@ export function scanWordNumberingPart(doc,part){
   hasBookmarkBoundary:range=>hasInterior(bookmarks,'start',range)||hasInterior(bookmarkEnds,'end',range),
   hasObject:range=>hasInterior(objects,'order',range)
  };
- return {part,doc,fields,bookmarks,objects,structural,index};
+ return {part,doc,ommlCount,fields,bookmarks,objects,structural,index};
 }
 
 function singleNumberChain(sequences){
@@ -340,10 +353,11 @@ function singleNumberChain(sequences){
  * host-owned. No macros, OLE verbs, fields or external relationships are executed.
  */
 export async function auditDocx(input,{mainStoryOnly=false}={}){
- const {zip,mainPart,lookup,sourceSha256}=await openDocxPackage(input);
- const {parts,mainRelationships}=await docxStories(zip,mainPart,lookup,mainStoryOnly);
+ const budget={remaining:DOCX_BYTES};
+ const {zip,mainPart,lookup,sourceSha256}=await openDocxPackage(input,budget);
+ const {parts,mainRelationships}=await docxStories(zip,mainPart,lookup,mainStoryOnly,budget);
  const scans=[];
- for(const part of parts)scans.push(scanWordNumberingPart(parseDocxXml(await zip.file(part).async('string')),part));
+ for(const part of parts)scans.push(scanWordNumberingPart(parseDocxXml(await readBoundedPart(zip.file(part),'string',budget)),part));
  const fields=scans.flatMap(s=>s.fields),bookmarks=scans.flatMap(s=>s.bookmarks),issues=[],targets=[],equations=[],references=[];
  const issue=(code,severity,location,detail={})=>issues.push({id:`issue-${issues.length}`,code,severity,location,...detail});
  const names=new Map(),unchangedNames=new Map(),targetFields=new Set();
@@ -362,7 +376,7 @@ export async function auditDocx(input,{mainStoryOnly=false}={}){
   const equationsByParagraph=new Map();
   for(const problem of scan.structural)issue(problem.code,'warning',problem.location,problem.bookmark?{bookmark:problem.bookmark}:{});
   const relFile=zip.file(docxRelationshipsPart(zip,scan.part,lookup));
-  const relationships=scan.part===mainPart?mainRelationships:relFile?parseDocxXml(await relFile.async('string')):null;
+  const relationships=scan.part===mainPart?mainRelationships:relFile?parseDocxXml(await readBoundedPart(relFile,'string',budget)):null;
   const rels=new Map(Array.from(relationships?.getElementsByTagNameNS(REL,'Relationship')??[],n=>[n.getAttribute('Id'),n]));
   for(const object of scan.objects){
    if(!['Equation.DSMT4','Equation.3'].includes(object.progId))continue;
@@ -370,8 +384,9 @@ export async function auditDocx(input,{mainStoryOnly=false}={}){
    try{
     const rel=rels.get(object.node.getAttributeNS(R,'id'));if(!rel||rel.getAttribute('TargetMode')==='External')throw Error('Missing internal OLE relationship');
     const path=lookup(resolveDocxPart(rel.getAttribute('Target'),scan.part)),entry=zip.file(path);if(!entry)throw Error('Missing embedded OLE part');
-    equation.nativeSha256=digest(inspectOle(await entry.async('nodebuffer')).native);
+    equation.nativeSha256=digest(inspectOle(await readBoundedPart(entry,'nodebuffer',budget)).native);
    }catch(error){
+    if(error.code==='DOCX_PART_LIMIT')throw error;
     const reasonMessages=formulaMessages(formulaIssue(error,'native-parse'));
     issue('unreadable-equation','warning',equation.location,{equationIndex:equation.index,reason:reasonMessages.en,reasonMessages});
    }
@@ -435,7 +450,7 @@ export async function auditDocx(input,{mainStoryOnly=false}={}){
   const formatted=targets.filter(t=>t.family===family&&t.reviewState==='unchanged'&&t.formatSignature),formats=[...new Set(formatted.map(t=>t.formatSignature))];
   if(formats.length>1)issue('mixed-number-formats','info',formatted[0].location,{family,formats,targetIds:formatted.map(t=>t.id),reason:'Different formats can be intentional; no rewrite is proposed.'});
  }
- return {schema:'equationlab.document-audit.v1',sourceSha256,mainPart,targets,references,equations,issues,
+ return {schema:'equationlab.document-audit.v1',ommlCount:scans.reduce((n,s)=>n+s.ommlCount,0),sourceSha256,mainPart,targets,references,equations,issues,
   summary:{equations:equations.length,numberedTargets:targets.length,equationReferences:references.filter(r=>r.targetId).length,warnings:issues.filter(i=>i.severity==='warning').length,information:issues.filter(i=>i.severity==='info').length},
   coverage:{parts,...mainStoryOnly?{scope:'main-story'}:{},positionKind:'zero-based-xml-ordinal',liveWordPositions:false,fieldResults:'cached-not-evaluated',readOnly:true,limitations:[mainStoryOnly?'This capture covers the main story. Audit a saved DOCX to include headers, footers, footnotes and endnotes.':'This is a saved DOCX snapshot, not the current unsaved Word state.','Paragraph/field ordinals are not Word Range positions.','Headings, manually typed numbers, text boxes and other story-specific counters are not evaluated.','Legacy MathType and Equation Lab fields are reported separately; no migration or automatic repair is performed.']}};
 }

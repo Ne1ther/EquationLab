@@ -6,7 +6,8 @@ import JSZip from 'jszip';
 import {inflateRaw} from 'node:zlib';
 import {isDeepStrictEqual,promisify} from 'node:util';
 import {Worker} from 'node:worker_threads';
-import {parseNative,wrapNative,inspectOle,nativeLatex} from './native.mjs';
+import {parseNative,wrapNative,inspectOle,nativeLatex,nativePreservingLatex,characters,editCharacters} from './native.mjs';
+import {readDocxFile} from './bounded-input.mjs';
 import {makeNewOle} from './new-formula.mjs';
 import {fromFlatOpc,inspectDocx,MAX_FLAT_OPC_BYTES,fixSnapshotDates,hash} from './document.mjs';
 import {previewNumberFormat} from './layout.mjs';
@@ -184,7 +185,7 @@ function request(operation,body){
  if(!operations.has(operation))throw Error('Unknown native session operation');
  if(!body||typeof body!=='object'||Array.isArray(body))throw Error('Invalid native session request');
  body={...body};
- for(const key of ['document','target','layout','numbering'])if(body[key]&&typeof body[key]==='object'&&!Array.isArray(body[key]))body[key]={...body[key]};
+ for(const key of ['document','target','layout','numbering','anchor','ownerAnchor'])if(body[key]&&typeof body[key]==='object'&&!Array.isArray(body[key]))body[key]={...body[key]};
  if(body.document?.insertionAfter&&typeof body.document.insertionAfter==='object')body.document.insertionAfter={...body.document.insertionAfter};
  if(body.numbering?.context&&typeof body.numbering.context==='object')body.numbering.context={...body.numbering.context};
  const allowed=operation==='native-open'?['session','native','acknowledgement','host','numberingSupport','numberingContextSupport','numberingExistingSupport','document','ownerAnchor']:operation==='native-insert-open'?['session','acknowledgement','host','numberingContextSupport','insertionTargetCheckSupport','document','layout']:operation==='native-complete'?['ticket','session','native','pdf','width','height','target','docx','numbering','renderedDocumentScope','renderedDocumentSnapshot']:operation==='native-enrich'?['ticket','session','document','initialSnapshot','failed']:operation==='native-rebind'?['ticket','session','document','anchor','failed','reason','numberingSupport','numberingContextSupport','numberingExistingSupport']:operation==='native-rebind-request'?['ticket','session','start']:operation==='native-catalogue-part'?['ticket','session','initialSnapshot','snapshot','ordinal','ooxml','encoding']:operation==='native-enrich-request'?['ticket','session','catalogueCount']:operation==='native-status'?['ticket','session','waitForAck']:operation==='native-ack'?['ticket','session','ok','uncertain','numberingLocal','reason']:operation==='native-read'?['ticket','session','verifyOnly']:operation==='native-navigate'?['ticket','index']:operation==='native-poll'?['ticket','session','insertionReplay','insertionTargetCheck','waitMs','documentClaimed']:['ticket','session'];
@@ -261,12 +262,23 @@ async function removeStage(entry){
  try{await rm(entry.directory,{recursive:true,force:true});}catch{throw Error('Native session staging cleanup failed');}
  entry.directory=null;entry.path=null;
 }
-function stopEnrichment(entry){
- entry.enrichment?.abort();
- entry.enrichment=null;
+function revokeRebind(entry,reason=null){
+ clearTimeout(entry.rebindTimer);
+ entry.rebindDeadline=null;
+ entry.rebindGeneration=(entry.rebindGeneration??0)+1;
  entry.rebind?.abort();
  entry.rebind=null;
  entry.rebindRequested=false;
+ entry.rebindState=reason?'failed':null;
+ entry.rebindReason=reason;
+}
+function checkRebindDeadline(entry){
+ if(entry.rebindDeadline&&Date.now()>=entry.rebindDeadline)revokeRebind(entry,'timeout');
+}
+function stopEnrichment(entry){
+ entry.enrichment?.abort();
+ entry.enrichment=null;
+ revokeRebind(entry);
  stopCataloguePreview(entry);
 }
 function stopCataloguePreview(entry){
@@ -396,7 +408,7 @@ async function stageDocument(document,path){
  const options={mode:0o600,flag:'wx'};
  await writeFile(path,document.bytes,options);
  await writeFile(path+'.snapshot',document.projection,options);
- document.fileId=await fileIdentity(path);
+ document.fileId=await fileIdentity(path,true);
  document.path=path;
  wipeSnapshot(document);
  document.bytes=null;
@@ -404,6 +416,33 @@ async function stageDocument(document,path){
 }
 async function verifyStage(document){
  if(document?.path&&await fileIdentity(document.path,true)!==document.fileId)throw Error('Word save target equation changed');
+}
+
+// Publish the path pair by swapping the in-memory document only after both
+// files are ready. Keep the writes outside the ticket queue: a cancellation,
+// restart or timeout can invalidate this attempt while I/O is still pending.
+async function stageUpgrade(body,entry,document,check,publish){
+ const directory=await serial(body.ticket,async()=>{
+  checkPublication(body,entry);check();
+  await stage(entry);
+  checkPublication(body,entry);check();
+  return entry.directory;
+ });
+ const attempt=await mkdtemp(join(directory,'capture-'));
+ let published=false;
+ try{
+  await stageDocument(document,join(attempt,'document.docx'));
+  await verifyStage(document);
+  return await serial(body.ticket,()=>{
+   checkPublication(body,entry);check();
+   if(entry.directory!==directory)throw Error('Word document loading request is no longer current');
+   const result=publish();
+   published=true;
+   return result;
+  });
+ }finally{
+  if(!published)await rm(attempt,{recursive:true,force:true});
+ }
 }
 async function stage(entry){
  const started=performance.now();
@@ -558,6 +597,29 @@ function checkEditableNative(native){
  try{nativeLatex(parsed);}finally{data.fill(0);header.fill(0);}
 }
 
+function checkNativeReplacement(original,native){
+ try{checkEditableNative(original);}
+ catch(error){
+  if(error.code!=='native-layout'||original.length!==native.length)throw error;
+  // The protocol carries raw Native bytes, not a trusted operation name.
+  // Replay just the character substitutions and require a byte-for-byte
+  // match, including offsets, font positions and all other records.
+  const source=parseNative(original);
+  try{
+   nativePreservingLatex(source.parsed);
+   const replacements={};
+   for(const {offset,code} of characters(source.parsed)){
+    const value=native.readUInt16LE(28+offset);
+    if(value!==code)replacements[offset]=String.fromCharCode(value);
+   }
+   const replay=editCharacters(wrapNative(original),replacements);
+   if(!inspectOle(replay).native.equals(native))throw error;
+  }finally{source.header.fill(0);source.data.fill(0);}
+  return;
+ }
+ if(!original.equals(native))checkEditableNative(native);
+}
+
 async function checkEditableCompletion(entry,target,native){
  const document=entry.document;
  await verifyStage(document);
@@ -566,11 +628,19 @@ async function checkEditableCompletion(entry,target,native){
  // same OLE. A protected original cannot be replaced even by a valid Native.
  if(target&&target.expectedNativeSha256!==createHash('sha256').update(entry.native).digest('hex')){
   const original=document.objects[target.index];
-  if(original.previewError)throw Error(original.previewError);
-  checkEditableNative(native);
+  if(!original.previewError)return checkEditableNative(native);
+  // For a different protected sidebar row, recover its exact stream from
+  // the bound private snapshot. Never trust caller-supplied source bytes.
+  const bytes=document.bytes??await readDocxFile(document.path,{noFollow:true});
+  try{
+   if(hash(bytes)!==document.sourceSha256)throw Error('Word save target equation changed');
+   const ole=await (await JSZip.loadAsync(bytes)).file(original.path).async('nodebuffer');
+   const source=inspectOle(ole).native;
+   if(hash(source)!==target.expectedNativeSha256)throw Error('Word save target equation changed');
+   checkNativeReplacement(source,native);
+  }finally{if(!document.bytes)bytes.fill(0);}
  }else{
-  checkEditableNative(entry.native);
-  if(!native.equals(entry.native))checkEditableNative(native);
+  checkNativeReplacement(entry.native,native);
  }
 }
 
@@ -651,11 +721,9 @@ async function enrichDocument(body){
   // Unlike a cursor-only open, an upgrade must prove the same live count
   // and supply exactly that many main-document rows.
   if(full.count!==old.count||body.document.count!==undefined&&body.document.count!==old.count)throw Error('Word document changed while loading the formula list');
-  return await serial(body.ticket,async()=>{
-   if(current(body)!==entry||entry.state!=='editing'||entry.document!==old||entry.enrichment!==controller)throw Error('Word document loading request is no longer current');
-   await stage(entry);
-   await stageDocument(full,join(entry.directory,'document-full.docx'));
-   checkPublication(body,entry);
+  return await stageUpgrade(body,entry,full,()=>{
+   if(entry.document!==old||entry.enrichment!==controller)throw Error('Word document loading request is no longer current');
+  },()=>{
    stopCataloguePreview(entry);
    if(old.scope==='selection')entry.selectionSnapshot=old.snapshot;
    wipeSnapshot(old);entry.document=full;entry.stageGeneration++;entry.documentRequested=false;entry.documentClaimed=false;
@@ -695,24 +763,26 @@ async function rebindDocument(body){
   editing(entry);
   if(entry.host==='powerpoint'||entry.insertion||body.session!==entry.session)throw Error('Word document rebind is only valid for an active Word equation edit');
   if(entry.document)throw Error('Word session already has document context');
+  checkRebindDeadline(entry);
+  if(entry.rebindReason==='timeout')throw Error('Word document rebind request is no longer current');
   if(body.failed===true&&body.document===undefined){
    const reason=typeof body.reason==='string'&&/^[a-z0-9][a-z0-9_-]{0,63}$/.test(body.reason)?body.reason:'capture-failed';
-   entry.rebind?.abort();entry.rebind=null;entry.rebindRequested=false;entry.rebindState='failed';entry.rebindReason=reason;
+   revokeRebind(entry,reason);
    return null;
   }
   if(entry.rebind)throw Error('Word document rebind is already in progress');
-  if(body.failed!==undefined||!body.document||!body.document.identity||body.document.snapshot===undefined)throw Error('Word document rebind requires a verified document identity and snapshot');
+  if(body.failed!==undefined||!body.document||body.document.scope!==undefined||!body.document.identity||body.document.snapshot===undefined)throw Error('Word document rebind requires a verified document identity and snapshot');
   if(!entry.ownerAnchor){
    entry.rebindRequested=false;entry.rebindState='failed';entry.rebindReason='missing-anchor';
    throw Error('Word document rebind requires an original equation anchor');
   }
   let anchor;
   try{anchor=parseOwnerAnchor(body.anchor,'rebind anchor');}
-  catch(error){entry.rebindRequested=false;entry.rebindState='failed';entry.rebindReason='mismatch';throw error;}
-  if(anchor.identity!==entry.ownerAnchor.identity||anchor.index!==entry.ownerAnchor.index||
+  catch(error){revokeRebind(entry,'mismatch');throw error;}
+  if(!isDeepStrictEqual(anchor,entry.ownerAnchor)||
      body.document.identity!==entry.ownerAnchor.identity||body.document.index!==entry.ownerAnchor.index||
-     body.document.snapshot===anchor.snapshot){
-   entry.rebindRequested=false;entry.rebindState='failed';entry.rebindReason='mismatch';
+     String(body.document.snapshot)===String(anchor.snapshot)){
+   revokeRebind(entry,'mismatch');
    throw Error('Word document rebind does not match the original equation anchor');
   }
   if(body.numberingSupport!==undefined&&body.numberingSupport!==true)throw Error('Invalid native numbering capability');
@@ -724,29 +794,29 @@ async function rebindDocument(body){
   // the session's opening Native bytes before attaching document context.
   const bound=documentContext(body.document,entry.native,false,controller.signal);
   void bound.catch(()=>{});
-  return {entry,controller,bound,savedPackage:body.document.encoding==='docx-base64',numberingSupport:body.numberingSupport===true,numberingContextSupport:body.numberingContextSupport===true,numberingExistingSupport:body.numberingExistingSupport===true};
+  return {entry,controller,bound,anchor,generation:entry.rebindGeneration,savedPackage:body.document.encoding==='docx-base64',numberingSupport:body.numberingSupport===true,numberingContextSupport:body.numberingContextSupport===true,numberingExistingSupport:body.numberingExistingSupport===true};
  });
  if(!job)return {ok:true};
  const {entry,controller}=job;
  let bound;
  try{
   bound=await job.bound;
-  return await serial(body.ticket,async()=>{
-   if(current(body)!==entry||entry.state!=='editing'||entry.document!==null||entry.rebind!==controller)throw Error('Word document rebind request is no longer current');
-   await stage(entry);
-   await stageDocument(bound,join(entry.directory,'document-rebound.docx'));
-   checkPublication(body,entry);
+  return await stageUpgrade(body,entry,bound,()=>{
+   checkRebindDeadline(entry);
+   if(entry.document!==null||entry.rebind!==controller||controller.signal.aborted||
+      entry.rebindGeneration!==job.generation||!isDeepStrictEqual(entry.ownerAnchor,job.anchor)||
+      bound.identity!==job.anchor.identity||bound.index!==job.anchor.index||String(bound.snapshot)===String(job.anchor.snapshot))
+    throw Error('Word document rebind request is no longer current');
+  },()=>{
    entry.document=bound;entry.stageGeneration++;
    if(job.numberingSupport)entry.numberingSupport=true;
    if(job.numberingContextSupport&&entry.numberingSupport)entry.numberingContextSupport=true;
    if(job.numberingExistingSupport&&entry.numberingSupport)entry.numberingExistingSupport=true;
-   entry.rebindRequested=false;entry.rebindState=null;entry.rebindReason=null;
+   revokeRebind(entry);
    return {ok:true,documentContext:contextStatus(bound)};
   });
  }catch(error){
-  if(!controller.signal.aborted&&!job.savedPackage){
-   entry.rebindRequested=false;entry.rebindState='failed';entry.rebindReason='mismatch';
-  }
+  if(entry.rebind===controller&&!job.savedPackage)revokeRebind(entry,'mismatch');
   throw error;
  }finally{
   wipeSnapshot(bound);
@@ -882,6 +952,7 @@ export async function nativeSessionOperation(path,body,{signal}={}){
     const check=body.session===entry.session?entry.insertionTargetCheck:null;
     const finishCheck=check&&(check.nonce===body.insertionTargetCheck?.nonce||performance.now()>=check.deadline);
     const verifyInsertionTarget=finishCheck?null:check?.nonce;
+    checkRebindDeadline(entry);
     const rebindDocument=entry.rebindRequested===true&&!entry.document&&entry.host!=='powerpoint'&&!entry.insertion;
     // A new host explicitly acknowledges capture on its next poll. Version
     // 0.0.46 sends no claim, so allow one prompt retry for a lost reply, then
@@ -973,13 +1044,13 @@ export async function nativeSessionOperation(path,body,{signal}={}){
     entry.rebindRequested=false;entry.rebindState='failed';entry.rebindReason='missing-anchor';
     return {state:'failed',reason:'missing-anchor'};
    }
-   const now=Date.now();
    if(body.start===true||!entry.rebindState){
-    entry.rebindRequested=true;entry.rebindState='pending';entry.rebindReason=null;entry.rebindDeadline=now+12_000;
+    revokeRebind(entry);
+    entry.rebindRequested=true;entry.rebindState='pending';entry.rebindDeadline=Date.now()+12_000;
+    entry.rebindTimer=setTimeout(()=>revokeRebind(entry,'timeout'),12_000);
+    entry.rebindTimer.unref();
     wakePolls(entry);
-   }else if(entry.rebindState==='pending'&&entry.rebindDeadline&&now>=entry.rebindDeadline){
-    entry.rebindRequested=false;entry.rebindState='failed';entry.rebindReason='timeout';
-   }
+   }else checkRebindDeadline(entry);
    return {state:entry.rebindState,...entry.rebindReason?{reason:entry.rebindReason}:{}};
   }
   if(operation==='native-enrich-request'){

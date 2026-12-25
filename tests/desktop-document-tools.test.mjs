@@ -116,7 +116,7 @@ test('Desktop RPC sends the current compact setting on every Word and copy save,
  const requests=[],context=vm.createContext({
   sequence:0,pending:new Map(),source:{},window:{webkit:{messageHandlers:{native:{postMessage:r=>requests.push(r)}}}}
  });
- vm.runInContext(app.slice(app.indexOf('function native(action,'),app.indexOf('window.wordDocumentWorkspace=')),context);
+ vm.runInContext(app.slice(app.indexOf('function rejectPendingNativeRequests('),app.indexOf('window.wordDocumentWorkspace=')),context);
  for(const value of [undefined,true,false]){
   context.window.getCompactInlineBox=value===undefined?undefined:()=>value;
   for(const action of ['wordSessionSave','edit','save','saveBatch']){

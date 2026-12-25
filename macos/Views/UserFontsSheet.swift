@@ -41,10 +41,9 @@ struct UserFontsButton: View {
     let bridge: DesktopBridge
     @ObservedObject var store: RenderStore<UserFontsStatus?>
     let language: InterfaceLanguage
-    @State private var showSheet = false
 
     var body: some View {
-        Button { showSheet = true } label: {
+        Button { bridge.showUserFontsSheet = true } label: {
             HStack(spacing: 6) {
                 Text(language.text("本地自备字体"))
                     .font(.system(size: 12, weight: .medium))
@@ -68,9 +67,6 @@ struct UserFontsButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 8))
-        .sheet(isPresented: $showSheet) {
-            UserFontsSheet(bridge: bridge, store: store, language: language)
-        }
     }
 }
 

@@ -2,13 +2,14 @@ import {open,unlink,realpath} from 'node:fs/promises';
 import {resolve,posix} from 'node:path';
 import {createHash} from 'node:crypto';
 import {XMLSerializer} from '@xmldom/xmldom';
-import {assertDocxCopyWritable,docxEquationSafetyReason,docxPartWriter,inspectDocx,isInlineEquationObject,storedWordPreviewMatches,verifyDocxOutput,NS} from './document.mjs';
+import {assertDocxCopyWritable,assertPreservingEdit,docxEquationSafetyReason,docxPartWriter,inspectDocx,isInlineEquationObject,storedWordPreviewMatches,verifyDocxOutput,NS} from './document.mjs';
 import {patchTypography,patchTypographyForPlan,prepareTypographyFonts} from './typography-native.mjs';
 import {ByteCache} from './preview-images.mjs';
 import {makeNewOle} from './new-formula.mjs';
 import {docxPartName,docxRelationshipsPart,openDocxPackage,parseDocxXml,readDocxInput,resolveDocxPart} from './document-audit.mjs';
 import {updateWordObjectPreview,wordPreviewBox} from './word-preview.mjs';
-import {assertEditableFormula,formulaIssue,formulaMessages} from './formula-diagnostics.mjs';
+import {formulaIssue,formulaMessages} from './formula-diagnostics.mjs';
+import {userFontManager} from './native-text-fonts.mjs';
 import {normalizeTypographyPatch,canonicalTypography as canonical,requireTypographyObject as plain,requireTypographyKeys as keys} from './eqp.mjs';
 
 export {isInlineEquationObject,normalizeTypographyPatch};
@@ -71,6 +72,16 @@ function projection(plan){const {planSha256,...body}=plan;return body;}
 // of the bounded metadata (at most 500 keys of <200 characters each).
 const maxPreviewPlanBytes=8*1024*1024;
 let recentPreviews,renderer;
+let transactions=new WeakMap();
+const fonts=await userFontManager();
+const currentGeneration=()=>fonts?.syncFontGeneration()??'0';
+fonts?.onFontGenerationChange(()=>{
+ recentPreviews=undefined;
+ transactions=new WeakMap();
+});
+function checkFonts(generation){
+ if(generation!==currentGeneration())throw Error('Fonts changed since typography preflight; run preflight again. 字体已变更，请重新预检。');
+}
 class PreviewCache {
  entries=new ByteCache(500,maxPreviewPlanBytes+500*2048);
  order=[];
@@ -113,7 +124,7 @@ function unchanged(target,reason){
  target.reasonMessages={en:reason,zh:safeTargetReasons.get(reason)};
 }
 
-async function makePlan(bytes,options,{checkpoint,reuseDocument}={},{prepared,previousPreviews,sourceSha256=hash(bytes)}={}){
+async function makePlan(bytes,options,{checkpoint,reuseDocument}={},{fontGeneration,prepared,previousPreviews,sourceSha256=hash(bytes)}={}){
  keys(options,['indices','typography','preset','compactInline'],'batch typography options');
  if(options.compactInline!==undefined&&typeof options.compactInline!=='boolean')throw Error('Invalid compactInline option');
  const compactInline=options.compactInline===true;
@@ -133,7 +144,7 @@ async function makePlan(bytes,options,{checkpoint,reuseDocument}={},{prepared,pr
  const normalizedOptions={indices:[...indices].sort((a,b)=>a-b),...(patch?{typography:patch}:{}),...(preset!==undefined?{preset}:{}),...(compactInline?{compactInline:true}:{})};
  // Repeating the same preflight still validates every object and fits
  // every box. Apply requires the exact plan hash, not just the request.
- const requestKey=prepared&&!reuseDocument?null:hash(sourceSha256+stable(normalizedOptions));
+ const requestKey=prepared&&!reuseDocument?null:hash(fontGeneration+sourceSha256+stable(normalizedOptions));
  if(requestKey&&recentPreviews?.requestKey===requestKey)previousPreviews=recentPreviews.cache;
  // Never evict a prior entry before a later target gets to use it.
  const targets=[],cache=new PreviewCache(),patches=new ByteCache(500,4*1024*1024);
@@ -166,7 +177,7 @@ async function makePlan(bytes,options,{checkpoint,reuseDocument}={},{prepared,pr
    if(oleSame&&!inline){
     unchanged(target,patch?'Requested preferences already match':'Equation is not inline');
    }else{
-    if(!oleSame)assertEditableFormula(object);
+    if(!oleSame)assertPreservingEdit(object);
     rendering=true;
     // Compact-only edits can reach the renderer without a readable
     // preference record. Preserve its per-container validation in that case.
@@ -185,13 +196,15 @@ async function makePlan(bytes,options,{checkpoint,reuseDocument}={},{prepared,pr
     }
    }
   }catch(error){
+   checkFonts(fontGeneration);
    target.status='skipped';target.afterNativeSha256=null;
    target.reasonMessages=targetReason(error,object,rendering);target.reason=target.reasonMessages.en;
   }
   targets.push(target);
   if(checkpoint)await checkpoint();
  }
- const plan={schema:PLAN_SCHEMA,sourceSha256,options:normalizedOptions,targets,presetChanged,
+ checkFonts(fontGeneration);
+ const plan={schema:PLAN_SCHEMA,sourceSha256,fontGeneration,options:normalizedOptions,targets,presetChanged,
   summary:{selected:targets.length,ready:targets.filter(t=>t.status==='ready').length,unchanged:targets.filter(t=>t.status==='unchanged').length,skipped:targets.filter(t=>t.status==='skipped').length},
   scope:{existingEquations:'explicit-indices',preset:'future-equations-only',preserveLocalStyles:true,writeMode:'new-copy-only',hostVerified:false}};
  plan.planSha256=hash(stable(plan));return {plan,document,cache,requestKey,settings};
@@ -199,12 +212,12 @@ async function makePlan(bytes,options,{checkpoint,reuseDocument}={},{prepared,pr
 
 // Opt in only for an immediate in-process apply. The plan remains plain JSON,
 // and serializing it cannot confer access to mutable ZIP state.
-const transactions=new WeakMap();
-
 /** Validates every selected object and its regenerated preview without writing. */
 export async function preflightTypography(input,options={},hooks){
+ const fontGeneration=currentGeneration();
  const prepared=hooks?.reuseDocument===true?new Map():undefined;
- const {plan,cache,requestKey,document,settings}=await makePlan(await readDocxInput(input),options,hooks,{prepared});
+ const {plan,cache,requestKey,document,settings}=await makePlan(await readDocxInput(input),options,hooks,{fontGeneration,prepared});
+ checkFonts(fontGeneration);
  if(prepared)transactions.set(plan,{key:plan.planSha256,document,settings,prepared});
  recentPreviews={key:plan.planSha256,requestKey,cache};
  return plan;
@@ -250,10 +263,12 @@ export async function applyTypography(input,plan,{output}={}){
  transactions.delete(plan);
  plan=structuredClone(plan);
  plain(plan,'typography plan');if(plan.schema!==PLAN_SCHEMA||typeof plan.planSha256!=='string'||hash(stable(projection(plan)))!==plan.planSha256)throw Error('Typography plan has been modified');
+ checkFonts(plan.fontGeneration);
  const bytes=await readDocxInput(input),sourceSha256=hash(bytes);if(sourceSha256!==plan.sourceSha256)throw Error('DOCX changed since typography preflight; inspect it again');
  const prepared=transaction?.prepared??new Map();
  const cached=recentPreviews?.key===plan.planSha256?recentPreviews.cache:null;
- const fresh=transaction??await makePlan(bytes,plan.options,{},{prepared,previousPreviews:cached,sourceSha256});
+ const fresh=transaction??await makePlan(bytes,plan.options,{},{fontGeneration:plan.fontGeneration,prepared,previousPreviews:cached,sourceSha256});
+ checkFonts(plan.fontGeneration);
  if((transaction?.key??fresh.plan.planSha256)!==plan.planSha256)throw Error('Typography preflight no longer matches; no output was written');
  const {document}=fresh,serializer=new XMLSerializer(),changedParts=new Map(),changedRels=new Map();
  let buffer=bytes;
@@ -283,14 +298,19 @@ export async function applyTypography(input,plan,{output}={}){
   buffer=await document.zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
   await verifyDocxOutput(buffer,document,expected);
  }
+ checkFonts(plan.fontGeneration);
  let path=null;
  if(output!==undefined){
   if(typeof output!=='string'||!output.trim())throw Error('Invalid typography output path');
   path=resolve(output);
   if(typeof input==='string'&&await realpath(input)===await realpath(path).catch(()=>path))throw Error('Typography output must be a new copy, not the original document');
+  checkFonts(plan.fontGeneration);
   const file=await open(path,'wx');
-  try{await file.writeFile(buffer);await file.sync();}catch(error){await file.close();await unlink(path).catch(()=>{});throw error;}
-  await file.close();
+  try{
+   try{checkFonts(plan.fontGeneration);await file.writeFile(buffer);await file.sync();}
+   finally{await file.close();}
+   checkFonts(plan.fontGeneration);
+  }catch(error){await unlink(path).catch(()=>{});throw error;}
  }
  return {buffer,report:{schema:'equationlab.document-typography-result.v1',sourceSha256:plan.sourceSha256,outputSha256:hash(buffer),planSha256:plan.planSha256,...plan.summary,targets:plan.targets.map(({index,status,reason,reasonMessages,previewNotice,beforeNativeSha256,afterNativeSha256})=>({index,status,reason,...reasonMessages?{reasonMessages}:{},...previewNotice?{previewNotice}:{},beforeNativeSha256,afterNativeSha256})),presetChanged:plan.presetChanged,changed:!buffer.equals(bytes),path,hostVerified:false}};
 }

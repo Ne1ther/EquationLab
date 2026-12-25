@@ -10,7 +10,22 @@
   const wrap=field.closest('.math-wrap'),rail=wrap.parentElement.querySelector('.equation-scrollbar');let effectiveZoom=maximum,frame=null,content=null,lastRailHidden=null,lastRailWidth='';
   const emptyHint=wrap.parentElement.querySelector('.editor-empty-hint');
   const verticalPadding=style=>parseFloat(style.paddingTop)+parseFloat(style.paddingBottom);
-  let railFrame=null;
+  let railFrame=null,caretFrame=null;
+  // MathLive scrolls its inner content horizontally. The outer wrapper owns
+  // vertical overflow and needs the bounds *after* MathLive paints the caret.
+  function revealCaret(){
+   if(caretFrame!==null)return;
+   caretFrame=requestAnimationFrame(()=>{
+    caretFrame=null;
+    const caret=field.shadowRoot?.querySelector('.ML__caret,.ML__text-caret,.ML__latex-caret');
+    if(!caret||wrap.scrollHeight<=wrap.clientHeight)return;
+    const view=wrap.getBoundingClientRect(),rect=caret.getBoundingClientRect();
+    const margin=12,top=rect.top-view.top-margin,bottom=rect.bottom-view.bottom+margin;
+    if(top<0)wrap.scrollTop+=top;
+    else if(bottom>0)wrap.scrollTop+=bottom;
+   });
+  }
+  field.onScrollIntoView=revealCaret;
   function scheduleRail(){
    if(railFrame===null)railFrame=requestAnimationFrame(()=>{railFrame=null;syncRail();});
   }
@@ -67,7 +82,7 @@
     }
     if(zoom!==effectiveZoom){
      effectiveZoom=zoom;field.style.setProperty('--formula-size',zoom*pixelsPerPercent+'px');
-     onScaleChange();scheduleRail();
+     onScaleChange();scheduleRail();revealCaret();
     }else syncRail();
     if(emptyHint&&emptyHint.hidden!==(field.readOnly||hasFormula))emptyHint.hidden=field.readOnly||hasFormula;
   }

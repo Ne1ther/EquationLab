@@ -53,3 +53,26 @@ test('desktop copy arrangement gives an unnumbered export the shared sequence an
   assert.deepEqual(await readFile(input),original);
  }finally{await rm(directory,{recursive:true,force:true});}
 });
+
+test('DOCX OMML counts reach CLI and desktop projections, and oversized files fail before ZIP parsing',async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'el-count-'));
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const input=join(dir,'source.docx');
+ const {zip}=await inspectDocx(await createDocx([{latex:'x'}]));
+ const xml=await zip.file('word/document.xml').async('string');
+ zip.file('word/document.xml',xml.replace('<w:body>','<w:body><m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMath/><m:oMath/></m:oMathPara>'));
+ await writeFile(input,await zip.generateAsync({type:'nodebuffer'}));
+ const {execute}=await import('../src/headless-cli.mjs');
+ for(const report of [
+  await desktopRequest({action:'inspect',payload:{path:input,thumbnails:false}}),
+  await desktopRequest({action:'documentAudit',payload:{input}}),
+  await execute('inspect',{input,summary:true}),await execute('audit',{input}),
+ ])assert.equal(report.ommlCount,2);
+ const {truncate}=await import('node:fs/promises');
+ await truncate(input,128*1024*1024+1);
+ for(const action of ['inspect','documentAudit']){
+  await assert.rejects(desktopRequest({action,payload:{input,path:input}}),/128 MiB/);
+ }
+ const {readBoundedPart}=await import('../src/document-audit.mjs');
+ await assert.rejects(readBoundedPart(zip.file('word/document.xml'),'string',{remaining:4}),{code:'DOCX_PART_LIMIT'});
+});

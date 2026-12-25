@@ -17,7 +17,7 @@
 .native-layout .math-wrap:has(math-field[read-only]){cursor:default}
 .native-layout .editor-empty-hint{position:absolute;inset:0 16px 14px;display:grid;place-items:center;pointer-events:none;color:var(--editor-muted);font-size:13px;letter-spacing:.01em;text-align:center;opacity:.86;transition:opacity .14s var(--ease-out),transform .16s var(--ease-out-strong)}
 .native-layout .math-viewport:focus-within .editor-empty-hint{opacity:0;transform:scale(.985);visibility:hidden}
-.native-layout math-field{width:100%;min-width:0;font-size:var(--formula-size);padding:8px 0;border:0;background:transparent;color:var(--editor-ink);text-align:center;--selection-background-color:var(--editor-selection);--selection-color:var(--editor-ink);--caret-color:var(--editor-accent);--contains-highlight-background-color:var(--editor-highlight);--placeholder-color:var(--editor-accent);--smart-fence-color:var(--editor-accent)}
+.native-layout math-field{width:100%;min-width:0;font-size:var(--formula-size);padding:8px 0;border:0;background:transparent;color:var(--editor-ink);text-align:center;--selection-background-color:var(--editor-selection);--selection-color:var(--editor-ink);--caret-color:var(--editor-accent);--contains-highlight-color:var(--editor-accent);--contains-highlight-background-color:var(--editor-highlight);--placeholder-color:var(--editor-accent);--smart-fence-color:var(--editor-accent)}
 .native-layout math-field::part(menu-toggle){display:none}
 .native-layout math-field::part(content){overflow:hidden;padding:.3em .12em;min-height:1.8em}
 .native-layout .equation-scrollbar{position:absolute;left:12px;right:12px;bottom:5px;height:13px;overflow-x:scroll;overflow-y:hidden;scrollbar-width:thin;background:transparent;border-radius:999px}

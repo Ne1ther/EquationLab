@@ -92,6 +92,17 @@
    return window.lastDraftFlushStatus;
   }
  }
+ // At most two extra records per launch, even if the user alternates
+ // between the current formula and its recovery copy many times.
+ let replacementSlot,spareSlot;
+ window.backupBeforeReplacement=async()=>{
+  try{
+   replacementSlot??=crypto.randomUUID();
+   if(await window.draftRecovery.archive(replacementSlot))return true;
+  }catch{}
+  recoveryError=window.workbenchEnglish?'Draft backup incomplete. The current edit was kept.':'草稿备份未完成，已保留当前编辑。';
+  publish();message(recoveryError,true);window.draftRecovery.schedule();return false;
+ };
  window.nativeFlushDraft=async options=>{
   const result=await flushDraftInternal(options&&typeof options==='object'?options:{});
   return options?.detailed?result:result.ok;
@@ -110,9 +121,14 @@
  window.nativeRestoreDraft=()=>perform(async()=>{
   if(window.editorIsComposing?.()||window.wordSaveInFlight||wordOutcomeUnknown){message('请先结束当前输入或核对 Word 保存结果，再恢复草稿。',true);return false;}
   if(window.wordDocumentWorkspace?.pending){message(window.workbenchEnglish?'Wait for the current Word document to open before restoring a draft.':'请等待当前 Word 文档打开后，再恢复草稿。',true);return false;}
-  const ticket=wordTicket;
+  const ticket=wordTicket,candidate=window.draftRecovery.available;
+  let archiveTo;
   if(draftChanges()){
-   const answer=await native('confirmWordSessionSwitch',{newFormula:true});if(!answer?.discard)return false;
+   const answer=await native('confirmWordSessionSwitch',{newFormula:true,restore:true});if(!answer?.discard)return false;
+   if(answer.backupRequired){
+    if(candidate!==window.draftRecovery.available)return false;
+    archiveTo=candidate.id===replacementSlot?(spareSlot??=crypto.randomUUID()):(replacementSlot??=crypto.randomUUID());
+   }
   }
   const restored=await window.draftRecovery.restore(async result=>{
    if(wordTicket!==ticket||window.wordSaveInFlight||wordOutcomeUnknown||window.wordDocumentWorkspace?.pending)return false;
@@ -123,7 +139,8 @@
     finally{window.restoringRecoveryDraft=false;}
    }
    return window.applyRecoveredDraft(result);
-  });
+  },archiveTo);
+  if(restored&&archiveTo===spareSlot&&archiveTo)[replacementSlot,spareSlot]=[spareSlot,replacementSlot];
   if(!restored)message(window.workbenchEnglish?'Recovery stopped. The current edit was kept.':'草稿恢复未完成，当前编辑已保留。',true);
   return restored;
  });
@@ -132,8 +149,8 @@
    try{
     if(resetNewFormula()===false)return false;
     window.draftOutcomeUnknown=!!result.draft.outcomeUnknown;await window.desktopTypographyReady;
-    if(result.source){source=result.source;selectObject(0);mode=result.draft.mode;renderModes();}
-    mf.value=result.draft.latex;editingRuler=result.draft.ruler;
+    if(result.source){source={...result.source,recoveredDraft:true};selectObject(0);mode=result.draft.mode;renderModes();}
+    mf.value=result.draft.latex;if(!selected?.charactersOnly)editingRuler=result.draft.ruler;
     window.desktopTypographyRestorePatch?.(result.draft.typography);
     if(result.draft.layout)for(const [field,key]of [['layout-mode','mode'],['layout-format','numberFormat'],['layout-chapter','chapter'],['layout-section','section']])$(field).value=String(result.draft.layout[key]);
     for(const input of $('character-editor').querySelectorAll('input'))if(Object.hasOwn(result.draft.replacements??{},input.dataset.offset))input.value=result.draft.replacements[input.dataset.offset];

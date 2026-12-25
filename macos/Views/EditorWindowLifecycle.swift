@@ -36,9 +36,9 @@ struct EditorWindowLifecycle: NSViewRepresentable {
             guard let bridge else { return previous?.windowShouldClose?(sender) ?? true }
             guard !closing, !bridge.updateInstallInputSuspended else { return false }
             closing = true
-            bridge.prepareToClose { [weak self, weak sender] saved in
+            bridge.prepareWindowClose { [weak self, weak sender] saved in
                 self?.closing = false
-                if saved { self?.bridge?.finishWindowClose(sender) }
+                if saved, let sender, self?.window === sender { self?.bridge?.finishWindowClose(sender) }
             }
             return false
         }

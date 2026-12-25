@@ -191,9 +191,11 @@ test('an unsupported hard link cannot trigger a destructive fallback', async t =
   });
   syncBuiltinESMExports();
   try {
-    for (const code of ['EXDEV', 'ENOSYS']) {
+    for (const code of ['EXDEV', 'ENOSYS', 'ENOTSUP', 'EPERM']) {
       const target = join(dir, code);
-      await assert.rejects(execute('convert', { latex: 'x', to: 'mtef', out: target }), { code, message: /hard links/ });
+      const result = await execute('convert', { latex: 'x', to: 'mtef', out: target });
+      assert.equal(hash(await readFile(target)), result.outputSha256);
+      await rm(target);
     }
     await assert.rejects(execute('convert', { latex: 'x', to: 'mtef', out }), { exitCode: 3 });
   } finally {
@@ -411,4 +413,13 @@ test('invalid options are usage errors and missing files are runtime failures', 
   ]) invoke(args, { status: 2 });
   invoke(['inspect', join(dir, 'missing.docx')], { status: 1 });
   assert.deepEqual(await readdir(dir), []);
+});
+
+test('CLI JSON manifests and stdin enforce the same 16 MiB byte limit', async t => {
+  const dir = await directory(t), input = join(dir, 'manifest.json');
+  const bytes = Buffer.alloc(16 * 1024 * 1024 + 1, 32);
+  await writeFile(input, bytes);
+  assert.match(invoke(['create', input, join(dir, 'unused.docx')], { status: 2 }).error, /16 MiB/);
+  assert.match(invoke(['validate', '--stdin'], { status: 2, input: bytes }).error, /16 MiB/);
+  assert.deepEqual(await readdir(dir), ['manifest.json']);
 });

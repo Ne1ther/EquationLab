@@ -198,8 +198,12 @@ extension DesktopBridge {
     func openMatrixBuilder(rows: Int = 3, columns: Int = 3) {
         matrixInitialRows = rows; matrixInitialColumns = columns
         showFeatureLibrary = false
-        if showCommands { matrixBuilderPending = true; showCommands = false }
-        else { showMatrixBuilder = true }
+        if showCommands {
+            pendingSearchAction = { $0.openMatrixBuilder(rows: rows, columns: columns) }
+            showCommands = false
+        } else {
+            showMatrixBuilder = true
+        }
     }
     func insertCatalogItem(_ item: CatalogItem) {
         if let (rows, columns) = item.matrixDimensions { openMatrixBuilder(rows: rows, columns: columns) }

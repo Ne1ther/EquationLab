@@ -1,8 +1,8 @@
-# 使用 Equation Lab 0.9.4 · build 131
+# 使用 Equation Lab 0.9.5 · build 132
 
 Word 的 Equation Lab 功能区可以插入、编辑、编号和引用公式。双击已有 MathType 公式会打开独立编辑窗口；左侧显示当前文档的公式，可以搜索和切换。
 
-可以直接输入 LaTeX，也可以用模板插入分式、根式、求和、积分和矩阵。界面可切换中文和英文。
+可以直接输入 LaTeX，也可以用模板或 MathType 经典快捷键（如 `⌘F` 分式、`⌘R` 根号、`⌘L` / `⌘E` / `⌘J` 上下标、`⇧⌘M` 矩阵、`⌘(` 伸缩括号以及 `⌃G` 单次希腊字母前缀）插入结构。粘贴常见外部 LaTeX 或 Unicode 数学字母时会自动规整为可编辑结构。界面可切换中文和英文。
 
 在 Word 公式的可编辑画布中，点收藏会把公式插入光标处。点“更新公式”或“完成并插入”后才写回 Word。
 
@@ -89,11 +89,11 @@ Word 功能区的“插入引用”打开可搜索的列表。通过编号和附
 
 ---
 
-# Using Equation Lab 0.9.4 · build 131
+# Using Equation Lab 0.9.5 · build 132
 
 Use the Word ribbon to insert, edit, number, and reference equations. Double-click a MathType equation to open its editor, then browse and search the document’s equations in the sidebar.
 
-Type LaTeX directly or use templates for fractions, radicals, sums, integrals, and matrices. The interface is available in Chinese and English.
+Type LaTeX directly, or insert structures with templates and classic MathType shortcuts (`⌘F` fraction, `⌘R` radical, `⌘L`/`⌘E`/`⌘J` scripts, `⇧⌘M` matrix, `⌘(` stretchy fences, and the `⌃G` one-shot Greek prefix). Pasted Unicode math letters and common LaTeX macros normalize automatically. The interface is available in Chinese and English.
 
 In an editable Word equation, choose a favorite to insert it at the caret. Use Update Equation or Finish and Insert to write it to Word.
 

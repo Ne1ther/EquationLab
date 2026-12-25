@@ -54,6 +54,7 @@ struct SidebarRenderSnapshot: Equatable {
     var wordDocumentReadState: WordDocumentReadState? = nil
     var wordCatalogAvailable = false
     var wordDocumentTotal = 0
+    var ommlCount = 0
     var wordDocumentUnavailable = false
     var wordOutcomeUnknown = false
     var busy = false
@@ -100,6 +101,7 @@ struct SidebarRenderSnapshot: Equatable {
         lhs.wordDocumentReadState == rhs.wordDocumentReadState &&
         lhs.wordCatalogAvailable == rhs.wordCatalogAvailable &&
         lhs.wordDocumentTotal == rhs.wordDocumentTotal &&
+        lhs.ommlCount == rhs.ommlCount &&
         lhs.wordDocumentUnavailable == rhs.wordDocumentUnavailable &&
         lhs.wordOutcomeUnknown == rhs.wordOutcomeUnknown &&
         lhs.busy == rhs.busy &&
@@ -412,13 +414,15 @@ final class RenderStore<Value: Equatable>: ObservableObject {
 
 struct StatusSnapshot: Equatable {
     let statusTitle, statusDetail, message, documentPath: String
+    let formulaNotice: String?
     let statusError, statusWarning, messageError, keyboardVisible, busy: Bool
     let selected: Int?
     let wordDocumentIdentity: String?
 
-    init(_ state: WorkbenchState) {
+    init(_ state: WorkbenchState, language: InterfaceLanguage = .system) {
         statusTitle = state.statusTitle
         statusDetail = state.statusDetail
+        formulaNotice = state.selectedFormulaMessages?[language.usesEnglish ? "en" : "zh"]
         message = state.message
         documentPath = state.documentPath
         statusError = state.statusError
@@ -540,6 +544,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             wordDocumentReadState: state.wordDocumentReadState,
             wordCatalogAvailable: state.wordCatalogAvailable,
             wordDocumentTotal: state.wordDocumentTotal,
+            ommlCount: state.ommlCount,
             wordDocumentUnavailable: state.wordDocumentUnavailable,
             wordOutcomeUnknown: state.wordOutcomeUnknown,
             busy: state.busy,
@@ -618,12 +623,12 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
 
     private func syncEditingStores(_ state: WorkbenchState) {
         selectionStyleStore.updateIfNeeded(state)
-        statusStore.update(StatusSnapshot(state))
+        statusStore.update(StatusSnapshot(state, language: language))
         menuAvailability.update(MenuAvailability(font: state.canStyleFont, color: state.canStyleColor, wrap: state.canWrapSelection,
                                                  undo: state.canUndo, redo: state.canRedo))
         rulerStore.update(RulerSnapshot(fullSize: state.sizes.first?.value, effectiveZoom: state.effectiveZoom,
                                         ruler: state.ruler, rulerChanged: state.rulerChanged,
-                                        disabled: state.readOnly || state.busy, language: language))
+                                        disabled: state.readOnly || state.busy || state.selectedCharactersOnly, language: language))
         let hasLatex = state.latex.unicodeScalars.contains { !CharacterSet.equationEditorWhitespace.contains($0) }
         editorActionStore.updateIfNeeded(EditorActionSnapshot(
             hasLatex: hasLatex,
@@ -711,8 +716,11 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     let exportGraphicState = ExportGraphicState()
     var matrixInitialRows = 3
     var matrixInitialColumns = 3
-    var matrixBuilderPending = false
-    var exportGraphicPending = false
+    @Published var showUserFontsSheet = false
+    @Published var showUserPresetsSheet: UserPresetsSheet.Mode?
+    @Published var webTextFocused = false
+    var userPresetKind: UserPresetKind = .style
+    var pendingSearchAction: ((DesktopBridge) -> Void)?
 
     struct ExportSource: Equatable {
         let path, latex, mode: String
@@ -816,7 +824,6 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         if showInspector, let window = editorWindow,
            InspectorFieldFocus.owns(window.firstResponder, anchor: inspectorFocusAnchor) {
             guard window.makeFirstResponder(nil) else { return }
-            if let webView, window.makeFirstResponder(webView) { invoke("nativeFocusCanvas") }
         }
         showInspector.toggle()
     }
@@ -831,6 +838,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
                     guard let content = self?.editorWindow?.contentView else { return }
                     content.layoutSubtreeIfNeeded()
                     content.displayIfNeeded()
+                    if self?.showInspector == false { self?.restoreCanvasFocusIfPossible() }
                 }
             }
         }
@@ -1229,7 +1237,8 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         EditorLifecycleLog.logger.info("app_focus active=\(active, privacy: .public) front_pid=\(front?.processIdentifier ?? 0, privacy: .public) window_visible=\(self.editorWindow?.isVisible ?? false, privacy: .public) window_key=\(self.editorWindow?.isKeyWindow ?? false, privacy: .public)")
     }
     private var nativeService: Process?
-    private var installedServiceKickstartRequested = false
+    enum ServiceKickstart { case idle, running, succeeded }
+    private var serviceKickstart: ServiceKickstart = .idle
     var hasWordSessionOrRequest: Bool { wordSessionActive || wordDocumentRequestPending || deliveringWordTicket != nil || !pendingWordTickets.isEmpty }
     func bundledNodeURL() -> URL? {
         guard let path = Bundle.main.object(forInfoDictionaryKey: "EquationLabNode") as? String else { return nil }
@@ -1265,13 +1274,21 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
            state["schema"] as? String == "equationlab.word-service-install.v1", state["app"] as? String == Bundle.main.bundlePath {
             // The installed launchd agent owns the native transport. Avoid a
             // redundant kickstart when the app returns to the foreground.
-            guard !installedServiceKickstartRequested else { return }
-            installedServiceKickstartRequested = true
-            DispatchQueue.global(qos: .utility).async {
+            guard serviceKickstart == .idle else { return }
+            serviceKickstart = .running
+            DispatchQueue.global(qos: .utility).async { [weak self] in
                 let process = Process(); process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
                 process.arguments = ["kickstart", "gui/\(getuid())/app.equationlab.word-service"]
                 process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
-                do { try process.run(); process.waitUntilExit() } catch {}
+                let succeeded: Bool
+                do {
+                    try process.run()
+                    process.waitUntilExit()
+                    succeeded = process.terminationReason == .exit && process.terminationStatus == 0
+                } catch { succeeded = false }
+                DispatchQueue.main.async { [weak self] in
+                    self?.serviceKickstart = succeeded ? .succeeded : .idle
+                }
             }
             return
         }
@@ -1332,7 +1349,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         cancelPendingReturnHide()
         // Only the most recent not-yet-opened selection matters. Release
         // superseded requests instead of replaying every click through Word.
-        for obsolete in pendingWordTickets { wordToolIntents.removeValue(forKey: obsolete); wordDocumentRequestIDs.removeValue(forKey: obsolete); cancelUndeliveredWordTicket(obsolete) }
+        for obsolete in pendingWordTickets { cancelUndeliveredWordTicket(obsolete) }
         pendingWordTickets = [ticket]
         if editorReady && wasRechecking != needsWordFollowRecheck { updateWorkspacePollingSchedule() }
         if editorReady { deliverWordSession() }
@@ -1555,6 +1572,8 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         }
     }
     private func cancelUndeliveredWordTicket(_ ticket: String) {
+        wordToolIntents.removeValue(forKey: ticket)
+        wordDocumentRequestIDs.removeValue(forKey: ticket)
         var request = URLRequest(url: URL(string: "http://127.0.0.1:37952/api/native-cancel")!)
         request.httpMethod = "POST"; request.timeoutInterval = 3
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1650,6 +1669,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         editorReady = true
+        if webTextFocused { webTextFocused = false }
         warmRendererWhenReady()
         if needsWordFollowRecheck { updateWorkspacePollingSchedule() }
         (webView as? EquationWKWebView)?.recordLifecycle("loaded")
@@ -1693,6 +1713,9 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
 
     func invoke(_ function: String, argument: Int? = nil) {
         guard !updateInstallInputSuspended else { return }
+        if function == "nativeNew" || (function == "nativeFavorite" && !wordSessionActive) {
+            cancelPendingReturnHide()
+        }
         webView?.evaluateJavaScript("window.\(function)?.(\(argument.map(String.init) ?? ""))", completionHandler: nil)
     }
     func invoke(_ function: String, argument: String) {
@@ -1714,7 +1737,56 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             reply: completion
         )
     }
-    func prepareToClose(quitAttempt: WordQuitPreparation.Attempt? = nil, _ completion: @escaping @MainActor (Bool) -> Void) {
+    // A close and a quit share the token sequence checked by WebKit and
+    // by the save/cancel bridge. Never accept an ACK from a previous attempt.
+    func prepareWindowClose(seconds: TimeInterval = 6, _ completion: @escaping @MainActor (Bool) -> Void) {
+        let closingWebView = webView
+        wordQuitPreparation.run(
+            seconds: seconds,
+            prepareToClose: { attempt, finish in
+                if self.hasWordSessionOrRequest {
+                    self.prepareToClose(quitAttempt: attempt, finish)
+                    return
+                }
+                guard let closingWebView, self.editorReady else { finish(true); return }
+                let flush = """
+                const before = window.editorDraftKey?.()
+                const saved = await window.nativeFlushDraft()
+                return saved === true && before === window.editorDraftKey?.() && !window.editorIsComposing?.()
+                """
+                closingWebView.callAsyncJavaScript(flush, arguments: [:],
+                                                   in: nil, in: .page) { [weak self, weak closingWebView] result in
+                    guard let self, self.wordQuitPreparation.accepts(attempt.token) else { return }
+                    let saved = (try? result.get()) as? Bool == true
+                    if !saved {
+                        self.state.message = self.language.usesEnglish
+                            ? "Draft backup failed. The editor is still open."
+                            : "草稿备份未完成，窗口已保留。"
+                        self.state.messageError = true
+                    }
+                    finish(saved && closingWebView != nil && closingWebView === self.webView && !self.hasWordSessionOrRequest)
+                }
+            },
+            invalidate: { [weak closingWebView] token in
+                closingWebView?.evaluateJavaScript("window.nativeInvalidateQuitPreparation?.(\(token))", completionHandler: nil)
+            },
+            prepareDraft: { $0(true) },
+            timedOut: { [weak self] in
+                guard let self else { return }
+                self.cancelPendingReturnHide()
+                self.invoke("nativeResumeWordThumbnails")
+                self.state.message = self.language.usesEnglish
+                    ? "Closing timed out. The draft is still open. Check the save result before retrying."
+                    : "关闭超时，已保留草稿。请核实保存结果后重试。"
+                self.state.messageError = true
+            },
+            reply: { [weak self] saved in
+                if saved { self?.invoke("nativeStopWordThumbnails") }
+                completion(saved)
+            }
+        )
+    }
+    private func prepareToClose(quitAttempt: WordQuitPreparation.Attempt, _ completion: @escaping @MainActor (Bool) -> Void) {
         recordWindowEvent("close_requested", reason: wordSessionActive ? "word-session" : "standalone")
         guard hasWordSessionOrRequest else {
             webView?.evaluateJavaScript("window.nativeStopWordThumbnails?.()", completionHandler: nil)
@@ -1734,20 +1806,11 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             }
             state.message = "公式仍在载入，请稍后关闭窗口。"; state.messageError = true; completion(false); return
         }
-        let script: String
-        let arguments: [String: Any]
-        if let attempt = quitAttempt {
-            script = "return await window.nativePrepareToClose(quitToken, deadlineMilliseconds)"
-            arguments = ["quitToken": attempt.token, "deadlineMilliseconds": attempt.deadlineMilliseconds]
-        } else {
-            script = "return await window.nativePrepareToClose()"
-            arguments = [:]
-        }
+        let script = "return await window.nativePrepareToClose(quitToken, deadlineMilliseconds)"
+        let arguments: [String: Any] = ["quitToken": quitAttempt.token, "deadlineMilliseconds": quitAttempt.deadlineMilliseconds]
         webView.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .page) { [weak self, weak webView] result in
-            if let attempt = quitAttempt {
-                guard let self, let webView, self.webView === webView,
-                      self.wordQuitPreparation.accepts(attempt.token) else { return }
-            }
+            guard let bridge = self, let webView, bridge.webView === webView,
+                  bridge.wordQuitPreparation.accepts(quitAttempt.token) else { return }
             switch result {
             case .success(let value):
                 // A completed close belongs to the session that requested it.
@@ -1982,6 +2045,22 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         }
         guard let id = body["id"] as? String else { return }
         var payload = body["payload"] as? [String: Any] ?? [:]
+        if action == "webTextFocus" || action == "showMatrixBuilder" || action == "standaloneDraft" {
+            guard message.webView === webView, message.frameInfo.isMainFrame else {
+                reply(id, ["ok": false, "cancelled": true], to: message)
+                return
+            }
+            if action == "webTextFocus" {
+                let focused = payload["focused"] as? Bool == true
+                if webTextFocused != focused { webTextFocused = focused }
+            } else if action == "standaloneDraft" {
+                cancelPendingReturnHide()
+            } else if !state.readOnly && !state.busy && !updateInstallInputSuspended {
+                openMatrixBuilder()
+            }
+            reply(id, ["ok": true, "data": true])
+            return
+        }
         if action.hasPrefix("userFonts") {
             guard message.webView === webView, message.frameInfo.isMainFrame,
                   message.frameInfo.request.url?.isFileURL == true else {
@@ -2077,7 +2156,8 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         }
         if action == "confirmWordSessionSwitch" {
             if !draftPromptsEnabled {
-                reply(id, ["ok": true, "data": ["discard": true]]); return
+                // The page must durably save the current draft before replacing it.
+                reply(id, ["ok": true, "data": ["discard": true, "backupRequired": true]]); return
             }
             showEditorWindow()
             let alert = NSAlert()
@@ -2239,8 +2319,8 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
                 }
                 completion(self, url)
             }
-            if let window = self.editorWindow, window.isVisible, window.attachedSheet == nil {
-                panel.beginSheetModal(for: window, completionHandler: finish)
+            if let window = self.editorWindow, window.isVisible {
+                panel.beginSheetModal(for: window.attachedSheet ?? window, completionHandler: finish)
             } else {
                 panel.begin(completionHandler: finish)
             }

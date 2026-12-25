@@ -14,6 +14,61 @@ import {outlineLetterClearance,outlineRightBelow,outlineWidthAt} from './outline
 import {readFileSync} from 'node:fs';
 const {tables}=JSON.parse(readFileSync(new URL('./native-spacing-tables.json',import.meta.url)));
 const {jstat,integralOverlays,jointGeometry}=JSON.parse(readFileSync(new URL('./native-template-pieces.json',import.meta.url)));
+// These private commands are generated only after validating the MTEF tree.
+// Keep offsets out of TeX spacing: moving ink must not reflow its neighbours.
+export function registerNativeLayoutCommands(CommandMap){
+ new CommandMap('equation-layout-offsets',{elNudge:'Nudge',elNudgeMark:'Nudge',elMatrixRules:'MatrixRules'},{
+  Nudge(parser,name){
+   const dx=Number(parser.GetArgument(name)),dy=Number(parser.GetArgument(name)),node=parser.ParseArg(name);
+   if(![dx,dy].every(n=>Number.isInteger(n)&&n>=-32768&&n<=32767))throw Error('Invalid native offset');
+   let target=node;
+   if(name.endsWith('Mark')){
+    let mark;
+    node.walkTree(n=>{
+     if(!mark&&(n.getProperty('elNativePrime')||['mover','munder'].includes(n.kind)))mark=n.childNodes[1];
+    });
+    if(mark)target=mark;
+   }
+   const [x,y]=target.getProperty('elNudge')??[0,0];
+   target.setProperty('elNudge',[x+dx,y+dy]);
+   parser.Push(node);
+  },
+  MatrixRules(parser,name){
+   const v=Number(parser.GetArgument(name)),rows=parser.GetArgument(name),cols=parser.GetArgument(name);
+   const node=parser.ParseArg(name);
+   let table;
+   node.walkTree(n=>{if(!table&&n.kind==='mtable')table=n;});
+   if(!table||![0,1,2].includes(v)||![rows,cols].every(s=>/^[0-3]{2,32}$/.test(s)))throw Error('Invalid native matrix rules');
+   if(v!==1){
+    const align=v===0?'top':'bottom';
+    table.attributes.set('rowalign',align);
+    for(const row of table.childNodes)for(const cell of row.childNodes)cell.attributes.set('rowalign',align);
+   }
+   if(/[23]/.test(rows+cols)){
+    const style=s=>[...s.slice(1,-1)].map(id=>ruleStyles[id]).join(' ')||'none';
+    table.attributes.set('rowlines',style(rows));
+    table.attributes.set('columnlines',style(cols));
+    table.setProperty('elFrame',[rows[0],rows.at(-1),cols[0],cols.at(-1)].map(id=>ruleStyles[id]));
+   }
+   parser.Push(node);
+  }
+ });
+}
+const ruleStyles=['none','solid','dashed','dotted'];
+function withNudge(Base,getFull){
+ return class extends Base{
+  toSVG(parent){
+   // MathJax's msubsup reduction copies unknown properties to attributes.
+   const offset=this.node.getProperty('elNudge')??this.node.attributes?.getExplicit('elNudge');
+   if(offset){
+    const scale=1000/(32*getFull()*(this.parent?.bbox.scale||1));
+    const [x,y]=offset.map(v=>v*scale);
+    parent=this.adaptor.append(parent,this.svg('g',{'data-equation-nudge':offset.join(','),transform:'translate('+x+','+y+')'}));
+   }
+   return super.toSVG(parent);
+  }
+ };
+}
 const text=n=>n.getText?.()??n.childNodes?.map(text).join('')??'';
 const isInvisibleOperator=n=>n?.kind==='mo'&&/^[\u2061-\u2064]+$/.test(text(n));
 const isSpacingAtom=n=>n.kind!=='mspace'&&!isInvisibleOperator(n);
@@ -77,7 +132,11 @@ function tokenClass(node,side='all'){
  * CoreText supplies character metrics. Tall Symbol fences share a measured
  * cell with the geometric fallback. Preserve unknown preference dimensions. */
 export function createNativeLayout(prefs,full,nativeFaces,options){
- if(!prefs)return {factory:new SVGWrapperFactory(),postFilter:()=>{},spacing:null};
+ if(!prefs){
+  const factory=new SVGWrapperFactory();
+  for(const kind of factory.getKinds())factory.setNodeClass(kind,withNudge(factory.getNodeClass(kind),()=>full));
+  return {factory,postFilter:()=>{},spacing:null};
+ }
  return buildLayoutEngine().configure(prefs,full,nativeFaces,options);
 }
 
@@ -592,6 +651,29 @@ function buildLayoutEngine(){
   }
  };}
  class Table extends SVGmtable{
+  // Draw actual vector segments. Stroke dash metadata alone is discarded by
+  // the PDF and EPS outline writers, which would make every rule solid.
+  patternedLine(horizontal,position,style,t){
+   const {w,h,d}=this.getBBox(),dotted=style==='dotted';
+   const start=horizontal?0:-d,end=horizontal?w:h,axis=position+(horizontal?-t:t)/2;
+   const gap=Math.max((dotted?2:4)*t,(end-start)/2048);
+   if(!(gap>0&&t>0))return this.svg('g');
+   const point=x=>horizontal?this.fixed(x)+' '+this.fixed(axis):this.fixed(axis)+' '+this.fixed(x);
+   let path='';
+   for(let x=start+(dotted?t/2:0);x<end;x+=gap)path+='M'+point(x)+'L'+point(Math.min(end,x+(dotted?.001*t:2*t)));
+   return this.svg('path',{d:path,fill:'none','data-line':horizontal?'h':'v','data-equation-rule':style,'stroke-width':this.fixed(t),'stroke-linecap':dotted?'round':'butt'});
+  }
+  makeHLine(y,style,t){return style==='solid'?super.makeHLine(y,style,t):this.patternedLine(true,y,style,t);}
+  makeVLine(x,style,t){return style==='solid'?super.makeVLine(x,style,t):this.patternedLine(false,x,style,t);}
+  handleFrame(svg){
+   const frame=this.node.getProperty('elFrame');
+   if(!frame)return super.handleFrame(svg);
+   const {w,h,d}=this.getBBox(),t=Math.max(0,P(27,nativeRatio(this.node))??.04);
+   const positions=[h,t-d,0,w-t];
+   frame.forEach((style,i)=>{
+    if(style!=='none')this.adaptor.append(svg,i<2?this.makeHLine(positions[i],style,t):this.makeVLine(positions[i],style,t));
+   });
+  }
   setLineThickness(t,style,properties){const attrs=super.setLineThickness(t,style,properties);delete attrs['stroke-thickness'];Object.assign(attrs,{fill:'none','stroke-width':this.fixed(t)});if(style==='dashed')attrs['stroke-dasharray']=this.fixed(2*t);if(style==='dotted'){attrs['stroke-linecap']='round';attrs['stroke-dasharray']='0,'+this.fixed(2*t);}return attrs;}
   // A table reserves the full typographic line even if all cells are
   // lowercase or contain no descenders. M0 is only the single-line floor.
@@ -1286,7 +1368,7 @@ function buildLayoutEngine(){
  // Native boundary spacing is supplied for every atom, not only MathML mo.
  for(const kind of factory.getKinds()){
   const Base=factory.getNodeClass(kind);
-  factory.setNodeClass(kind,class extends Base{
+  factory.setNodeClass(kind,class extends withNudge(Base,()=>full){
    getSpace(){
     const gap=this.node.getProperty('elGap');
     if(gap===undefined)super.getSpace();else {this.bbox.L=gap;this.bbox.R=0;}

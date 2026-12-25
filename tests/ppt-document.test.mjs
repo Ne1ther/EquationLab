@@ -231,3 +231,24 @@ test('Fix #11: STORE-compressed PPTX keeps caller buffer untouched and cached ol
  assert.equal(parsed.objects[0].oleBytes.subarray(0,8).toString('hex'),'d0cf11e0a1b11ae1');
  assert.deepEqual(parsed.objects[0].oleBytes,ole);
 });
+
+test('PowerPoint resolves mixed-case package paths and rejects excess parents, including OLE targets',async()=>{
+ const clean=makeNewOle('x'),{header,data,parsed}=inspectOle(clean);
+ const root=parsed.records.find(n=>n.type===1);
+ const modified=Buffer.concat([data.subarray(0,root.start),Buffer.from([199,1,0]),data.subarray(root.start)]);
+ header.writeUInt32LE(modified.length,8);
+ const {wrapNative}=await import('../src/native.mjs');
+ const ole=wrapNative(Buffer.concat([header,modified]),clean);
+ const zip=await JSZip.loadAsync(await buildPptx({slides:[[{bytes:ole,shapeId:5,shapeName:'offset'}]]}));
+ const path='ppt/slides/_rels/slide1.xml.rels',rels=await zip.file(path).async('string');
+ zip.file(path,rels.replace('../embeddings/','../EMBEDDINGS/./'));
+ zip.file('PPT/Presentation.xml',await zip.file('ppt/presentation.xml').async('string'));
+ zip.remove('ppt/presentation.xml');
+ const inspect=async()=>inspectPptx(await zip.generateAsync({type:'nodebuffer'}));
+ const {objects:[item]}=await inspect();
+ assert.equal(item.part,'ppt/embeddings/oleObject1.bin');
+ assert.equal(item.formulaIssue.code,'native-extension');
+ assert.equal(item.readOnly,true);
+ zip.file(path,rels.replace('../embeddings/','../../../ppt/embeddings/'));
+ await assert.rejects(inspect(),/package path/);
+});

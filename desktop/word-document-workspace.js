@@ -441,6 +441,7 @@ window.createWordDocumentWorkspace = api => {
       emptyDocument=result.state==='empty'
        ?((request.documentIdentity?documents.find(item=>item.identity===request.documentIdentity):null)||(fresh.active?.identity===request.expectedIdentity?fresh.active:null))
        :null;
+      if(emptyDocument)emptyDocument={...emptyDocument,ommlCount:result.ommlCount??result.documentContext?.ommlCount??emptyDocument.ommlCount??0};
      }else emptyDocument=null;
      if((request.discardApproved||request.insertion)&&!request.clearOnEmpty){observedIdentity=identityOf(cached);failure(request,'Word 当前文档没有可编辑公式。当前草稿仍保留。',{allowRecovery:false});return;}
      clearAutoRecovery();failedDocumentIdentity=null;cached=null;pending=null;loadedIdentity=emptyDocument?.identity??null;observedIdentity=loadedIdentity;if(!dirty(api.state()))clearUnavailable();if(request.clearOnEmpty&&!dirty(api.state()))api.empty?.();changed();api.message(result.state==='empty'?'Word 当前文档中还没有 MathType 公式。':'请先打开 Word 文档。');return;
@@ -918,6 +919,7 @@ window.createWordDocumentWorkspace = api => {
   get insertionSupported(){return insertionSupported;},
   get sourceKind(){return sourceKind(api.state());},
   get documentIdentity(){return currentIdentity();},
+  get ommlCount(){return this.documentReadState==='empty'?emptyDocument?.ommlCount??0:0;},
   get documentReadState(){
    if(pending&&!pending.insertion&&!pending.target&&!pending.catalogTarget)return 'loading';
    const identity=currentIdentity();

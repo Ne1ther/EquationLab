@@ -111,6 +111,11 @@ enum SceneSizePreset: String, CaseIterable, Identifiable {
         }
     }
 
+    func menuTitle(language: InterfaceLanguage) -> String {
+        let name = language.text(titleKey)
+        return name.contains(fullSizeDisplay) ? name : name + " · " + fullSizeDisplay
+    }
+
     var targetFields: [SceneSizeFieldTarget] {
         [
             SceneSizeFieldTarget(fieldID: "sizes-0", value: fullSizeValue, unit: "pt"),
@@ -167,6 +172,21 @@ enum SceneSizePreset: String, CaseIterable, Identifiable {
     }
 }
 
+extension InspectorRenderSnapshot {
+    var canApplySizePreset: Bool { !readOnly && !busy && sizes.contains { !$0.disabled } }
+}
+
+extension DesktopBridge {
+    func applySizePreset(_ preset: SceneSizePreset) {
+        let snapshot = inspectorStore.snapshot
+        guard snapshot.canApplySizePreset else { return }
+        let steps = preset.plannedActions(for: snapshot.sizes)
+        guard !steps.isEmpty || snapshot.activeCustomPreset?.kind == .style else { return }
+        // Applying all five sizes together keeps a single entry in the editor's undo history.
+        action("sceneSizePreset", ["steps": steps.map { ["action": $0.action, "id": $0.id, "value": $0.value] }])
+    }
+}
+
 @MainActor
 enum InspectorFieldFocus {
     static func owns(_ responder: NSResponder?, anchor: NSView?) -> Bool {
@@ -199,6 +219,34 @@ private struct InspectorFocusAnchor: NSViewRepresentable {
     }
 }
 
+struct MathTypeFactoryLabel: View {
+    let matched: Bool
+    let language: InterfaceLanguage
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            MathTypeBadgeIcon(size: 26, selected: matched)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Text(language.text("MathType 原版匹配"))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
+                    if matched {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(Color.accentColor)
+                            .accessibilityHidden(true)
+                    }
+                }
+                Text(language.text("Times+Symbol 12 · 字体、字号与 30 项间距"))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
 struct FormatInspector: View {
     let bridge: DesktopBridge
     @ObservedObject private var store: InspectorRenderStore
@@ -214,7 +262,7 @@ struct FormatInspector: View {
     private func t(_ source: String) -> String { snapshot.language.text(source) }
     private func label(_ zh: String, _ en: String) -> String { english ? en : zh }
     private var sizePresetsDisabled: Bool {
-        snapshot.readOnly || snapshot.busy || snapshot.sizes.isEmpty || snapshot.sizes.allSatisfy(\.disabled)
+        !snapshot.canApplySizePreset
     }
 
     init(bridge: DesktopBridge) {
@@ -330,25 +378,6 @@ struct FormatInspector: View {
             .zIndex(isSelected ? 1 : 0)
     }
 
-    private func applySizePreset(_ preset: SceneSizePreset) {
-        guard !sizePresetsDisabled else { return }
-        if snapshot.activeCustomPreset?.kind == .style {
-            // A custom style may already have the target sizes, leaving no field actions.
-            bridge.action("userPresetsClear", ["kind": UserPresetKind.style.rawValue])
-        }
-        let actions = preset.plannedActions(for: snapshot.sizes)
-        for step in actions {
-            if let index = bridge.state.sizes.firstIndex(where: { $0.id == step.id }) {
-                if step.action == "unit" {
-                    bridge.state.sizes[index].unit = step.value
-                } else if step.action == "field" {
-                    bridge.state.sizes[index].value = step.value
-                }
-            }
-            bridge.action(step.action, ["id": step.id, "value": step.value])
-        }
-    }
-
     @ViewBuilder
     private func activePresetBadge(_ kind: UserPresetKind) -> some View {
         if let preset = snapshot.activeCustomPreset, preset.kind == kind {
@@ -400,30 +429,7 @@ struct FormatInspector: View {
                             .foregroundStyle(.secondary)
                     }
                 } else {
-                    HStack(alignment: .center, spacing: 8) {
-                        MathTypeBadgeIcon(size: 26, selected: matched)
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 4) {
-                                Text(t("MathType 原版匹配"))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                                Spacer(minLength: 0)
-                                HStack(spacing: 3) {
-                                    if matched { Image(systemName: "checkmark.circle.fill").accessibilityHidden(true) }
-                                    Text(verbatim: "Times+Symbol 12")
-                                }
-                                .font(.system(size: 10, weight: .semibold, design: .rounded))
-                                .fixedSize()
-                                .foregroundStyle(matched ? tint : Color.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(matched ? tint.opacity(0.13) : WorkbenchSurface.recessedFill(colorScheme), in: Capsule())
-                            }
-                            Text(t("字体、字号与 30 项间距一键对齐"))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    MathTypeFactoryLabel(matched: matched, language: snapshot.language)
                 }
             }
             .font(.system(size: 11.5, weight: .semibold))
@@ -467,15 +473,15 @@ struct FormatInspector: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                     Button {
-                        applySizePreset(.presentationSlide)
+                        bridge.applySizePreset(.presentationSlide)
                     } label: {
                         Text(label("切 20 pt", "Use 20 pt"))
                             .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                             .monospacedDigit()
-                            .foregroundStyle(.white)
+                            .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(coralTint, in: Capsule(style: .continuous))
+                            .background(colorScheme == .dark ? coralTint : Color(red: 0.72, green: 0.24, blue: 0.08), in: Capsule(style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .fixedSize()
@@ -504,7 +510,7 @@ struct FormatInspector: View {
                     let chipTint = WorkbenchIconPalette.color(for: preset.iconKind, colorScheme: colorScheme)
                     let iconTile = RoundedRectangle(cornerRadius: 5.5, style: .continuous)
                     Button {
-                        applySizePreset(preset)
+                        bridge.applySizePreset(preset)
                     } label: {
                         VStack(alignment: .leading, spacing: 7) {
                             HStack(spacing: 5) {
@@ -724,6 +730,7 @@ struct FormatInspector: View {
                         Text(t(snapshot.installationRunning ? "正在安装…" : "安装 Word 插件…"))
                             .font(.system(size: 11.5, weight: .medium))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.9)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 8))
@@ -914,8 +921,6 @@ private struct InspectorPresetMenuView: View {
     let bridge: DesktopBridge
     let kind: UserPresetKind
     @ObservedObject private var inspector: InspectorRenderStore
-    @State private var sheet: UserPresetsSheet.Mode?
-    @State private var pendingPlan: UserPresetReference?
 
     init(bridge: DesktopBridge, kind: UserPresetKind) {
         self.bridge = bridge
@@ -944,9 +949,9 @@ private struct InspectorPresetMenuView: View {
                     .disabled(snapshot.readOnly)
                 }
                 if !snapshot.userPresets[kind].isEmpty { Divider() }
-                Button(t("保存当前设置为预设…")) { sheet = .save }
+                Button(t("保存当前设置为预设…")) { bridge.presentUserPresets(.save, kind: kind) }
                     .disabled(snapshot.readOnly || snapshot.sizes.isEmpty)
-                Button(t("管理自定义预设…")) { sheet = .manage }
+                Button(t("管理自定义预设…")) { bridge.presentUserPresets(.manage, kind: kind) }
             }
         } label: {
             Label(t("原版默认与预设"), systemImage: "slider.horizontal.3")
@@ -958,14 +963,6 @@ private struct InspectorPresetMenuView: View {
         .controlSize(.small)
         .disabled(snapshot.busy)
         .modifier(WorkbenchMenuSurface())
-        .sheet(item: $sheet, onDismiss: {
-            // Document tools own their own sheet. Wait until this one has closed.
-            guard let preset = pendingPlan else { return }
-            pendingPlan = nil
-            bridge.action("userPresetsPlan", preset.payload)
-        }) { mode in
-            UserPresetsSheet(bridge: bridge, store: inspector, mode: mode, kind: kind) { pendingPlan = $0 }
-        }
     }
 }
 
@@ -1422,12 +1419,14 @@ private struct SelectionStyleControls: View {
                     Button {
                         bridge.applySelectionStyle(style)
                     } label: {
-                        Text(language.text(style.titleKey))
+                        Text(language.compactStyleTitle(style))
                             .font(.system(size: 11, weight: selected ? .semibold : .regular))
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                             .frame(maxWidth: .infinity)
                     }
+                    .accessibilityLabel(language.text(style.titleKey))
+                    .help(language.text(style.titleKey))
                     .buttonStyle(WorkbenchButtonStyle(
                         selected: selected, horizontalPadding: 1,
                         cornerRadius: WorkbenchMetrics.compactCornerRadius
@@ -1457,7 +1456,7 @@ struct SelectionDialogPresenter: View {
 
     var body: some View {
         Color.clear.frame(width: 0, height: 0)
-            .sheet(item: $store.dialog) { dialog in
+            .sheet(item: $store.dialog, onDismiss: bridge.restoreCanvasFocusIfPossible) { dialog in
                 SelectionDialog(bridge: bridge, dialog: dialog)
             }
     }
@@ -1594,8 +1593,11 @@ private struct FontEditorRow: View, Equatable {
             }
 
             Picker(language.text("样式"), selection: Binding(get: { field.style }, set: { bridge.action("fontStyle", ["id": field.id, "value": $0]) })) {
-                ForEach([("0", "正体"), ("1", "粗体"), ("2", "斜体"), ("3", "粗斜体")], id: \.0) { value, title in
-                    Text(language.text(title)).tag(value)
+                ForEach(EquationSelectionStyle.faces.indices, id: \.self) { index in
+                    let style = EquationSelectionStyle.faces[index]
+                    Text(language.compactStyleTitle(style))
+                        .accessibilityLabel(language.text(style.titleKey))
+                        .tag(String(index))
                 }
             }
             .pickerStyle(.segmented)
@@ -1648,6 +1650,7 @@ private struct DimensionEditorRow: View, Equatable {
                 .lineLimit(1)
                 .minimumScaleFactor(0.88)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .help(language.text(field.label))
             TextField(language.text("数值"), text: bridge.fieldBinding(field.id, fallback: field.value))
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 64)

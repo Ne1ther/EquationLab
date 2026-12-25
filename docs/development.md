@@ -92,13 +92,13 @@ Numbering preflight still skips the extra hidden VML shapes that Word creates wh
 
 ```sh
 equationlab_pkg_tmp="$(mktemp -d "${TMPDIR:-/tmp}/equationlab-seed.XXXXXX")"
-pkgutil --expand-full dist/0.9.4-build131/Equation-Lab-0.9.4.pkg "$equationlab_pkg_tmp/expanded"
+pkgutil --expand-full dist/0.9.5-build132/Equation-Lab-0.9.5.pkg "$equationlab_pkg_tmp/expanded"
 export EQUATIONLAB_WORD_TEST_SEED="$equationlab_pkg_tmp/expanded/component.pkg/Payload/Applications/Equation Lab.app"
 ```
 
 然后使用上面的 `--word-test --build-only`；完成构建后可清除这份临时解包目录，并取消 `EQUATIONLAB_WORD_TEST_SEED`。解包不运行安装器，也不修改已安装 App 或 Word 插件。具体版本、配套组件、保留原稿及重复夹具的旧路径映射，以本机 `.local/README.md` 为准。重跑历史验证前，从保留文件复制独立夹具，不直接修改归档原稿。
 
-0.9.4（build 131）随附 Word 原生组件 `0.0.47` 和配套的 Word 编译模板。构建时使用这一版的完整 App 或已核验的匹配输入。可以在 App 的 `Contents/Resources/native-word-artifacts/artifact-manifest.json` 中核对组件版本及模板、二进制文件的 SHA-256。下文的 0.0.44 测试记录保留原来的构建信息。
+0.9.5（build 132）随附 Word 原生组件 `0.0.47` 和配套的 Word 编译模板。构建时使用这一版的完整 App 或已核验的匹配输入。可以在 App 的 `Contents/Resources/native-word-artifacts/artifact-manifest.json` 中核对组件版本及模板、二进制文件的 SHA-256。下文的 0.0.44 测试记录保留原来的构建信息。
 
 本机历史 DOCX 和大型报告、日志还可无损归档。当前发布签名私钥、已验收 Word 组件和回归夹具直接留在仓库忽略目录，其余历次归档与旧版验证资料默认外迁至 `~/Documents/Archive/EquationLab-History/`（可通过 `EQUATIONLAB_HISTORY_ROOT` 指定位置）；已归档文件的原路径和散列保存在 `20261109-evidence/manifest.json` 与 `20261113-evidence/manifest.json`。恢复工具不依赖 npm 包，会自动查找仓库内或外部历史目录：
 
@@ -145,7 +145,7 @@ Word 回归测试要完整覆盖新建插入、完整公式列表加载与切换
 
 Use the commands above to build and test. Local Word iteration deploys a user-writable App and user-scoped components; reserve Installer for the final installation check. Record the actual running build and component hashes, and check the system's foreground application for focus tests. Native/VBA changes also need compilation and validation inside Word before freezing release inputs.
 
-After local cleanup, run `npm ci` to restore locked dependencies. A matching PKG can be expanded into a new temporary directory for a release App seed without running Installer. Equation Lab 0.9.4 (build 131) uses Word helper 0.0.47 with its matching Word-compiled template. Use the corresponding complete app or a verified seed. The older 0.0.44 measurements below describe an earlier test build. If that seed differs from the installed release, `EQUATIONLAB_WORD_TEST_BASELINE='/Applications/Equation Lab.app'` independently records the exact supported shipping baseline at build time; deployment rejects subsequent drift and retains its backup. The local index records accepted components and maps removed duplicate fixtures to identical retained originals; copy a fresh test fixture before running historical scripts.
+After local cleanup, run `npm ci` to restore locked dependencies. A matching PKG can be expanded into a new temporary directory for a release App seed without running Installer. Equation Lab 0.9.5 (build 132) uses Word helper 0.0.47 with its matching Word-compiled template. Use the corresponding complete app or a verified seed. The older 0.0.44 measurements below describe an earlier test build. If that seed differs from the installed release, `EQUATIONLAB_WORD_TEST_BASELINE='/Applications/Equation Lab.app'` independently records the exact supported shipping baseline at build time; deployment rejects subsequent drift and retains its backup. The local index records accepted components and maps removed duplicate fixtures to identical retained originals; copy a fresh test fixture before running historical scripts.
 
 Historical DOCX and large text evidence may also be archived without changing their original bytes. The local `restore-local-archive.mjs` tool lists entries, verifies archives and restores one exact path or a separate copy with `--output`; it refuses to overwrite a different file. Restore archived JSON or logs before running scripts that read their old paths. Common original inputs and accepted Word components stay directly available. These private archives and tools are not part of the published source.
 

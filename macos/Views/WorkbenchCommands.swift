@@ -134,6 +134,15 @@ enum SelectionCommand: Identifiable {
         return nil
     }
 
+    var typingStyle: EquationSelectionStyle? {
+        guard case .style(let style) = self, EquationSelectionStyle.faces.contains(style) else { return nil }
+        return style
+    }
+
+    func typingStyle(in state: WorkbenchState) -> EquationSelectionStyle? {
+        state.canInsertStructure && !state.hasSelection ? typingStyle : nil
+    }
+
     private var group: (title: String, icon: String) {
         switch self {
         case .color, .dialog(.color): ("选中字符颜色", "paintpalette")
@@ -177,6 +186,149 @@ enum SelectionCommand: Identifiable {
     }
 }
 
+// Only the primary shortcut belongs to AppKit. Alternate Control chords
+// stay in the canvas so native text fields retain their editing shortcuts.
+struct ClassicShortcut {
+    let command: String
+    let key: KeyboardShortcut
+    let primary: String
+    let alternate: String?
+    var hint: String { [primary, alternate].compactMap { $0 }.joined(separator: " / ") }
+
+    init(_ command: String, _ key: KeyboardShortcut, _ primary: String, _ alternate: String? = nil) {
+        self.command = command
+        self.key = key
+        self.primary = primary
+        self.alternate = alternate
+    }
+
+    static let matrix = Self("matrix", KeyboardShortcut("m", modifiers: [.command, .shift]), "⇧⌘M")
+    static let greek = Self("greek", KeyboardShortcut("g", modifiers: .control), "⌃G")
+    static let text = Self("text", KeyboardShortcut("e", modifiers: [.command, .shift]), "⇧⌘E")
+    private static let structures: [String: Self] = [
+        "分式": Self("fraction", KeyboardShortcut("f"), "⌘F", "⌃F"),
+        "斜分式": Self("slashFraction", KeyboardShortcut("/"), "⌘/"),
+        "根号": Self("sqrt", KeyboardShortcut("r"), "⌘R", "⌃R"),
+        "n次根": Self("nthRoot", KeyboardShortcut("r", modifiers: [.control, .option]), "⌃⌥R"),
+        "下标": Self("subscript", KeyboardShortcut("l"), "⌘L"),
+        "上标": Self("superscript", KeyboardShortcut("e"), "⌘E", "⌃H"),
+        "上下标": Self("scripts", KeyboardShortcut("j"), "⌘J"),
+        "圆括号": Self("parentheses", KeyboardShortcut("("), "⌘("),
+        "方括号": Self("brackets", KeyboardShortcut("["), "⌘["),
+        "花括号": Self("braces", KeyboardShortcut("{"), "⌘{")
+    ]
+
+    static func template(_ item: FormulaTemplate) -> Self? {
+        if item.id == "matrix:custom" { return .matrix }
+        if item.category == "积分与求和", item.hint == "积分" {
+            return Self("integral", KeyboardShortcut("i", modifiers: [.command, .shift]), "⇧⌘I", "⌃I")
+        }
+        return item.category == "常用结构" ? structures[item.hint] : nil
+    }
+}
+
+extension DesktopBridge {
+    var canInsertStructure: Bool { state.canInsertStructure }
+
+    func canRunWorkbenchCommand(_ id: String) -> Bool {
+        if let command = SelectionCommand.byID[id] { return command.isAvailable(in: state) }
+        if SceneSizePreset(rawValue: id) != nil { return inspectorStore.snapshot.canApplySizePreset }
+        switch id {
+        case "new": return !state.busy && !state.wordOutcomeUnknown
+        case "restore-draft": return state.draftRecovery.available && state.draftRecovery.restored != true && !state.busy && !state.wordOutcomeUnknown
+        case "open": return !state.busy && !wordSessionActive
+        case "save": return editorActionStore.snapshot.canExport && !state.busy && !state.wordOutcomeUnknown
+        case "copyPNG", "exportGraphic": return editorActionStore.snapshot.canExport && !state.busy
+        case "favorite": return favoriteToggleStore.snapshot.canToggleFavorite
+        case "copyLatex": return editorActionStore.snapshot.hasLatex && !state.busy
+        case "install": return !installationRunning
+        case "keyboard", "user-fonts", "manage-presets": return !state.busy
+        case "save-preset", "save-layout": return !state.busy && !state.readOnly && !state.sizes.isEmpty
+        case "audit": return inspectorStore.snapshot.documentToolAvailability == .ready && state.activeHost != "powerpoint"
+        case "text", "greek", "matrix": return canInsertStructure
+        case "fonts", "spacing", "document", "letters", "office-plugins", "ai", "compatibility": return true
+        default: return false
+        }
+    }
+
+    func runWorkbenchCommand(_ id: String) {
+        guard canRunWorkbenchCommand(id) else { return }
+        if let command = SelectionCommand.byID[id] {
+            command.perform(on: self)
+            return
+        }
+        if let preset = SceneSizePreset(rawValue: id) {
+            applySizePreset(preset)
+            return
+        }
+        switch id {
+        case "new": invoke("nativeNew")
+        case "restore-draft": invoke("nativeRestoreDraft")
+        case "open": invoke("nativeOpen")
+        case "save":
+            if wordSessionActive { invoke("nativeCommitWordSession") }
+            else if state.canSaveEdit { action("click", ["id": "save-edit"]) }
+            else { invoke("nativeExport") }
+        case "fonts": inspectorTab = .style; showInspector = true
+        case "spacing": inspectorTab = .spacing; showInspector = true
+        case "document": inspectorTab = .document; showInspector = true
+        case "keyboard": action("click", ["id": "keyboard"])
+        case "letters": showLetterLibrary = true
+        case "favorite": toggleCurrentFavorite(favoriteToggleStore.snapshot)
+        case "copyLatex": action("click", ["id": "copy-latex"])
+        case "copyPNG": action("click", ["id": "copy-png"])
+        case "exportGraphic": showExportGraphic = true
+        case "install": installWordPlugin()
+        case "office-plugins": officePluginPresentation.present()
+        case "compatibility": showCompatibility = true
+        case "ai": officePluginPresentation.present(showsSkillFirst: true)
+        case "user-fonts": showUserFontsSheet = true
+        case "save-preset": presentUserPresets(.save, kind: .style)
+        case "save-layout": presentUserPresets(.save, kind: .layout)
+        case "manage-presets": presentUserPresets(.manage, kind: inspectorTab == .spacing ? .layout : .style)
+        case "audit": invoke("nativeDocumentAudit")
+        case "matrix": openMatrixBuilder()
+        case "text", "greek": action("classicShortcut", ["command": id])
+        default: break
+        }
+    }
+
+    // Queue even non-sheet commands. Open/save actions may need an AppKit file
+    // panel, which must wait for the search sheet's onDismiss too.
+    func queueSearchResult(_ match: CommandSearchResults.Match) -> Bool {
+        guard showCommands, pendingSearchAction == nil else { return false }
+        switch match {
+        case .command(let id):
+            guard canRunWorkbenchCommand(id) else { return false }
+            pendingSearchAction = { $0.runWorkbenchCommand(id) }
+        case .letter(let item):
+            guard canInsertStructure, item.isAvailable(lowercaseGreekFont: state.fonts.first { $0.id == "font-4" }?.value ?? "Symbol") else { return false }
+            pendingSearchAction = {
+                if $0.canInsertStructure { $0.action("insertLetter", ["latex": item.latex]) }
+            }
+        case .template(let item):
+            guard canInsertStructure else { return false }
+            pendingSearchAction = { $0.runTemplate(item) }
+        case .catalog(let item):
+            guard canInsertStructure else { return false }
+            pendingSearchAction = {
+                if $0.canInsertStructure { $0.insertCatalogItem(item) }
+            }
+        }
+        return true
+    }
+
+    func runTemplate(_ item: FormulaTemplate) {
+        guard canInsertStructure else { return }
+        if item.id == "matrix:custom" { openMatrixBuilder() }
+        else if let shortcut = ClassicShortcut.template(item) {
+            action("classicShortcut", ["command": shortcut.command])
+        } else {
+            action("template", ["id": item.id])
+        }
+    }
+}
+
 struct WorkbenchCommands: Commands {
     static let rulerShortcut = KeyboardShortcut("r", modifiers: [.command, .shift])
     @ObservedObject var bridge: DesktopBridge
@@ -205,21 +357,25 @@ struct WorkbenchCommands: Commands {
         commandsPart4
     }
 
+    private func commandButton(_ id: String, _ title: String) -> some View {
+        Button(bridge.t(title)) { bridge.runWorkbenchCommand(id) }
+            .disabled(!bridge.canRunWorkbenchCommand(id))
+    }
+
+    private var editingText: Bool { textFocus.isNativeTextFocused || bridge.webTextFocused }
+
     @CommandsBuilder private var commandsPart1: some Commands {
         CommandGroup(after: .appInfo) {
             Button(bridge.t("检查更新…")) { updater.check() }
         }
         CommandGroup(replacing: .newItem) {
             WordInsertionMenu(bridge: bridge)
-            Button(bridge.t("新建独立草稿")) { bridge.invoke("nativeNew") }.keyboardShortcut("n").disabled(bridge.state.busy || bridge.state.wordOutcomeUnknown)
-            Button(bridge.t("打开文件副本…")) { bridge.invoke("nativeOpen") }.keyboardShortcut("o").disabled(bridge.wordSessionActive || bridge.state.busy)
+            commandButton("new", "新建独立草稿").keyboardShortcut("n")
+            commandButton("open", "打开文件副本…").keyboardShortcut("o")
         }
         CommandGroup(replacing: .saveItem) {
-            Button(bridge.t(bridge.wordSessionActive ? wordSessionSaveLabel : "另存 Word 副本…")) {
-                if bridge.wordSessionActive { bridge.invoke("nativeCommitWordSession") }
-                else if bridge.state.canSaveEdit { bridge.action("click", ["id": "save-edit"]) }
-                else { bridge.invoke("nativeExport") }
-            }.keyboardShortcut("s").disabled(!actions.snapshot.canExport || bridge.state.busy || bridge.wordSessionActive && bridge.state.wordOutcomeUnknown)
+            commandButton("save", bridge.wordSessionActive ? wordSessionSaveLabel : "另存 Word 副本…")
+                .keyboardShortcut("s")
             Button(bridge.t("导出 MathType Word…")) { bridge.invoke("nativeExport") }
                 .keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!actions.snapshot.canExport || bridge.state.busy || bridge.wordSessionActive)
         }
@@ -231,19 +387,20 @@ struct WorkbenchCommands: Commands {
                 Divider()
                 ForEach(ExportGraphicFormat.vectorFormats) { format in
                     Button(format.displayName + "…") {
-                        bridge.action("exportGraphic", ["format": format.rpcFormat, "fileExtension": format.defaultFileExtension])
+                        bridge.action("exportGraphic", ExportGraphicSettings.quickExportPayload(for: format))
                     }
                     .disabled(!actions.snapshot.canExport || bridge.state.busy)
                 }
                 Divider()
                 ForEach(ExportGraphicFormat.rasterFormats) { format in
                     Button(format.displayName + "…") {
-                        bridge.action("exportGraphic", ["format": format.rpcFormat, "fileExtension": format.defaultFileExtension, "dpi": 600])
+                        bridge.action("exportGraphic", ExportGraphicSettings.quickExportPayload(for: format))
                     }
                     .disabled(!actions.snapshot.canExport || bridge.state.busy)
                 }
             }
             Divider()
+            commandButton("restore-draft", "恢复草稿…")
             Toggle(bridge.t("草稿与未保存提醒"), isOn: $bridge.draftPromptsEnabled)
             Divider()
             Button(bridge.t("关闭窗口")) { bridge.editorWindow?.performClose(nil) }.keyboardShortcut("w")
@@ -254,7 +411,7 @@ struct WorkbenchCommands: Commands {
     private func performUndoRedo(redo: Bool) {
         guard !bridge.updateInstallInputSuspended else { return }
         let responder = NSApp?.keyWindow?.firstResponder
-        let canPerform = redo ? availability.snapshot.redo : availability.snapshot.undo
+        let canPerform = bridge.webTextFocused || (redo ? availability.snapshot.redo : availability.snapshot.undo)
         switch NativeTextInputMonitor.routeUndoRedo(
             responder: responder,
             busy: bridge.state.busy,
@@ -274,16 +431,16 @@ struct WorkbenchCommands: Commands {
 
     @CommandsBuilder private var commandsPart2: some Commands {
         CommandGroup(replacing: .undoRedo) {
-            Button(bridge.t(textFocus.isNativeTextFocused ? "撤销" : "撤销公式编辑")) {
+            Button(bridge.t(editingText ? "撤销" : "撤销公式编辑")) {
                 performUndoRedo(redo: false)
             }
             .keyboardShortcut("z")
-            .disabled(!textFocus.isNativeTextFocused && (bridge.state.busy || !availability.snapshot.undo))
-            Button(bridge.t(textFocus.isNativeTextFocused ? "重做" : "重做公式编辑")) {
+            .disabled(!textFocus.isNativeTextFocused && (bridge.state.busy || (!bridge.webTextFocused && !availability.snapshot.undo)))
+            Button(bridge.t(editingText ? "重做" : "重做公式编辑")) {
                 performUndoRedo(redo: true)
             }
             .keyboardShortcut("z", modifiers: [.command, .shift])
-            .disabled(!textFocus.isNativeTextFocused && (bridge.state.busy || !availability.snapshot.redo))
+            .disabled(!textFocus.isNativeTextFocused && (bridge.state.busy || (!bridge.webTextFocused && !availability.snapshot.redo)))
         }
         CommandGroup(after: .pasteboard) {
             Divider()
@@ -298,6 +455,10 @@ struct WorkbenchCommands: Commands {
                 .keyboardShortcut("i", modifiers: [.command, .option])
             Button(bridge.t("数学键盘")) { bridge.action("click", ["id": "keyboard"]) }.disabled(bridge.state.busy)
             Menu(bridge.t("画布缩放")) {
+                Button(bridge.t("放大画布")) { bridge.action("classicShortcut", ["command": "zoomIn"]) }.keyboardShortcut("+")
+                Button(bridge.t("缩小画布")) { bridge.action("classicShortcut", ["command": "zoomOut"]) }.keyboardShortcut("-")
+                Button(bridge.t("重置画布缩放")) { bridge.action("classicShortcut", ["command": "zoomReset"]) }.keyboardShortcut("0")
+                Divider()
                 Button(bridge.t("适合窗口")) { bridge.action("zoom", ["value": 0]) }
                 ForEach([50, 75, 100, 125, 150, 200, 250, 300], id: \.self) { zoom in
                     Button("\(zoom)%") { bridge.action("zoom", ["value": zoom]) }
@@ -326,16 +487,23 @@ struct WorkbenchCommands: Commands {
                             }
                         }
                         Button(bridge.t("全部字母…")) { bridge.showLetterLibrary = true }
-                    } else { ForEach(bridge.state.templates.filter { $0.category == category }) { item in
-                        Button(item.hint.isEmpty ? item.label : "\(bridge.t(item.hint))  \(item.label)") { bridge.action("template", ["id": item.id]) }
-                            .disabled(bridge.state.readOnly)
-                    }
+                    } else {
+                        ForEach(bridge.state.templates.filter { $0.category == category }) { item in
+                            let shortcut = ClassicShortcut.template(item)
+                            let title = item.hint.isEmpty ? item.label : "\(bridge.t(item.hint))  \(item.label)"
+                            Button(title + (shortcut?.alternate.map { "   " + $0 } ?? "")) { bridge.runTemplate(item) }
+                                .keyboardShortcut(shortcut?.key)
+                                .disabled(!bridge.canInsertStructure || editingText)
+                        }
                         Divider()
                         Button(bridge.t(FeatureCatalog.title(category)) + "…") { bridge.action("category", ["name": category]); bridge.showFeatureLibrary = true }
-                        if category == "矩阵" { Button(bridge.t("自定义矩阵…")) { bridge.openMatrixBuilder() }.disabled(bridge.state.readOnly) }
                     }
                 }
             }
+            commandButton("matrix", "自定义矩阵…").keyboardShortcut(ClassicShortcut.matrix.key).disabled(editingText)
+            commandButton("greek", "希腊字母前缀").keyboardShortcut(ClassicShortcut.greek.key).disabled(editingText)
+            commandButton("text", bridge.state.hasSelection ? "选区转文本" : "插入文本槽")
+                .keyboardShortcut(ClassicShortcut.text.key).disabled(editingText)
             Button(bridge.t("全部字母…")) { bridge.showLetterLibrary = true }
             Divider()
             let favorite = favorites.snapshot
@@ -346,12 +514,17 @@ struct WorkbenchCommands: Commands {
 
     private func selectionButtons(_ commands: [SelectionCommand]) -> some View {
         ForEach(commands) { command in
+            let canType = command.typingStyle(in: bridge.state) != nil
             Button(bridge.t(command.titleKey)) {
-                guard !NativeTextInputMonitor.isNativeTextInput(NSApp?.keyWindow?.firstResponder) else { return }
-                command.perform(on: bridge)
+                guard !NativeTextInputMonitor.isNativeTextInput(NSApp?.keyWindow?.firstResponder), !bridge.webTextFocused else { return }
+                if let typingStyle = command.typingStyle(in: bridge.state) {
+                    bridge.action("classicShortcut", ["command": typingStyle.rawValue])
+                } else {
+                    command.perform(on: bridge)
+                }
             }
             .keyboardShortcut(command.shortcut)
-            .disabled(!command.isAvailable(in: bridge.state) || textFocus.isNativeTextFocused)
+            .disabled(editingText || (!canType && !command.isAvailable(in: bridge.state)))
         }
     }
 
@@ -371,6 +544,7 @@ struct WorkbenchCommands: Commands {
             Menu(bridge.t("标注选中内容")) { selectionButtons(SelectionCommand.annotations) }
                 .disabled(!bridge.state.canWrapSelection || textFocus.isNativeTextFocused)
             Divider()
+            commandButton("user-fonts", "本地自备字体…")
             Button(bridge.t("字体与样式…")) { bridge.inspectorTab = .style; bridge.showInspector = true }
             Button(bridge.t("定义字号…")) { bridge.inspectorTab = .style; bridge.showInspector = true }
             Button(bridge.t("定义间距…")) { bridge.inspectorTab = .spacing; bridge.showInspector = true }
@@ -379,10 +553,19 @@ struct WorkbenchCommands: Commands {
             Button(bridge.t("保存 MathType 偏好文件…")) { bridge.action("preferencesExport") }.disabled(bridge.state.busy || bridge.state.fonts.isEmpty)
             Divider()
             Button(bridge.t("保留原结构，替换字符")) { bridge.action("click", ["id": "mode-characters"]) }.disabled(bridge.state.selected == nil)
-            Button(bridge.t("重新编辑公式结构")) { bridge.action("click", ["id": "mode-rebuild"]) }.disabled(bridge.state.selected == nil)
+            Button(bridge.t("重新编辑公式结构")) { bridge.action("click", ["id": "mode-rebuild"]) }.disabled(!bridge.state.canRebuildSelectedFormula)
         }
         CommandMenu(bridge.t("预置")) {
             MathTypeFactoryCommand(bridge: bridge, snapshot: actions.snapshot)
+            Menu(bridge.t("场景字号预设")) {
+                ForEach(SceneSizePreset.allCases) { preset in
+                    commandButton(preset.rawValue, preset.menuTitle(language: bridge.language))
+                }
+            }
+            commandButton("save-preset", "保存自定义预设…")
+            commandButton("save-layout", "保存排版预设…")
+            commandButton("manage-presets", "管理自定义预设…")
+            Divider()
             Button(bridge.t("恢复此公式原始设置")) { bridge.action("click", ["id": "desktop-reset-fonts"]) }.disabled(bridge.state.busy)
             Button(bridge.t("设为新公式默认")) { bridge.action("click", ["id": "desktop-default-fonts"]) }.disabled(!actions.snapshot.valid || bridge.state.busy)
         }
@@ -405,6 +588,10 @@ struct WorkbenchCommands: Commands {
     }
 
     @CommandsBuilder private var commandsPart4: some Commands {
+        CommandMenu(bridge.t("工具")) {
+            commandButton("audit", "检查编号与引用…")
+            commandButton("ai", "AI 与 Agent 接入中心…")
+        }
         CommandMenu("Word") {
             Button(bridge.t("安装 / 管理 Office 插件…")) { bridge.showOfficePlugins = true }
             Divider()
@@ -461,7 +648,12 @@ struct CommandSearchResults {
         }
         func matches(_ content: String) -> Bool { content.localizedCaseInsensitiveContains(query) }
         self.commands = commands.filter { command in
-            if matches("\(localize(command.title)) \(command.title)") { return true }
+            if matches("\(localize(command.title)) \(command.title) \(InterfaceLanguage.english.text(command.title))") { return true }
+            if command.id == "new", matches("新建公式 New equation") { return true }
+            if command.id == "open", matches("打开 Word 文档 Open Word document") { return true }
+            if let preset = SceneSizePreset(rawValue: command.id) {
+                return matches("场景字号预设 Size presets " + preset.titleKey + " " + preset.title(english: true) + " " + preset.fullSizeDisplay)
+            }
             guard let choice = SelectionCommand.byID[command.id] else { return false }
             return matches(choice.searchItem(language: .simplifiedChinese).title) ||
                    matches(choice.searchItem(language: .english).title) ||
@@ -512,8 +704,9 @@ struct CommandSearch: View {
     private var commands: [CommandSearchResults.Command] {
         let favorite = favorites.snapshot
         let general: [CommandSearchResults.Command] = [
-            ("new", "新建公式", "plus.circle"), ("open", "打开 Word 文档", "folder"),
+            ("new", "新建独立草稿", "plus.circle"), ("open", "打开文件副本…", "folder"),
             ("save", saveCommandLabel, "square.and.arrow.down"),
+            ("restore-draft", "恢复草稿…", "clock.arrow.circlepath"),
             ("fonts", "字体、样式与字号", "textformat"), ("spacing", "定义 30 项原生间距", "arrow.left.and.right"),
             ("document", "Word 位置与编号", "doc.text"), ("keyboard", "数学键盘", "keyboard"),
             ("letters", "全部字母", "character.book.closed.fill"),
@@ -522,25 +715,27 @@ struct CommandSearch: View {
             ("copyPNG", "复制公式图片", "photo"),
             ("exportGraphic", "导出公式图像…", "photo.on.rectangle.angled"),
             ("office-plugins", "安装 / 管理 Office 插件", "puzzlepiece.extension"), ("install", "安装 / 更新 Word 插件", "puzzlepiece.extension"),
-            ("compatibility", "兼容性说明", "info.circle")
-        ]
+            ("compatibility", "兼容性说明", "info.circle"),
+            ("user-fonts", "本地自备字体…", "textformat"),
+            ("save-preset", "保存自定义预设…", "bookmark"),
+            ("save-layout", "保存排版预设…", "bookmark"),
+            ("manage-presets", "管理自定义预设…", "slider.horizontal.3"),
+            ("audit", "检查编号与引用…", "checklist"),
+            ("ai", "AI 与 Agent 接入中心…", "sparkles"),
+            ("matrix", "自定义矩阵…", "square.grid.3x3"),
+            ("greek", "希腊字母前缀", "character"),
+            ("text", bridge.state.hasSelection ? "选区转文本" : "插入文本槽", "textformat")
+        ] + SceneSizePreset.allCases.map { preset in
+            (preset.rawValue, preset.menuTitle(language: bridge.language), "textformat.size")
+        }
         guard bridge.state.canStyleSelection || !query.isEmpty else { return general }
         return general + SelectionCommand.all.map { $0.searchItem(language: bridge.language) }
     }
     private func letterAvailable(_ item: EquationLetter) -> Bool {
-        !bridge.state.readOnly && item.isAvailable(lowercaseGreekFont: bridge.state.fonts.first { $0.id == "font-4" }?.value ?? "Symbol")
+        bridge.canInsertStructure && item.isAvailable(lowercaseGreekFont: bridge.state.fonts.first { $0.id == "font-4" }?.value ?? "Symbol")
     }
     private func commandAvailable(_ id: String) -> Bool {
-        if let command = SelectionCommand.byID[id] { return command.isAvailable(in: bridge.state) }
-        if bridge.state.busy && !["fonts", "spacing", "document", "letters", "compatibility", "office-plugins"].contains(id) { return false }
-        return switch id {
-        case "new", "open": !bridge.wordSessionActive
-        case "save", "copyPNG", "exportGraphic": actions.snapshot.canExport && !bridge.state.busy
-        case "favorite": favorites.snapshot.canToggleFavorite
-        case "copyLatex": actions.snapshot.hasLatex
-        case "install": !bridge.installationRunning
-        default: true
-        }
+        bridge.canRunWorkbenchCommand(id)
     }
     private var searchResults: CommandSearchResults {
         CommandSearchResults(query: query, commands: commands, templates: bridge.state.templates,
@@ -554,7 +749,7 @@ struct CommandSearch: View {
                 TextField(bridge.t("搜索命令、符号或模板"), text: $query).textFieldStyle(.plain).focused($focused)
                     .onSubmit {
                         if let match = searchResults.firstEnabledMatch(commandAvailable: commandAvailable, letterAvailable: letterAvailable,
-                                                                      canInsertTemplates: !bridge.state.readOnly) {
+                                                                      canInsertTemplates: bridge.canInsertStructure) {
                             execute(match)
                         }
                     }
@@ -588,7 +783,7 @@ struct CommandSearch: View {
                         ForEach(results.templates) { item in
                             Button { execute(.template(item)) } label: {
                                 HStack { Text(bridge.t(item.hint.isEmpty ? item.label : item.hint)); Spacer(); Text(bridge.t(item.category)).font(.caption).foregroundStyle(.secondary) }
-                            }.buttonStyle(WorkbenchButtonStyle()).disabled(bridge.state.readOnly)
+                            }.buttonStyle(WorkbenchButtonStyle()).disabled(!bridge.canInsertStructure)
                         }
                     }
                 }
@@ -597,7 +792,7 @@ struct CommandSearch: View {
                         ForEach(results.catalog) { item in
                             Button { execute(.catalog(item)) } label: {
                                 HStack { TemplateGlyph(item: item.template).frame(width: 52, height: 32); Text(bridge.t(item.hint)); Spacer() }.frame(maxWidth: .infinity, alignment: .leading)
-                            }.buttonStyle(WorkbenchButtonStyle()).disabled(bridge.state.readOnly)
+                            }.buttonStyle(WorkbenchButtonStyle()).disabled(!bridge.canInsertStructure)
                         }
                     }
                 }
@@ -615,48 +810,7 @@ struct CommandSearch: View {
         }.frame(width: 560, height: 480).onAppear { focused = true }
     }
     private func execute(_ match: CommandSearchResults.Match) {
-        switch match {
-        case .command(let id):
-            executeCommand(id)
-        case .letter(let item):
-            guard letterAvailable(item) else { return }
-            bridge.action("insertLetter", ["latex": item.latex])
-            dismiss()
-        case .template(let item):
-            guard !bridge.state.readOnly else { return }
-            bridge.action("template", ["id": item.id])
-            dismiss()
-        case .catalog(let item):
-            guard !bridge.state.readOnly else { return }
-            bridge.insertCatalogItem(item)
-            dismiss()
-        }
-    }
-
-    private func executeCommand(_ id: String) {
-        guard commandAvailable(id) else { return }
-        dismiss()
-        if let selection = SelectionCommand.byID[id] {
-            selection.perform(on: bridge, fromSearch: true)
-            return
-        }
-        switch id {
-        case "new": bridge.invoke("nativeNew")
-        case "open": bridge.invoke("nativeOpen")
-        case "save": if bridge.wordSessionActive { bridge.invoke("nativeCommitWordSession") } else if bridge.state.canSaveEdit { bridge.action("click", ["id": "save-edit"]) } else { bridge.invoke("nativeExport") }
-        case "fonts": bridge.inspectorTab = .style; bridge.showInspector = true
-        case "spacing": bridge.inspectorTab = .spacing; bridge.showInspector = true
-        case "document": bridge.inspectorTab = .document; bridge.showInspector = true
-        case "keyboard": bridge.action("click", ["id": "keyboard"])
-        case "letters": DispatchQueue.main.async { bridge.showLetterLibrary = true }
-        case "favorite": bridge.toggleCurrentFavorite(favorites.snapshot)
-        case "copyLatex": bridge.action("click", ["id": "copy-latex"])
-        case "copyPNG": bridge.action("click", ["id": "copy-png"])
-        case "exportGraphic": bridge.exportGraphicPending = true
-        case "install": bridge.installWordPlugin()
-        case "office-plugins": bridge.showOfficePlugins = true
-        default: bridge.showCompatibility = true
-        }
+        if bridge.queueSearchResult(match) { dismiss() }
     }
 }
 

@@ -1,3 +1,4 @@
+import {editorDependencies} from './helpers/editor-dependencies.mjs';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import test from 'node:test';
@@ -17,6 +18,7 @@ function editor(version){
   editorViewport:{effectiveZoom:100},editingRuler:null,validationPending:false,validationRunning:false,
   workbenchFields:()=>[],matrixContext:()=>null,canMoveEditorHistory:()=>false,exportAvailable:()=>true,requestWorkbenchSync(){}
  });
+ vm.runInContext(editorDependencies(app),context);
  vm.runInContext(sidebar,context);
  context.window.sidebarPublisher=context.window.createSidebarPublisher();
  vm.runInContext(app.slice(app.indexOf('function documentSidebarState('),app.indexOf('function workbenchField(')),context);
@@ -121,4 +123,43 @@ test('Retained Word selection keeps the saved equation numbering instead of fall
  c.window.wordDocumentWorkspace.retainedSelectedIndex=null;
  c.publishWorkbenchState();
  assert.equal(frames.at(-1).payload.numbering,null);
+});
+
+test('Workbench v2 resends equal OMML counts when switching documents',()=>{
+ const {context:c,frames}=editor(2);
+ c.window.wordDocumentWorkspace={visibleSource:doc=>doc,documentIdentity:'first'};
+ c.source={path:'first.docx',objects:[],ommlCount:4};
+ c.publishWorkbenchState();
+ assert.equal(frames.at(-1).payload.ommlCount,4);
+ for(const [key,value] of [['wordDocumentIdentity','second'],['documentPath','second.docx'],['wordDocumentTotal',2]]){
+  if(key==='wordDocumentIdentity')c.window.wordDocumentWorkspace.documentIdentity=value;
+  if(key==='documentPath')c.source={...c.source,path:value};
+  if(key==='wordDocumentTotal')c.source.documentTotal=value;
+  c.publishWorkbenchState();
+  const delta=frames.at(-1).payload;
+  assert.equal(delta[key],value);
+  assert.equal(delta.ommlCount,4,key);
+ }
+ c.mf.value='y';
+ c.publishWorkbenchState();
+ assert.deepEqual(Object.keys(frames.at(-1).payload),['latex']);
+ c.window.sidebarPublisher=null;
+ c.window.markWorkbenchDirty('sidebar');
+ c.publishWorkbenchState();
+ const replacement=frames.at(-1).payload;
+ assert.deepEqual(Array.from(replacement.objects),[]);
+ assert.equal(replacement.ommlCount,4);
+});
+
+test('Workbench v2 publishes and clears the selected character restriction and translations',()=>{
+ const {context:c,frames}=editor(2);
+ const messages={zh:'只可替换字符',en:'Replace characters only'};
+ c.selected={index:0,charactersOnly:true,formulaMessages:messages};
+ c.publishWorkbenchState();
+ assert.equal(frames.at(-1).payload.selectedCharactersOnly,true);
+ assert.deepEqual(frames.at(-1).payload.selectedFormulaMessages,messages);
+ c.selected={index:1};
+ c.publishWorkbenchState();
+ assert.equal(frames.at(-1).payload.selectedCharactersOnly,false);
+ assert.equal(frames.at(-1).payload.selectedFormulaMessages,null);
 });

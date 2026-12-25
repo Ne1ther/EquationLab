@@ -1,4 +1,5 @@
 import {inBatchRender,withBatchRender} from './render-context.mjs';
+import {currentRenderSignal} from './render-scheduler.mjs';
 import {spawn} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
@@ -13,7 +14,7 @@ import {readTypography,resetSystemTypographyFonts} from './typography-native.mjs
 import {outlineCommands,parseNativeVector,vectorPdfRequest,vectorRequestForViewport,vectorInkBounds} from './vector-pdf.mjs';
 import {renderVectorEps} from './vector-eps.mjs';
 import {nativeDimension32} from './native-dimensions.mjs';
-import {withNativeLayout} from './native-layout.mjs';
+import {withNativeLayout,registerNativeLayoutCommands} from './native-layout.mjs';
 import {isEuclidZeroWidth,legacyGlyph,legacyOutline,mathFontPosition,mtExtraPosition} from './legacy-glyphs.mjs';
 import {wordPreviewBox} from './word-preview.mjs';
 import {eastAsianTextFont,textFontFallbacks as textFallbacks,validTypographyFontName,fontMetricsBinary,userFontManager} from './native-text-fonts.mjs';
@@ -44,6 +45,7 @@ function prepareNativeInput(){
  require('mathjax-full/js/input/tex/newcommand/NewcommandConfiguration.js');
  const {CommandMap}=require('mathjax-full/js/input/tex/SymbolMap.js');
  const {Configuration}=require('mathjax-full/js/input/tex/Configuration.js');
+ registerNativeLayoutCommands(CommandMap);
  new CommandMap('equation-native-glyphs',{elglyph:'Glyph',elpointspace:'PointSpace',elprime:'Prime',elinlinefrac:'InlineFraction',elroot:'Root',elmeta:'Metadata',elruler:'Ruler',elrows:'PileRows',elwhite:'WhiteFence',elbar:'Bar',elDoubleArrow:'DoubleArrow',elStretchIntegral:'StretchIntegral',elJstat:'Jstat',overrightharpoon:'Harpoon',underrightharpoon:'Harpoon'},{
 PointSpace(parser,name){
  // Defer G17 until the Function Full probe is available to the layout.
@@ -110,7 +112,7 @@ PointSpace(parser,name){
  const raw=parser.GetArgument(name),spacing=raw===''?[]:raw.split(',').map(Number);if(spacing.length>30||spacing.some(value=>!Number.isInteger(value)||value < -32768||value>32767))throw Error('Invalid native pile spacing');
  const node=parser.ParseArg(name);let target;node.walkTree(n=>{if(!target&&n.kind==='mtable')target=n;});if(!target)throw Error('Missing native pile table');target.setProperty('elPile',true);target.setProperty('elExplicitRowSpacing',spacing);parser.Push(node);
 }});
- Configuration.create('equation-native-fonts',{handler:{macro:['equation-native-glyphs']}});
+ Configuration.create('equation-native-fonts',{handler:{macro:['equation-native-glyphs','equation-layout-offsets']}});
  nativeInput=new TeX({packages:['base','ams','braket','cancel','color','enclose','extpfeil','mathtools','mhchem','newcommand','equation-native-fonts']});
 }
 
@@ -125,12 +127,25 @@ const helperLane=()=>({worker:null,tail:Promise.resolve(),idle:null,pendingLayou
 let interactive=helperLane(),batch=helperLane();
 const helperIdleMs=30_000;
 const activeLane=()=>inBatchRender()?batch:interactive;
+const fontManager=await userFontManager();
+let retirement,portableGeneration=0;
+export const syncFontGeneration=()=>fontManager?.syncFontGeneration()??String(portableGeneration);
+fontManager?.onFontGenerationChange(()=>{retirement=retireFontRenderer();});
+function checkGeneration(generation){
+ if(syncFontGeneration()!==generation)throw Error('Font settings changed during rendering; retry the request');
+}
 const stats={helperStarts:0,helperRequests:0,glyphMisses:0,glyphHits:0,renderHits:0,renderMisses:0,packedRequests:0};
 export function nativeRendererStats(){
  return {...stats,interactiveActive:!!interactive.worker,batchActive:!!batch.worker,cachedFaces:faceCache.size,cachedGlyphs:glyphCache.size,cachedRenders:renderCache.size,
   faceBytes:faceCache.bytes,glyphBytes:glyphCache.bytes,renderBytes:renderCache.bytes};
 }
 export async function reloadNativeFontRenderer(){
+ if(fontManager)fontManager.invalidateFontGeneration();
+ else {portableGeneration++;retirement=retireFontRenderer();}
+ await retirement;
+ return syncFontGeneration();
+}
+async function retireFontRenderer(){
  // Detach both pipes before yielding. New previews get fresh queues even
  // when a previous batch is still drawing. EOF lets that child finish.
  const retired=[interactive,batch];
@@ -179,7 +194,7 @@ function packedVector(request){
  return line.length<=24_000_000&&Buffer.byteLength(line)<=24_000_000?line:null;
 }
 async function startHelper(lane){
- const [binary,manager]=await Promise.all([fontMetricsBinary(),userFontManager()]);
+ const binary=await fontMetricsBinary(),manager=fontManager;
  const env={...process.env};
  if(manager){
   env.EQUATIONLAB_USER_FONTS_ENABLED||=manager.isUserFontsEnabled()?'1':'0';
@@ -226,8 +241,10 @@ async function startHelper(lane){
  return current;
 }
 
-async function sendHelper(lane,request,prepare){
+async function sendHelper(lane,request,prepare,check){
+ check?.();
  const current=lane.worker??=await startHelper(lane);
+ check?.();
  stats.helperRequests++;
  const packed=current.packed&&request.vector?packedVector(request):null;
  if(packed)stats.packedRequests++;
@@ -246,11 +263,14 @@ async function sendHelper(lane,request,prepare){
  return reply;
 }
 
-function enqueueHelper(operation){
+function enqueueHelper(operation,check){
  const lane=activeLane();
  const result=lane.tail.then(async()=>{
   clearTimeout(lane.idle);
-  try{return await operation((request,prepare)=>sendHelper(lane,request,prepare));}
+  try{
+   check?.();
+   return await operation((request,prepare)=>sendHelper(lane,request,prepare,check));
+  }
   finally{
    if(lane.worker)lane.idle=setTimeout(()=>{
     const idle=lane.worker;
@@ -262,12 +282,13 @@ function enqueueHelper(operation){
  lane.tail=result.catch(()=>{});
  return result;
 }
-const helperRequest=request=>enqueueHelper(send=>send(request));
+const helperRequest=(request,check)=>enqueueHelper(send=>send(request),check);
 // The native picker has its own catalog. Only an actual request to use a
 // nonstandard family should start the helper. Concurrent callers share one
 // read, and a failed read can be retried after the helper is rebuilt.
 let systemFontsPromise;
 export function availableSystemFonts(){
+ syncFontGeneration();
  if(systemFontsPromise)return systemFontsPromise;
  const lane=activeLane();
  return systemFontsPromise=helperRequest({availableFonts:true}).then(({fonts})=>{
@@ -280,16 +301,16 @@ export function availableSystemFonts(){
 // can change the selected outline. An ordinary macOS Symbol has a Unicode
 // cmap. A Windows Symbol has private F0xx slots and a different integral.
 let installedMathFonts;
-async function mathFonts(){
+async function mathFonts(check){
  // Recheck only after entering this lane. Sharing the pending operation
  // could park the editor behind a batch rasterization.
  const lane=activeLane();
  return installedMathFonts??enqueueHelper(async send=>{
   if(installedMathFonts)return installedMathFonts;
   const {mathFonts:names=[],integralOverlays}=await send({faces:[],probeMathFonts:true});
-  if(lane!==activeLane())return mathFonts();
+  if(lane!==activeLane())return mathFonts(check);
   return installedMathFonts={families:new Set(names.map(name=>name.toLowerCase())),integralOverlays};
- });
+ },check);
 }
 function textFontFallbacks(font){
  switch(font.toLowerCase()){
@@ -443,7 +464,8 @@ function cacheGlyph(key,glyph){
  const chars=(glyph.path?.length??0)+(glyph.mathJaxPath?.length??0)+(glyph.postscript?.length??0);
  glyphCache.set(key,glyph,512+2*chars);
 }
-async function metrics(faces,texFont){
+async function metrics(faces,texFont,check){
+ check?.();
  const lane=activeLane();
  const result=[],needed=[],pending=[];
  for(const face of faces){
@@ -510,12 +532,14 @@ async function metrics(faces,texFont){
     cacheGlyph(key+'\0'+code,glyph);
    }
   }
- });
- return lane===activeLane()?result:metrics(faces,texFont);
+ },check);
+ check?.();
+ return lane===activeLane()?result:metrics(faces,texFont,check);
 }
 /** Explicit worker-start warmup; importing this module starts no processes. */
 export async function warmNativeRenderer({signal}={}){
  signal?.throwIfAborted();
+ syncFontGeneration();
  const signs=[43,61,8721,8747];
  await metrics([
   {font:'Times New Roman',style:0,characters:[32,61,120,73,49,50]},
@@ -525,11 +549,11 @@ export async function warmNativeRenderer({signal}={}){
   {font:'Symbol',style:0,characters:signs,fallbackFonts:['STIX Two Math'],
    fontPositions:Object.fromEntries(signs.map(code=>[code,mathFontPosition('Symbol',code)]))},
   {font:'STIX Two Math',style:0,characters:[0x2a7e]}
- ]);
+ ],undefined,()=>signal?.throwIfAborted());
  // One tiny SVG initializes parser/wrapper code while the editor is loading;
  // no PNG, PDF, catalog traversal, or user document is touched.
  signal?.throwIfAborted();
- await renderNative(makeOle('x^2'),{raster:false});
+ await renderNative(makeOle('x^2'),{raster:false,signal});
  signal?.throwIfAborted();
 }
 function pointValue(d,full){
@@ -598,14 +622,14 @@ function geometricFenceParts(){
  return paths;
 }
 const publicParts=geometricFenceParts();
-async function installFenceParts(font,symbol){
+async function installFenceParts(font,symbol,check){
  const codes=Object.keys(publicParts).map(Number);
  let glyphs;
  if(symbol?.style===0&&symbol.glyphs[61]?.postscript==='SymbolMT'){
   // A local Symbol subset may have letters but no assembly slots. Never
   // combine caps from one face with extenders from a different face.
   try{
-   const [parts]=await metrics([{font:'Symbol',style:0,characters:codes}],font);
+   const [parts]=await metrics([{font:'Symbol',style:0,characters:codes}],font,check);
    if(codes.every(c=>parts.glyphs[c]?.postscript==='SymbolMT'&&parts.glyphs[c].path&&!parts.glyphs[c].missingOutline))glyphs=parts.glyphs;
   }catch(error){
    if(!/Missing glyph/.test(error.message))throw error;
@@ -708,11 +732,16 @@ function nativeSvg(latex,font,layout,hasPreferences){
 
 /** Actual CoreText outlines/advances drive MathJax's layout. This does not
  * claim pixel-identical spacing across font families or rasterizers. */
-export async function renderNative(ole,{raster=true,scale,maxWidth,maxHeight,allowUnknownExtensions=false,compactInline=false}={}){
- const {preview,outlines}=await renderNativeInternal(ole,{allowUnknownExtensions,compactInline});
+export async function renderNative(ole,{raster=true,scale,maxWidth,maxHeight,allowUnknownExtensions=false,compactInline=false,signal=currentRenderSignal()}={}){
+ signal?.throwIfAborted();
+ const generation=syncFontGeneration();
+ const {preview,outlines}=await renderNativeInternal(ole,{allowUnknownExtensions,compactInline,signal});
+ signal?.throwIfAborted();
  // Raster options never enter the cache. Each consumer gets a fresh buffer
  // and its own copies of the only mutable public metadata.
- const png=raster?await rasterizeOutlines(outlines,preview,{scale,maxWidth,maxHeight}):undefined;
+ const png=raster?await rasterizeOutlines(outlines,preview,{scale,maxWidth,maxHeight,signal}):undefined;
+ signal?.throwIfAborted();
+ checkGeneration(generation);
  const {svg,width,height,depth,warnings,faces,fullSize,sizeSource}=preview;
  return {svg,png,width,height,depth,warnings:[...warnings],faces:faces.map(face=>({...face})),fullSize,sizeSource};
 }
@@ -739,7 +768,35 @@ function cacheRender(key,raw,boxes){
  renderCache.set(key,{raw,boxes},renderCost(raw));
 }
 
-async function renderNativeInternal(ole,{allowUnknownExtensions=false,compactInline=false}){
+// Each caller can stop waiting without closing the shared stdio pipe. Skip
+// unsent work only when every consumer has cancelled. Once a packet has been
+// sent, sendHelper always consumes its response before the next packet.
+function sharedWork(map,key,signal,run){
+ signal?.throwIfAborted();
+ let job=map.get(key);
+ if(job)job.consumers.add(signal);
+ else{
+  job={consumers:new Set([signal])};
+  const remove=()=>{if(map.get(key)===job)map.delete(key);};
+  const check=()=>{
+   for(const consumer of job.consumers)if(!consumer?.aborted)return;
+   remove();
+   signal.throwIfAborted();
+  };
+  job.promise=run(check).finally(remove);
+  if(map.size<16)map.set(key,job);
+ }
+ if(!signal)return job.promise;
+ return new Promise((resolve,reject)=>{
+  const cancel=()=>reject(signal.reason);
+  signal.addEventListener('abort',cancel,{once:true});
+  job.promise.then(resolve,reject).finally(()=>signal.removeEventListener('abort',cancel));
+  if(signal.aborted)cancel();
+ });
+}
+
+async function renderNativeInternal(ole,{allowUnknownExtensions=false,compactInline=false,signal=currentRenderSignal()}){
+ signal?.throwIfAborted();
  // Font, style, size and color are in the OLE. Bundled resources and the
  // CoreText glyph cache are process-local. Never mix extension policies.
  const key=Number(!!allowUnknownExtensions)+':'+createHash('sha256').update(ole).digest('hex');
@@ -749,16 +806,13 @@ async function renderNativeInternal(ole,{allowUnknownExtensions=false,compactInl
   // Share completed scenes across lanes. Never let a pending scene behind
   // an export hold an interactive request for the same formula.
   const lane=activeLane(),{pendingLayouts}=lane;
-  let pending=pendingLayouts.get(key);
-  if(pending)stats.renderHits++;
-  else{
-   stats.renderMisses++;
-   pending=layoutNative(ole,allowUnknownExtensions).then(raw=>({raw,boxes:[]}));
-   if(pendingLayouts.size<16)pendingLayouts.set(key,pending);
-  }
-  try{layout=await pending;}
-  finally{if(pendingLayouts.get(key)===pending)pendingLayouts.delete(key);}
-  if(lane!==activeLane())return renderNativeInternal(ole,{allowUnknownExtensions,compactInline});
+  if(pendingLayouts.has(key))stats.renderHits++;
+  else stats.renderMisses++;
+  layout=await sharedWork(pendingLayouts,key,signal,async check=>({
+   raw:await layoutNative(ole,allowUnknownExtensions,check),boxes:[]
+  }));
+  signal?.throwIfAborted();
+  if(lane!==activeLane())throw Error('Font settings changed during layout; retry the request');
  }else stats.renderHits++;
  // Validation normally asks for the classic box even for a subsequent
  // compact inline save. The two share ink and paths but never geometry.
@@ -768,7 +822,8 @@ async function renderNativeInternal(ole,{allowUnknownExtensions=false,compactInl
  return {preview,outlines:raw.outlines,textGlyphs:raw.textGlyphs};
 }
 
-async function layoutNative(ole,allowUnknownExtensions){
+async function layoutNative(ole,allowUnknownExtensions,check){
+ check();
  const inspected=inspectOle(ole),{parsed}=inspected;
  function validatePreferenceDigits(nodes){for(const n of nodes){
   // MTEF defines numeric digits0..9, decimal A and minus B. C/D/E in
@@ -840,7 +895,8 @@ async function layoutNative(ole,allowUnknownExtensions){
  // This is only the coordinate unit for the layout engine, not a supplied
  // Full preference. The original explicit point sizes remain authoritative.
  if(!prefs){if(states.size!==1)throw Error('Preference-free rendering requires a single explicit native glyph');full=states.values().next().value.size;}
- const originals=probeMathFonts||compoundDecorations.size?await mathFonts():undefined;
+ const originals=probeMathFonts||compoundDecorations.size?await mathFonts(check):undefined;
+ check();
  const installed=originals?.families;
  const faces=[],faceIds=new Map(),characterSets=[];
  const registeredGlyph=(code,font,style,{size,color,logicalSize},fallbackFonts=textFontFallbacks(font),{stixIntegral=false,mathCapital=false,position}={})=>{
@@ -999,8 +1055,9 @@ async function layoutNative(ole,allowUnknownExtensions){
    timesIndex=probeFace({font:'Times New Roman',style:0},timesCodes);
   if(stixCodes.length)stixIndex=probeFace({font:'STIX Two Math',style:0},stixCodes);
  }
- const font=formulaFont(),nativeFaces=await metrics(faces,font);
- if(hasPartFence)await installFenceParts(font,nativeFaces[symbolFaceIndex]);
+ const font=formulaFont(),nativeFaces=await metrics(faces,font,check);
+ if(hasPartFence)await installFenceParts(font,nativeFaces[symbolFaceIndex],check);
+ check();
  // Swap only in this layout's glyph map, never the shared CoreText cache,
  // MTEF font declarations or the document's explicitly chosen Times face.
  if(symbolIndex>=0)alignAppleSymbol(nativeFaces[symbolIndex],signs,nativeFaces[timesIndex],nativeFaces[stixIndex]);
@@ -1157,26 +1214,27 @@ function viewport(svg){
 }
 
 async function rasterizeOutlines(outlines,preview,options){
+ const signal=options.signal??currentRenderSignal();
+ signal?.throwIfAborted();
  const {width,height}=preview;
  const scale=rasterScale(width,height,options);
  const {pendingRasters}=activeLane();
  let scales=pendingRasters.get(preview);
  if(!scales)pendingRasters.set(preview,scales=new Map());
- const shared=scales.get(scale);
- if(shared)return Buffer.from(await shared);
- const png=renderPng(outlines,preview,scale);
- if(scales.size>=16)return png;
- scales.set(scale,png);
- try{return await png;}
- finally{
-  scales.delete(scale);
-  if(!scales.size)pendingRasters.delete(preview);
- }
+ const shared=scales.has(scale);
+ const png=await sharedWork(scales,scale,signal,check=>renderPng(outlines,preview,scale,check));
+ signal?.throwIfAborted();
+ if(!shared)return png;
+ const copy=Buffer.allocUnsafeSlow(png.length);
+ png.copy(copy);
+ return copy;
 }
 
-async function renderPng(outlines,{svg,width,height,viewBox},scale){
+async function renderPng(outlines,{svg,width,height,viewBox},scale,check){
+ check();
  const request=outlines?vectorRequestForViewport(outlines,width,height,{viewBox}):vectorPdfRequest(svg,width,height);
- const response=await helperRequest({...request,format:'png',scale});
+ const response=await helperRequest({...request,format:'png',scale},check);
+ check();
  return decodedPng(response,width,height,scale);
 }
 
@@ -1196,7 +1254,12 @@ function rasterScale(width,height,{maxWidth,maxHeight,scale=8,maxScale=8}){
 }
 
 function decodedPng(response,width,height,scale){
- const png=Buffer.from(response.png??'','base64'),dimensions=pngPreviewDimensions(png);
+ // Buffer.from(base64) may pin a whole 64 KiB slab for a small thumbnail.
+ // Decode directly into an exactly-sized backing store so retained byte
+ // budgets reflect the actual PNG, with no second allocation or copy.
+ const encoded=response.png??'';
+ const png=Buffer.allocUnsafeSlow(Buffer.byteLength(encoded,'base64'));
+ const dimensions=png.write(encoded,'base64')===png.length&&pngPreviewDimensions(png);
  if(dimensions?.width!==Math.ceil(width*scale)||dimensions.height!==Math.ceil(height*scale)){
   throw Object.assign(Error('Invalid raster preview dimensions'),{code:'native-preview'});
  }
@@ -1237,6 +1300,7 @@ export function alignWordPreviewBaseline(rendered,wordLayout){
 }
 
 export async function nativePdf(ole,{forWord=false,wordLayout,thumbnail,compactInline=false}={}){
+ const generation=syncFontGeneration();
  const {preview:rawRendered,outlines,textGlyphs}=await renderNativeInternal(ole,{compactInline});
  // Apply the imported picture's display scale to the new dimensions, not
  // its old absolute width. Keep the same vector viewport, so both the PDF
@@ -1270,6 +1334,7 @@ export async function nativePdf(ole,{forWord=false,wordLayout,thumbnail,compactI
     :await rasterizeOutlines(outlines,rawRendered,thumbnail);
   }catch{} // A failed optional thumbnail never discards a valid PDF.
  }
+ checkGeneration(generation);
  return {pdf:response.pdf,width:Math.max(1,Math.round(width*2540/72)),height:Math.max(1,Math.round(height*2540/72)),...png?{png}:{}};
 }
 
@@ -1313,7 +1378,13 @@ function assertRasterMagic(format,bytes){
 
 /** Export a formula in any of the 6 supported formats (PDF, SVG, EPS, PNG, TIFF, JPEG). */
 export function exportNativeGraphic(ole,options){
- return withBatchRender(()=>exportGraphic(ole,options));
+ return withBatchRender(async()=>{
+  const generation=syncFontGeneration();
+  const result=await exportGraphic(ole,options);
+  currentRenderSignal()?.throwIfAborted();
+  checkGeneration(generation);
+  return result;
+ });
 }
 async function exportGraphic(ole,{format='svg',dpi=600,background,quality=0.95,compactInline=false}={}){
  const normalizedFormat=normalizeGraphicFormat(format);

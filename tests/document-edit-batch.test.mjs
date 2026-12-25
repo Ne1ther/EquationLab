@@ -110,7 +110,7 @@ test('The public batch CLI produces only a new copy and never publishes a failed
   }finally{await rm(root,{recursive:true,force:true});}
 });
 
-test('Explicit SIZE and invalid attached rulers cannot be replaced through CLI or batch typography',async t=>{
+test('Explicit SIZE keeps its local record on global size edits, invalid attached rulers stay protected',async t=>{
   const scratch=await mkdtemp(join(tmpdir(),'equationlab-protected-batch-'));
   t.after(()=>rm(scratch,{recursive:true,force:true}));
   const cli=fileURLToPath(new URL('../src/cli.mjs',import.meta.url)),run=promisify(execFile);
@@ -137,12 +137,15 @@ test('Explicit SIZE and invalid attached rulers cannot be replaced through CLI o
   }
   assert.deepEqual(await readFile(input),bytes);
   const plan=await preflightTypography(bytes,{typography:{fullSize:18}});
-  assert.deepEqual(plan.targets.map(row=>row.status),['ready','skipped','skipped']);
-  assert.match(plan.targets[1].reasonMessages.en,/record 9/);
+  assert.deepEqual(plan.targets.map(row=>row.status),['ready','ready','skipped']);
+  assert.equal(plan.targets[1].preservedLocalFormatting.localSizes,1);
   assert.match(plan.targets[2].reasonMessages.zh,/记录 7/);
   const changed=(await inspectDocx((await applyTypography(bytes,plan)).buffer)).objects;
   assert.notEqual(changed[0].nativeSha256,inspected[0].nativeSha256);
-  assert.deepEqual(changed.slice(1).map(row=>row.nativeSha256),inspected.slice(1).map(row=>row.nativeSha256));
+  assert.notEqual(changed[1].nativeSha256,inspected[1].nativeSha256);
+  const suffix=ole=>{const {data,parsed}=inspectOle(ole);return data.subarray(parsed.records.find(n=>n.type===18).end);};
+  assert.deepEqual(suffix(changed[1].ole),suffix(inspected[1].ole));
+  assert.equal(changed[2].nativeSha256,inspected[2].nativeSha256);
 });
 
 test('P1-4: signed and protected DOCX packages block all copy writers while keeping read-only inspect working',async()=>{

@@ -6,7 +6,11 @@ const integrals=Object.fromEntries(expandedIntegralVariations.map(variation=>[
 
 // The desktop bundle installs this same converter before MathLive's public
 // clipboard hooks. Its structured atom clipboard keeps native edit metadata.
-function createConverter(integrals){
+export function cmykToHex([c,m,y,k]){
+  return '#'+[c,m,y].map(v=>Math.round(255*(1000-v)*(1000-k)/1e6).toString(16).padStart(2,'0')).join('');
+}
+
+function createConverter(integrals,cmykToHex){
   const control=/^\\(?:[A-Za-z]+|[^\n])/u;
   const primes={mtembD:1,mtembE:2,mtembQ:3};
   const marks={
@@ -22,7 +26,7 @@ function createConverter(integrals){
     AJ:'\\underset{\\leftharpoondown}',
   };
   const arities={
-    mtslot:2,mtfont:3,mtstix:4,mtmissing:5,mtpile:3,mtmatrix:4,mtfrac:3,mtbigop:6,
+    mtcmyk:5,mtspace:1,mtpartition:3,mtslot:2,mtfont:3,mtstix:4,mtmissing:5,mtpile:3,mtmatrix:4,mtfrac:3,mtbigop:6,
     mtjstat:1,mtdoublearrow:3,mtdoubleoverline:1,mtdoubleunderline:1,
     elrows:2,elruler:3,eltab:0,sfrac:2,underrightharpoon:1,
   };
@@ -70,6 +74,8 @@ function createConverter(integrals){
     if(name.startsWith('mtemb'))return marks[name.slice(5)]+'{'+values[0]+'}';
     const [first,second,third,fourth,below,above]=values;
     switch(name){
+      case 'mtcmyk':return '\\textcolor{'+cmykToHex(values.slice(0,4).map(Number))+'}{'+below+'}';
+      case 'mtspace':return first==='1'?'{}':'\\,';
       case 'mtslot':
         if(first==='7')return '\\mathbf{'+second+'}';
         if(first==='1'||first==='2')return '\\mathrm{'+second+'}';
@@ -79,7 +85,7 @@ function createConverter(integrals){
         return command?'\\'+command+'{'+third+'}':third;
       }
       case 'mtstix':case 'mtmatrix':return fourth;
-      case 'mtpile':return third;
+      case 'mtpartition':case 'mtpile':return third;
       case 'elrows':return second;
       case 'elruler':return values.slice(3).join('\\quad ');
       case 'eltab':return '\\quad ';
@@ -177,7 +183,7 @@ function createConverter(integrals){
   };
 }
 
-export const publicEquationLatex=createConverter(integrals);
+export const publicEquationLatex=createConverter(integrals,cmykToHex);
 export function publicLatexBrowserScript(){
-  return 'globalThis.publicEquationLatex=('+createConverter+')('+JSON.stringify(integrals)+');\n';
+  return 'globalThis.publicEquationLatex=('+createConverter+')('+JSON.stringify(integrals)+','+cmykToHex+');\n';
 }

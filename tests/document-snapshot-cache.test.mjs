@@ -89,8 +89,8 @@ test('a Word-bound DOCX replaced by a symlink between lstat and open fails with 
  await w.write('other.docx',bytes);
  await symlink(w.path('other.docx'),w.path('swap'));
  // Swap at the read boundary, leaving the actual open and its flags to Node.
- const read=fs.readFile;
- const mock=t.mock.method(fs,'readFile',async(file,options)=>{
+ const read=fs.open;
+ const mock=t.mock.method(fs,'open',async(file,options)=>{
   if(file===path)await rename(w.path('swap'),path);
   return read(file,options);
  });
@@ -226,4 +226,26 @@ test('unsupported extractor result types remain usable without being retained',a
  const doc=await cache.get(w.path('a'));
  assert.deepEqual(await cache.getStoredPreviews(w.path('a'),doc.contentHash,[]),new Map([['a','b']]));
  await cache.getStoredPreviews(w.path('a'),doc.contentHash,[]);assert.equal(calls,2);assert.equal(cache.stats().previewEntries,0);
+});
+
+test('simultaneous bindings share a read without sharing failed expectations or private projections',async t=>{
+ const w=await workspace(t),bytes=Buffer.from('original'),digest=b=>createHash('sha256').update(b).digest('hex');
+ const sourceSha256=digest(bytes),path=w.path('a');
+ const cache=createDocumentSnapshotCache({inspect:fixture});
+ const projected=encodeWordProjection(projectDocumentSnapshot(fixture(Buffer.from('private')),null),sourceSha256);
+ await w.write('a',bytes);await w.write('b',bytes);await w.write('a.snapshot',projected);
+ const binding={sourceSha256,projectionSha256:digest(projected)};
+ const [wrong,ordinary,invalid,valid]=await Promise.allSettled([
+  cache.get(path,{binding:{sourceSha256:digest('wrong')}}),
+  cache.get(path,{binding:{sourceSha256}}),
+  cache.get(path,{binding:{...binding,projectionSha256:digest('wrong')}}),
+  cache.get(path,{binding}),
+ ]);
+ assert.match(wrong.reason.message,/已变化/);
+ assert.match(invalid.reason.message,/projection changed/);
+ assert.equal(ordinary.value.document.objects[0].latex,'original');
+ assert.equal(valid.value.document.objects[0].latex,'private');
+ await assert.rejects(cache.get(w.path('b'),{binding}),{code:'ENOENT'});
+ assert.equal((await cache.get(path)).document.objects[0].latex,'original');
+ await assert.rejects(cache.get(path,{binding:{...binding,projectionSha256:digest('other')}}),/projection changed/);
 });

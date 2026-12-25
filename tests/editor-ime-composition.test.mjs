@@ -9,7 +9,12 @@ const workspace=await readFile(new URL('../desktop/word-document-workspace.js',i
 const prefix=app.slice(0,app.indexOf('const groups='));
 const oldListener="mf.addEventListener('input',changed);$('latex').addEventListener('input',()=>{mf.value=$('latex').value;changed();});\n";
 const oldStart=prefix.indexOf('function beginEditorComposition(');
-const oldPrefix=prefix.slice(0,oldStart).replace("function changed(scheduleValidation=true){if(window.editorIsComposing?.())return;",'function changed(scheduleValidation=true){')+oldListener;
+// The old editor wrote the value back even when it was already identical,
+// resetting the live IME selection. Reproduce both parts of the old behavior.
+const oldPrefix=prefix.slice(0,oldStart).replace(
+ "if(document.activeElement!==$('latex')&&$('latex').value!==latex)$('latex').value=latex;",
+ "$('latex').value=latex;"
+)+oldListener;
 const line=starts=>{const result=app.split('\n').find(s=>s.startsWith(starts));assert.ok(result,starts);return result;};
 const microtasks=async()=>{for(let i=0;i<8;i++)await Promise.resolve();};
 

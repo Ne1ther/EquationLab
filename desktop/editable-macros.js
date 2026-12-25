@@ -5,6 +5,7 @@
   'use strict';
   const definitions = new Map();
   const installed = new WeakSet();
+  const argumentLocations = new WeakMap();
   const markerPrefix = 'equationlab-owner=';
   const integralGlyphCommands = new Map([['\\int','∫'],['\\iint','∬'],['\\iiint','∭'],['\\oint','∮'],['\\oiint','∯'],['\\oiiint','∰'],['\\varointclockwise','∲'],['\\ointctrclockwise','∳']]);
 
@@ -82,6 +83,12 @@
         }
       } catch { complete = false; }
       if (!complete) { result += input.slice(start,index); continue; }
+      // MathLive treats a trailing \\ \hline as a new row of placeholders.
+      // The last native row rule already records this border. Put its LaTeX
+      // back when serializing so public copies also keep the bottom line.
+      if (match[1] === 'mtpartition' && /[123]$/.test(values[0])) {
+        values[2] = values[2].replace(/\\\\\s*\\hline\s*(?=\\end\{array\}\s*$)/,'');
+      }
       result += match[0] + values.map(value => `{${value === '' ? '{}' : host.safeEquationMacroLatex(value)}}`).join('');
       index = at;
     }
@@ -91,13 +98,26 @@
   host.installEquationMacroEditing = function installEquationMacroEditing(mathfield) {
     if (!mathfield || installed.has(mathfield)) return;
     installed.add(mathfield);
+    let settingValue = false;
     for (const method of ['insert','setValue']) {
       const original = mathfield[method];
-      if (typeof original === 'function') Object.defineProperty(mathfield,method,{configurable:true,writable:true,value:function(value,...args) { return original.call(this,host.safeEquationMacroLatex(value),...args); }});
+      if (typeof original === 'function') Object.defineProperty(mathfield,method,{configurable:true,writable:true,value:function(value,...args) {
+        if (method === 'setValue' && !settingValue) host.resetEquationTypingStyle?.();
+        const result = original.call(this,host.safeEquationMacroLatex(value),...args);
+        if (method === 'setValue' && !settingValue) host.resetMathLiveHistory?.(mathfield);
+        return result;
+      }});
     }
     let owner = mathfield, descriptor;
     while (owner && !(descriptor = Object.getOwnPropertyDescriptor(owner,'value'))) owner = Object.getPrototypeOf(owner);
-    if (descriptor?.set) Object.defineProperty(mathfield,'value',{configurable:true,enumerable:descriptor.enumerable,get:descriptor.get ? function() {return descriptor.get.call(this);} : undefined,set:function(value) {descriptor.set.call(this,host.safeEquationMacroLatex(value));}});
+    if (descriptor?.set) Object.defineProperty(mathfield,'value',{configurable:true,enumerable:descriptor.enumerable,get:descriptor.get ? function() {return descriptor.get.call(this);} : undefined,set:function(value) {
+      // MathLive's own value setter delegates to setValue. Reset once.
+      host.resetEquationTypingStyle?.();
+      settingValue = true;
+      try { descriptor.set.call(this,host.safeEquationMacroLatex(value)); }
+      finally { settingValue = false; }
+      host.resetMathLiveHistory?.(mathfield);
+    }});
     const current = typeof mathfield.value === 'string' ? mathfield.value : null;
     if (current !== null) {
       const safe = host.safeEquationMacroLatex(current);
@@ -147,7 +167,8 @@
           return `\\htmlData{equationlab-owner=${name},equationlab-arg=${digit}}{${parameter}}`;
         });
       }
-      definitions.set(name,{count,visible});
+      const direct = /^#([1-9])$/.exec(definition.def)?.[1];
+      definitions.set(name,{count,visible,direct:direct ? Number(direct) : undefined});
       result[key] = {...definition,def:body,args:count,expand:false,captureSelection:count === 0};
     }
     return result;
@@ -195,11 +216,63 @@
     return result;
   }
 
+  // A freshly pasted or restored tree may already lack a marker. Only
+  // infer slots with a known expansion, never guess based on the old text.
+  function initialLocation(atom,name,index,definition) {
+    const slot = (parent,branch='body') => parent && {parent,branch};
+    if (definition.direct === index) return slot(atom);
+    const op = atom.body?.[1];
+    if (name === 'mtbigop' || /^mtint[A-Z]$/.test(name)) {
+      if (name === 'mtbigop' && index === 3) return slot(op);
+      const argument = index - (name === 'mtbigop' ? 2 : 0);
+      if (argument === 2) return slot(atom.body?.find(child=>child.type==='group'));
+      return slot(op,argument === 3 ? 'subscript' : 'superscript');
+    }
+    if (name === 'mtdoublearrow') return index === 2 ? slot(op,'above') : slot(op?.body?.[1],'below');
+    if (name === 'sfrac' || name === 'mtfrac') {
+      const branch = index === (name === 'sfrac' ? 1 : 2) ? 'superscript' : 'subscript';
+      const script = (name === 'sfrac' ? atom : op)?.body?.find(child=>child.type==='subsup'&&child[branch]);
+      return name === 'sfrac' ? slot(script,branch) : slot(script?.[branch][1]);
+    }
+    return null;
+  }
+
   host.syncEquationMacros = function syncEquationMacros(mathfield) {
-    const root = mathfield?._mathfield?.model?.root;
+    const model = mathfield?._mathfield?.model, root = model?.root;
     if (!root) return {changed:0,macros:0};
     let changed = 0, macros = 0, layoutChanged = false;
     const visited = new Set(), slotFonts = new Map();
+    let retainedSelection;
+    // Backspace can unwrap just the htmlData atom. Use the live branch and
+    // its original neighbours, never stale macroArgs or the whole macro
+    // expansion (which can contain other arguments and template glyphs).
+    function restoreMarker(macro,name,index,location) {
+      const {parent,branch,before,after} = location;
+      let owner = parent;
+      while (owner && owner !== macro) owner = owner.parent;
+      if (!owner || !parent._branches?.[branch]) return null;
+      const siblings = parent._branches[branch];
+      const start = before ? siblings.indexOf(before) + 1 : 1;
+      const end = after ? siblings.indexOf(after) : siblings.length;
+      if (start < 1 || end < start || siblings[0]?.type !== 'first') return null;
+      if (!retainedSelection && model.at && mathfield.selection?.ranges) {
+        const {ranges,direction} = mathfield.selection;
+        retainedSelection = {ranges:ranges.map(pair=>pair.map(offset=>model.at(offset))),direction};
+      }
+      // The branch sentinel is MathLive's plain Atom, also used by htmlData.
+      const Atom = siblings[0].constructor;
+      const restored = new Atom({type:'mord',command:'\\htmlData',
+        args:[markerPrefix + name + ',equationlab-arg=' + index],body:siblings.slice(start,end)});
+      parent.setChildren([...siblings.slice(0,start),restored,...siblings.slice(end)],branch);
+      // When Backspace removed the entire marker, the caret is now just
+      // outside the slot. Keep the next typed character inside its argument.
+      for (const pair of retainedSelection?.ranges ?? []) {
+        if (pair[0] === pair[1] && pair[0] === siblings[start-1]) pair.fill(restored.body[0]);
+      }
+      commit(restored);
+      layoutChanged = true;
+      return restored;
+    }
     function slotFont(slot) {
       if (!slotFonts.has(slot)) {
         // Macro IDs 10/11 address MTEF User 1/2 (9/10). Face 11 is MT Extra.
@@ -253,9 +326,14 @@
           operators[0].isDirty = true; layoutChanged = true;
         }
       }
+      const locations = argumentLocations.get(atom) ?? new Map();
       function collect(node) {
+        if (node.type === 'macro' && node.command === atom.command) return;
         const tag = marker(node);
         if (tag?.owner === name) {
+          const before = node.leftSibling;
+          locations.set(tag.index,{parent:node.parent,branch:node.parentBranch,
+            before:before?.type === 'first' ? null : before,after:node.rightSibling});
           const value = withoutMarkers(node.bodyToLatex({expandMacro:false,skipPlaceholders:false}));
           const values = current.get(tag.index) || []; values.push(value); current.set(tag.index,values);
           // An argument may itself contain the same macro; its markers belong
@@ -265,6 +343,13 @@
         for (const child of directChildren(node)) collect(child);
       }
       for (const child of directChildren(atom)) collect(child);
+      argumentLocations.set(atom,locations);
+      for (const index of definition.visible) {
+        if (current.has(index)) continue;
+        const location = locations.get(index) ?? initialLocation(atom,name,index,definition);
+        const restored = location && restoreMarker(atom,name,index,location);
+        if (restored) collect(restored);
+      }
       const next = old.map((value,index) => {
         if (!definition.visible.has(index + 1)) return withoutMarkers(value);
         const values = (current.get(index + 1) || ['']).map(edited => {
@@ -278,13 +363,19 @@
         if (edits.length > 1) throw Error(`Conflicting edits in repeated macro argument ${name}#${index + 1}`);
         return edits[0] ?? values[0];
       });
+      if (name === 'mtpartition' && /[123]$/.test(next[0]) && !/\\hline\s*\\end\{array\}\s*$/.test(next[2])) {
+        next[2] = next[2].replace(/\\end\{array\}\s*$/,'\\\\\\hline \\end{array}');
+      }
       const serialized = next.map(value => `{${value === '' ? '{}' : value}}`).join('');
       if (serialized !== atom.macroArgs) { atom.macroArgs = serialized; atom.isDirty = true; changed++; }
     }
     commit(root);
     // Reassigning the same public selection schedules a paint without moving
     // the caret or changing the preserved macro/undo contents.
-    if (layoutChanged && mathfield.selection) mathfield.selection = mathfield.selection;
+    if (retainedSelection) {
+      const ranges = retainedSelection.ranges.map(pair=>pair.map(atom=>model.offsetOf(atom)));
+      if (ranges.every(pair=>pair.every(offset=>offset>=0))) mathfield.selection = {ranges,direction:retainedSelection.direction};
+    } else if (layoutChanged && mathfield.selection) mathfield.selection = mathfield.selection;
     return {changed,macros};
   };
 })(typeof window === 'undefined' ? globalThis : window);

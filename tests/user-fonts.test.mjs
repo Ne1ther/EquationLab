@@ -7,7 +7,7 @@ import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {inflateSync} from 'node:zlib';
 import {availableSystemFonts, nativePdf, nativeRendererStats, reloadNativeFontRenderer, renderNative, warmNativeRenderer} from '../src/font-renderer.mjs';
-import {clearUserFonts, importUserFontFiles, inspectUserFonts, isUserFontsEnabled, readUserFontsConfig,
+import {clearUserFonts, importUserFontFiles, inspectUserFonts, isUserFontsEnabled, readUserFontsConfig, syncFontGeneration,
   setUserFontsEnabled, userFontsConfigPath, userFontsDir, writeUserFontsConfig} from '../src/user-fonts.mjs';
 import {desktopRequest} from '../src/desktop-rpc.mjs';
 import {prepareTypographyFonts} from '../src/typography-native.mjs';
@@ -274,7 +274,7 @@ test('UserFonts has a single default-on config shared by the helper, with isolat
   }
 });
 
-test('import and clear never follow aliases or overwrite files, and reject fake fonts and traversal', async t => {
+test('import normalizes paths, rejects aliases and fake fonts, and clear removes damaged font files', async t => {
   const {root, folder, config} = isolatedCollection(t), from = join(root, 'from');
   mkdirSync(from);mkdirSync(folder);
   const good = syntheticFont('ELFixtureSafe', 'ELFixtureSafe', [120]);
@@ -289,7 +289,7 @@ test('import and clear never follow aliases or overwrite files, and reject fake 
   writeFileSync(join(from, 'huge.ttf'), good);
   truncateSync(join(from, 'huge.ttf'), 32 * 1024 * 1024 + 1);
   const result = await importUserFontFiles([from, from + '/../private.ttf', join(root, 'alias', 'real.TTF'), join(from, 'x.dat')]);
-  assert.deepEqual(result.imported, ['real.TTF']);
+  assert.deepEqual(result.imported, ['real.TTF', 'private.ttf']);
   assert.ok(result.skipped.some(item => item.reason === 'unsafe-path'));
   assert.ok(result.skipped.some(item => item.reason === 'invalid-font'));
   assert.deepEqual(result.status.detectedFamilies, ['ELFixtureSafe']);
@@ -301,9 +301,9 @@ test('import and clear never follow aliases or overwrite files, and reject fake 
   writeFileSync(join(folder, 'note.txt'), 'keep');
   mkdirSync(join(folder, 'nested.ttf'));
   writeFileSync(join(folder, 'nested.ttf', 'nested.ttf'), good);
-  assert.deepEqual((await clearUserFonts()).removed, ['real.TTF']);
+  assert.deepEqual((await clearUserFonts()).removed, ['other.ttf', 'private.ttf', 'real.TTF']);
   assert.ok(lstatSync(join(folder, 'taken.ttf')).isSymbolicLink());
-  assert.equal(readFileSync(join(folder, 'other.ttf'), 'utf8'), 'non-font data');
+  assert.ok(!existsSync(join(folder, 'other.ttf')));
   assert.ok(existsSync(join(folder, 'note.txt')) && existsSync(join(folder, 'nested.ttf', 'nested.ttf')));
   symlinkSync(target, config);
   await assert.rejects(setUserFontsEnabled(false), /Unsafe/);
@@ -384,6 +384,8 @@ test('reload-fonts accepts only local control requests and reloads a warm Word r
   writeFileSync(join(folder, 'service.ttf'), syntheticFont(family, family, [120]));
   assert.ok((await availableSystemFonts()).includes(family));
   await writeUserFontsConfig({enabled: false});
+  assert.ok(!(await availableSystemFonts()).includes(family));
+  const generation = syncFontGeneration();
   const server = localServer({port: 0});
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -403,8 +405,9 @@ test('reload-fonts accepts only local control requests and reloads a warm Word r
   assert.equal(await post({}, {Origin: 'https://outside.invalid'}), 403);
   assert.equal(await post({}, {Host: 'outside.invalid'}), 403);
   assert.equal(await post({enabled: true}), 400);
-  assert.ok((await availableSystemFonts()).includes(family));
+  assert.equal(syncFontGeneration(), generation);
   assert.equal(await post({}), 200);
+  assert.notEqual(syncFontGeneration(), generation);
   assert.ok(!(await availableSystemFonts()).includes(family));
 });
 

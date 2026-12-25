@@ -247,6 +247,7 @@ struct NumberingFormatEditor: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .minimumScaleFactor(0.88)
+                            .help(metadata)
                     }
                     Spacer(minLength: 4)
                     if let originalFormat = model.originalFormat {
@@ -264,7 +265,7 @@ struct NumberingFormatEditor: View {
                                     .strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
                             }
                             .textSelection(.enabled)
-                            .help(t("原格式"))
+                            .help(t("原格式") + " · " + originalFormat)
                     }
                 }
             }

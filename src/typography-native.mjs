@@ -1,5 +1,5 @@
-import {editCharacters,inspectOle,nativeLatex,replaceOleLatex,symbolOperatorPosition,wrapNative} from './native.mjs';
-import {EQP_SPACING_KEYS,EQP_SIZE_KEYS} from './eqp.mjs';
+import {editCharacters,inspectOle,nativePreservingLatex,replaceOleLatex,symbolOperatorPosition,wrapNative} from './native.mjs';
+import {EQP_SPACING_KEYS,EQP_SIZE_KEYS,eqpDimensionIndex} from './eqp.mjs';
 import {defaultTextEncoding,portableTextFonts,validTypographyFontName} from './native-text-fonts.mjs';
 
 const UNIT_NAMES=Object.freeze(['in','cm','pt','pc','%']);
@@ -170,10 +170,11 @@ function extendedDimensionPatch(value,kind,id){
  return [UNIT_NAMES.indexOf(value.unit),...[...raw].map(c=>c==='.'?10:c==='-'?11:Number(c))];
 }
 function applyDimensions(edits,values,{offset=0,count,kind}){
- object(edits,kind+' dimension patches');let changed=false;
+ object(edits,kind+' dimension patches');let changed=false;const seen=new Set();
  for(const [key,edit]of Object.entries(edits)){
-  if(!/^(?:0|[1-9]\d*)$/.test(key)||Number(key)>=count)throw Error('Invalid native dimension index');
-  const id=Number(key),index=id+offset;
+  const id=eqpDimensionIndex(key,kind),index=id+offset;
+  if(id<0||id>=count||seen.has(id))throw Error('Invalid native dimension index');
+  seen.add(id);
   if(!values[index])throw Error('Source does not define this native dimension; no defaults were inserted');
   const current=preservedDimension(values[index]);if(current.unsupported)throw Error('Cannot edit an opaque native dimension; source unchanged');
   const next=extendedDimensionPatch(edit,kind,id);
@@ -360,7 +361,7 @@ function patchPreferences(ole,patch,{inspected,rebuildFrom,source}={}){
  if(patch.extraSizes!==undefined)sizeChanged=applyDimensions(patch.extraSizes,sizes,{offset:5,count:3,kind:'extra'})||sizeChanged;
  if(patch.spaces!==undefined)spaceChanged=applyDimensions(patch.spaces,spaces,{count:30,kind:'space'});
  if(!styleChanged&&!sizeChanged&&!spaceChanged)return {ole:Buffer.from(ole),native:s.native};
- nativeLatex(s.parsed);
+ nativePreservingLatex(s.parsed);
  const fonts=migrateFontDefinitions(s,styles,newFonts,fontEdits);
  const sizeBytes=sizeChanged?encodeDimensions(sizes,s.sizes):s.raw.subarray(s.sizes.start,s.sizes.end);
  const spaceBytes=spaceChanged?encodeDimensions(spaces,s.spaces):s.raw.subarray(s.spaces.start,s.spaces.end);

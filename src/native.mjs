@@ -1,8 +1,10 @@
 import CFB from 'cfb';
+import {normalizeLatex} from './latex-normalize.mjs';
+import {cmykToHex} from './public-latex.mjs';
 import {createHash} from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {integralMacroName,integralMacroVariation,integralGlyphs,integralLoopPosition} from './integral-templates.mjs';
-import {euclidZeroWidth,isEuclidZeroWidth,legacyGlyph,mtExtraPosition} from './legacy-glyphs.mjs';
+import {euclidZeroWidth,isEuclidZeroWidth,legacyGlyph,mathFontPosition,mtExtraPosition} from './legacy-glyphs.mjs';
 import {writeCompoundStorage} from './compound-storage.mjs';
 import {patchTypography} from './typography-native.mjs';
 import {defaultTextEncoding,eastAsianRunFont,eastAsianTextFont,extendedTextFont,isLegacyTextFont,textFontFallbacks} from './native-text-fonts.mjs';
@@ -215,6 +217,7 @@ export function wrapNative(native, sourceOle) {
 // errata (big-operator limit bits and slot order) are anchored to actual MathType
 // toolbar records; see evidence/mtef-extended-validation.json.
 const glyphs = {
+ nsubset:'⊄',vardiamondsuit:'♦',varheartsuit:'♥',
  centerdot:'\ue98f',
  alpha:'α',beta:'β',gamma:'γ',delta:'δ',epsilon:'ϵ',varepsilon:'ε',zeta:'ζ',eta:'η',theta:'θ',vartheta:'ϑ',iota:'ι',kappa:'κ',varkappa:'ϰ',lambda:'λ',mu:'μ',nu:'ν',xi:'ξ',omicron:'ο',pi:'π',varpi:'ϖ',rho:'ρ',varrho:'ϱ',sigma:'σ',varsigma:'ς',tau:'τ',upsilon:'υ',phi:'ϕ',varphi:'φ',chi:'χ',psi:'ψ',omega:'ω',
  Gamma:'Γ',Delta:'Δ',Theta:'Θ',Lambda:'Λ',Xi:'Ξ',Pi:'Π',Sigma:'Σ',Upsilon:'Υ',Phi:'Φ',Psi:'Ψ',Omega:'Ω',
@@ -224,7 +227,7 @@ const originalNativeGlyphs=new Set(Object.values(glyphs));
 Object.assign(glyphs,{
  leqq:'≦',geqq:'≧',leqslant:'⩽',geqslant:'⩾',nleq:'≰',ngeq:'≱',nless:'≮',ngtr:'≯',lesssim:'≲',gtrsim:'≳',lessapprox:'⪅',gtrapprox:'⪆',lessgtr:'≶',gtrless:'≷',lesseqgtr:'⋚',gtreqless:'⋛',prec:'≺',succ:'≻',preceq:'≼',succeq:'≽',precsim:'≾',succsim:'≿',doteq:'≐',doteqdot:'≑',fallingdotseq:'≒',risingdotseq:'≓',triangleq:'≜',coloneqq:'≔',eqqcolon:'≕',bumpeq:'≏',Bumpeq:'≎',asymp:'≍',cong:'≅',ncong:'≇',nsim:'≁',simeq:'≃',nparallel:'∦',mid:'∣',nmid:'∤',models:'⊨',vdash:'⊢',dashv:'⊣',Vdash:'⊩',Vvdash:'⊪',nvdash:'⊬',nvDash:'⊭',Subset:'⋐',Supset:'⋑',sqsubset:'⊏',sqsupset:'⊐',sqsubseteq:'⊑',sqsupseteq:'⊒',nsubseteq:'⊈',nsupseteq:'⊉',subsetneq:'⊊',supsetneq:'⊋',uplus:'⊎',sqcap:'⊓',sqcup:'⊔',amalg:'⨿',wr:'≀',diamond:'⋄',bigtriangleup:'△',bigtriangledown:'▽',triangleleft:'◁',triangleright:'▷',lhd:'⊲',rhd:'⊳',unlhd:'⊴',unrhd:'⊵',boxplus:'⊞',boxminus:'⊟',boxtimes:'⊠',boxdot:'⊡',ominus:'⊖',oslash:'⊘',dagger:'†',ddagger:'‡',aleph:'ℵ',beth:'ℶ',gimel:'ℷ',daleth:'ℸ',wp:'℘',hslash:'ℏ',imath:'ı',jmath:'ȷ',mho:'℧',top:'⊤',bot:'⊥',surd:'√',checkmark:'✓',vartriangle:'△',blacktriangle:'▲',blacktriangledown:'▼',blacksquare:'■',lozenge:'◊',blacklozenge:'◆',clubsuit:'♣',diamondsuit:'♢',heartsuit:'♡',spadesuit:'♠',longrightarrow:'⟶',longleftarrow:'⟵',longleftrightarrow:'⟷',Longrightarrow:'⟹',Longleftarrow:'⟸',Longleftrightarrow:'⟺',longmapsto:'⟼',hookrightarrow:'↪',hookleftarrow:'↩',leftharpoonup:'↼',leftharpoondown:'↽',rightharpoonup:'⇀',rightharpoondown:'⇁',rightleftharpoons:'⇌',leftrightharpoons:'⇋',nearrow:'↗',searrow:'↘',swarrow:'↙',nwarrow:'↖',Uparrow:'⇑',Downarrow:'⇓',Updownarrow:'⇕',leadsto:'⇝',rightsquigarrow:'⇝',rightleftarrows:'⇄',leftrightarrows:'⇆',twoheadrightarrow:'↠',twoheadleftarrow:'↞',lbrack:'[',rbrack:']'
 });
-Object.assign(glyphs,{lBrack:'⟦',rBrack:'⟧',llbracket:'⟦',rrbracket:'⟧',backprime:'‵',frown:'⌢',smile:'⌣'});
+Object.assign(glyphs,{iddots:'⋰',measuredangle:'∡',sphericalangle:'∢',bigcirc:'○',nsupset:'⊅',wedgeq:'≙',digamma:'ϝ',Digamma:'Ϝ',lBrack:'⟦',rBrack:'⟧',llbracket:'⟦',rrbracket:'⟧',backprime:'‵',frown:'⌢',smile:'⌣'});
 export const supportedGlyphs=Object.freeze({...glyphs});
 const nativeMathGlyphs=new Set(['∬','∭','∐','∮','∯','∰','∲','∳',...Object.values(glyphs).filter(c=>!originalNativeGlyphs.has(c)&&c.charCodeAt(0)>127)]);
 const nativeGreekGlyphs=new Set(['ϰ','ϱ','ϵ']);
@@ -263,6 +266,7 @@ const reverseSpaces = {'\u2009':'\\,','\u2005':'\\:','\u2004':'\\;','\u2003':'\\
 // escaped space to EF03. EF01 is zero width, not a negative TeX kern.
 const spaceCodes=new Map([['thinspace',0xef02],[':',0xef03],[';',0xef04],['quad',0xef05],['qquad',0xef06],[',',0xef08]]);
 const spaceLatex=new Map([...spaceCodes].map(([name,code])=>[code,'\\'+name+(name.length>1?' ':'')]));
+for(const id of [1,7])spaceLatex.set(0xef00+id,'\\mtspace{'+id+'}');
 const fencePairs = [['⟨','⟩'],['(',')'],['{','}'],['[',']'],['|','|'],['‖','‖'],['⌊','⌋'],['⌈','⌉'],['⟦','⟧']];
 // MathType's expanding CHAR records use side-specific MTCode from the 7.8
 // template definitions. The LaTeX delimiters above describe their appearance.
@@ -287,13 +291,13 @@ function compoundIntegralGlyphs(command){
 const preservedMacro=(command,...args)=>'\\'+command+args.map(value=>`{${value===''?'{}':value}}`).join('');
 const embellishmentMacro=id=>'mtemb'+(id-2<26?String.fromCharCode(65+id-2):'A'+String.fromCharCode(65+id-28));
 const embellishmentMacroIds=new Map(Array.from({length:36},(_,i)=>[embellishmentMacro(i+2),i+2]));
-const pileRelations=new Set(['=','<','>','≤','≥','≠','≈','≡','∼']);
+const pileRelations=new Set([...'=<>≤≥≠≈≡∼≃≅≇≁≍≦≧⩽⩾≪≫≰≱≮≯≲≳⪅⪆≶≷⋚⋛≺≻≼≽≾≿≐≑≒≓≜≙≔≕≏≎∝∈∉∋⊂⊃⊆⊇⊄⊅⊈⊉⊊⊋⊏⊐⊑⊒⊥∣∤∥∦⊨⊢⊣⊩⊪⊬⊭→←↔⇒⇐⇔↦↪↩⇌⇋⇄⇆⟶⟵⟷⟹⟸⟺⟼⇝↠↞↑↓↕⇑⇓⇕']);
 const isPileRelation=record=>record.type===2&&pileRelations.has(String.fromCharCode(record.code));
 
 /** A deliberately bounded LaTeX grammar. Unsupported commands are errors, never
  * ignored. It accepts the common MathLive output families used by the editor. */
 export function latexAst(input) {
-  return parseLatex(input);
+  return parseLatex(normalizeLatex(input));
 }
 
 function parseLatex(input,compareInk=false) {
@@ -395,6 +399,16 @@ function parseLatex(input,compareInk=false) {
         if(!validFamily(font)||!/^[0-3]$/.test(bits))throw Error('Invalid MathType font family or style bits');
         return {kind:'style',style:{font,bits:Number(bits)},body:group()};
       }
+      if(command==='mtcmyk'){
+        const channels=Array.from({length:4},()=>textGroup(true));
+        if(!channels.every(value=>/^\d{1,4}$/.test(value)&&Number(value)<=1000))throw Error('CMYK components must be integers in 0..1000');
+        return {kind:'color',color:channels.map(Number),body:group()};
+      }
+      if(command==='mtspace'){
+        const id=textGroup(true);
+        if(!/^[17]$/.test(id))throw Error('Invalid native space');
+        return {kind:'space',code:0xef00+Number(id)};
+      }
       if(command==='textcolor'){
         const color=textGroup();if(!/^#[0-9a-f]{6}$/i.test(color))throw Error('Color must be a six-digit RGB value');
         return {kind:'color',color:color.toLowerCase(),body:group()};
@@ -424,10 +438,20 @@ function parseLatex(input,compareInk=false) {
         const above=group(),below=group();if(!(variation&4)&&!emptyNode(above)||!(variation&8)&&!emptyNode(below))throw Error('Hidden double-arrow annotation contains data');
         return {kind:'arrow',command,variation,above,below};
       }
+      if(command==='mtpartition'){
+        const rows=textGroup(true),cols=textGroup(true),value=group();
+        let matrix=value;
+        while(matrix.kind==='seq'&&matrix.items.length===1)matrix=matrix.items[0];
+        if(matrix.kind!=='matrix'||['aligned','gathered','cases'].includes(matrix.env)||
+           !/^[0-3]+$/.test(rows)||!/^[0-3]+$/.test(cols)||rows.length!==matrix.rows.length+1||cols.length!==matrix.cols+1)
+          throw Error('Invalid native matrix partition');
+        matrix.rowRules=[...rows].map(Number);matrix.colRules=[...cols].map(Number);
+        return value;
+      }
       if(command==='mtmatrix'){
         const hjust=Number(textGroup()),vjust=Number(textGroup()),valign=Number(textGroup()),value=group();let matrix=value;
         while(matrix.kind==='fence'||matrix.kind==='seq'&&matrix.items.length===1)matrix=matrix.kind==='fence'?matrix.body:matrix.items[0];
-        if(matrix.kind!=='matrix'||['aligned','gathered'].includes(matrix.env)||!Number.isInteger(hjust)||!Number.isInteger(vjust)||!Number.isInteger(valign)||![0,1,2].includes(hjust&127)||![1].includes(vjust&127)||hjust<0||hjust>130||vjust<0||vjust>129||![0,1,2,3,4].includes(valign))throw Error('Native matrix settings require one matrix, optionally wrapped in fences');
+        if(matrix.kind!=='matrix'||['aligned','gathered'].includes(matrix.env)||!Number.isInteger(hjust)||!Number.isInteger(vjust)||!Number.isInteger(valign)||![0,1,2].includes(hjust&127)||![0,1,2].includes(vjust&127)||hjust<0||hjust>130||vjust<0||vjust>130||![0,1,2,3,4].includes(valign))throw Error('Native matrix settings require one matrix, optionally wrapped in fences');
         Object.assign(matrix,{hjust,vjust,valign});return value;
       }
       if(command==='mtfrac'){const variation=Number(textGroup());if(![0,1,2,3,6].includes(variation))throw Error('Unknown native fraction variation');return {kind:'fraction',variation,small:!!(variation&1),num:group(),den:group()};}
@@ -481,7 +505,7 @@ function parseLatex(input,compareInk=false) {
         return seqNode([...letters].map(value=>{if(!scriptLetters[value])throw Error(`Script letter ${value} has no supported native character`);return {kind:'char',value:scriptLetters[value]};}));
       }
       if(command==='text'||command==='textrm')return {kind:'text',value:textGroup()};
-      if(['mathrm','mathbf','mathit','boldsymbol','mathsf','mathtt'].includes(command))return {kind:'style',style:command,body:group()};
+      if(['mathrm','mathbf','mathit','boldsymbol','bm','mathsf','mathtt'].includes(command))return {kind:'style',style:command==='bm'?'boldsymbol':command,body:group()};
       if(command==='operatorname'){
         const limits=text[p]==='*';if(limits)p++;
         // MathLive serializes the roman operator name with a \mathrm wrapper.
@@ -528,11 +552,14 @@ function parseLatex(input,compareInk=false) {
       break;
     }
     if(n.kind==='bigop')return {...n,sub,sup,limits};
-    if(n.allowSideScripts&&(limits===false||limits===undefined&&!sub&&!sup)){
+    if(n.kind==='limit'&&(limits===false||n.allowSideScripts&&limits===undefined&&!sub&&!sup)){
       n={kind:'function',value:n.value};limits=undefined;
     }
     if(n.kind==='limit'||n.kind==='limitbox'||n.kind==='hbrace')return {...n,sub:sub??n.sub,sup:sup??n.sup,limits};
-    if(n.kind==='seq'&&n.items.length===0&&(sub||sup)){const base=atom();return {kind:'script',base,sub,sup,pre:true};}
+    if(n.kind==='seq'&&n.items.length===0&&(sub||sup)){
+      const atEnd=p===text.length||/[}&\]]/.test(text[p])||/^\\(?:\\|end\b|m?right\b)/.test(text.slice(p));
+      return {kind:'script',base:atEnd?n:atom(),sub,sup,pre:!atEnd};
+    }
     if(limits!==undefined)throw Error('Limits placement is supported on large operators only');
     return sub||sup?{kind:'script',base:n,sub,sup}:n;
   }
@@ -588,7 +615,7 @@ function parseLatex(input,compareInk=false) {
         if(spacing!==undefined)rowSpacing[rows.length]=spacing;
         rows.push([seqNode(bindOperators(items))]);items=[];continue;
       }
-      if(text[p]==='}')throw Error('Unexpected closing group');items.push(postfix(atom()));
+      if(text[p]==='}')throw Error('Unexpected closing group');items.push(postfix(!items.length&&/[_^]/.test(text[p])?seqNode([]):atom()));
     }
     depth--;if(!closed)throw Error('Unclosed group');if(opts.fence&&!/^\\(?:mright|right)(?![A-Za-z])/.test(text.slice(p)))throw Error('Unclosed fence');
     if(rows.length){rows.push([seqNode(bindOperators(items))]);if(rows.length>31)throw Error('Multiline equations support at most 31 rows');return seqNode([{kind:'matrix',env:'gathered',rows,cols:1,rowSpacing}]);}
@@ -734,8 +761,8 @@ function sourceContext(parsed,implicitStixBindings,operators=sourceOperatorBindi
   const fullPointSize=nativePointSize(parsed.records.find(n=>n.type===18)?.sizes?.[0])??12;
   const encodings=parsed.records.filter(n=>n.type===19).map(n=>n.name),colors=parsed.records.filter(n=>n.type===16).map(n=>n.components);
   return {fonts,styles,preferenceStyles,extras,fullPointSize,implicitStixBindings,badText,operatorGlyphs:operators.bindings,legacyOperatorSizes:operators.legacySizes,color(color){
-    const components=[1,3,5].map(i=>Math.round(parseInt(color.slice(i,i+2),16)*1000/255));let index=colors.findIndex(c=>JSON.stringify(c)===JSON.stringify(components));
-    if(index<0){index=colors.length;colors.push(components);extras.push(cat([16,0],...components.map(u16)));}return index+1;
+    const components=Array.isArray(color)?color:[1,3,5].map(i=>Math.round(parseInt(color.slice(i,i+2),16)*1000/255));let index=colors.findIndex(c=>JSON.stringify(c)===JSON.stringify(components));
+    if(index<0){index=colors.length;colors.push(components);extras.push(cat([16,components.length===4?1:0],...components.map(u16)));}return index+1;
   },textTypeface(value,eastAsianFont=eastAsianTextFont(value)){
     if(eastAsianFont&&preferenceStyles[11]?.font)return 12;
     const text=fonts[preferenceStyles[0]?.font-1];
@@ -803,6 +830,10 @@ function authoredTypeface(ctx,value,style){
 // Original Symbol encoder (MathType 7.8 at 0x944a60): U+2217 and U+2032
 // use 0x2A and 0xA2. Fixed square brackets use their ASCII positions.
 const symbolOperatorPositions = {0x2217:0x2a,0x2032:0xa2,0x005b:0x5b,0x005d:0x5d,0x222b:0xf2,0x2329:0xe1,0x232a:0xf1};
+for(const ch of '⊄″♦♥'){
+ const code=ch.charCodeAt(0);
+ symbolOperatorPositions[code]=mathFontPosition('Symbol',code);
+}
 export function symbolOperatorPosition(code){return symbolOperatorPositions[code];}
 function integralDecorations(variation,ctx,glyphSize){
  // The Windows writer emits one size change for the entire decoration.
@@ -968,7 +999,6 @@ function emit(n,ctx,style){
     return tmpl(op.selector,[...slots,[glyphSize],...glyphRecords],variation,source?.templateOptions);
   }
   if(n.kind==='limit'){
-    if(n.limits===false)throw Error('Inline placement on named limit operators is unsupported');
     return tmpl(23,[slot({kind:'function',value:n.value},ctx),slot(n.sub,ctx,scriptSize(ctx),style),slot(n.sup,ctx,scriptSize(ctx),style)],(n.sub?0x10:0)|(n.sup?0x20:0));
   }
   if(n.kind==='limitbox'){
@@ -1003,10 +1033,12 @@ function emit(n,ctx,style){
   if(n.kind==='strike')return tmpl(36,[slot(n.body,ctx,undefined,style)],n.variation);
   if(n.kind==='braket')return tmpl(30,[slot(n.left,ctx,undefined,style),slot(n.right,ctx,undefined,style),...(n.left?[charRecord('〈',{typeface:22})]:[]),charRecord('\uec07',{typeface:22}),...(n.right?[charRecord('〉',{typeface:22})]:[])],(n.left?1:0)|(n.right?2:0));
   if(n.kind==='arrow'){
+    const annotations=(!emptyNode(n.above)||n.below===undefined?4:0)|(n.below!==undefined?8:0);
+    if(n.command==='xrightleftharpoons')n={...n,command:'mtdoublearrow',variation:2|annotations};
     if(n.command==='mtdoublearrow'){const harpoon=(n.variation&3)===2;return tmpl(14,[slot(n.above,ctx,scriptSize(ctx),style),slot(n.below,ctx,scriptSize(ctx),style),charRecord(harpoon?'⇀':'→',{typeface:22}),charRecord(harpoon?'↽':'←',{typeface:22})],n.variation);}
     const left=n.command==='xleftarrow',both=n.command==='xleftrightarrow',double=n.command.includes('harpoons');
     if(double)throw Error('Asymmetric double-arrow templates require exact native construction');
-    const variation=(left?0x10:both?0x30:0x20)|(!emptyNode(n.above)?4:0)|(!emptyNode(n.below)?8:0);
+    const variation=(left?0x10:both?0x30:0x20)|annotations;
     return tmpl(14,[slot(n.above,ctx,scriptSize(ctx),style),slot(n.below,ctx,scriptSize(ctx),style),charRecord(left?'←':both?'↔':'→',{typeface:22})],variation);
   }
   if(n.kind==='widevector'){
@@ -1143,13 +1175,18 @@ export function nativeRuler(parsed){
  return (owner?.ruler?.tabs||[]).map(({position,type})=>({position,type}));
 }
 export function readRuler(ole){return nativeRuler(inspectOle(ole).parsed);}
-export function patchRuler(ole,tabs){
+// null is a no-op. An empty array can still mean clearing an existing ruler.
+export function rulerChange(parsed,tabs){
  if(!Array.isArray(tabs)||tabs.length>255)throw Error('Invalid ruler tab list');
  const values=tabs.map(t=>{if(!Number.isInteger(t.position)||t.position<0||t.position>32767||!Number.isInteger(t.type)||t.type<0||t.type>4)throw Error('Invalid ruler tab position or type');return {position:t.position,type:t.type};}).sort((a,b)=>a.position-b.position);
  if(values.some((t,i)=>i&&t.position===values[i-1].position))throw Error('Ruler tab positions must be unique');
+ return JSON.stringify(nativeRuler(parsed))===JSON.stringify(values)?null:values;
+}
+export function patchRuler(ole,tabs){
  const {data,header,parsed}=inspectOle(ole),owner=parsed.records.find(n=>n.type===1||n.type===4);
+ const values=rulerChange(parsed,tabs);
  if(!owner)throw Error('Formula has no root line or pile for a ruler');
- if(JSON.stringify(nativeRuler(parsed))===JSON.stringify(values))return Buffer.from(ole);
+ if(values===null)return Buffer.from(ole);
  nativeLatex(parsed);
  const ruler=values.length?cat([7,values.length],...values.map(t=>cat([t.type],u16(t.position)))):Buffer.alloc(0);
  // Keep every unrelated native byte, including SIZE, local font, color,
@@ -1214,6 +1251,7 @@ export function replaceOleLatex(sourceOle,latex,prepareSource){
   }
   // Compare with the original preferences. MathLive normalizes whitespace
   // around & and dimensions even when the user only changes typography.
+  if(latex!==current)latex=normalizeLatex(latex);
   const comparison=latex!==current&&compareFormulaBodies(original.parsed,current,latex);
   if(latex===current||comparison?.equivalent){
     return prepareSource?prepareSource(sourceOle,{inspected:original}):Buffer.from(sourceOle);
@@ -1432,7 +1470,7 @@ function displayRecords(parsed,mode,{allowUnknownExtensions=false}={}){
         continue;
       }
       if(n.type>=100)continue;
-      if(mode!=='copy'&&n.nudge?.some(Boolean))layoutError('Nudged positions cannot be faithfully represented',n.type);
+      if(mode==='edit'&&n.nudge?.some(Boolean))layoutError('Nudged positions cannot be faithfully represented',n.type);
       if(n.type===2){
         if((n.options&0x14)===0x14)previewError('Character has conflicting 8-bit and 16-bit font positions',{recordType:2});
         if(n.options&0xc0)previewError('Unparsed/bad input character styling is unsupported',{recordType:2});
@@ -1481,6 +1519,7 @@ function glyphLatex(n,selected=false){
   if(c==='\t'&&n.typeface===23&&n.fontPosition===9)return '\\eltab ';
   if(reverseSpaces[c])return reverseSpaces[c];
   if(c==='−')return '-';
+  if(c==='″')return c;
   if(reverseGlyphs[c])return reverseGlyphs[c];
   const script=scriptByGlyph.get(c);
   if(script)return `\\mathcal{${script}}`;
@@ -1497,8 +1536,10 @@ function decodedFonts(parsed){
   walk(parsed.records);return {fonts,styles,preferences,encodings};
 }
 export function nativeRgbColor(n){
-  if(n.options&~6)return nativeError('Unsupported native COLOR_DEF flags or CMYK color','native-unsupported',{recordType:16});
-  if(n.components.some(v=>v>1000))return nativeError('Invalid native RGB color component','native-unsupported',{recordType:16});
+  if(n.options&~7)return nativeError('Unsupported native COLOR_DEF flags','native-unsupported',{recordType:16});
+  const cmyk=n.options&1;
+  if(n.components.length!==(cmyk?4:3)||n.components.some(v=>!Number.isInteger(v)||v<0||v>1000))return nativeError('Invalid native '+(cmyk?'CMYK':'RGB')+' color component','native-unsupported',{recordType:16});
+  if(cmyk)return cmykToHex(n.components);
   return '#'+n.components.map(v=>Math.round(v*255/1000).toString(16).padStart(2,'0')).join('');
 }
 function decoderContext(parsed){
@@ -1506,7 +1547,7 @@ function decoderContext(parsed){
   // COLOR_DEF must remain selectable and clearable after reopening.
   const fonts=decodedFonts(parsed),colors=[''],charColors=new Map(),recordColors=new Map();let color=colors[0];
   function colorWalk(nodes){for(const n of nodes){
-    if(n.type===16)colors.push(nativeRgbColor(n));
+    if(n.type===16){const rgb=nativeRgbColor(n);colors.push(n.options&1&&!(rgb instanceof Error)?n.components:rgb);}
     else if(n.type===15){
       color=colors[n.color];
       if(color instanceof Error)throw color;
@@ -1518,7 +1559,7 @@ function decoderContext(parsed){
     if(n.children)colorWalk(n.children);
   }}colorWalk(parsed.records);
   const fullPointSize=nativePointSize(parsed.records.find(n=>n.type===18)?.sizes?.[0])??12;
-  return {...fonts,fullPointSize,charColors,recordColors,inheritedColor:colors[0],legacyAutomaticStix:parsed.legacyAutomaticStix,operatorGlyphs:sourceOperatorBindings(parsed).bindings};
+  return {...fonts,fullPointSize,charColors,recordColors,colors,inheritedColor:colors[0],legacyAutomaticStix:parsed.legacyAutomaticStix,operatorGlyphs:sourceOperatorBindings(parsed).bindings};
 }
 function stixBinding(node,ctx){
   if(ctx.legacyAutomaticStix||node.explicitSelection||node.typeface>=0||node.code===undefined||node.code===0xf700)return null;
@@ -1549,6 +1590,7 @@ function sourceStixBindings(parsed){
 }
 function editableColor(text,color,ctx){
   if(ctx.fontToken||color===undefined||color===ctx.inheritedColor)return text;
+  if(Array.isArray(color))return preservedMacro('mtcmyk',...color,text);
   return preservedMacro('textcolor',color||'#000000',text);
 }
 function structureColorContext(n,ctx){
@@ -1623,7 +1665,15 @@ function zeroWidthBase(previous){
   if(previous?.type===2&&previous.typeface!==23&&previous.typeface!==24)return '';
   return '\\textcolor{#000000}{\\rule{0em}{0em}}';
 }
+function nudged(n,latex,ctx,mark=false){
+  if(!ctx.fontToken||!n.nudge?.some(Boolean)||!latex)return latex;
+  const [dx,dy]=n.nudge;
+  return preservedMacro(mark?'elNudgeMark':'elNudge',dx,dy,latex);
+}
 function renderChar(n,ctx,previous){
+  return nudged(n,renderCharContent(n,ctx,previous),ctx);
+}
+function renderCharContent(n,ctx,previous){
   // The prime renderer supplies a separate colored glyph. Other marks use
   // a wrapper around the whole accent and cannot represent independent ink.
   const baseColor=ctx.charColors.get(n.start);
@@ -1633,7 +1683,7 @@ function renderChar(n,ctx,previous){
   if(n.typeface===23&&n.code===9&&n.fontPosition===9)return ctx.fontToken?'\\elTab{}':'\\eltab ';
   if(n.typeface===24){
     const space=spaceLatex.get(n.code);
-    if(!space||n.options)previewError('Unsupported native space');
+    if(!space||(n.options&~8))previewError('Unsupported native space');
     if(ctx.nativeSpace)return ctx.nativeSpace(n);
     return ctx.fontToken&&n.code===0xef08?ctx.fontToken(n,space):space;
   }
@@ -1681,6 +1731,7 @@ function renderChar(n,ctx,previous){
       // MathLive normalizes apostrophes into superscript atoms. The preserved
       // macro keeps the original attachment distinct from an explicit script.
       text=ctx.fontToken?(ctx.prime?ctx.prime(n,e,text,primes):text+"'".repeat(primes)):preservedMacro(embellishmentMacro(e.embellishment),text);
+      text=nudged(e,text,ctx,true);
       continue;
     }
     if(!ctx.fontToken&&[7,14,15,16,19,20,21,22,23,25,26,27,28,29,30,31,32,33,34,35,36,37].includes(e.embellishment)){text=preservedMacro(embellishmentMacro(e.embellishment),text);continue;}
@@ -1694,6 +1745,7 @@ function renderChar(n,ctx,previous){
     else if(command)text=`\\${command}{${text}}`;
     else previewError(`Unknown embellishment ${e.embellishment}`);
     if(ctx.embellishment)text=ctx.embellishment(e,text,ctx);
+    text=nudged(e,text,ctx,true);
   }}
   return editableColor(text,baseColor,ctx);
 }
@@ -1741,9 +1793,9 @@ function renderTemplateContents(n,ctx){
   if(n.templateOptions&&!([0,1,2,3,4,5,6,7,8,9].includes(selector)&&[1,2].includes(n.templateOptions))&&!(selector===15&&n.templateOptions===1))previewError('Unknown template options');
   const value=(s,context=ctx)=>s?.type===1?renderLine(s,context):s?renderNodes([s],context):'';
   const scriptContext=ctx.fontToken||ctx.nonDisplayMath?ctx:{...ctx,nonDisplayMath:true};
-  const scriptValue=s=>value(s,scriptContext);
+  const scriptValue=s=>[27,28,29].includes(selector)?nudged(n,value(s,scriptContext),ctx):value(s,scriptContext);
   if(selector<=9){
-    if(n.templateOptions&&!ctx.fontToken&&!ctx.copying)throw nativeError('Native fence alignment cannot be faithfully represented','native-layout',{recordType:3,templateSelector:selector,templateVariation:variation});
+    if(n.templateOptions&&!ctx.fontToken&&!ctx.copying&&!ctx.preserving)throw nativeError('Native fence alignment cannot be faithfully represented','native-layout',{recordType:3,templateSelector:selector,templateVariation:variation});
     let left,right;
     if(selector===9){if(variation&~0x33)previewError('Unknown interval variation');const d=['(',')','[',']'];left=d[variation&3];right=d[variation>>4&3];}
     else {if(variation&~3||!variation)previewError('Unknown fence variation');const pair=fencePairs[selector];if(!pair)previewError('White/open bracket template is unsupported');left=variation&1?pair[0]:'.';right=variation&2?pair[1]:'.';}
@@ -1880,7 +1932,7 @@ function renderTemplateContents(n,ctx){
   }
   if(selector===35){if(variation)previewError('Unknown joint-status variation');const {slots,decor}=slotsFor(n,1,{chars:1});if(decor[0].code!==0xee0d||decor[0].typeface!==22)previewError('Unknown joint-status decoration');return preservedMacro(ctx.fontToken?'elJstat':'mtjstat',value(slots[0]));}
   if(selector===36){if(![1,2,4,6].includes(variation))previewError('Unknown strike variation');const {slots}=slotsFor(n,1);return variation===1&&ctx.fontToken?`\\enclose{horizontalstrike}{${value(slots[0])}}`:`\\${{1:'sout',2:'cancel',4:'bcancel',6:'xcancel'}[variation]}{${value(slots[0])}}`;}
-  if(selector===37){if(![0xa,0xc,0x12,0x14,0x1e,0x1f].includes(variation))previewError('Unknown box variation');const {slots}=slotsFor(n,1),notation=variation===0x1e?'box':variation===0x1f?'roundedbox':[[2,'left'],[4,'right'],[8,'top'],[16,'bottom']].filter(([bit])=>variation&bit).map(([,name])=>name).join(' ');return variation===0x1e?`\\boxed{${value(slots[0])}}`:`\\enclose{${notation}}{${value(slots[0])}}`;}
+  if(selector===37){if(!variation||variation>31||(variation&1)&&variation!==31)previewError('Unknown box variation');const {slots}=slotsFor(n,1),notation=variation===0x1e?'box':variation===0x1f?'roundedbox':[[2,'left'],[4,'right'],[8,'top'],[16,'bottom']].filter(([bit])=>variation&bit).map(([,name])=>name).join(' ');return variation===0x1e?`\\boxed{${value(slots[0])}}`:`\\enclose{${notation}}{${value(slots[0])}}`;}
   previewError(`Preview of template ${selector}/${variation} is not supported`);
 }
 function rulerParts(latex,ctx){return latex.split(ctx.fontToken?'\\elTab{}':'\\eltab ');}
@@ -1913,7 +1965,7 @@ function rulerLatex(latex,ctx){
 function renderLine(n,ctx){
   const local={...ctx,currentRuler:n.ruler??ctx.currentRuler};
   const latex=renderNodes(n.children,local);
-  return ctx.line?ctx.line(n,latex,local):rulerLatex(latex,local);
+  return nudged(n,ctx.line?ctx.line(n,latex,local):rulerLatex(latex,local),ctx);
 }
 function trailingFunctionPrimes(node,ctx){
   if(!node.children?.length)return null;
@@ -1972,6 +2024,20 @@ function renderNodes(nodes,ctx,{top=false}={}){
   for(let i=0;i<nodes.length;i++){
     const n=nodes[i],previous=lastVisible;
     if(n.type>=1&&n.type<=5)lastVisible=n;
+    // Preserve a contiguous CMYK run as one native COLOR/reset pair.
+    // A switch that spans slots is still resolved per glyph below.
+    if(!ctx.fontToken&&n.type===15&&Array.isArray(ctx.colors[n.color])){
+      let end=i+1,first,last;
+      while(end<nodes.length&&nodes[end].type!==15){
+        const item=nodes[end++];
+        if(item.type>=1&&item.type<=5){first??=item;last=item;}
+      }
+      if(first&&!(first.type===3&&[27,28,29].includes(first.selector))&&ctx.colors[nodes[end]?.color]===ctx.inheritedColor){
+        const color=ctx.colors[n.color],body=renderNodes(nodes.slice(i+1,end),{...ctx,inheritedColor:color});
+        out.push(editableColor(body,color,ctx));lastVisible=last;lastScriptCombined=false;i=end;
+        continue;
+      }
+    }
     if(n.type===1)out.push(renderLine(n,ctx));
     else if(n.type===2){
       const command=!ctx.fontToken&&localCommand(n);
@@ -2043,33 +2109,57 @@ function renderNodes(nodes,ctx,{top=false}={}){
         }
         characterStyle(n,ctx);
         if(/^[A-Za-z]+$/.test(name)){
-          let expression=['min','max'].includes(name)?`\\${name}\\nolimits `:functions.has(name)||['lim','limsup','liminf','sup','inf'].includes(name)?`\\${name} `:`\\operatorname{${name}}`;
+          let expression=['min','max','lim','limsup','liminf','sup','inf'].includes(name)?`\\${name}\\nolimits `:functions.has(name)?`\\${name} `:`\\operatorname{${name}}`;
           if(primes)for(const e of primes)expression=preservedMacro(embellishmentMacro(e.embellishment),expression);
           const color=ctx.charColors?.get(n.start);
           out.push(editableColor(expression,color,ctx));i=j-1;
         }else out.push(renderChar(n,ctx));
       }else out.push(renderChar(n,ctx,previous));
     }
-    else if(n.type===3){const script=[27,28,29].includes(n.selector)&&!n.variation,local=script?ctx:structureColorContext(n,ctx),latex=renderTemplate(n,local),rendered=ctx.template?ctx.template(n,latex,local):script?latex:editableColor(latex,local.inheritedColor,ctx),previousScript=previous?.type===3&&[27,28,29].includes(previous.selector)&&!previous.variation;
+    else if(n.type===3){
+      const isScript=[27,28,29].includes(n.selector),script=isScript&&!n.variation;
+      const local=script?ctx:structureColorContext(n,ctx),latex=renderTemplate(n,local);
+      // A shifted script still attaches to the preceding atom. Its offset
+      // belongs to the individual slots, never around the postfix syntax.
+      const template=ctx.template?ctx.template(n,latex,local):script?latex:editableColor(latex,local.inheritedColor,ctx);
+      const rendered=isScript?template:nudged(n,template,ctx);
+      const previousScript=previous?.type===3&&[27,28,29].includes(previous.selector)&&!previous.variation;
+      if(script&&!previous)out.push('{}');
       if(script&&previousScript){let base=out.pop()??'';if(!lastScriptCombined)base=(out.pop()??'{}')+base;out.push(`{${base}}${rendered}`);lastScriptCombined=true;}
       else if(script&&!ctx.fontToken&&previous?.type===3&&previous.selector>=15&&previous.selector<=20){out.push(`{${out.pop()}}${rendered}`);}
       else {out.push(rendered);lastScriptCombined=false;}
     }
     else if(n.type===5){
       const hjust=n.hjust&0x7f,vjust=n.vjust&0x7f;
-      if(!n.rows||!n.cols||n.rows>31||n.cols>31||!([0,1,2].includes(hjust))||vjust!==1||![0,1,2,3,4].includes(n.valign))previewError('Custom matrix alignment is unsupported',{recordType:5});
+      if(!n.rows||!n.cols||n.rows>31||n.cols>31||!([0,1,2].includes(hjust))||vjust>2||![0,1,2,3,4].includes(n.valign))previewError('Custom matrix alignment is unsupported',{recordType:5});
       const cells=n.children.filter(c=>c.type===1);if(cells.length!==n.rows*n.cols||n.children.some(c=>c.type!==1&&c.type!==7&&!isSizeRecord(c.type)&&!isDefinition(c.type)))previewError('Matrix cell count/structure is invalid',{recordType:5});
       const unpack=(bytes,count)=>Array.from({length:count+1},(_,i)=>(bytes[i>>2]>>((i&3)*2))&3),rowRules=unpack(n.rowPartitions,n.rows),colRules=unpack(n.colPartitions,n.cols);
-      if([...rowRules,...colRules].some(x=>x>1))previewError('Dashed/dotted matrix partition styles require native renderer',{recordType:5});
-      const local=structureColorContext(n,ctx),cellContext=ctx.fontToken?local:{...local,nonDisplayMath:true},partitioned=rowRules.some(Boolean)||colRules.some(Boolean),rows=[];for(let r=0;r<n.rows;r++)rows.push((rowRules[r]?'\\hline ':'')+cells.slice(r*n.cols,(r+1)*n.cols).map(c=>renderLine(c,cellContext)).join('&'));
-      const env=hjust===1&&!partitioned?'matrix':'array',align=hjust===0?'l':hjust===2?'r':'c',columns=env==='matrix'?'':`{${Array.from({length:n.cols},(_,c)=>(colRules[c]?'|':'')+align).join('')+(colRules[n.cols]?'|':'')}}`;
-      const latex=`\\begin{${env}}${columns}${rows.join('\\\\')}${rowRules[n.rows]?'\\\\\\hline ':''}\\end{${env}}`,rendered=(n.hjust|n.vjust)&0x80||n.valign!==1?`\\mtmatrix{${n.hjust}}{${n.vjust}}{${n.valign}}{${latex}}`:latex;out.push(ctx.matrix?ctx.matrix(n,latex,local):editableColor(rendered,local.inheritedColor,ctx));
+      const custom=[...rowRules,...colRules].some(x=>x>1);
+      const local=structureColorContext(n,ctx),cellContext=ctx.fontToken?local:{...local,nonDisplayMath:true};
+      // The editor gets ordinary solid rules plus the lossless native values.
+      // The renderer draws custom rules itself, including all four borders.
+      const drawRules=custom&&ctx.matrix;
+      const rowRule=i=>!drawRules&&rowRules[i]?'\\hline ':'',colRule=i=>!drawRules&&colRules[i]?'|':'';
+      const rows=[];
+      for(let r=0;r<n.rows;r++)rows.push(rowRule(r)+cells.slice(r*n.cols,(r+1)*n.cols).map(c=>renderLine(c,cellContext)).join('&'));
+      const env=hjust===1&&!rowRules.some(Boolean)&&!colRules.some(Boolean)?'matrix':'array',align=['l','c','r'][hjust];
+      const columns=env==='matrix'?'':'{'+Array.from({length:n.cols},(_,c)=>colRule(c)+align).join('')+colRule(n.cols)+'}';
+      const latex='\\begin{'+env+'}'+columns+rows.join('\\\\')+(rowRule(n.rows)?'\\\\\\hline ':'')+'\\end{'+env+'}';
+      if(ctx.matrix){
+        let rendered=ctx.matrix(n,latex,local);
+        if(custom||vjust!==1)rendered=preservedMacro('elMatrixRules',vjust,rowRules.join(''),colRules.join(''),rendered);
+        out.push(nudged(n,rendered,ctx));
+      }else{
+        const body=custom?preservedMacro('mtpartition',rowRules.join(''),colRules.join(''),latex):latex;
+        const rendered=custom||n.hjust&0x80||n.vjust!==1||n.valign!==1?preservedMacro('mtmatrix',n.hjust,n.vjust,n.valign,body):body;
+        out.push(editableColor(rendered,local.inheritedColor,ctx));
+      }
     }
     else if(n.type===4){
       if(![1,2,3,4].includes(n.halign)||![0,1,2,3,4].includes(n.valign)||n.children.some(c=>c.type!==1&&c.type!==7&&!isSizeRecord(c.type)&&!isDefinition(c.type)))previewError('Custom equation pile is unsupported',{recordType:4});
       const local={...structureColorContext(n,ctx),currentRuler:n.ruler||ctx.currentRuler};
       const lineRecords=n.children.filter(c=>c.type===1);
-      const editing=!ctx.fontToken&&!ctx.copying;
+      const editing=!ctx.fontToken&&!ctx.copying&&!ctx.preserving;
       if(editing&&n.ruler?.tabs.length)layoutError('A local pile ruler cannot be faithfully represented',7);
       if(editing&&lineRecords[0]?.lineSpacing)layoutError('Spacing before the first pile row cannot be faithfully represented',1);
       if(!lineRecords.length)continue;
@@ -2077,7 +2167,7 @@ function renderNodes(nodes,ctx,{top=false}={}){
         if(n.halign!==4){const latex=renderLine(c,local);if(ctx.fontToken)return latex;const parts=rulerParts(latex,local);if(editing&&parts.length>1)layoutError('Tab alignment in a local pile cannot be faithfully represented',7);hasAlignment||=parts.length>1;return parts.join('&');}
         const at=c.children.findIndex(isPileRelation);
         if(at<0)previewError('Relationally aligned pile has no supported relation');
-        return renderNodes(c.children.slice(0,at),local)+'&'+renderNodes(c.children.slice(at),local);
+        return nudged(c,renderNodes(c.children.slice(0,at),local),ctx)+'&'+nudged(c,renderNodes(c.children.slice(at),local),ctx);
       });
       const env=n.halign===4||hasAlignment?'aligned':'gathered';
       // The renderer consumes exact native units. MathLive and clipboard
@@ -2087,7 +2177,7 @@ function renderNodes(nodes,ctx,{top=false}={}){
       const body=`\\begin{${env}}${content}\\end{${env}}`;
       const latex=ctx.fontToken&&gaps.some(Boolean)?`\\elrows{${gaps.join(',')}}{${body}}`:body;
       const rendered=n.halign===1||n.halign===3||n.valign!==1?`\\mtpile{${n.halign}}{${n.valign}}{${latex}}`:latex;
-      out.push(ctx.pile?ctx.pile(n,latex,local):editableColor(rendered,local.inheritedColor,ctx));
+      out.push(ctx.pile?nudged(n,ctx.pile(n,latex,local),ctx):editableColor(rendered,local.inheritedColor,ctx));
     }
     else if(isSizeRecord(n.type)||isDefinition(n.type)||n.type===7){}
     else previewError(`Preview of record ${n.type} is not supported`,{recordType:n.type});
@@ -2143,7 +2233,7 @@ function validateStructuralSizes(parsed,nodes,latex){
   if(!before.hasLocalSizes||!before.items.length)return;
   let after;
   try{
-    const ctx=sourceContext(parsed,sourceStixBindings(parsed),sourceOperatorBindings(parsed,true)),body=slot(latexAst(latex),ctx);
+    const ctx=sourceContext(parsed,sourceStixBindings(parsed),sourceOperatorBindings(parsed,true)),body=slot(parseLatex(latex),ctx);
     after=sizeEffects(new MtefReader(cat(body,[0])).list()).items;
   }catch{
     layoutError('Local logical sizes cannot be faithfully represented',9);
@@ -2155,6 +2245,17 @@ export function nativeLatex(parsed){
   const nodes=displayRecords(parsed,'edit'),latex=renderNodes(nodes,decoderContext(parsed),{top:true});
   validateStructuralSizes(parsed,nodes,latex);
   return latex;
+}
+/** For byte-preserving changes only. The display text need not encode native
+ * offsets, local sizes or alignment. Continue to validate extensions, hidden
+ * slots, glyph bindings and ink. Rebuilding always requires nativeLatex. */
+export function nativePreservingLatex(parsed){
+  try{return nativeLatex(parsed);}
+  catch(error){
+    if(error.code!=='native-layout')throw error;
+    const nodes=displayRecords(parsed,'render');
+    return renderNodes(nodes,{...decoderContext(parsed),preserving:true},{top:true});
+  }
 }
 /** Recognized editor text for a protected formula. Public clipboard text
  * passes through publicEquationLatex at the export boundary. */
@@ -2179,7 +2280,7 @@ export function editCharacters(ole,replacements){
     if(!old||typeof value!=='string'||[...value].length!==1||value.codePointAt(0)>65535)throw Error('Invalid character replacement');
     if(value.charCodeAt(0)===old.code)continue;
     if(old.options&0xc0)previewError('Unparsed/bad input character styling is unsupported',{recordType:2});
-    if(!changed)nativeLatex(parsed);
+    if(!changed)nativePreservingLatex(parsed);
     const category=characterCategory(value);
     if(!category||category!==characterCategory(String.fromCharCode(old.code)))throw Error('Preserve font styles: replace a digit with a digit, a Latin letter with a Latin letter, or a Greek letter with a Greek letter');
     if(category==='greek'&&(!supportedGreekCode(old.code,characterEncoding(old,ctx))||!supportedGreekCode(value.charCodeAt(0),characterEncoding(old,ctx))))throw Error('Greek editing requires a verified native font encoding');

@@ -1,3 +1,4 @@
+import {editorDependencies} from './helpers/editor-dependencies.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
@@ -88,6 +89,7 @@ function createSaveRetentionHarness(){
   appSource.indexOf('\nfunction message(')
  );
  const code=[
+  editorDependencies(appSource),
   workspaceSource,
   workspaceBootstrap,
   appSource.split('\n').find(l=>l.startsWith('function wordSourceUnavailable(')),

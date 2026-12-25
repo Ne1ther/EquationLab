@@ -126,7 +126,7 @@ const indentCases=[
  ['Hanging','w:firstLine="600"',130],
  ['EquationLab','w:firstLine="2000"',60],
  ['Chars','w:firstLine="600"',130],
- ['Chars','w:firstLine="600" w:firstLineChars="200"',storyWidth],
+ ['Chars','w:firstLine="600" w:firstLineChars="200"',130],
  ['Chars','w:firstLine="600" w:leftChars="100"',storyWidth]
 ];
 async function indentFixture(){
@@ -177,8 +177,9 @@ test('retained first-line indents fit single and batch replacements, while arran
 test('retained character indents keep a frame bound even without usable section geometry',async()=>{
  const zip=await JSZip.loadAsync(await storyFixture([storySection(6000,footerRef)],['footer1']));
  const main='word/document.xml',part='word/footer1.xml';
- zip.file(main,(await zip.file(main).async('string')).replace('w:firstLineChars="0"','w:firstLineChars="150"').replace('w:w="6000"','w:w="bad"'));
- zip.file(part,(await zip.file(part).async('string')).replace('w:firstLineChars="0"','w:firstLineChars="150"').replace(/style="width:[^"]+"/,''));
+ const unresolved=xml=>xml.replace(/<w:ind [^>]*\/>/,'<w:ind w:firstLineChars="150"/>');
+ zip.file(main,unresolved(await zip.file(main).async('string')).replace('w:w="6000"','w:w="bad"'));
+ zip.file(part,unresolved(await zip.file(part).async('string')).replace(/style="width:[^"]+"/,''));
  const input=await zip.generateAsync({type:'nodebuffer'}),plan=await preflightTypography(input,enlarge);
  assert.deepEqual(plan.targets.map(t=>t.status),['ready','skipped']);
  assertStoredWidth((await inspectDocx((await applyTypography(input,plan)).buffer,{wordPreviewLimits:true})).objects[0],storyWidth);

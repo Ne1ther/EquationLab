@@ -247,3 +247,51 @@ test('MCP verifies macOS families for create, edit and format, including individ
   assert.equal(data(formatted).summary.ready, 1);
   assert.equal(data(lastRead).equation.typography.styles[2].font, 'Avenir Next');
 });
+
+test('MCP keeps ping responsive with 17 inspections and rejects overflow without losing replies',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'el-mcp-overload-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const input=join(dir,'source.docx');
+  await calls(call(999,'create_docx',{out:input,formulas:['x']}));
+  const work=Array.from({length:17},(_,i)=>call(i+1,'inspect_document',{input}));
+  const [, ...replies]=parseLines(await run([lines(initialize(),...work,request('ping','ping'))]));
+  assert.equal(replies.length,18);
+  assert.equal(replies.find(r=>r.id===17).error.code,-32000);
+  assert.ok(replies.findIndex(r=>r.id==='ping')<replies.findIndex(r=>r.id===1));
+  assert.equal(replies.filter(r=>r.result?.structuredContent?.equationCount===1).length,16);
+});
+
+test('MCP March batches have both a request count and a cumulative response budget', async()=>{
+  const init=initialize('2025-03-26');
+  const batch=Array.from({length:33},(_,i)=>request(i,'ping'));
+  const [,count]=parseLines(await run([lines(init,batch)]));
+  assert.match(count.error.message,/32/);
+  const large=Array.from({length:32},()=>request('x'.repeat(512*1024-4096),'tools/list'));
+  const [,size]=parseLines(await run([lines(init,large)]));
+  assert.match(size.error.message,/response exceeds 16 MiB/);
+});
+
+test('MCP accepts full typography, create size and inspect-bound character and ruler edits', async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'el-mcp-typography-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const input=join(dir,'source.docx'),out=join(dir,'edited.docx');
+  const [created,inspect]=await calls(call(1,'create_docx',{out:input,formulas:['x'],size:17}),call(2,'inspect_document',{input,index:0}));
+  const {equation,sourceSha256}=data(inspect);
+  assert.equal(data(created).outputSha256,sourceSha256);
+  assert.equal(equation.typography.sizes[0].value,'17');
+  const typography={fullSize:19,styles:{3:{style:3}},sizes:{1:{unit:'%',value:'56'}},
+    spaces:{0:{unit:'%',value:135}},extraSizes:{2:{unit:'pt',value:'1.25'}}};
+  const ruler=[{position:512,type:2}],replacements={[equation.characters[0].offset]:'y'};
+  const [plan,edit,detail]=await calls(
+    call(3,'format_docx',{input,sourceSha256,typography,dryRun:true}),
+    call(4,'edit_docx',{input,sourceSha256,out,edits:[{index:0,nativeSha256:equation.nativeSha256,replacements,ruler,typography}]}),
+    call(5,'inspect_document',{input:out,index:0}));
+  assert.equal(data(plan).summary.ready,1);
+  assert.equal(data(edit).outputSha256,data(detail).sourceSha256);
+  const result=data(detail).equation;
+  assert.deepEqual(result.ruler,ruler);
+  assert.equal(result.characters[0].char,'y');
+  assert.equal(result.typography.sizes[0].value,'19');
+  assert.equal(result.typography.spaces[0].value,'135');
+  assert.equal(result.typography.extraSizes[2].value,'1.25');
+});

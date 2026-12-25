@@ -35,7 +35,7 @@ test('Original MATRIX alignment bytes and equal-dimension flags remain raw throu
   const raw=Buffer.from(sample);raw[3]=column|(flags&1?128:0);raw[4]=row|(flags&2?128:0);
   const reader=new MtefReader(raw),m=reader.record();assert.equal(reader.p,raw.length);assert.equal(m.hjust,raw[3]);assert.equal(m.vjust,raw[4]);
   const ole=withRecord(raw),old=inspectOle(ole),x=characters(old.parsed)[0];
-  if(column>2||row!==1){
+  if(column>2){
    assert.throws(()=>oleLatex(ole),/Custom matrix alignment/);
    assert.throws(()=>editCharacters(ole,{[x.offset]:'y'}),/Custom matrix alignment/);
    assert.throws(()=>patchTypography(ole,{fullSize:18}),/Custom matrix alignment/);
@@ -47,7 +47,7 @@ test('Original MATRIX alignment bytes and equal-dimension flags remain raw throu
   const expected=Buffer.from(raw);expected[14]=121;assert.deepEqual(after.data.subarray(a.start,a.end),expected);
   const prefChanged=patchTypography(ole,{fullSize:18}),b=allRecords(prefChanged).find(n=>n.type===5),prefs=inspectOle(prefChanged);
   assert.deepEqual(prefs.data.subarray(b.start,b.end),raw);
-  if(flags){const latex=oleLatex(ole);assert.match(latex,/\\mtmatrix/);assert.equal(oleLatex(makeOle(latex)),latex);}
+  if(flags||row!==1){const latex=oleLatex(ole);assert.match(latex,/\\mtmatrix/);assert.equal(oleLatex(makeOle(latex)),latex);}
   cases++;
  }
  assert.equal(cases,60);

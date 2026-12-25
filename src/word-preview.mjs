@@ -40,8 +40,11 @@ export function hasExclusiveWordRun(container){
  return isWord(run,'r')&&Array.from(run.childNodes).every(node=>node.nodeType!==1||node===container||isWord(node,'rPr'));
 }
 const objectShape=container=>Array.from(container?.childNodes??[]).find(node=>node.namespaceURI===vmlNamespace&&node.localName==='shape');
+const pointsPerUnit={pt:1,in:72,cm:72/2.54,mm:72/25.4,pc:12,px:72/96};
 function shapeDimension(shape,name){
- return Number(new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*(\\d+(?:\\.\\d+)?)pt\\s*(?:;|$)`,'i').exec(shape?.getAttribute('style')??'')?.[1]);
+ const match=new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*(\\d+(?:\\.\\d*)?|\\.\\d+)\\s*(pt|in|cm|mm|pc|px)\\s*(?:;|$)`,'i').exec(shape?.getAttribute('style')??'');
+ const points=match?Number(match[1])*pointsPerUnit[match[2].toLowerCase()]:NaN;
+ return Number.isFinite(points)?points:NaN;
 }
 function storedFrame(shape){
  const width=shapeDimension(shape,'width'),height=shapeDimension(shape,'height');

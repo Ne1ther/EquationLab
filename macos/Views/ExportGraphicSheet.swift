@@ -177,6 +177,12 @@ struct ExportGraphicSettings: Equatable, Sendable {
         format.effectiveBackground(background)
     }
 
+    static func quickExportPayload(for format: ExportGraphicFormat, from defaults: UserDefaults = .standard) -> [String: Any] {
+        var settings = load(from: defaults)
+        settings.format = format
+        return settings.rpcPayload()
+    }
+
     func rpcPayload() -> [String: Any] {
         var payload: [String: Any] = [
             "format": format.rpcFormat,
@@ -460,6 +466,7 @@ struct ExportGraphicSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var settings = ExportGraphicSettings.load()
+    @State private var darkPreview = false
     @State private var copyFlash = 0
 
     init(bridge: DesktopBridge) {
@@ -606,7 +613,9 @@ struct ExportGraphicSheet: View {
             outerShape.fill(matFill)
 
             ZStack {
-                if effectiveBackground == .transparent {
+                if darkPreview {
+                    Color(red: 0.115, green: 0.13, blue: 0.17)
+                } else if effectiveBackground == .transparent {
                     TransparencyCheckerboard(tileSize: 8, darkAppearance: colorScheme == .dark)
                 } else {
                     paperFill
@@ -638,6 +647,13 @@ struct ExportGraphicSheet: View {
                     Spacer()
                     HStack(spacing: 6) {
                         previewBackdropBadge
+                        Button { darkPreview.toggle() } label: {
+                            Image(systemName: darkPreview ? "sun.max.fill" : "moon.fill")
+                                .frame(width: 18, height: 15)
+                        }
+                        .controlSize(.small)
+                        .accessibilityLabel(bridge.t(darkPreview ? "切换到浅色衬底" : "切换到深色衬底"))
+                        .help(bridge.t("明暗衬底仅影响预览"))
                         Spacer(minLength: 6)
                         if let summary = sizeSummaryText {
                             previewBadge(text: summary, monospaced: true)
@@ -647,6 +663,7 @@ struct ExportGraphicSheet: View {
                     .padding(.bottom, 7)
                 }
             }
+            .environment(\.colorScheme, darkPreview ? .dark : .light)
             .clipShape(innerShape)
             .overlay {
                 innerShape.strokeBorder(

@@ -1,3 +1,4 @@
+import {editorDependencies} from './helpers/editor-dependencies.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
@@ -256,6 +257,7 @@ function createTypingWorkbenchHarness({ equationCount = 150 } = {}) {
  };
 
  vm.runInContext([
+  editorDependencies(appSource),
   slice('window.editorIsComposing=', 'var editorViewport;'),
   slice('function historySnapshot(', 'function handleEditorHistoryKey('),
   line('function sourceEditMode('),

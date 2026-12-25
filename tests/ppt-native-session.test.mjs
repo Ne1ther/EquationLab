@@ -256,3 +256,31 @@ test('P0-3 & P0-4: PowerPoint sessions validate bound SlideID/dimensions, activa
     /Invalid PowerPoint activation verification state/,
   );
 });
+
+test('PowerPoint RPC uses the unscaled PDF width for wide inserts and edits',async t=>{
+ const {desktopRequest}=await import('../src/desktop-rpc.mjs');
+ const {createDocx}=await import('../src/document.mjs');
+ const {mkdtemp,writeFile,rm}=await import('node:fs/promises');
+ const {join}=await import('node:path');
+ const {tmpdir}=await import('node:os');
+ const dir=await mkdtemp(join(tmpdir(),'el-wide-')),input=join(dir,'original.docx');
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const ole=makeNewOle('x'),ticket='a'.repeat(64),native=inspectOle(ole).native.toString('base64');
+ await writeFile(input,await createDocx([{ole}]));
+ const latex='x+'.repeat(31)+'x',wide=makeNewOle(latex);
+ const expected=await nativePdf(wide),clamped=await nativePdf(wide,{forWord:true});
+ assert.ok(expected.width>clamped.width);
+ let insertion,received;
+ t.mock.method(globalThis,'fetch',async(url,{body})=>{
+  if(url.endsWith('/native-read'))return {ok:true,json:async()=>({host:'powerpoint',ticket,session:'5',path:input,native,insertion})};
+  assert.ok(url.endsWith('/native-complete'));
+  received=JSON.parse(body);
+  return {ok:true,json:async()=>({ok:true})};
+ });
+ for(insertion of [true,false]){
+  const payload={ticket,input,latex,...insertion?{}:{mode:'rebuild',index:0}};
+  await desktopRequest({action:insertion?'wordSessionInsert':'wordSessionSave',payload});
+  assert.equal(received.width,expected.width);
+  assert.equal(received.height,expected.height);
+ }
+});

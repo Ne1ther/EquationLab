@@ -1,3 +1,4 @@
+import {editorDependencies} from './helpers/editor-dependencies.mjs';
 import test from 'node:test';import assert from 'node:assert/strict';import vm from 'node:vm';import {readFile} from 'node:fs/promises';
 import {setImmediate as settle} from 'node:timers/promises';
 const app=await readFile(new URL('../desktop/app.js',import.meta.url),'utf8'),loader=app.slice(app.indexOf('async function loadWordDocument('),app.indexOf('async function loadWordThumbnails('));
@@ -337,6 +338,7 @@ test('Favorites reuse an available preview when an earlier document row has the 
   workbenchFields:()=>[],matrixContext:()=>null,canMoveEditorHistory:()=>false,exportAvailable:()=>true,setTimeout:queueMicrotask,
   native:async(...args)=>{nativeCalls.push(args);return {};},requestWorkbenchSync(){}
  });
+ vm.runInContext(editorDependencies(app),context);
  vm.runInContext(app.slice(app.indexOf('function documentSidebarState('),app.indexOf('function workbenchField(')),context);
  context.publishWorkbenchState();
  await settle();

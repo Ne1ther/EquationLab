@@ -92,7 +92,8 @@ test('inspect preserves default JSON output and supports --summary, --offset/--l
 
   // 1. Default full output stays 100% backward compatible (no extra pagination fields).
   const full = await runSkill(['inspect', inputPath]);
-  assert.deepEqual(Object.keys(full).sort(), ['equationCount', 'equations', 'numberFormat', 'sourceSha256']);
+  assert.deepEqual(Object.keys(full).sort(), ['equationCount', 'equations', 'numberFormat', 'ommlCount', 'sourceSha256']);
+  assert.equal(full.ommlCount, 0);
   assert.equal(full.sourceSha256, expectedSha);
   assert.equal(full.equationCount, 4);
   assert.equal(full.equations.length, 4);

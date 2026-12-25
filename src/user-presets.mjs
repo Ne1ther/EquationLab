@@ -78,7 +78,7 @@ function normalizePackage(value) {
   return result;
 }
 
-// Listing is part of inspector setup. Only an explicit save, import, export
+// Listing is part of inspector setup. Only an explicit save, import
 // or use needs to resolve installed fonts or construct a native equation.
 async function verifyEntry({ name, typography }) {
   const { prepareTypographyFonts } = await import('./typography-native.mjs');
@@ -192,7 +192,7 @@ async function request(action, payload) {
   if (action === 'userPresetsExport') {
     keys(payload, ['output'], 'export');
     const output = packagePath(payload.output);
-    await verifyPackage(data);
+    // A backup must remain possible when a referenced font is unavailable.
     await writePackage(output, data);
     return data;
   }

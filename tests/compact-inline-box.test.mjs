@@ -170,7 +170,7 @@ test('inline paragraphs respect style precedence and require a reliable classifi
    style('Cycle',left,'Cycle')+style('List','<w:numPr/>','Derived')+style('ByDefaults','')+'</w:styles>'));
  for(const [properties,expected] of [
   ['',false],[left,true],[use('ByDefaults'),false],[use('Derived'),true],[use('Derived')+center,false],
-  [use('Cycle'),false],[use('List'),false],[use('Missing'),false]
+  [use('Cycle'),false],[use('List'),true],[use('Missing'),false]
  ]){
   zip.file('word/document.xml',xml.replace(/<w:pPr>.*?<\/w:pPr>/,'<w:pPr>'+properties+'</w:pPr><w:r><w:t>Let </w:t></w:r>'));
   const bytes=await zip.generateAsync({type:'nodebuffer'});

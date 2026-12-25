@@ -168,7 +168,7 @@ test('unanimous context-free shared parts are deduplicated once with clean relat
  assert.equal(new Set(overrides).size,overrides.length,'[Content_Types].xml must not contain duplicate overrides');
  assert.deepEqual([...overrides].sort(),names.filter(name=>name!=='[Content_Types].xml').sort());
 });
-test('conflicting or context-bound shared parts stay isolated per segment without breaking relationships',async()=>{
+test('distinct style IDs merge while context-bound parts stay isolated without breaking relationships',async()=>{
  const conflictingStyles=editPart(parts[1],'/word/styles.xml',part=>{
   const styles=part.getElementsByTagNameNS(NS.w,'styles')[0];
   const extra=part.ownerDocument.createElementNS(NS.w,'w:style');
@@ -177,15 +177,15 @@ test('conflicting or context-bound shared parts stay isolated per segment withou
   styles.appendChild(extra);
  });
  const conflictDoc=await inspectDocx(await combineWordSnapshotParts([parts[0],conflictingStyles,...parts.slice(2)]));
- assert.equal(conflictDoc.zip.file('word/styles.xml'),null);
+ assert.match(await conflictDoc.zip.file('word/styles.xml').async('string'),/w:styleId="SegmentOnlyStyle"/);
  assert.equal(conflictDoc.objects.length,30);
- for(let i=0;i<parts.length;i++)assert.ok(conflictDoc.zip.file(`ranges/${i}/word/styles.xml`));
+ for(let i=0;i<parts.length;i++)assert.equal(conflictDoc.zip.file(`ranges/${i}/word/styles.xml`),null);
  // Other unanimous shared parts (e.g. settings, theme) still deduplicate cleanly.
  assert.ok(conflictDoc.zip.file('word/settings.xml'));
  assert.ok(conflictDoc.zip.file('word/theme/theme1.xml'));
  const conflictRels=new DOMParser().parseFromString(await conflictDoc.zip.file('word/_rels/document.xml.rels').async('string'),'application/xml');
  const styleLinks=Array.from(conflictRels.getElementsByTagNameNS(NS.rels,'Relationship')).filter(node=>node.getAttribute('Type')===NS.r+'/styles');
- assert.equal(styleLinks.length,parts.length);
+ assert.deepEqual(styleLinks.map(link=>[link.getAttribute('Id'),link.getAttribute('Target')]),[['rStyles','styles.xml']]);
  // A shared part with its own .rels is context-bound and must not be deduplicated.
  const withStyleRels=parts[1].replace('</pkg:package>',`<pkg:part pkg:name="/word/_rels/styles.xml.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml"><pkg:xmlData><Relationships xmlns="${NS.rels}"/></pkg:xmlData></pkg:part></pkg:package>`);
  const styleRelsZip=await JSZip.loadAsync(await combineWordSnapshotParts([parts[0],withStyleRels,...parts.slice(2)]));
@@ -207,7 +207,7 @@ test('conflicting or context-bound shared parts stay isolated per segment withou
  assert.ok(headerRefZip.file('ranges/1/word/styles.xml'));
  const hdrRels=await headerRefZip.file('ranges/1/word/_rels/header1.xml.rels').async('string');
  assert.match(hdrRels,/Target="styles\.xml"/);
- // A shared part whose relationship Id is referenced directly in <w:body> must keep its prefixed relationship.
+ // A direct body reference must still point at its segment's own style file.
  const stylesRelId=(()=>{
   const doc=new DOMParser().parseFromString(parts[1],'application/xml');
   const relPart=Array.from(doc.getElementsByTagNameNS(NS.pkg,'part')).find(n=>n.getAttributeNS(NS.pkg,'name')==='/word/_rels/document.xml.rels');
@@ -223,7 +223,10 @@ test('conflicting or context-bound shared parts stay isolated per segment withou
  assert.equal(bodyRefZip.file('word/styles.xml'),null);
  assert.ok(bodyRefZip.file('ranges/1/word/styles.xml'));
  const bodyRefRels=await bodyRefZip.file('word/_rels/document.xml.rels').async('string');
- assert.match(bodyRefRels,new RegExp(`Id="p1_${stylesRelId}"`));
+ const bodyStyles=Array.from(new DOMParser().parseFromString(bodyRefRels,'application/xml').getElementsByTagNameNS(NS.rels,'Relationship'))
+  .filter(link=>link.getAttribute('Type')===NS.r+'/styles');
+ assert.deepEqual(bodyStyles.map(link=>[link.getAttribute('Id'),link.getAttribute('Target')]),[['rStyles','../ranges/1/word/styles.xml']]);
+ assert.match(await bodyRefZip.file('word/document.xml').async('string'),/r:id="rStyles"/);
 });
 test('shared-part reuse fast path rejects later-segment malformed XML and package namespace mismatches',async()=>{
  const malformedLater=editPart(parts[1],'/word/styles.xml',part=>{

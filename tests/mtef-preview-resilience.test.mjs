@@ -155,7 +155,8 @@ test('real nudges and size changes are copyable but structural rewrites remain p
     assert.deepEqual(all(nudge).find(n=>n.nudge).nudge,[-1,2]);
     assert.throws(()=>replaceOleLatex(nudge,'q_0'),diagnostic('native-layout',n.type));
     assert.equal(nativePreviewLatex(inspectOle(nudge).parsed),'z_{0}');
-    await assert.rejects(renderNative(nudge,{raster:false}),diagnostic('native-layout',n.type));
+    const preview=await renderNative(nudge,{raster:false});
+    assert.match(preview.svg,/data-equation-nudge="-1,2"/);
   }
   const z=nodes.find(n=>n.code===122);
   const size=insert(clean,z.start,[9,101,0,2]);
@@ -202,8 +203,11 @@ test('unused color definitions preserve their index and do not poison preview',a
   assert.equal(oleLatex(ole),tex`\textcolor{#ff0000}{z}`);
   assert.match((await renderNative(ole,{raster:false})).svg,/#ff0000/i);
   const used=insert(clean,z.start,bytes(cmyk,[15,1]));
-  assert.throws(()=>oleLatex(used),diagnostic('native-unsupported',16));
-  await assert.rejects(renderNative(used,{raster:false}),diagnostic('native-unsupported',16));
+  assert.equal(oleLatex(used),tex`\mtcmyk{1000}{0}{0}{0}{z}`);
+  assert.match((await renderNative(used,{raster:false})).svg,/#00ffff/i);
+  const invalid=insert(clean,z.start,bytes([16,1,233,3,0,0,0,0,0,0],[15,1]));
+  assert.throws(()=>oleLatex(invalid),diagnostic('native-unsupported',16));
+  await assert.rejects(renderNative(invalid,{raster:false}),diagnostic('native-unsupported',16));
 });
 
 test('a damaged color reference or unsupported layout leaves neighboring DOCX formulas readable',async()=>{
@@ -383,7 +387,7 @@ test('ordinary min and max keep function characters and right scripts while nati
   }
 });
 
-test('nested default size switches preserve edits and local overrides still lock them',async()=>{
+test('local size overrides survive byte edits and still lock structural changes',async()=>{
   const seed=makeOle(tex`\sum_{i_0}^{n}x+z_1`),[op,plus,z]=visible(rootChildren(seed));
   const [,lower]=slots(op);
   const [nested]=lower.children.filter(n=>n.type===3),[subsub]=slots(nested);
@@ -409,7 +413,10 @@ test('nested default size switches preserve edits and local overrides still lock
     const overridden=insert(ordinary,target.start,raw);
     const expected=diagnostic('native-layout',raw[0]);
     assert.throws(()=>oleLatex(overridden),expected);
-    assert.throws(()=>editCharacters(overridden,{[all(overridden).find(n=>n.code===122).codeOffset]:'w'}),expected);
+    const offset=all(overridden).find(n=>n.code===122).codeOffset;
+    const changed=editCharacters(overridden,{[offset]:'w'}),targetBytes=Buffer.from(inspectOle(overridden).native);
+    targetBytes.writeUInt16LE(119,28+offset);
+    assert.deepEqual(inspectOle(changed).native,targetBytes);
     assert.throws(()=>replaceOleLatex(overridden,oleLatex(ordinary).replace(/z(?=[^z]*$)/,'w')),expected);
   }
 });
@@ -632,16 +639,18 @@ test('a red native hat on a black letter is protected without fabricating a prev
   assert.equal(oleLatex(makeOle(tex`\textcolor{#ff0000}{\hat{z}}`)),tex`\textcolor{#ff0000}{\hat{z}}`);
 });
 
-test('protected formulas block actual writes through native, single DOCX and batch entry points',async()=>{
+test('nudged formulas allow byte edits and typography but reject rebuilds and ruler changes',async()=>{
   const {zip,objects:[ordinary,source]}=await inspectDocx(await createDocx([{latex:'q'},{latex:'z'}]));
   const z=all(source.ole).find(n=>n.code===122);
   const protectedOle=change(source.ole,[{at:z.start+1,end:z.start+2,raw:[8,129,128]}]);
   const offset=characters(inspectOle(protectedOle).parsed)[0].offset;
   const expected=diagnostic('native-layout',2);
   const tabs=[{position:320,type:0}];
-  assert.throws(()=>editCharacters(protectedOle,{[offset]:'v'}),expected);
+  const preserved=editCharacters(protectedOle,{[offset]:'v'});
+  assert.deepEqual(all(preserved).find(n=>n.code===118).nudge,[1,0]);
   assert.throws(()=>patchRuler(protectedOle,tabs),expected);
-  assert.throws(()=>patchTypography(protectedOle,{fullSize:18}),expected);
+  const styled=patchTypography(protectedOle,{fullSize:18});
+  assert.deepEqual(all(styled).find(n=>n.code===122).nudge,[1,0]);
   assert.deepEqual(editCharacters(protectedOle,{[offset]:'z'}),protectedOle);
   assert.deepEqual(patchRuler(protectedOle,[]),protectedOle);
   assert.deepEqual(patchTypography(protectedOle,{fullSize:12}),protectedOle);
@@ -651,12 +660,17 @@ test('protected formulas block actual writes through native, single DOCX and bat
   const input=await zip.generateAsync({type:'nodebuffer'});
   const {objects:[,protectedObject]}=await inspectDocx(input);
 
-  await assert.rejects(editDocx(input,source.index,{[offset]:'v'}),expected);
+  const edited=await inspectDocx(await editDocx(input,source.index,{[offset]:'v'}));
+  assert.deepEqual(edited.objects[1].ole,preserved);
   assert.deepEqual(await editDocx(input,source.index,{[offset]:'z'}),input);
   assert.deepEqual(await replaceDocxEquation(input,source.index,'z'),input);
   const normalEdit={index:ordinary.index,expectedNativeSha256:ordinary.nativeSha256,latex:'w'};
   const protectedEdit={index:source.index,expectedNativeSha256:protectedObject.nativeSha256};
-  for(const edit of [{replacements:{[offset]:'v'}},{latex:'v'},{ruler:tabs},{typography:{fullSize:18}}]){
+  for(const [edit,output] of [[{replacements:{[offset]:'v'}},preserved],[{typography:{fullSize:18}},styled]]){
+    const batch=await editDocxBatch(input,[normalEdit,{...protectedEdit,...edit}]);
+    assert.deepEqual((await inspectDocx(batch.bytes)).objects[1].ole,output);
+  }
+  for(const edit of [{latex:'v'},{ruler:tabs}]){
     await assert.rejects(editDocxBatch(input,[normalEdit,{...protectedEdit,...edit}]),expected);
   }
   const noOp=await editDocxBatch(input,[{...protectedEdit,latex:'z'}]);
@@ -665,9 +679,8 @@ test('protected formulas block actual writes through native, single DOCX and bat
   assert.equal((await inspectDocx(input)).objects[0].latex,'q');
 
   const plan=await preflightTypography(input,{typography:{fullSize:18}});
-  assert.deepEqual(plan.targets.map(row=>row.status),['ready','skipped']);
-  assert.match(plan.targets[1].reasonMessages.en,/layout settings \(record 2\)/);
+  assert.deepEqual(plan.targets.map(row=>row.status),['ready','ready']);
   const changed=await inspectDocx((await applyTypography(input,plan)).buffer);
-  assert.deepEqual(changed.objects[1].ole,protectedOle);
+  assert.deepEqual(changed.objects[1].ole,styled);
   assert.equal(changed.objects[0].typography.sizes[0].value,'18');
 });

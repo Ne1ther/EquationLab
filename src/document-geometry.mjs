@@ -28,17 +28,18 @@ function retainedIndent(layers){
   // A more specific first-line setting replaces inherited hanging and vice
   // versa. A hanging indent never grants additional space to a preview.
   const first=attr(ind,'firstLine'),hanging=attr(ind,'hanging');
-  // A display style can specify its own first line in twips over a body
-  // style measured in characters. Only inherit the character setting when
-  // the more specific layer leaves this indent alone. Character attributes
-  // on this same layer still take precedence below.
-  if(first!==null||Number(hanging)>0){
+  // Chinese Word styles often store BOTH a character count and the resolved
+  // twips on the same node. Use that width once, including explicit zero.
+  const resolved=first!==null||hanging!==null;
+  if(resolved){
    chars.delete('firstLineChars');
    chars.delete('hangingChars');
+   const valid=value=>value===null||/^[-+]?\d+$/.test(value)&&Math.abs(Number(value))<=31680;
+   firstLine=!valid(first)||!valid(hanging)||Number(hanging)<0?NaN:
+    Number(hanging)>0?0:Math.max(0,Number(first));
   }
-  if(first!==null)firstLine=/^[-+]?\d+$/.test(first)?Math.max(0,Number(first)):NaN;
-  if(hanging!==null&&Number(hanging)>0)firstLine=0;
   for(const name of ['leftChars','rightChars','startChars','endChars','firstLineChars','hangingChars']){
+   if(resolved&&(name==='firstLineChars'||name==='hangingChars'))continue;
    const value=attr(ind,name);
    if(value!==null)chars.set(name,value);
   }

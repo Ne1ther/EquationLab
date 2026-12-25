@@ -6,7 +6,7 @@ import {validTypographyFontName} from './native-text-fonts.mjs';
  * spacing and the last three sizes are returned separately for an editor to
  * explicitly stage/validate. Parsing alone never applies any preference.
  * WIRIS workflow: https://docs.wiris.com/en_US/dialogs
- * Unknown style flags (including unverified bold-italic spelling) stay opaque.
+ * Unknown style flags stay opaque.
  */
 export const EQP_STYLE_KEYS=Object.freeze(['Text','Function','Variable','LCGreek','UCGreek','Symbol','Vector','Number','User1','User2','MTExtra']);
 export const EQP_SIZE_KEYS=Object.freeze(['Full','Script','ScriptScript','Symbol','SubSymbol','User1','User2','SmallLargeIncr']);
@@ -15,16 +15,21 @@ const sectionKeys={styles:EQP_STYLE_KEYS,sizes:EQP_SIZE_KEYS,spacing:EQP_SPACING
 const MAX_TEXT=1024*1024,MAX_LINES=20000;
 const decimal=/^-?(?:\d+(?:\.\d*)?|\.\d+)$/;
 function object(v,label){if(!v||typeof v!=='object'||Array.isArray(v))throw Error(`Invalid ${label}`);return v;}
+function points(edit){
+ const factor={in:72,cm:72/2.54,pc:12}[edit.unit];
+ if(typeof factor!=='number')return edit;
+ return {unit:'pt',value:String(Number((Number(edit.value)*factor).toFixed(10)))};
+}
 function dimension(raw){
- const match=raw.match(/^(-?(?:\d+(?:\.\d*)?|\.\d+))\s+(pt|%)$/);
- if(!match||match[1].length>24||!Number.isFinite(Number(match[1])))throw Error('Unrecognized EQP dimension; only verified pt/% syntax can be applied');
- return {unit:match[2],value:match[1]};
+ const match=raw.match(/^(-?(?:\d+(?:\.\d*)?|\.\d+))\s+(pt|%|in|pc|cm)$/);
+ if(!match||match[1].length>24||!Number.isFinite(Number(match[1])))throw Error('Unrecognized EQP dimension');
+ return points({unit:match[2],value:match[1]});
 }
 function style(raw){
  const parts=raw.split(',').map(x=>x.trim());
  if(parts.length>2||!validTypographyFontName(parts[0])||/[;\[\]=]/.test(parts[0]))throw Error('Unrecognized EQP font/style syntax');
- const flag=parts[1]??'';if(!['','B','I'].includes(flag))throw Error('Unverified EQP character-style flag; preserved without applying it');
- return {font:parts[0],style:flag==='B'?1:flag==='I'?2:0};
+ const flag=parts[1]??'';if(!['','B','I','BI'].includes(flag))throw Error('Unverified EQP character-style flag; preserved without applying it');
+ return {font:parts[0],style:['','B','I','BI'].indexOf(flag)};
 }
 function textModel(text){
  if(typeof text!=='string'||text.length>MAX_TEXT||text.includes('\0'))throw Error('EQP requires text of at most 1 MiB without NUL bytes');
@@ -69,8 +74,8 @@ export function readEqp(text){
    if(entry.section==='styles')styles[EQP_STYLE_KEYS.indexOf(entry.canonical)+1]=style(entry.raw);
    else{
     const value=dimension(entry.raw),id=EQP_SIZE_KEYS.indexOf(entry.canonical);
-    if(entry.section==='spacing'){spaces[entry.canonical]=value;issue(entry,'Spacing is preserved in the EQP file and is not applied by this typography import','spacing-not-applied');}
-    else if(id>=5){extraSizes[entry.canonical]=value;issue(entry,'User sizes and the size increment are preserved and are not applied by this typography import','extra-size-not-applied');}
+    if(entry.section==='spacing')spaces[entry.canonical]=value;
+    else if(id>=5)extraSizes[entry.canonical]=value;
     else{
      const number=Number(value.value);
      if(id===0&&value.unit!=='pt'||number<(value.unit==='pt'?2:1)||number>(value.unit==='pt'?127:1000))throw Error('Size exceeds the supported native editing range (2–127 pt, 1–1000%, Full in pt)');
@@ -82,6 +87,11 @@ export function readEqp(text){
  return {format:'MathType INI v1',typography:{styles,sizes},spaces,extraSizes,unsupported,originalText:text};
 }
 
+export function eqpDimensionIndex(key,kind){
+ const keys=kind==='space'?EQP_SPACING_KEYS:EQP_SIZE_KEYS.slice(5);
+ return /^(?:0|[1-9]\d*)$/.test(key)?Number(key):keys.indexOf(key);
+}
+
 function patches(typography){
  object(typography,'EQP typography');
  const allowed=['styles','sizes','spaces','extraSizes','explicitStyleCount','localSizeCount','units','sourceApplication','scope','warnings'];
@@ -90,12 +100,13 @@ function patches(typography){
  if(typography.styles!==undefined){
   if(Array.isArray(typography.styles)){
    for(const entry of typography.styles){object(entry,'native style');const id=entry.id;
-    if(id===12&&!entry.font)continue;
-    if(!Number.isInteger(id)||id<1||id>11||Object.hasOwn(styles,id))throw Error('EQP supports unique style ids 1 through 11; assigned style 12 has no verified key');
+    if(id===12)continue;
+    if(!Number.isInteger(id)||id<1||id>11||Object.hasOwn(styles,id))throw Error('EQP supports unique style ids 1 through 11');
     styles[id]=entry;
    }
   }else{
    object(typography.styles,'EQP styles');for(const [id,entry]of Object.entries(typography.styles)){
+    if(id==='12')continue;
     if(!/^(?:[1-9]|1[01])$/.test(id))throw Error('EQP style ids must be from 1 through 11');styles[id]=object(entry,'style patch');
    }
   }
@@ -108,7 +119,7 @@ function patches(typography){
   const out={};if(input===undefined)return out;
   const entries=Object.entries(Array.isArray(input)?input:object(input,label));
   for(const [key,value]of entries){
-   const id=/^(?:0|[1-9]\d*)$/.test(key)?Number(key):keys.indexOf(key);
+   const id=eqpDimensionIndex(key,label==='spacing'?'space':'extra');
    if(id<0||id>=keys.length||Object.hasOwn(out,id))throw Error(`Invalid or duplicate EQP ${label} key ${key}`);
    out[id]=object(value,label+' patch');
   }
@@ -122,12 +133,14 @@ function fontValue(edit,old){
  const font=edit.font!==undefined?edit.font:old?.font,bits=edit.style!==undefined?edit.style:old?.style;
  if(!validTypographyFontName(font)||/[,;\[\]=]/.test(font))throw Error('EQP style requires a valid font name');
  if(!Number.isInteger(bits)||bits<0||bits>3)throw Error('EQP style requires a character-style value');
- if(bits===3)throw Error('Bold-italic EQP flag syntax is not verified; cannot export it by guessing');
- return {value:font.trim()+(bits===1?',B':bits===2?',I':''),parsed:{font:font.trim(),style:bits}};
+ return {value:font.trim()+['',',B',',I',',BI'][bits],parsed:{font:font.trim(),style:bits}};
 }
 function dimensionValue(edit,kind,id){
  object(edit,'EQP dimension');for(const key of Object.keys(edit))if(!['unit','value'].includes(key))throw Error(`Unknown EQP dimension field ${key}`);
- const value=typeof edit.value==='number'?String(edit.value):edit.value;
+ const raw=String(edit.value);
+ if(!['string','number'].includes(typeof edit.value)||raw.length>24||!decimal.test(raw))throw Error('Cannot export unknown or opaque EQP dimension');
+ edit=points(edit);
+ const value=String(edit.value);
  if(!['pt','%'].includes(edit.unit)||typeof value!=='string'||value.length>24||!decimal.test(value)||!Number.isFinite(Number(value)))throw Error('Cannot export unknown or opaque EQP dimension; only verified pt/% values are supported');
  const number=Number(value);
  if(kind==='standard'&&(id===0&&edit.unit!=='pt'||number<(edit.unit==='pt'?2:1)||number>(edit.unit==='pt'?127:1000)))throw Error('EQP size is outside the supported native range');
@@ -139,7 +152,7 @@ function fullDimensions(input,keys,label){
   if(input.length!==keys.length)throw Error(`Complete ${label} array with ${keys.length} entries is required for a new EQP`);
   return input;
  }
- object(input,label);const values=keys.map(key=>input[key]);
+ object(input,label);const values=keys.map((key,id)=>input[id]??input[key]);
  if(Object.keys(input).length!==keys.length||values.some(v=>v===undefined))throw Error(`Complete ${label} keys are required for a new EQP`);
  return values;
 }
@@ -147,7 +160,7 @@ function fullDimensions(input,keys,label){
 /** With originalText, only explicitly supplied known preferences are patched,
  * including partial spacing/extra-size maps (native numeric ids or EQP keys).
  * Every unrelated value/unknown/comment/line-ending byte remains unchanged.
- * Native readTypography arrays are accepted; unused style 12 is skipped.
+ * Native readTypography arrays are accepted. Style 12 has no EQP key.
  * Without originalText, ALL 11 styles, 5 sizes, 30 spaces and 3 extraSizes must
  * be supplied. Opaque dimensions and unverified style flags reject export;
  * there is no fallback that substitutes factory settings for user settings. */

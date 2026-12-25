@@ -79,7 +79,7 @@ test('Automatic fit uses one live-size measurement and never writes a temporary 
    assert.equal(dirty,false);reads++;
    return {width:width*font/29,height:font};
   }})};
- const field={value:'x',closest:()=>wrap,shadowRoot:{querySelector:()=>content},style:{
+ const field={value:'x',closest:()=>wrap,shadowRoot:{querySelector:selector=>selector.includes('caret')?null:content},style:{
   setProperty(_key,value){font=parseFloat(value);writes++;dirty=true;}
  }};
  const getComputedStyle=()=>({fontSize:font+'px',paddingTop:'0',paddingBottom:'0',paddingLeft:'0',paddingRight:'0'});

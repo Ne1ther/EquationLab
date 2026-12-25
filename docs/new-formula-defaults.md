@@ -1,6 +1,6 @@
 # 新公式默认设置
 
-Equation Lab 0.9.4（build 131）新建公式时，正文、变量和数字默认使用 **Times New Roman，12 pt**。变量默认斜体，希腊字母和常用数学符号使用 Symbol。上下标、次级上下标、符号和次级符号的默认字号依次是完整字号的 58%、42%、150% 和 100%。
+Equation Lab 0.9.5（build 132）新建公式时，正文、变量和数字默认使用 **Times New Roman，12 pt**。变量默认斜体，希腊字母和常用数学符号使用 Symbol。上下标、次级上下标、符号和次级符号的默认字号依次是完整字号的 58%、42%、150% 和 100%。
 
 **已有公式沿用自己的字体、字号和间距。** 修改新建默认值不会重排旧公式。文档如果保存了自己的样式预设，在这份文档中新插入的公式会优先采用它。
 
@@ -26,7 +26,7 @@ equationlab create --latex 'x_i' --mode inline --preset mathtype --out inline.do
 
 # New equation defaults
 
-Equation Lab 0.9.4 (build 131) starts new equations with **Times New Roman at 12 pt** for text, variables, and numbers. Variables are italic by default. Greek letters and common mathematical symbols use Symbol. Scripts, nested scripts, symbols, and subsymbols default to 58%, 42%, 150%, and 100% of the full size, respectively.
+Equation Lab 0.9.5 (build 132) starts new equations with **Times New Roman at 12 pt** for text, variables, and numbers. Variables are italic by default. Greek letters and common mathematical symbols use Symbol. Scripts, nested scripts, symbols, and subsymbols default to 58%, 42%, 150%, and 100% of the full size, respectively.
 
 **Existing equations retain their own fonts, sizes, and spacing.** Changing the defaults for new equations leaves them intact. When a document has its own saved preset, it takes precedence for new insertions in that document.
 

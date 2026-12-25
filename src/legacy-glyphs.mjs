@@ -34,7 +34,7 @@ slots(extraSlots,0xa1,'ℝℤℂℚℕ');
 export const mathFontPosition=(family,code)=>(family==='Symbol'?symbolSlots:family==='MT Extra'?extraSlots:null)?.get(code);
 // Author only symbols with an unambiguous MT Extra binding. Other slots
 // (for example the set operators) also occur in user-selected Symbol.
-const authoredExtra=new Set([...'ℝℤℂℚℕ…⋯⋮⋱ℏℓ∓≃≪≫⊙∘∥△□∵↦↕'].map(c=>c.codePointAt(0)));
+const authoredExtra=new Set([...'ℝℤℂℚℕ…⋯⋮⋱⋰∡∢○≙ℏℓ∓≃≪≫⊙∘∥△□∵↦↕'].map(c=>c.codePointAt(0)));
 export const mtExtraPosition=code=>authoredExtra.has(code)?extraSlots.get(code):undefined;
 export function legacyGlyph(code){
  code=bmpCapitals.get(code)??code;
@@ -56,6 +56,8 @@ export function legacyOutline(code,font){
  if(bmpCapitals.has(code))return legacyFont?code:null;
  const privateGlyph=legacyGlyph(code);if(privateGlyph)return privateGlyph.unicode;
  if(legacyFont&&(authoredExtra.has(code)||[0x223c,0x2299].includes(code)))return code;
+ if(/^Symbol$/i.test(font)&&[0x2285,0x22f0,0x2221,0x2222,0x25cb,0x2259].includes(code))return code;
+ if(legacyFont&&[0x2284,0x2285,0x2033,0x2666,0x2665].includes(code))return code;
  if(code===0x2016&&/^SimSun$/i.test(font))return code;
  if(code===0xfffd&&/^MT Extra$/i.test(font))return 0x25a1;
  return null;

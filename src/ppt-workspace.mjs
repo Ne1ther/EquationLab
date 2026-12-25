@@ -1,5 +1,7 @@
 import {createRequire} from 'node:module';
-import {lstat,readFile} from 'node:fs/promises';
+import {lstat} from 'node:fs/promises';
+import {readBoundedFile} from './bounded-input.mjs';
+import {syncFontGeneration} from './user-fonts.mjs';
 import {isAbsolute} from 'node:path';
 import {ByteCache,previewDataUrl} from './preview-images.mjs';
 
@@ -8,8 +10,8 @@ const idPattern=/^[0-9a-f]{64}$/;
 const DEFAULT_HEARTBEAT_MS=45_000;
 const DEFAULT_COMMAND_TTL_MS=25_000;
 const DEFAULT_MAX_CACHE_ENTRIES=4;
-const MAX_THUMBNAIL_CACHE=256;
-const MAX_THUMBNAIL_BYTES=8_000_000;
+const MAX_THUMBNAIL_CACHE=512;
+const MAX_THUMBNAIL_BYTES=16_000_000;
 const MAX_LOCAL_FILE_BYTES=64*1024*1024;
 const MAX_SNAPSHOT_BASE64_CHARS=Math.ceil(MAX_LOCAL_FILE_BYTES/3)*4;
 const ALLOWED_LOCAL_PPT_EXT=/\.(?:pptx|pptm|ppsx|potx)$/i;
@@ -147,12 +149,7 @@ async function defaultReadLocalFile(localPath){
  if(st.size>MAX_LOCAL_FILE_BYTES){
   throw protocolError('Local PowerPoint file exceeds size limit',413);
  }
- const bytes=await readFile(localPath);
- if(bytes.byteLength>MAX_LOCAL_FILE_BYTES){
-  bytes.fill(0);
-  throw protocolError('Local PowerPoint file exceeds size limit',413);
- }
- return bytes;
+ return readBoundedFile(localPath,MAX_LOCAL_FILE_BYTES,'Local PowerPoint file exceeds size limit',{noFollow:true});
 }
 
 export function createPptWorkspace({
@@ -177,7 +174,12 @@ export function createPptWorkspace({
 
  const deckCache=new Map(); // identity -> { identity, name, readOnly, slideCount, snapshotRevision, objects, capturedAt }
  const thumbnailCache=new ByteCache(MAX_THUMBNAIL_CACHE,MAX_THUMBNAIL_BYTES);
- let fontRevision=0;
+ let fontRevision=0,fontGeneration;
+ function refreshFonts(){
+  const generation=syncFontGeneration();
+  if(fontGeneration!==generation){clearThumbnails();fontGeneration=generation;}
+  return fontRevision;
+ }
  function clearThumbnails(){
   fontRevision++;
   thumbnailCache.clear();
@@ -405,6 +407,7 @@ export function createPptWorkspace({
  }
 
  function storeDeckSnapshot(identity,openGeneration,parsed,{source='live-capture'}={}){
+  refreshFonts();
   const meta=presentations.find(p=>p.identity===identity);
   if(meta?.openGeneration!==openGeneration){
    wipeDeckEntry(parsed);
@@ -555,7 +558,9 @@ export function createPptWorkspace({
  }
 
  async function thumbnails(body){
-  const revision=fontRevision;
+  let revision;
+  const stale={ok:true,stale:true,images:[]};
+  try{revision=refreshFonts();}catch{return stale;}
   if(!isRecord(body))throw protocolError('JSON object required');
   const identity=validIdentity(body.identity);
   if(!Array.isArray(body.indices)||body.indices.length===0||body.indices.length>16||
@@ -567,37 +572,41 @@ export function createPptWorkspace({
   if(body.snapshotRevision!==undefined&&body.snapshotRevision!==deck.snapshotRevision){
    return {ok:true,stale:true,images:[]};
   }
+  const current=()=>{
+   try{return deckCache.get(identity)===deck&&revision===refreshFonts();}
+   catch{return false;}
+  };
   const images=[];
   const seen=new Set();
   for(const index of body.indices){
    if(seen.has(index))continue;
    seen.add(index);
    const obj=deck.objects[index];
-   if(!obj||!obj.oleBytes||obj.readOnly){
+   if(!obj?.oleBytes||obj.readOnly&&!['native-layout','native-extension'].includes(obj.formulaIssue?.code)){
     images.push({index,image:null});
     continue;
    }
    let image=obj.nativeSha256?thumbnailCache.get(obj.nativeSha256):null;
-   let retryable=false;
+   let retryable;
    if(!image){
-    if(deckCache.get(identity)!==deck)return {ok:true,stale:true,images:[]};
+    if(!current())return stale;
     // Refresh/eviction wipes the deck immediately. Own the bytes until
     // this render settles and never publish a superseded thumbnail.
     const ole=Buffer.from(obj.oleBytes);
     try{
-     const rendered=await render(ole,THUMBNAIL_SIZE);
-     if(revision!==fontRevision||deckCache.get(identity)!==deck)return {ok:true,stale:true,images:[]};
+     const rendered=await render(ole,{...THUMBNAIL_SIZE,allowUnknownExtensions:true});
+     if(!current())return stale;
      if(rendered?.png)image=cacheThumbnail(obj.nativeSha256,previewDataUrl(rendered.png));
      else retryable=true;
-    }catch{
-     if(deckCache.get(identity)!==deck)return {ok:true,stale:true,images:[]};
-     retryable=true;
+    }catch(error){
+     if(!current())return stale;
+     retryable=!/^native-/.test(error?.code);
     }
     finally{ole.fill(0);}
    }
-   images.push({index,image:image??null,...retryable?{retryable:true}:{}});
+   images.push({index,image:image??null,...retryable!==undefined?{retryable}:{}});
   }
-  return {ok:true,images};
+  return current()?{ok:true,images}:stale;
  }
 
  async function activateEquation(body){

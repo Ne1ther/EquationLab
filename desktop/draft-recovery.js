@@ -50,6 +50,24 @@
    schedule(){if(!ready||suspended||!canCapture())return;cancelTimer();timer=setTimer(()=>{timer=null;void flush().catch(onError);},500);},
    flush,
    flushDetailed,
+   // A new editor may immediately clear or overwrite its live autosave.
+   // Keep the last silent replacement in a separate, restorable slot.
+   async archive(target){
+    if(!ready||suspended||!canCapture()||target===id)return false;
+    const snapshot=capture();
+    if(!snapshot)return true;
+    const encoded=JSON.stringify(snapshot);
+    cancelTimer();
+    return enqueue(async()=>{
+     await clearPending();
+     const result=await native('draftSave',{clientId:target,...JSON.parse(encoded)});
+     if(result?.saved!==true)return false;
+     available={available:true,id:target,updatedAt:result.updatedAt,outcomeUnknown:!!snapshot.draft.outcomeUnknown};
+     changed();onSaved();
+     // Input can arrive while WebKit is waiting for the disk write.
+     return canCapture()&&JSON.stringify(capture())===encoded;
+    });
+   },
    async stageCharacterDraft(){
     if(!ready||suspended||!canCapture())return null;
     cancelTimer();suspended++;
@@ -63,19 +81,29 @@
    },
    async clear(){cancelTimer();await clearRecord(id);},
    async discardRecovery(){const candidate=available;if(!candidate.available)return;await clearRecord(candidate.id);await refresh();},
-   async restore(apply){
-    const candidate=available;if(!candidate.available||!canCapture())return false;
+   async restore(apply,archiveTo){
+    const candidate=available;if(!candidate.available||!canCapture()||suspended)return false;
+    // Pin the chosen record before publishing the backup of the edit it will
+    // replace. Its next autosave must not overwrite that backup.
+    if(archiveTo&&(archiveTo===candidate.id||!await api.archive(archiveTo)))return false;
     cancelTimer();suspended++;
+    let applied=false;
     try{
-     // Persist a current draft separately before offering the older record.
-     const current=capture();if(current)await persist(current,true);else await enqueue(clearPending);
+     const current=capture();
+     if(!archiveTo&&current)await persist(current,true);else await enqueue(clearPending);
      const result=await native('draftRestore',{id:candidate.id,clientId:id});
      if(!result?.draft){if(result?.available===false)await refresh();return false;}
      if(await apply(result)===false)return false;
      // The original recovery record remains durable until a later explicit
      // save/discard. It must survive a crash during UI restoration itself.
-     available={...candidate,restored:true};changed();return true;
-    }finally{suspended--;api.schedule();}
+     applied=true;
+     if(available.id===candidate.id)available={...candidate,restored:true};
+     changed();return true;
+    }finally{
+     // A failed restore must still offer the record the user selected.
+     if(!applied&&archiveTo&&available.id===archiveTo){available=candidate;changed();}
+     suspended--;api.schedule();
+    }
    }
   };
   return api;

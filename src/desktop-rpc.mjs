@@ -1,8 +1,10 @@
-import {access,chmod,mkdtemp,readFile,realpath,rename,rm,stat,writeFile} from 'node:fs/promises';
+import {access,chmod,mkdtemp,realpath,rename,rm,stat,writeFile} from 'node:fs/promises';
 import {constants} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {isMainModule} from './cli-entry.mjs';
-import {createInterface} from 'node:readline';
+import {readBoundedFile,readDocxFile} from './bounded-input.mjs';
+import {checkFontGeneration,withFontGeneration} from './render-transaction.mjs';
+import {syncFontGeneration,onFontGenerationChange} from './user-fonts.mjs';
 import {Readable} from 'node:stream';
 import {ByteCache,maxStoredPreviewBytes,previewDataUrl,storedPreviewType} from './preview-images.mjs';
 import {createRenderScheduler} from './render-scheduler.mjs';
@@ -63,7 +65,7 @@ startxref
 
 async function renderFormulaPreview(operation){
  try{return await operation();}
- catch(error){throw Object.assign(Error('Equation preview could not be generated',{cause:error}),formulaIssue(error,'native-preview'),{previewFailure:true});}
+ catch(error){if(error.name==='AbortError')throw error;throw Object.assign(Error('Equation preview could not be generated',{cause:error}),formulaIssue(error,'native-preview'),{previewFailure:true});}
 }
 
 async function checkCopyDestination(input,output){
@@ -92,13 +94,14 @@ async function writeDocumentCopy(input,output,bytes){
  try{
   const staged=join(directory,'copy.docx');
   await writeFile(staged,bytes);
-  const destination=await checkCopyDestination(input,output);
+  const destination=input?await checkCopyDestination(input,output):await stat(output,{bigint:true}).catch(error=>{if(error.code!=='ENOENT')throw error;});
   if(destination?.isFile()){
    await access(output,constants.W_OK);
    await chmod(staged,Number(destination.mode&0o777n));
   }
   // Replace the directory entry without writing into a hard link created
   // after the check. Keep an existing destination intact until publication.
+  checkFontGeneration();
   await rename(staged,output);
  }finally{await rm(directory,{recursive:true,force:true}).catch(()=>{});}
 }
@@ -146,7 +149,7 @@ async function readDocument(path,sourceSha256,binding){
  return document;
 }
 async function readDocumentBytes(path,sourceSha256){
- const bytes=await readFile(path);
+ const bytes=await readDocxFile(path);
  if(sourceSha256!==undefined)checkDocumentHash(sourceSha256,hash(bytes));
  return bytes;
 }
@@ -199,8 +202,8 @@ async function verifyWordThumbnailSession(payload,expected=null){
 
 // A thumbnail is identified by ALL native bytes, including fonts, sizes,
 // spacing and rulers. Never reuse Word's stale image or cache document paths.
-const thumbnailCache=new ByteCache(256,8_000_000);
-let fontRevision=0;
+const thumbnailCache=new ByteCache(512,16_000_000);
+onFontGenerationChange(()=>thumbnailCache.clear());
 const backgroundThumbnailJobs=new Map();
 function cacheThumbnail(key,image){
  thumbnailCache.set(key,image,2*image.length);
@@ -210,9 +213,9 @@ function canRenderProtectedThumbnail(object){
  return !!object.previewLatex&&['native-extension','native-layout'].includes(object.previewIssue?.code);
 }
 async function renderNativeThumbnail(object){
- const revision=fontRevision;
+ const revision=syncFontGeneration();
  const {png}=await renderNative(object.ole,{...thumbnailSize,allowUnknownExtensions:object.previewIssue?.code==='native-extension'});
- if(revision!==fontRevision)throw abortedThumbnailError();
+ if(revision!==syncFontGeneration())throw abortedThumbnailError();
  return cacheThumbnail(object.nativeSha256,previewDataUrl(png));
 }
 async function checkedStoredThumbnail(object,sourceSha256){
@@ -238,6 +241,7 @@ async function nativeWordRequest(path,payload,timeoutMs=15000){
  }catch(error){if(path==='native-complete'&&!error.submissionState)error.submissionState='unknown';throw error;}
 }
 async function wordSession(path,payload){
+ if(path==='native-complete')checkFontGeneration();
  if(!/^[a-f0-9]{64}$/.test(payload.ticket||''))throw Error('无效的 Word 编辑会话');
  return nativeWordRequest(path,payload);
 }
@@ -311,7 +315,7 @@ async function insertWordEquation(payload){
  const sourcePath=await realpath(session.path),inputPath=await realpath(payload.input);
  if(inputPath!==sourcePath)throw Error('Word 插入源文件不属于当前 Word 会话');
  const {inspectOle,makeNewOle,applyRuler}=await import('./desktop-formula.mjs');
- const {objects}=await inspectDocx(await readFile(sourcePath));
+ const {objects}=await inspectDocx(await readDocxFile(sourcePath));
  if(objects.length!==1||objects[0].mainDocument!==true||objects[0].parseError)throw Error('Word 插入源必须只包含一个原生公式');
  const expected=Buffer.from(session.native,'base64');let original,same;
  try{original=inspectOle(objects[0].ole).native;same=expected.length>0&&expected.toString('base64')===session.native&&original.equals(expected);}finally{original?.fill(0);expected.fill(0);objects[0].ole.fill(0);}
@@ -322,7 +326,7 @@ async function insertWordEquation(payload){
   ole=applyRuler(base,{ruler:payload.ruler});if(ole!==base)base.fill(0);
   native=inspectOle(ole).native;
   const useCompactInline=!powerpoint&&layout?.mode==='inline'&&payload.compactInline===true;
-  const pdf=await nativePdf(ole,{forWord:true,compactInline:useCompactInline});
+  const pdf=await nativePdf(ole,{forWord:!powerpoint,compactInline:useCompactInline});
   if(powerpoint){
    const result=await wordSession('native-complete',{ticket:payload.ticket,session:session.session,native:native.toString('base64'),...pdf});
    markWordTicketEnded(payload.ticket);
@@ -335,7 +339,33 @@ async function insertWordEquation(payload){
  }finally{native?.fill(0);docx?.fill(0);ole.fill(0);if(ole!==base)base.fill(0);}
 }
 
-export async function desktopRequest(request,execution={}) {
+const fontActions=new Set(['warmRenderer','validate','preview','editPreview','exportGraphicPreview','exportGraphic','export',
+ 'inspect','wordSessionRead','wordSessionDocument','wordSessionRebind','wordSessionThumbnails','fileCopyThumbnails',
+ 'wordDocumentThumbnail','wordSessionSave','wordSessionInsert','save','edit','saveEdit','saveBatch',
+ 'documentTypographyPreflight','documentTypographyApply','preferencesImport','arrange','draftRestore']);
+const previews=new Set(['validate','preview','editPreview','exportGraphicPreview','inspect','wordSessionThumbnails',
+ 'wordDocumentThumbnail','fileCopyThumbnails','wordSessionDocument','wordSessionRead','wordSessionRebind','draftRestore']);
+
+export async function desktopRequest(request,execution={}){
+ execution.signal?.throwIfAborted();
+ if(!fontActions.has(request.action))return runRequest(request,execution);
+ return withFontGeneration(syncFontGeneration,async()=>{
+  const result=await runRequest(request,execution).catch(error=>{
+   execution.signal?.throwIfAborted();
+   throw error;
+  });
+  execution.signal?.throwIfAborted();
+  if(previews.has(request.action))checkFontGeneration();
+  return result;
+ });
+}
+
+async function assertEdit(object,edit,ruler){
+ if(edit.mode==='characters')return (await import('./document.mjs')).assertPreservingEdit(object,ruler);
+ assertEditableFormula(object);
+}
+
+async function runRequest(request,execution) {
  const {action,payload={}}=request;
  if(action==='warmRenderer'){
   execution.signal?.throwIfAborted();
@@ -349,11 +379,8 @@ export async function desktopRequest(request,execution={}) {
   if(action==='userFontsStatus')return fonts.inspectUserFonts();
   const result=action==='userFontsImport'?await fonts.importUserFontFiles(payload.paths):
    action==='userFontsSetEnabled'?await fonts.setUserFontsEnabled(payload.enabled):await fonts.clearUserFonts();
-  const {reloadNativeFontRenderer}=await import('./font-renderer.mjs');
-  fontRevision++;
-  thumbnailCache.clear();
-  await Promise.all([reloadNativeFontRenderer(),fonts.notifyFontReload()]);
-  return result;
+  const sync=await fonts.notifyFontReload();
+  return sync.reason==='disabled'?result:{...result,sync};
  }
  if(['userPresetsList','userPresetsSave','userPresetsDelete','userPresetsImport','userPresetsExport'].includes(action)){
   return (await import('./user-presets.mjs')).userPresetsRequest(action,payload);
@@ -429,14 +456,14 @@ export async function desktopRequest(request,execution={}) {
  if(action==='preferencesImport'){
   const {readEqp}=await import('./eqp.mjs');
   const {makeNewOle,readTypography}=await import('./desktop-formula.mjs');
-  const text=await readFile(payload.path,'utf8'),parsed=readEqp(text);
+  const text=(await readBoundedFile(payload.path,1024*1024,'EQP input exceeds 1 MiB')).toString('utf8'),parsed=readEqp(text);
   await prepareFonts(parsed.typography);
   const profile=readTypography(makeNewOle('x',{...parsed.typography,spaces:parsed.spaces,extraSizes:parsed.extraSizes}));
   return {profile,originalText:text,unsupported:parsed.unsupported};
  }
  if(action==='preferencesExport'){
   const {writeEqp}=await import('./eqp.mjs');
-  const text=writeEqp(payload.typography,payload.originalText);await writeFile(payload.output,text);return {path:payload.output};
+  const text=writeEqp(payload.typography,payload.originalText);await writeDocumentCopy(null,payload.output,text);return {path:payload.output};
  }
  if(action==='exportGraphic'||action==='exportGraphicPreview'){
   await prepareFonts(payload.typography);
@@ -445,12 +472,12 @@ export async function desktopRequest(request,execution={}) {
   const isPreview=action==='exportGraphicPreview';
   const output=isPreview?null:(payload.source?await documentCopyPath(payload.source.path,payload.output):payload.output);
   let ole;
-  if(payload.source){const {objects}=await readDocument(payload.source.path,payload.source.sourceSha256),o=objects[payload.source.index];if(!o)throw Error('原公式不存在');assertEditableFormula(o);ole=editExistingFormula(o.ole,{...payload.source,latex:payload.latex,typography:payload.typography});}
-  else ole=makeNewOle(payload.latex,payload.typography);
+  if(payload.source){const {objects}=await readDocument(payload.source.path,payload.source.sourceSha256),o=objects[payload.source.index];if(!o)throw Error('原公式不存在');await assertEdit(o,payload.source,payload.ruler);ole=editExistingFormula(o.ole,{...payload.source,latex:payload.latex,typography:payload.typography});}
+  else {execution.signal?.throwIfAborted();ole=makeNewOle(payload.latex,payload.typography);}
   ole=applyRuler(ole,payload);
   const compactInline=payload.compactInline===true;
   if(isPreview){
-   const preview=await renderFormulaPreview(()=>renderNative(ole,{scale:4,compactInline}));
+   const preview=await renderFormulaPreview(()=>renderNative(ole,{scale:4,compactInline,signal:execution.signal}));
    return {width:preview.width,height:preview.height,depth:preview.depth,png:preview.png.toString('base64')};
   }
   const exported=await renderFormulaPreview(()=>exportNativeGraphic(ole,{
@@ -461,8 +488,7 @@ export async function desktopRequest(request,execution={}) {
    compactInline,
   }));
   const bytes=exported.bytes;
-  if(payload.source)await writeDocumentCopy(payload.source.path,output,bytes);
-  else await writeFile(output,bytes);
+  await writeDocumentCopy(payload.source?.path,output,bytes);
   return {
    path:payload.output,
    format:exported.format,
@@ -569,7 +595,10 @@ export async function desktopRequest(request,execution={}) {
   }
   if(payload.waitForAck===true)result.waitForAck=waitForAck;
   const nativeSha256=result.state==='committed'&&result.change?.nativeSha256;
-  const image=nativeSha256&&thumbnailCache.get(nativeSha256);
+  // Polls can outlive a font change. A committed edit remains committed
+  // even if its optional image has been retired.
+  let image;
+  if(nativeSha256)try{syncFontGeneration();image=thumbnailCache.get(nativeSha256);}catch{}
   return image?{...result,thumbnail:{nativeSha256,image}}:result;
  }
  if(action==='wordSessionSave'){
@@ -584,7 +613,7 @@ export async function desktopRequest(request,execution={}) {
   if(!['characters','rebuild'].includes(payload.mode))throw Error('未知的 Word 原生编辑模式');
   // Re-read the private owner, including after a preview. Only reuse its
   // inspection when every byte still matches what was already inspected.
-  const ownerBytes=await readFile(sourcePath);
+  const ownerBytes=await readDocxFile(sourcePath);
   const {objects}=documentCache.getContent(hash(ownerBytes))??await inspectDocx(ownerBytes);
   if(objects.length!==1||payload.index!==undefined&&payload.index!==0)throw Error('Word 编辑会话必须只包含一个原生公式');
   const owner=objects[0];
@@ -616,7 +645,7 @@ export async function desktopRequest(request,execution={}) {
    }
    if(!o||o.mainDocument!==true||o.parseError||o.nativeSha256!==target.expectedNativeSha256)throw Error('Word 保存目标已变化，已阻止写回');
   }
-  assertEditableFormula(o);
+  await assertEdit(o,payload,payload.ruler);
   await prepareFonts(payload.typography);
   const ole=applyRuler(editExistingFormula(o.ole,payload),payload);
   const editedNative=inspectOle(ole).native;
@@ -624,7 +653,7 @@ export async function desktopRequest(request,execution={}) {
   try{submittedNative=editedNative.toString('base64');nativeSha256=hash(editedNative);}finally{editedNative.fill(0);}
   if(existingNumberOnly&&submittedNative!==session.native)throw Error('仅改编号时不能修改公式内容');
   async function prepareCompletion(document){
-   const revision=fontRevision;
+   const revision=syncFontGeneration();
    const needsThumbnail=session.acknowledgement===true&&(!!document?.identity||session.host==='powerpoint')&&!thumbnailCache.has(nativeSha256);
    let png,preview,binding;
    if(existingNumberOnly){
@@ -641,9 +670,9 @@ export async function desktopRequest(request,execution={}) {
     else if(session.host!=='powerpoint')binding={renderedDocumentScope:'none'};
     const wordLayout=document?.scope==='selection'?{...layoutObject?.wordPreview,pendingOwnerCapture:true}:layoutObject?.wordPreview;
     const compactInline=session.host!=='powerpoint'&&!numbering&&await (await import('./document.mjs')).compactInlineForEdit(layoutObject,payload.compactInline);
-    ({png,...preview}=await nativePdf(ole,{forWord:true,wordLayout,compactInline,thumbnail:needsThumbnail?thumbnailSize:undefined}));
+    ({png,...preview}=await nativePdf(ole,{forWord:session.host!=='powerpoint',wordLayout,compactInline,thumbnail:needsThumbnail?thumbnailSize:undefined}));
    }
-   if(png&&revision===fontRevision)cacheThumbnail(nativeSha256,previewDataUrl(png));
+   if(png&&revision===syncFontGeneration())cacheThumbnail(nativeSha256,previewDataUrl(png));
    return {ticket:payload.ticket,session:session.session,native:submittedNative,...preview,...binding,...target?{target}:{},...numbering?{numbering}:{}};
   }
   const completion=await prepareCompletion(session.document);
@@ -663,14 +692,20 @@ export async function desktopRequest(request,execution={}) {
    result=await wordSession('native-complete',await prepareCompletion(full));
   }
   markWordTicketEnded(payload.ticket);
-  const pptThumb=session.host==='powerpoint'&&thumbnailCache.has(nativeSha256)?{thumbnail:{nativeSha256,image:thumbnailCache.get(nativeSha256)}}:{};
+  let pptThumb;
+  if(session.host==='powerpoint')try{
+   syncFontGeneration();
+   const image=thumbnailCache.get(nativeSha256);
+   if(image)pptThumb={thumbnail:{nativeSha256,image}};
+  }catch{/* Optional preview was retired after the submission. */}
   return {...result,...session.host==='powerpoint'?{host:'powerpoint',nativeSha256,...pptThumb}:{},...session.acknowledgement?{acknowledgement:true}:{}};
  }
  if(action==='validate') {
   await prepareFonts(payload.typography);
   const {applyRuler,makeNewOle,inspectOle,nativeLatex,characters}=await import('./desktop-formula.mjs');
+  execution.signal?.throwIfAborted();
   const ole=applyRuler(makeNewOle(payload.latex,payload.typography),payload),o=inspectOle(ole),latex=nativeLatex(o.parsed);
-  const p=await renderFormulaPreview(()=>renderNative(ole,{raster:false}));
+  const p=await renderFormulaPreview(()=>renderNative(ole,{raster:false,signal:execution.signal}));
   return {latex,nativeSha256:hash(o.native),nativeBytes:o.native.length,characters:characters(o.parsed).length,svg:p.svg,warnings:p.warnings};
  }
  if(action==='fileCopyThumbnails'){
@@ -681,7 +716,7 @@ export async function desktopRequest(request,execution={}) {
  }
  if(action==='inspect') {
   const snapshot=await documentCache.get(payload.path,{checkpoint:execution.snapshotCheckpoint,binding:execution.wordBinding});
-  const {document:{objects,numberFormat,numberingRevision,typographyPreset,hasLegacyNumbering},contentHash}=snapshot;
+  const {document:{objects,ommlCount=0,numberFormat,numberingRevision,typographyPreset,hasLegacyNumbering},contentHash}=snapshot;
   checkDocumentHash(payload.sourceSha256,contentHash);
   // Old Word documents commonly carry EMF/WMF previews. Render their real
   // native equation instead of showing LaTeX in the macOS formula sidebar.
@@ -728,8 +763,17 @@ export async function desktopRequest(request,execution={}) {
    const directory=execution.savedCatalogue&&!detailsLoaded;
    const layout=directory?o.directoryLayout:execution.savedCatalogue&&o.directoryReferenceCount!==undefined
     ?{...o.layout,referenceCount:o.directoryReferenceCount}:o.layout;
-   const issue=o.previewIssue,messages=issue?formulaMessages(issue,{readOnly:true,copyable:!!o.previewLatex}):null;
-   const entry={index:o.index,part:o.part,mainDocument:o.mainDocument===true,path:o.path,progId:o.progId,latex:o.latex??o.previewLatex??null,error:messages?.zh??null,...issue?{formulaIssue:issue,formulaMessages:messages}:{},nativeSha256:o.nativeSha256,application:directory?undefined:o.application,layout,image:null,...detailsLoaded?{characters:o.characters,typography:o.typography,ruler:o.ruler??[]}:{editorDetailsLoaded:false}};
+   const issue=o.previewIssue;
+   let charactersOnly=false;
+   if(issue?.code==='native-layout'&&o.ole&&o.previewLatex){
+    try{(await import('./document.mjs')).assertPreservingEdit(o);charactersOnly=true;}
+    catch{/* A copyable expression alone does not authorize any edits. */}
+   }
+   const messages=charactersOnly?{
+    zh:'结构只读。可用“保留结构”替换字符，或批量调整全局样式。',
+    en:'Structure is read-only. Replace characters or apply global typography while preserving the layout.',
+   }:issue?formulaMessages(issue,{readOnly:true,copyable:!!o.previewLatex}):null;
+   const entry={index:o.index,part:o.part,mainDocument:o.mainDocument===true,path:o.path,progId:o.progId,latex:o.latex??o.previewLatex??null,error:charactersOnly?null:messages?.zh??null,...charactersOnly?{charactersOnly:true}:{},...issue?{formulaIssue:issue,formulaMessages:messages}:{},nativeSha256:o.nativeSha256,application:directory?undefined:o.application,layout,image:null,...detailsLoaded?{characters:o.characters,typography:o.typography,ruler:o.ruler??[]}:{editorDetailsLoaded:false}};
    deliverImage(entry,image);
    entries.push(entry);
   }
@@ -754,7 +798,7 @@ export async function desktopRequest(request,execution={}) {
    }
   }
   const documentToolObjects=mainStoryOnly&&!execution.savedCatalogue&&payload.onlyIndices===undefined&&objects.length!==entries.length?objects.map(({index,nativeSha256})=>({index,nativeSha256})):null;
-  return {path:payload.path,sourceSha256:contentHash,objects:entries,...documentToolObjects?{documentToolObjects}:{},...mainStoryOnly?{wordHasLegacyNumbering:hasLegacyNumbering}:{},documentNumberFormat:numberFormat,documentNumberingRevision:numberingRevision,documentTypographyPreset:typographyPreset};
+  return {path:payload.path,sourceSha256:contentHash,ommlCount,objects:entries,...documentToolObjects?{documentToolObjects}:{},...mainStoryOnly?{wordHasLegacyNumbering:hasLegacyNumbering}:{},documentNumberFormat:numberFormat,documentNumberingRevision:numberingRevision,documentTypographyPreset:typographyPreset};
  }
  if(action==='export') {
   const {editExistingFormula}=await import('./desktop-formula.mjs');
@@ -764,23 +808,23 @@ export async function desktopRequest(request,execution={}) {
   if(payload.source){
    const {objects}=await readDocument(payload.source.path,payload.source.sourceSha256),o=objects[payload.source.index];
    if(!o)throw Error('原公式不存在');
-   assertEditableFormula(o);
+   await assertEdit(o,payload.source,equations[0].ruler);
    const {typography,...first}=equations[0];
    await prepareFonts(typography);
    equations[0]={...first,ole:editExistingFormula(o.ole,{...payload.source,latex:first.latex,typography})};
   }
   const bytes=await createDocx(equations,{fragment:payload.fragment??true,numberingFamily:'mathtype',compactInline:payload.compactInline===true});
-  if(payload.source)await writeDocumentCopy(payload.source.path,output,bytes);
-  else await writeFile(output,bytes);
+  await writeDocumentCopy(payload.source?.path,output,bytes);
   return {path:payload.output,bytes:bytes.length};
  }
  if(action==='editPreview') {
   await prepareFonts(payload.typography);
-  const {applyRuler,editExistingFormula,inspectOle,nativeLatex}=await import('./desktop-formula.mjs');
+  const {applyRuler,editExistingFormula,inspectOle,nativePreservingLatex}=await import('./desktop-formula.mjs');
   const {objects}=await readDocument(payload.input,payload.sourceSha256),o=objects[payload.index];
   if(!o)throw Error('公式不存在');
-  assertEditableFormula(o);
-  const updated=applyRuler(editExistingFormula(o.ole,{...payload,mode:payload.mode==='rebuild'?'rebuild':'characters'}),payload),inspected=inspectOle(updated),latex=nativeLatex(inspected.parsed),p=await renderFormulaPreview(()=>renderNative(updated,{raster:false}));
+  await assertEdit(o,{mode:payload.mode??'characters'},payload.ruler);
+  execution.signal?.throwIfAborted();
+  const updated=applyRuler(editExistingFormula(o.ole,{...payload,mode:payload.mode==='rebuild'?'rebuild':'characters'}),payload),inspected=inspectOle(updated),latex=nativePreservingLatex(inspected.parsed),p=await renderFormulaPreview(()=>renderNative(updated,{raster:false,signal:execution.signal}));
   return {latex,nativeSha256:hash(inspected.native),svg:p.svg,warnings:p.warnings};
  }
  if(action==='edit'||action==='save'||action==='saveEdit'||action==='saveBatch') {
@@ -796,13 +840,13 @@ export async function desktopRequest(request,execution={}) {
   const bytes=payload.mode==='characters'?await editDocx(buffer,payload.index,payload.replacements,options):await replaceDocxEquation(buffer,payload.index,payload.latex,options);
   const checked=await inspectDocx(bytes),o=checked.objects[payload.index];
   if(!o?.nativeSha256||o.parseError)throw Error('原生公式写回校验失败，未保存');
-  await writeDocumentCopy(input,output,bytes);return {path:output,bytes:bytes.length,latex:o.latex,nativeSha256:o.nativeSha256};
+  await writeDocumentCopy(input,output,bytes);return {path:output,bytes:bytes.length,latex:o.latex??o.previewLatex??null,nativeSha256:o.nativeSha256};
  }
  if(action==='arrange') {
   const input=await realpath(payload.input),output=await documentCopyPath(input,payload.output);
   let bytes=await (await import('./document.mjs')).arrangeDocx(await readDocumentBytes(input,payload.sourceSha256),{indices:payload.indices,layout:payload.layout,defaultNumberingFamily:'mathtype'});
   if(payload.layout?.mode?.startsWith('numbered-')&&payload.layout.numberFormat){
-   const plan=await (await import('./document-numbering-plan.mjs')).preflightNumbering(bytes,{scope:'future',numberFormat:payload.layout.numberFormat});
+   const plan=await (await import('./document-numbering-plan.mjs')).preflightNumbering(bytes,{scope:'future',numberFormat:payload.layout.numberFormat},{reuseDocument:true});
    bytes=(await (await import('./document-numbering-plan.mjs')).applyNumbering(bytes,plan)).buffer;
   }
   await writeDocumentCopy(input,output,bytes);return {path:output,bytes:bytes.length};
@@ -811,10 +855,10 @@ export async function desktopRequest(request,execution={}) {
   await prepareFonts(payload.typography);
   const {applyRuler,makeNewOle,inspectOle,editExistingFormula}=await import('./desktop-formula.mjs');
   let ole;
-  if(payload.source){const {objects}=await readDocument(payload.source.path,payload.source.sourceSha256),o=objects[payload.source.index];if(!o)throw Error('原公式不存在');assertEditableFormula(o);ole=editExistingFormula(o.ole,{...payload.source,latex:payload.latex,typography:payload.typography});}
-  else ole=makeNewOle(payload.latex,payload.typography);
+  if(payload.source){const {objects}=await readDocument(payload.source.path,payload.source.sourceSha256),o=objects[payload.source.index];if(!o)throw Error('原公式不存在');await assertEdit(o,payload.source,payload.ruler);ole=editExistingFormula(o.ole,{...payload.source,latex:payload.latex,typography:payload.typography});}
+  else {execution.signal?.throwIfAborted();ole=makeNewOle(payload.latex,payload.typography);}
   ole=applyRuler(ole,payload);
-  const p=await renderFormulaPreview(()=>renderNative(ole,payload.favoriteThumbnail===true?thumbnailSize:undefined));
+  const p=await renderFormulaPreview(()=>renderNative(ole,{...payload.favoriteThumbnail===true?thumbnailSize:{},signal:execution.signal}));
   if(payload.favoriteThumbnail===true)return {png:p.png.toString('base64')};
   return {svg:p.svg,png:p.png.toString('base64'),nativeSha256:hash(inspectOle(ole).native)};
  }
@@ -829,6 +873,23 @@ function writeWorkerReply(reply){
  process.stdout.write(line+'\n');
 }
 
+const maxRequestBytes=5_000_000;
+async function* requestLines(input){
+ let chunks=[],size=0;
+ for await(const bytes of input){
+  let start=0;
+  while(start<bytes.length){
+   const end=bytes.indexOf(10,start),chunk=bytes.subarray(start,end<0?bytes.length:end);
+   size+=chunk.length;
+   if(size<=maxRequestBytes)chunks.push(chunk);
+   if(end<0)break;
+   yield size>maxRequestBytes?null:Buffer.concat(chunks,size).toString('utf8');
+   chunks=[];size=0;start=end+1;
+  }
+ }
+ if(size)yield size>maxRequestBytes?null:Buffer.concat(chunks,size).toString('utf8');
+}
+
 if(await isMainModule(import.meta.url)){
  if(process.argv.includes('--stdio-worker')){
   const rendering=createRenderScheduler();
@@ -836,10 +897,9 @@ if(await isMainModule(import.meta.url)){
   // One app-owned process, no socket/listener. Preserve the existing one-shot
   // protocol for installers and tooling. A rejected request never poisons the
   // next request, and all writes/exports retain the same validation path.
-  for await(const line of createInterface({input:process.stdin,crlfDelay:Infinity})){
-   if(inflight.size>=32)await Promise.race(inflight);
+  for await(const line of requestLines(process.stdin)){
    let id,request;const start=performance.now();
-   try{if(Buffer.byteLength(line)>5_000_000)throw Error('请求过大');request=JSON.parse(line);id=request.id;if(typeof id!=='string'||id.length>100)throw Error('无效的请求标识');}
+   try{if(line===null)throw Error('请求过大');request=JSON.parse(line);id=request.id;if(typeof id!=='string'||id.length>100)throw Error('无效的请求标识');}
    catch(error){process.stdout.write(JSON.stringify({id,ok:false,error:error.message,elapsedMs:performance.now()-start})+'\n');continue;}
    const run=async context=>{try{return {ok:true,data:await desktopRequest(request,context)};}catch(error){return {ok:false,...desktopError(error,request.action),...['wordSessionInsert','wordSessionSave'].includes(request.action)?{submissionState:error.submissionState??'not-submitted'}:{}};}};
    // Status/cancel/open must not wait behind font warmup or thumbnail drawing.
@@ -852,6 +912,13 @@ if(await isMainModule(import.meta.url)){
    const isThumbnailBatch=isCachedThumbnail||request.action==='wordSessionThumbnails'||request.action==='fileCopyThumbnails';
    const isFavoriteThumbnail=request.action==='preview'&&request.payload?.favoriteThumbnail===true;
    const key=isPreview&&request.coalescePreview===true&&request.payload?.previewOnly===true?'editor-preview':null;
+   // Leave four slots for short control calls, and another four for live
+   // previews. Never pause the reader behind a batch or grow a backlog.
+   const capacity=control.has(request.action)?32:isPreview?28:24;
+   if(inflight.size>=capacity){
+    writeWorkerReply({id,ok:false,code:'BUSY',retryable:true,error:'引擎繁忙，请稍后重试',elapsedMs:performance.now()-start});
+    continue;
+   }
    let timing;
    const execution=control.has(request.action)||isThumbnailBatch?(async()=>{
     const before=performance.now();let lastYield=-Infinity,queuedMs=0;
@@ -876,7 +943,7 @@ if(await isMainModule(import.meta.url)){
   await Promise.all(inflight);
  }else {
   let request;
-  try{let s='';for await(const c of process.stdin){s+=c;if(s.length>5_000_000)throw Error('请求过大');}request=JSON.parse(s);const data=await desktopRequest(request);process.stdout.write(JSON.stringify({ok:true,data}));}
+  try{const chunks=[];let size=0;for await(const c of process.stdin){size+=c.length;if(size>maxRequestBytes)throw Error('请求过大');chunks.push(c);}request=JSON.parse(Buffer.concat(chunks,size).toString('utf8'));const data=await desktopRequest(request);process.stdout.write(JSON.stringify({ok:true,data}));}
   catch(error){process.stdout.write(JSON.stringify({ok:false,...desktopError(error,request?.action)}));process.exitCode=1;}
  }
 }

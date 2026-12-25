@@ -135,7 +135,7 @@ test('isolated Word preserves unknown extension bytes and rejects a write before
   assert.deepEqual(await word.poll(), {state: 'editing'});
 });
 
-test('a layout that cannot be represented keeps its native bytes and the Word preview stays empty', async t => {
+test('a nudged line has a Word preview but cannot be rebuilt from its copyable LaTeX', async t => {
   const source = inspectOle(makeOle('z_0'));
   const line = source.parsed.records.find(record => record.type === 1);
   source.data[line.start + 1] |= 8;
@@ -143,13 +143,24 @@ test('a layout that cannot be represented keeps its native bytes and the Word pr
   const word = await isolatedWord(t, native);
   const inspected = await desktopRequest({action: 'inspect', payload: {path: word.read.activePath}});
   const object = inspected.objects[0];
-  assert.equal(object.image, null);
+  assertThumbnail(object.image);
   assert.equal(object.latex, 'z_{0}');
   assert.match(object.formulaMessages.zh, /只读/);
-  assert.match(object.formulaMessages.en, /Editing is disabled/);
+  assert.match(object.formulaMessages.en, /Structure is read-only/);
+  assert.equal(object.charactersOnly,true);
+  assert.equal(object.error,null);
+  const offset=object.characters.find(item=>item.char==='0').offset;
+  const edit={mode:'characters',replacements:{[offset]:'1'}};
+  const preview=await desktopRequest({action:'editPreview',payload:{input:word.read.activePath,index:0,...edit}});
+  assert.equal(preview.latex,'z_{1}');
   await assert.rejects(word.save({mode: 'rebuild', latex: 'z_1'}));
   assert.ok(!calls.includes('native-complete'));
   assert.deepEqual(await word.poll(), {state: 'editing'});
+  await word.save(edit);
+  const result=await word.poll();
+  const expected=Buffer.from(native);
+  expected.writeUInt16LE('1'.charCodeAt(0),28+offset);
+  assert.deepEqual(Buffer.from(result.native,'base64'),expected);
 });
 
 test('a no-op DOCX copy keeps the exact source package with an inline MTEF comment', async () => {

@@ -28,7 +28,9 @@ window.setWorkbenchLanguage = language => {
  const preview = document.getElementById('desktop-font-preview-image');
  if (preview) preview.alt = english ? 'Equation preview using native fonts and sizes' : '按原生字体字号生成的公式预览';
  const note = document.getElementById('mode-note');
- if (document.body.classList.contains('character-mode')) note.textContent = english
+ if (document.body.classList.contains('character-mode')) note.textContent = selected?.charactersOnly && selected.formulaMessages
+  ? selected.formulaMessages[english ? 'en' : 'zh']
+  : english
   ? 'Replace character bytes while preserving native structure, styles and companion data. Supports digits, Latin letters and verified Greek encodings.'
   : '只修改字符字节，保留原生结构、样式和伴随数据。支持数字、英文字母及已确认编码的希腊字母。';
  for (const input of document.querySelectorAll('#character-editor input')) input.setAttribute('aria-label', english

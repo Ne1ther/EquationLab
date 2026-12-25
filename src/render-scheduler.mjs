@@ -1,4 +1,10 @@
 import {withBatchRender,withInteractiveRender} from './render-context.mjs';
+import {AsyncLocalStorage} from 'node:async_hooks';
+
+// Carry cancellation through indirect renderer calls (including DOCX helpers)
+// without attaching a request or a document to the worker process.
+const signals=new AsyncLocalStorage();
+export const currentRenderSignal=()=>signals.getStore();
 
 // The default lane retains FIFO writes and cooperative checkpoints for
 // existing callers. Only explicit, independent reads use the other lane.
@@ -10,7 +16,7 @@ export function createRenderScheduler(ready=Promise.resolve()){
   enqueue(run,{lane='batch',id,signal,...options}={}){
    const queue=lane==='interactive'?interactive:batch;
    const enter=lane==='interactive'?withInteractiveRender:withBatchRender;
-   const task=context=>enter(()=>run(context));
+   const task=context=>enter(()=>signals.run(context.signal,()=>run(context)));
    if(id===undefined)return queue.enqueue(task,{...options,signal});
    if(cancellable.has(id))return Promise.reject(Error('Duplicate renderer request id'));
    const controller=new AbortController();
@@ -54,9 +60,11 @@ function createLane(ready,order){
     let selected=-1;
     for(let i=0;i<queue.length;i++)if(queue[i].checkpointPreview&&(selected<0||queue[i].priority<queue[selected].priority||queue[i].priority===queue[selected].priority&&queue[i].order<queue[selected].order))selected=i;
     if(selected>=0)await execute(queue.splice(selected,1)[0]);
+    job.signal?.throwIfAborted();
    }finally{checkpointing=false;}
   };
   try{
+   job.signal?.throwIfAborted();
    const result=await job.run({checkpoint,signal:job.signal});
    job.signal?.throwIfAborted();
    report(job,'fulfilled',startedAt);job.resolve(result);

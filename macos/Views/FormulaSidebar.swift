@@ -1,6 +1,17 @@
 import SwiftUI
 
 enum SidebarFormulaPresentation {
+    static func ommlNotice(_ snapshot: SidebarRenderSnapshot) -> String? {
+        guard snapshot.activeHost != "powerpoint", snapshot.objects.isEmpty, snapshot.wordDocumentTotal == 0,
+              !snapshot.wordDocumentUnavailable, !snapshot.wordDocumentLoading, !snapshot.wordDocumentLoadFailed,
+              snapshot.wordDocumentReadState != .failed, snapshot.wordDocumentReadState != .loading,
+              snapshot.ommlCount > 0 else { return nil }
+        let count = snapshot.ommlCount
+        return snapshot.language.usesEnglish
+            ? "Found 0 MathType equations and \(count) native Word (OMML) \(count == 1 ? "equation" : "equations")."
+            : "检测到 0 个 MathType 公式，另有 \(count) 个 Word 原生 OMML 公式。"
+    }
+
     static func documentTitle(documentName: String, isPowerPoint: Bool, english: Bool) -> String {
         let trimmed = documentName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isPowerPoint else {
@@ -630,6 +641,13 @@ struct FormulaSidebar: View {
                         .buttonStyle(WorkbenchButtonStyle(tint: .orange, surface: true, horizontalPadding: 12))
                         .disabled(!canRefreshWorkspace)
                     }
+                } else if !showingFavorites, !isPowerPointDocument, let notice = SidebarFormulaPresentation.ommlNotice(snapshot) {
+                    WorkbenchEmptyStateCard(
+                        icon: "doc.text",
+                        tint: .secondary,
+                        title: label("文档含 Word 原生公式", "Native Word Equations"),
+                        subtitle: notice
+                    )
                 } else if !showingFavorites && allItems.isEmpty && snapshot.wordDocumentReadState == .empty {
                     WorkbenchEmptyStateCard(
                         icon: "function",
@@ -1414,7 +1432,7 @@ private struct SidebarLoadProgressBanner: View {
 }
 
 /// Renders a cached formula thumbnail immediately without main-thread lock contention.
-/// On cold cache miss, decodes off-thread via FormulaImageCache.prewarm so sidebar scrolling stays silky smooth.
+/// Only rows inside the clip view hold a subscription to an uncached decode.
 struct FormulaThumbnailAsyncView: View {
     let dataURI: String
     let cacheKey: NSString
@@ -1427,6 +1445,9 @@ struct FormulaThumbnailAsyncView: View {
 
     @State private var decodedThumbnail: FormulaThumbnail?
     @State private var decodedKey: NSString?
+    @State private var invalidKey: NSString?
+    @State private var visible = false
+    @Environment(\.locale) private var locale
     @State private var hovering = false
 
     private var activeThumbnail: FormulaThumbnail? {
@@ -1519,7 +1540,9 @@ struct FormulaThumbnailAsyncView: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.tertiary)
                     if latex.isEmpty {
-                        Text(placeholderText)
+                        Text(invalidKey == cacheKey
+                             ? (locale.identifier.hasPrefix("zh") ? "未能预览" : "Preview unavailable")
+                             : placeholderText)
                             .font(.caption)
                             .lineLimit(1)
                     } else {
@@ -1539,20 +1562,24 @@ struct FormulaThumbnailAsyncView: View {
                 }
             }
         }
-        .task(id: cacheKey) {
-            if FormulaImageCache.shared.cachedThumbnail(for: dataURI, cacheKey: cacheKey) != nil {
-                return
+        .background {
+            FormulaThumbnailVisibility(key: "local-preview", enabled: true) {
+                visible = true
+            } onHidden: {
+                visible = false
+                decodedThumbnail = nil
+                decodedKey = nil
             }
-            let uri = dataURI
-            let key = cacheKey
-            await withCheckedContinuation { continuation in
-                FormulaImageCache.shared.prewarm([(dataURI: uri, cacheKey: key)], limit: 1) {
-                    continuation.resume()
-                }
-            }
-            guard !Task.isCancelled else { return }
-            if let ready = FormulaImageCache.shared.cachedThumbnail(for: uri, cacheKey: key) {
-                decodedKey = key
+        }
+        .task(id: visible ? cacheKey : nil) {
+            guard visible, decodedKey != cacheKey, invalidKey != cacheKey else { return }
+            let result = await FormulaImageCache.shared.visibleThumbnail(for: dataURI, key: cacheKey as String)
+            guard !Task.isCancelled, visible else { return }
+            switch result {
+            case .cancelled, .busy: break
+            case .invalid: invalidKey = cacheKey
+            case .ready(let ready):
+                decodedKey = cacheKey
                 if reduceMotion {
                     decodedThumbnail = ready
                 } else {

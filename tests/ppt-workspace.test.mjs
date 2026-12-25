@@ -929,7 +929,7 @@ test('Late deck captures cannot replace a ticket, a new source, an edited draft 
   if(reason==='clear')ppt.clearActiveDeck();
   if(reason==='standalone'){
    const app=await readFile(new URL('../desktop/app.js',import.meta.url),'utf8');
-   Object.assign(context,{wordTicket:null,retireStandaloneDraft(){},loadObjectLayout(){},renderModes(){},renderObjects(){},changed(){},mf:{value:'x'},$:()=>({})});
+   Object.assign(context,{wordTicket:null,syncLatexSource(){},retireStandaloneDraft(){},loadObjectLayout(){},renderModes(){},renderObjects(){},changed(){},mf:{value:'x'},$:()=>({})});
    vm.runInContext(app.split('\n').find(l=>l.startsWith('function resetNewFormula('))+'\nresetNewFormula();',context);
   }
   const before={...state};
@@ -1237,4 +1237,29 @@ test('Reopening a PowerPoint deck between activation reply and ticket delivery r
  assert.equal(ppt.cachedDeck,null,'stale generation-1 catalog must be retired');
  assert.equal(delayedSession.pptDeckIdentity,undefined,'must not bind delayed ticket to generation-1 catalog');
  assert.equal(ppt.visibleDeck(delayedSession),null,'must not display generation-1 catalog rows');
+});
+
+test('PPT thumbnail batches retire cached siblings on reload even when rendering throws',async()=>{
+ const identity='ppt:/decks/font-generation.pptx';
+ let behavior='ok';
+ const ws=createPptWorkspace({
+  inspect:async()=>({objects:[0,1].map(index=>({index,slideIndex:1,nativeSha256:String(index).repeat(64),
+    oleBytes:Buffer.from([index]),readOnly:true,formulaIssue:{code:'native-extension'}}))}),
+  render:async(ole,options)=>{
+   assert.equal(options.allowUnknownExtensions,true);
+   if(behavior==='unsupported')throw Object.assign(Error('unsupported'),{code:'native-record'});
+   if(behavior==='stale'){ws.clearThumbnails();throw Error('retired helper');}
+   return {png:Buffer.from('89504e470d0a1a0a','hex')};
+  },
+ });
+ ws.update({hostId:hostA,active:{identity,name:'font-generation.pptx'},presentations:[{identity,name:'font-generation.pptx',slideCount:1}]});
+ const poll=ws.poll({hostId:hostA,waitMs:5000}),opening=ws.openDocument({identity});
+ await ws.result({hostId:hostA,requestId:(await poll).requestId,ok:true,pptxBase64:(await makePptx('x')).toString('base64')});
+ const {snapshotRevision}=await opening;
+ const read=indices=>ws.thumbnails({identity,snapshotRevision,indices});
+ assert.ok((await read([0])).images[0].image);
+ behavior='unsupported';
+ assert.deepEqual((await read([1])).images,[{index:1,image:null,retryable:false}]);
+ behavior='stale';
+ assert.deepEqual(await read([0,1]),{ok:true,stale:true,images:[]});
 });

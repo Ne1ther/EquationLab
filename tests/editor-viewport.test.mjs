@@ -12,7 +12,7 @@ function viewport({canvasHeight=250,verticalPadding=0}={}){
  const content={...events(),clientWidth:600,scrollLeft:0,get scrollWidth(){return Math.max(600,width*font/29);},querySelector:()=>({getBoundingClientRect:()=>({width:width*font/29,height:height*font/29})})};
  const emptyHint={hidden:true};
  const wrap={...events(),clientHeight:canvasHeight,parentElement:{querySelector:selector=>selector==='.equation-scrollbar'?rail:emptyHint}};
- const field={value:'x',readOnly:false,focused:false,focus(){this.focused=true;},closest:()=>wrap,shadowRoot:{querySelector:()=>content},style:{
+ const field={value:'x',readOnly:false,focused:false,focus(){this.focused=true;},closest:()=>wrap,shadowRoot:{querySelector:selector=>selector.includes('caret')?null:content},style:{
   setProperty(_key,value){inlineSize=value;font=parseFloat(value);},
   getPropertyValue(){return inlineSize;},
   removeProperty(){inlineSize='';font=29;}

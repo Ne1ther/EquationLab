@@ -11,8 +11,8 @@ export async function operation(path,body,options) {
   if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length)throw Error('Expected an empty JSON object');
   const [{reloadNativeFontRenderer},{pptWorkspace}]=await Promise.all([import('./font-renderer.mjs'),import('./ppt-workspace.mjs')]);
   pptWorkspace.clearThumbnails();
-  await reloadNativeFontRenderer();
-  return {ok:true};
+  const fontGeneration=await reloadNativeFontRenderer();
+  return {ok:true,synced:true,fontGeneration};
  }
  if(path.startsWith('native-document-'))return (await import('./word-document-requests.mjs')).wordDocumentRequests.handle(path,body);
  if(path.startsWith('ppt-'))return (await import('./ppt-workspace.mjs')).pptWorkspace.handle(path,body);

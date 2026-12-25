@@ -398,3 +398,28 @@ test('Letter catalog provides every standard case, exact displayed glyphs and ex
   }else assert.ok((await renderNative(makeNewOle(item.latex),{raster:false})).svg.includes('data-c='));
  }
 });
+
+test('32 pending batch calls leave room for validation, control and cancellation',async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'el-rpc-reserve-'));
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const worker=await mockWorker(t,dir,`
+  import fs from 'node:fs/promises';
+  import {syncBuiltinESMExports} from 'node:module';
+  const original=fs.realpath;
+  fs.realpath=async path=>{
+   if(path!=='busy.docx')return original(path);
+   while(!globalThis.release)await new Promise(r=>setTimeout(r,5));
+   throw Error('released');
+  };
+  globalThis.fetch=async()=>{globalThis.release=true;return {ok:true,json:async()=>({})};};
+  syncBuiltinESMExports();
+ `);
+ const work=Array.from({length:32},(_,i)=>worker.send({id:String(i),action:'documentNumberingPreflight',payload:{input:'busy.docx'}}));
+ const preview=await worker.send({id:'interactive',action:'validate',payload:{latex:'x+1'}});
+ assert.ok(preview.ok,preview.error);
+ assert.equal(worker.order.includes('0'),false);
+ assert.equal((await worker.send({id:'release',action:'pptWorkspaceStatus'})).ok,true);
+ const results=await Promise.all(work);
+ assert.equal(results.filter(r=>r.code==='BUSY'&&r.retryable).length,8);
+ await worker.finish();
+});

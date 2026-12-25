@@ -11,6 +11,7 @@ const corePropsRel='http://schemas.openxmlformats.org/package/2006/relationships
 const appPropsRel='http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties';
 const reuseNS='urn:equationlab:internal-snapshot-part-reuse';
 const settingsRelation=NS.r+'/settings';
+const stylesRelation=NS.r+'/styles';
 const sharedPartSpecs=[
  {
   scope:'main',id:'rSettings',name:'word/settings.xml',target:'settings.xml',
@@ -22,7 +23,7 @@ const sharedPartSpecs=[
   scope:'main',id:'rStyles',name:'word/styles.xml',target:'styles.xml',
   relationships:'word/_rels/styles.xml.rels',
   type:'application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml',
-  relation:NS.r+'/styles',root:'styles',namespace:NS.w
+  relation:stylesRelation,root:'styles',namespace:NS.w
  },
  {
   scope:'main',id:'rFontTable',name:'word/fontTable.xml',target:'fontTable.xml',
@@ -158,6 +159,29 @@ function parseSegmentWithSharedReuse(text,verifiedRawParts){
  }
  return {packageDoc:xml(text),scanned,rawByName,reusedPayloads};
 }
+
+// A Range export can include only the styles used by that fragment. The
+// document defaults and already-defined IDs belong to the first occurrence.
+// Never transplant definitions with local relationship dependencies.
+function mergeStyles(segments){
+ const payloads=new Set(segments.filter(s=>s.status==='eligible').map(s=>s.payload));
+ if(!payloads.size||segments.some(s=>s.status==='ineligible'))return null;
+ if(payloads.size===1)return payloads.values().next().value;
+ let merged;
+ const ids=new Set();
+ for(const payload of payloads){
+  const doc=xml(payload);
+  merged??=doc;
+  for(const style of Array.from(doc.documentElement.childNodes)){
+   if(style.namespaceURI!==NS.w||style.localName!=='style')continue;
+   const id=style.getAttributeNS(NS.w,'styleId');
+   if(!id||ids.has(id))continue;
+   ids.add(id);
+   if(doc!==merged)merged.documentElement.appendChild(merged.importNode(style,true));
+  }
+ }
+ return serialize(merged);
+}
 /** Private read/edit snapshot, assembled from consecutive main-story ranges.
  * Each range owns its relationship namespace. Identical, context-free shared
  * package parts (styles, settings, theme, fonts, numbering, document properties)
@@ -169,7 +193,7 @@ function parseSegmentWithSharedReuse(text,verifiedRawParts){
 export async function combineWordSnapshotParts(parts){
  if(!Array.isArray(parts)||!parts.length||parts.length>256)throw Error('Invalid Word snapshot parts');
  let total=0;const zip=new JSZip(),types=xml(`<Types xmlns="${typesNS}"/>`),relationships=xml(`<Relationships xmlns="${NS.rels}"/>`);let main=null,body=null,lastSection=null;
- const verifiedRawParts=new Map();
+ const verifiedRawParts=new Map(),localStyles=[];
  const sharedState=new Map(sharedPartSpecs.map(spec=>[spec.name,{spec,segments:[]}]));
  const addType=(name,type)=>{const node=types.createElementNS(typesNS,'Override');node.setAttribute('PartName','/'+name);node.setAttribute('ContentType',type);types.documentElement.appendChild(node);};
  for(let index=0;index<parts.length;index++){
@@ -284,6 +308,7 @@ export async function combineWordSnapshotParts(parts){
       if(item.name===mainRels){
        const deferred=deferredMainRelById.get(originalId);
        if(deferred)deferred.mainRelNode=relation;
+       else if(relation.getAttribute('Type')===stylesRelation)localStyles.push({relation,referenced:bodyRelIds.has(originalId)});
        // Segment-local settings are metadata only. Publish a document-wide
        // settings link below only after every segment agrees on its contents.
        else if(relation.getAttribute('Type')!==settingsRelation||bodyRelIds.has(originalId))relationships.documentElement.appendChild(relationships.importNode(relation,true));
@@ -304,8 +329,10 @@ export async function combineWordSnapshotParts(parts){
  for(const spec of sharedPartSpecs){
   const {segments}=sharedState.get(spec.name);
   const unanimous=segments.length===parts.length&&segments.every(s=>s.status==='eligible')&&segments.every(s=>s.payload===segments[0].payload);
-  if(unanimous){
-   zip.file(spec.name,segments[0].payload);addType(spec.name,spec.type);
+  const styles=spec.relation===stylesRelation;
+  const payload=unanimous?segments[0].payload:styles&&!localStyles.length?mergeStyles(segments):null;
+  if(payload){
+   zip.file(spec.name,payload);addType(spec.name,spec.type);
    if(spec.scope==='main'){
     const relation=relationships.createElementNS(NS.rels,'Relationship');
     relation.setAttribute('Id',spec.id);relation.setAttribute('Type',spec.relation);relation.setAttribute('Target',spec.target);
@@ -320,7 +347,25 @@ export async function combineWordSnapshotParts(parts){
     if(segment.status!=='eligible')continue;
     const rangeName=`ranges/${segment.index}/${segment.name}`;
     zip.file(rangeName,segment.payload);addType(rangeName,segment.type);
-    if(segment.mainRelNode&&spec.relation!==settingsRelation)relationships.documentElement.appendChild(relationships.importNode(segment.mainRelNode,true));
+    if(segment.mainRelNode&&!styles&&spec.relation!==settingsRelation)relationships.documentElement.appendChild(relationships.importNode(segment.mainRelNode,true));
+   }
+   if(styles){
+    // Keep context-bound parts in their original relationship namespaces.
+    // A direct body link is authoritative. Two different direct links cannot
+    // be folded into one without changing which part the body references.
+    const direct=localStyles.filter(s=>s.referenced);
+    if(direct.length>1)throw Error('Ambiguous Word snapshot style references');
+    const source=direct[0]?.relation??segments.find(s=>s.mainRelNode)?.mainRelNode??localStyles[0]?.relation;
+    if(!source)continue;
+    if(direct.length){
+     const id=source.getAttribute('Id');
+     for(const node of Array.from(body.getElementsByTagName('*'))){
+      for(const attr of Array.from(node.attributes))if(attr.namespaceURI===NS.r&&attr.value===id)attr.value=spec.id;
+     }
+    }
+    const relation=relationships.importNode(source,true);
+    relation.setAttribute('Id',spec.id);
+    relationships.documentElement.appendChild(relation);
    }
   }
  }
