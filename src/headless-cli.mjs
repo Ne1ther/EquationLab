@@ -110,10 +110,11 @@ async function doctor() {
   };
 }
 
-function formulaInfo(ole, rendered) {
+function formulaInfo(ole, rendered, nativePreview = false) {
   const { native } = inspectOle(ole);
   return {
     roundtripLatex: oleLatex(ole), nativeSha256: hash(native), nativeBytes: native.length,
+    ...(nativePreview && { preview: { nativeBase64: native.toString('base64'), svg: rendered.svg } }),
     widthPt: rendered.width, heightPt: rendered.height, baselinePt: rendered.height - rendered.depth,
     warnings: rendered.previewNotice ? [...rendered.warnings, rendered.previewNotice] : rendered.warnings,
     ...(rendered.previewNotice && { previewNotice: rendered.previewNotice }),
@@ -126,7 +127,7 @@ async function validate(latex, options) {
     if (typeof latex !== 'string' || !latex.trim()) throw Error('Supply nonempty LaTeX');
     const ole = makeNewOle(latex, patch);
     const rendered = await renderNative(ole, { raster: false, compactInline: options.compactInline });
-    return { ok: true, latex, ...formulaInfo(ole, rendered), error: null };
+    return { ok: true, latex, ...formulaInfo(ole, rendered, options.nativePreview), error: null };
   } catch (error) {
     return { ok: false, latex, roundtripLatex: null, nativeSha256: null, nativeBytes: 0,
       widthPt: null, heightPt: null, baselinePt: null, warnings: [], error: error.message };
@@ -539,6 +540,7 @@ async function runCommand(command, options) {
         return { presets: builtins, customStyles: style.map(item => item.name) };
       }
       case 'catalog': return { spaces: TYPOGRAPHY_SPACES, extraSizes: TYPOGRAPHY_EXTRA_SIZES, candidateFonts: TYPOGRAPHY_FONTS };
+      case 'recognize': return await (await import('./formula-ocr.mjs')).recognizeFormulaImage(options);
       case 'validate': {
         if (!Array.isArray(options.latex)) return await validate(options.latex, options);
         const rows = [];
@@ -575,6 +577,8 @@ const help = [
   '  fonts [status] | fonts import FILE_OR_DIRECTORY ... | fonts enable | fonts disable | fonts clear',
   '  --no-user-fonts ignores imported fonts for this command only. The saved setting is unchanged.',
   '  validate --latex TEX | --stdin                   (plain text or JSON array)',
+  '  recognize (IMAGE | --stdin) [--provider local-cli|openai-compatible] [--native-preview] [--allow-remote]',
+  '    PNG/JPEG/WebP file or a data URL on stdin. Set EQUATIONLAB_OCR_COMMAND or EQUATIONLAB_OCR_BASE_URL and EQUATIONLAB_OCR_MODEL.',
   '  render --latex TEX (--out FILE | --stdout [--format pdf|svg|eps|png|tiff|jpeg]) [--size PT] [--dpi 300] [--background transparent|white] [--quality 0.95]',
   '  convert --latex TEX --to mtef|ole --out FILE [--preset ID] [--size PT]',
   '  convert INPUT.bin --to latex|pdf|svg|eps|png|tiff|jpeg [--out FILE]',
@@ -600,6 +604,7 @@ const transactions = 'out source-sha256 allow-skipped dry-run';
 const accepted = {
   doctor: '', fonts: '', mcp: '', presets: '', catalog: '', audit: '', references: 'query',
   validate: 'latex stdin ' + display,
+  recognize: 'stdin provider native-preview allow-remote',
   render: 'latex out stdout format dpi background quality ' + display,
   convert: 'latex out to dpi background quality ' + display,
   inspect: inspection, 'inspect-pptx': inspection,
@@ -609,7 +614,7 @@ const accepted = {
   number: transactions + ' format chapter section',
   'edit-batch': 'source-sha256', typography: '', numbering: '', 'arrange-copy': '',
 };
-const switches = new Set(['stdin', 'stdout', 'summary', 'errors-only', 'compact-inline', 'no-compact-inline', 'allow-skipped', 'dry-run', 'list-presets', 'no-user-fonts']);
+const switches = new Set(['stdin', 'stdout', 'summary', 'errors-only', 'compact-inline', 'no-compact-inline', 'allow-skipped', 'dry-run', 'list-presets', 'no-user-fonts', 'native-preview', 'allow-remote']);
 const integers = new Set(['slide', 'chapter', 'section', 'index', 'offset', 'limit', 'dpi']);
 
 function parseFlags(command, args) {
@@ -741,6 +746,13 @@ async function parseCommand(command, flags, paths) {
       arity(1);
       options.input = input;
       break;
+    case 'recognize': {
+      const { stdin: pipe, ...params } = flags;
+      arity(pipe ? 0 : 1);
+      const image = pipe ? await stdin() : await (await import('./formula-ocr.mjs')).readFormulaImage(input);
+      options = { ...params, image };
+      break;
+    }
     case 'validate': {
       arity(0);
       if (!!flags.stdin === !!flags.latex) usageError('Use either --latex or --stdin');
@@ -823,7 +835,7 @@ export async function main([command, ...args]) {
     const result = await execute(parsed.command, parsed.options);
     const rawText = command === 'render' && parsed.options.stdout && (result.svg || result.eps);
     process.stdout.write((rawText || JSON.stringify(result)) + '\n');
-    if (command === 'validate' && (Array.isArray(result) ? result.some(r => !r.ok) : !result.ok)) process.exitCode = 3;
+    if (['validate', 'recognize'].includes(command) && (Array.isArray(result) ? result.some(r => !r.ok) : !result.ok)) process.exitCode = 3;
     if (command === 'doctor' && !result.ok) process.exitCode = 1;
   } catch (error) {
     process.exitCode = error.exitCode ?? 1;

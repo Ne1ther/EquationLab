@@ -63,6 +63,12 @@ function tool(command, suffix, description, properties, required) {
 const tools = [
   tool('doctor', 'doctor', 'Check the local runtime, engine, Skill and Word connection.', {}),
   tool('validate', 'validate_formula', 'Check LaTeX round trip, native hash, geometry and warnings.', { latex }, ['latex']),
+  tool('recognize', 'recognize_formula_image', 'Recognize a formula screenshot with a host-configured provider. Use remote services only with explicit user consent for this image.', {
+    image: string('Base64 data URL of a PNG, JPEG or WebP crop.', '^data:image/(png|jpeg|webp);base64,'),
+    provider: { type: 'string', enum: ['local-cli', 'openai-compatible'], description: 'Defaults to local-cli.' },
+    nativePreview: flag('Include Equation Native bytes (base64) and SVG when validation succeeds.'),
+    allowRemote: flag('Permit sending this image to the enabled remote vision endpoint. Default false.'),
+  }, ['image']),
   tool('render', 'render_formula', 'Render a new PDF, SVG, EPS, PNG, TIFF or JPEG. Omit out for an in-memory response.', {
     latex, preset, size, compactInline,
     format: { type: 'string', enum: ['pdf', 'svg', 'eps', 'png', 'tiff', 'jpeg'], description: 'Defaults to the output extension, or SVG.' },
@@ -171,7 +177,7 @@ function toolQueue() {
       const task = () => execute(command, args);
       let work;
       if (command === 'validate' || command === 'doctor') work = task();
-      else if (command === 'inspect' || command === 'audit' || args.dryRun) {
+      else if (command === 'inspect' || command === 'audit' || command === 'recognize' || args.dryRun) {
         work = writing.then(() => read(task));
       } else {
         work = writing.then(task);

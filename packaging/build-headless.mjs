@@ -26,7 +26,7 @@ if (values.help) {
 // Only include the saved-document engine. No HTTP/desktop services, live host
 // session workers, research fixtures, home-directory bindings or dev modules.
 const engineFiles = [
-  'bounded-input.mjs', 'cli-entry.mjs', 'cli.mjs', 'headless-cli.mjs', 'mcp-server.mjs', 'connection-diagnostics.mjs',
+  'bounded-input.mjs', 'cli-entry.mjs', 'cli.mjs', 'headless-cli.mjs', 'mcp-server.mjs', 'connection-diagnostics.mjs', 'formula-ocr.mjs',
   'compound-storage.mjs', 'document-audit.mjs', 'document-geometry.mjs', 'document-numbering-plan.mjs',
   'document-relations.mjs', 'document-typography.mjs', 'document.mjs', 'eqp.mjs', 'font-renderer.mjs', 'formula-diagnostics.mjs',
   'integral-templates.mjs', 'latex-normalize.mjs', 'layout.mjs', 'legacy-glyphs.mjs', 'native-dimensions.mjs', 'native-layout.mjs',
