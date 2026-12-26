@@ -19,7 +19,7 @@ const roots = [
   '.gitignore', '.github', 'AGENTS.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'Package.swift', 'package.json', 'package-lock.json',
   'macos', 'updater', 'desktop', 'src', 'skills/equation-lab', 'word-ribbon', 'assets/fonts', 'assets/licenses', 'font-metrics', 'tests',
   'scripts/build_and_run.sh', 'scripts/package_release.sh',
-  'scripts/benchmark-document.mjs', 'scripts/benchmark-snapshot-cache.mjs',
+  'scripts/bench-perf.mjs', 'scripts/benchmark-document.mjs', 'scripts/benchmark-snapshot-cache.mjs',
   'packaging', 'native-word-probe/src', 'native-word-probe/include', 'native-word-probe/Info.plist',
   'native-word-probe/script', 'native-word-probe/automatic-loader',
   'native-word-probe/transport-contract.md', 'native-word-probe/startup-receipt-contract.md',

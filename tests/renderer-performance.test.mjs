@@ -26,7 +26,7 @@ test('Native TeX stays private and releases per-formula filters even on conversi
  fail=false;
  await validate(interrupted);
  // Exceed the LRU so the final comparison exercises MathJax again.
- await Promise.all(Array.from({length:20},(_,i)=>validate(makeOle('q_{'+i+'}'))));
+ await Promise.all(Array.from({length:40},(_,i)=>validate(makeOle('q_{'+i+'}'))));
  assert.deepEqual(await validate(ole),before);
  assert.equal(instances.size,1);
  assert.equal(filters.size,1);
@@ -126,18 +126,18 @@ test('Repeated path references share decoding while glyph eligibility follows ea
 });
 
 test('Render LRU promotes hits, evicts cold entries and skips oversized scenes',async()=>{
- const items=Array.from({length:17},(_,i)=>makeOle('r_{'+i+'}'));
- for(const ole of items.slice(0,16))await validate(ole);
+ const items=Array.from({length:33},(_,i)=>makeOle('r_{'+i+'}'));
+ for(const ole of items.slice(0,32))await validate(ole);
  const start=nativeRendererStats();
  await validate(items[0]);
- await validate(items[16]);
+ await validate(items[32]);
  await validate(items[0]);
  await validate(items[1]);
  const end=nativeRendererStats();
  assert.equal(end.renderHits-start.renderHits,2);
  assert.equal(end.renderMisses-start.renderMisses,2);
- assert.equal(end.cachedRenders,16);
- assert.ok(end.renderBytes<=4*1024*1024);
+ assert.equal(end.cachedRenders,32);
+ assert.ok(end.renderBytes<=12*1024*1024);
  const huge=makeOle(Array.from({length:400},(_,i)=>'x_{'+i+'}').join('+'));
  assert.ok((await validate(huge)).width>10000);
  assert.equal(nativeRendererStats().renderBytes,end.renderBytes);

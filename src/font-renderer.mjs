@@ -1,5 +1,7 @@
 import {inBatchRender,withBatchRender} from './render-context.mjs';
+import {batchRendererStats} from './document-render.mjs';
 import {currentRenderSignal} from './render-scheduler.mjs';
+import {isMainThread} from 'node:worker_threads';
 import {spawn} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
@@ -120,7 +122,10 @@ PointSpace(parser,name){
 // font/style/codepoint combinations. Color and point size do not change outlines.
 const faceCache=new ByteCache(64,256*1024);
 const glyphCache=new ByteCache(20_000,4*1024*1024);
-const renderCache=new ByteCache(16,4*1024*1024);
+// Keep a recent working set across alternating validation, paint and PDF.
+// The output cache keys are opaque tokens, never references to whole scenes.
+const renderCache=isMainThread?new ByteCache(32,12*1024*1024):new ByteCache(4,2*1024*1024);
+const paintCache=new ByteCache(64,2*1024*1024);
 // One outstanding request per pipe. Only a cache miss or an actual paint
 // request can start a process. Both pipes release their child after idle.
 const helperLane=()=>({worker:null,tail:Promise.resolve(),idle:null,pendingLayouts:new Map(),pendingRasters:new WeakMap()});
@@ -134,10 +139,12 @@ fontManager?.onFontGenerationChange(()=>{retirement=retireFontRenderer();});
 function checkGeneration(generation){
  if(syncFontGeneration()!==generation)throw Error('Font settings changed during rendering; retry the request');
 }
-const stats={helperStarts:0,helperRequests:0,glyphMisses:0,glyphHits:0,renderHits:0,renderMisses:0,packedRequests:0};
+const stats={helperStarts:0,helperRequests:0,glyphMisses:0,glyphHits:0,renderHits:0,renderMisses:0,packedRequests:0,mathJaxMs:0,helperMs:0};
 export function nativeRendererStats(){
- return {...stats,interactiveActive:!!interactive.worker,batchActive:!!batch.worker,cachedFaces:faceCache.size,cachedGlyphs:glyphCache.size,cachedRenders:renderCache.size,
-  faceBytes:faceCache.bytes,glyphBytes:glyphCache.bytes,renderBytes:renderCache.bytes};
+ const totals={...stats},worker=batchRendererStats();
+ for(const key of Object.keys(stats))totals[key]+=worker[key]??0;
+ return {...totals,worker,interactiveActive:!!interactive.worker,batchActive:!!batch.worker,cachedFaces:faceCache.size,cachedGlyphs:glyphCache.size,cachedRenders:renderCache.size,
+  faceBytes:faceCache.bytes,glyphBytes:glyphCache.bytes,renderBytes:renderCache.bytes,paintBytes:paintCache.bytes};
 }
 export async function reloadNativeFontRenderer(){
  if(fontManager)fontManager.invalidateFontGeneration();
@@ -150,7 +157,7 @@ async function retireFontRenderer(){
  // when a previous batch is still drawing. EOF lets that child finish.
  const retired=[interactive,batch];
  interactive=helperLane();batch=helperLane();
- faceCache.clear();glyphCache.clear();renderCache.clear();
+ faceCache.clear();glyphCache.clear();renderCache.clear();paintCache.clear();
  systemFontsPromise=installedMathFonts=undefined; // includes integralOverlays
  alignedSigns=new WeakMap();
  resetSystemTypographyFonts();
@@ -245,6 +252,7 @@ async function sendHelper(lane,request,prepare,check){
  check?.();
  const current=lane.worker??=await startHelper(lane);
  check?.();
+ const started=performance.now();
  stats.helperRequests++;
  const packed=current.packed&&request.vector?packedVector(request):null;
  if(packed)stats.packedRequests++;
@@ -260,7 +268,7 @@ async function sendHelper(lane,request,prepare,check){
  });
  // Drain the pipe even if parallel parser initialization failed.
  if(prepare)try{prepare();}catch(error){await reply.catch(()=>{});throw error;}
- return reply;
+ try{return await reply;}finally{stats.helperMs+=performance.now()-started;}
 }
 
 function enqueueHelper(operation,check){
@@ -707,6 +715,7 @@ function nativeSvg(latex,font,layout,hasPreferences){
  });
  tex.postFilters.add(applySizes,10);
  tex.postFilters.add(layout.postFilter,20);
+ const started=performance.now();
  try{
   const container=nativeDocument.convert(latex,{display:false});
   const root=adaptor.firstChild(container);
@@ -714,6 +723,7 @@ function nativeSvg(latex,font,layout,hasPreferences){
   if(svg.includes('data-mjx-error'))throw Error('原生字体排版失败: '+(svg.match(/data-mjx-error="([^"]*)"/)?.[1]??'unknown layout error'));
   return {svg,outlines:parseNativeVector(root,svg)};
  }finally{
+  stats.mathJaxMs+=performance.now()-started;
   // Keep the initialized jax, but release the last formula even on errors.
   output.math=output.container=output.nodeMap=null;
   output.font=baseFont;
@@ -732,14 +742,14 @@ function nativeSvg(latex,font,layout,hasPreferences){
 
 /** Actual CoreText outlines/advances drive MathJax's layout. This does not
  * claim pixel-identical spacing across font families or rasterizers. */
-export async function renderNative(ole,{raster=true,scale,maxWidth,maxHeight,allowUnknownExtensions=false,compactInline=false,signal=currentRenderSignal()}={}){
+export async function renderNative(ole,{raster=true,cacheRaster=true,scale,maxWidth,maxHeight,allowUnknownExtensions=false,compactInline=false,signal=currentRenderSignal()}={}){
  signal?.throwIfAborted();
  const generation=syncFontGeneration();
  const {preview,outlines}=await renderNativeInternal(ole,{allowUnknownExtensions,compactInline,signal});
  signal?.throwIfAborted();
- // Raster options never enter the cache. Each consumer gets a fresh buffer
+ // Each consumer gets a fresh buffer
  // and its own copies of the only mutable public metadata.
- const png=raster?await rasterizeOutlines(outlines,preview,{scale,maxWidth,maxHeight,signal}):undefined;
+ const png=raster?await rasterizeOutlines(outlines,preview,{scale,maxWidth,maxHeight,signal,cacheRaster}):undefined;
  signal?.throwIfAborted();
  checkGeneration(generation);
  const {svg,width,height,depth,warnings,faces,fullSize,sizeSource}=preview;
@@ -765,7 +775,8 @@ function renderCost({svg,outlines,faces,warnings,textGlyphs}){
 function cacheRender(key,raw,boxes){
  // A concurrent request can finish while waiting for CoreText.
  if(renderCache.has(key))return;
- renderCache.set(key,{raw,boxes},renderCost(raw));
+ const cost=renderCost(raw);
+ if(cost<=4*1024*1024)renderCache.set(key,{raw,boxes},cost);
 }
 
 // Each caller can stop waiting without closing the shared stdio pipe. Skip
@@ -1218,13 +1229,25 @@ async function rasterizeOutlines(outlines,preview,options){
  signal?.throwIfAborted();
  const {width,height}=preview;
  const scale=rasterScale(width,height,options);
+ // Only retain one resolved pixel scale per box. Validate all caller
+ // bounds first, even for a hit. Unrelated SVG imports have no scene.
+ const token=outlines&&options.cacheRaster?(preview.paintKey??={}):null;
+ const cached=token&&paintCache.get(token);
+ if(cached?.scale===scale)return copyPixels(cached.png);
  const {pendingRasters}=activeLane();
  let scales=pendingRasters.get(preview);
  if(!scales)pendingRasters.set(preview,scales=new Map());
  const shared=scales.has(scale);
  const png=await sharedWork(scales,scale,signal,check=>renderPng(outlines,preview,scale,check));
  signal?.throwIfAborted();
- if(!shared)return png;
+ if(!shared){
+  if(token&&png.length<=256*1024)paintCache.set(token,{scale,png:copyPixels(png)},png.length+128);
+  return png;
+ }
+ return copyPixels(png);
+}
+
+function copyPixels(png){
  const copy=Buffer.allocUnsafeSlow(png.length);
  png.copy(copy);
  return copy;
@@ -1310,6 +1333,11 @@ export async function nativePdf(ole,{forWord=false,wordLayout,thumbnail,compactI
   height:rawRendered.height*scale.y,depth:rawRendered.depth*scale.y}:rawRendered;
  const rendered=forWord?alignWordPreviewBaseline(display,wordLayout):display;
  const {width,height}=forWord?wordPreviewBox(rendered,wordLayout):rendered;
+ // Only reuse unadjusted exports. Word placement and optional thumbnails
+ // always go through the viewport and thumbnail validation below.
+ const token=!forWord&&!thumbnail?(rawRendered.pdfKey??={}):null;
+ const cached=token&&paintCache.get(token);
+ if(cached){checkGeneration(generation);return {...cached};}
  const request=vectorRequestForViewport(outlines,width,height,{viewBox:rendered===display?rawRendered.viewBox:viewport(rendered.svg),textGlyphs});
  // PDF baseline padding can change its viewport. The thumbnail keeps the
  // original viewport and dimensions while sharing the same decoded outlines.
@@ -1335,7 +1363,9 @@ export async function nativePdf(ole,{forWord=false,wordLayout,thumbnail,compactI
   }catch{} // A failed optional thumbnail never discards a valid PDF.
  }
  checkGeneration(generation);
- return {pdf:response.pdf,width:Math.max(1,Math.round(width*2540/72)),height:Math.max(1,Math.round(height*2540/72)),...png?{png}:{}};
+ const result={pdf:response.pdf,width:Math.max(1,Math.round(width*2540/72)),height:Math.max(1,Math.round(height*2540/72)),...png?{png}:{}};
+ if(token&&typeof result.pdf==='string'&&result.pdf.length<=256*1024)paintCache.set(token,{...result},2*result.pdf.length+128);
+ return result;
 }
 
 export const GRAPHIC_FORMATS=Object.freeze(['pdf','svg','eps','png','tiff','jpeg']);
