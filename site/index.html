@@ -1,0 +1,673 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Equation Lab — Apple Silicon Mac 原生 MathType 公式工作台与文档中心</title>
+  <meta
+    name="description"
+    content="在 Apple Silicon Mac 的 Word（以及可选 PowerPoint）里继续编辑原生 MathType 公式，附无头 CLI、stdio MCP 与 6 格式导出。"
+  />
+  <meta name="color-scheme" content="light dark" />
+  <link rel="icon" type="image/png" href="assets/icon-256.png" />
+  <link rel="preload" href="assets/fonts/STIXTwoMath-Regular.otf" as="font" type="font/otf" crossorigin />
+  <script>
+    (() => {
+      try {
+        const savedTheme = localStorage.getItem('eq-theme');
+        const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        const theme = savedTheme === 'dark' || savedTheme === 'light' ? savedTheme : (prefersDark ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        const savedLang = localStorage.getItem('eq-lang');
+        if (savedLang === 'en' || savedLang === 'zh') {
+          document.documentElement.lang = savedLang === 'en' ? 'en' : 'zh-CN';
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header" id="top">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="Equation Lab Home">
+        <img src="assets/icon-256.png" alt="Equation Lab icon" width="32" height="32" class="brand-icon" />
+        <span class="brand-name">Equation Lab</span>
+        <span class="brand-ver">v0.9.5</span>
+      </a>
+
+      <nav class="main-nav" aria-label="Primary Navigation">
+        <a href="#pillars" data-i18n="nav.features">核心能力</a>
+        <a href="#comparison" data-i18n="nav.comparison">实拍对比</a>
+        <a href="#playground" data-i18n="nav.playground">公式试玩</a>
+        <a href="#cli" data-i18n="nav.cli">CLI / MCP</a>
+        <a href="#docs" data-i18n="nav.docs">安装与排查</a>
+        <a href="#releases" data-i18n="nav.releases">版本演进</a>
+      </nav>
+
+      <div class="header-actions">
+        <button
+          type="button"
+          class="icon-btn lang-btn"
+          id="langToggle"
+          aria-label="切换为英文"
+          title="Switch language"
+        >EN</button>
+        <button
+          type="button"
+          class="icon-btn theme-btn"
+          id="themeToggle"
+          aria-label="切换亮暗主题"
+          title="Toggle theme"
+        >
+          <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+        <a
+          class="btn btn-sm btn-primary nav-dl"
+          href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.5/Equation-Lab-0.9.5.pkg"
+          data-i18n="nav.download"
+        >下载 v0.9.5</a>
+        <button
+          type="button"
+          class="icon-btn menu-btn"
+          id="menuToggle"
+          aria-expanded="false"
+          aria-controls="mobileNav"
+          aria-label="展开导航菜单"
+        >
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <line x1="4" y1="7" x2="20" y2="7"></line>
+            <line x1="4" y1="12" x2="20" y2="12"></line>
+            <line x1="4" y1="17" x2="20" y2="17"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="mobile-nav" id="mobileNav" hidden>
+      <div class="container mobile-nav-inner">
+        <a href="#pillars" data-i18n="nav.features">核心能力</a>
+        <a href="#comparison" data-i18n="nav.comparison">实拍对比</a>
+        <a href="#playground" data-i18n="nav.playground">公式试玩</a>
+        <a href="#cli" data-i18n="nav.cli">CLI / MCP</a>
+        <a href="#docs" data-i18n="nav.docs">安装与排查</a>
+        <a href="#releases" data-i18n="nav.releases">版本演进</a>
+        <div class="mobile-nav-ctas">
+          <a
+            class="btn btn-primary"
+            href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.5/Equation-Lab-0.9.5.pkg"
+            data-i18n="nav.download"
+          >下载 v0.9.5</a>
+          <a
+            class="btn btn-ghost"
+            href="https://github.com/Ne1ther/EquationLab"
+            target="_blank"
+            rel="noopener"
+            data-i18n="nav.github"
+          >GitHub</a>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-copy">
+          <p class="eyebrow-pill">
+            <span class="dot-accent" aria-hidden="true"></span>
+            <span data-i18n="hero.eyebrow">v0.9.5 · build 132 · Apple Silicon macOS 14+ · MIT 开源</span>
+          </p>
+          <h1 class="hero-title">
+            <span data-i18n="hero.titleLine1">在 Mac 的 Word 里，</span><br />
+            <span class="hero-title-accent" data-i18n="hero.titleLine2">把原来的 MathType 公式接着写下去。</span>
+          </h1>
+          <p class="hero-subtitle" data-i18n="hero.subtitle">
+            原生读写 Word 与可选 PowerPoint 中的 Equation.DSMT4 对象。支持 LaTeX、MathType 经典快捷键、编号与交叉引用、6 格式矢量/位图导出，以及无头 CLI 与 stdio MCP 批处理。
+          </p>
+
+          <div class="hero-ctas">
+            <a
+              class="btn btn-primary btn-lg"
+              href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.5/Equation-Lab-0.9.5.pkg"
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" y1="15" x2="12" y2="3"></line>
+              </svg>
+              <span data-i18n="hero.primaryCta">下载 v0.9.5 安装包</span>
+            </a>
+            <a
+              class="btn btn-secondary btn-lg"
+              href="https://github.com/Ne1ther/EquationLab/raw/main/docs/examples/equation-lab-30-formulas.docx"
+              data-i18n="hero.secondaryCta"
+            >体验 30 公式示例</a>
+            <a
+              class="btn btn-ghost btn-lg"
+              href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/EquationLab-0.9.4-demo-zh.mp4"
+              target="_blank"
+              rel="noopener"
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+                <polygon points="6 4 20 12 6 20 6 4"></polygon>
+              </svg>
+              <span data-i18n="hero.demoCta">观看 34 秒实机演示</span>
+            </a>
+          </div>
+
+          <div class="hero-meta">
+            <span class="mono-meta" data-i18n="hero.primarySub">Equation-Lab-0.9.5.pkg · build 132</span>
+            <span aria-hidden="true">·</span>
+            <a
+              href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.5/SHA256SUMS.txt"
+              target="_blank"
+              rel="noopener"
+              data-i18n="hero.checksumLink"
+            >SHA256SUMS.txt 校验</a>
+            <span aria-hidden="true">·</span>
+            <a href="https://github.com/Ne1ther/EquationLab" target="_blank" rel="noopener">GitHub Repo</a>
+          </div>
+
+          <div class="hero-note">
+            <span class="badge-soft" data-i18n="hero.noteBadge">零商业字体依赖</span>
+            <span data-i18n="hero.noteText">自带 STIX Two Math 开源字体与运行时，无需另装 MathType；支持用户进程隔离导入自备 Windows 字体。</span>
+          </div>
+        </div>
+
+        <!-- Hero Interactive Showcase -->
+        <div class="showcase-shell">
+          <div class="showcase-tabs" role="tablist" aria-label="App screenshots">
+            <button type="button" class="tab-pill is-active" role="tab" aria-selected="true" data-hero-tab="dark" data-i18n="hero.tabDark">深色工作台</button>
+            <button type="button" class="tab-pill" role="tab" aria-selected="false" data-hero-tab="light" data-i18n="hero.tabLight">浅色工作台</button>
+            <button type="button" class="tab-pill" role="tab" aria-selected="false" data-hero-tab="ribbon" data-i18n="hero.tabRibbon">Word 功能区</button>
+            <button type="button" class="tab-pill" role="tab" aria-selected="false" data-hero-tab="ai" data-i18n="hero.tabAi">AI 接入中心</button>
+            <button type="button" class="tab-pill" role="tab" aria-selected="false" data-hero-tab="export" data-i18n="hero.tabExport">6 格式导出</button>
+          </div>
+          <figure class="showcase-frame">
+            <button type="button" class="img-zoom-trigger" id="heroZoomTrigger" aria-label="Inspect full screenshot">
+              <img
+                id="heroImage"
+                src="assets/workbench-dark-0.9.4.jpg"
+                alt="Equation Lab workbench screenshot"
+                width="1920"
+                height="1268"
+              />
+            </button>
+            <figcaption id="heroCaption" data-i18n="hero.captionDark">
+              深色工作台：启用「MathType 原版匹配（Times+Symbol 12）」，选中式（1.5）判别式标红并实时对照 Word 排版预览。
+            </figcaption>
+          </figure>
+        </div>
+
+        <!-- Verified Metrics Strip -->
+        <div class="metrics-strip">
+          <div class="metric-card">
+            <div class="metric-val" data-i18n="metrics.m1Val">≤ 0.20 pt</div>
+            <div class="metric-label" data-i18n="metrics.m1Label">6 类同文档 12 pt 实测样本</div>
+            <div class="metric-sub" data-i18n="metrics.m1Sub">双模式宽高对齐 Windows MathType 7.8</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-val" data-i18n="metrics.m2Val">112 / 112</div>
+            <div class="metric-label" data-i18n="metrics.m2Label">真实论文公式误差 ≤ 2.2 pt</div>
+            <div class="metric-sub" data-i18n="metrics.m2Sub">76.8% 纯开源 / 84.8% 自备字体 ≤ 1.2 pt</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-val" data-i18n="metrics.m3Val">-89.5%</div>
+            <div class="metric-label" data-i18n="metrics.m3Label">v0.9.5 前台校验延迟降幅</div>
+            <div class="metric-sub" data-i18n="metrics.m3Sub">32 路并发由 180.74 ms 降至 18.89 ms</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-val" data-i18n="metrics.m4Val">6 格式</div>
+            <div class="metric-label" data-i18n="metrics.m4Label">矢量与高分位图导出</div>
+            <div class="metric-sub" data-i18n="metrics.m4Sub">PDF · SVG · EPS · PNG · TIFF · JPEG</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Core Pillars -->
+    <section class="section" id="pillars">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-eyebrow" data-i18n="pillars.eyebrow">三大核心价值</p>
+          <h2 class="section-title" data-i18n="pillars.title">桌面精修、Word 原生回写、无头批处理三位一体</h2>
+          <p class="section-desc" data-i18n="pillars.desc">不止是渲染预览：从 Word 双击编辑、长论文批量整理，到接入 AI 客户端自动化检查，共享同一套原生引擎。</p>
+        </div>
+
+        <div class="pillars-grid">
+          <article class="pillar-card">
+            <div class="pillar-tag" data-i18n="pillars.p1Tag">LaTeX & 原生画布</div>
+            <h3 data-i18n="pillars.p1Title">可视化模板、LaTeX 与经典快捷键并行</h3>
+            <p data-i18n="pillars.p1Desc"></p>
+            <ul class="check-list" id="pillarPoints1"></ul>
+          </article>
+
+          <article class="pillar-card pillar-featured">
+            <div class="pillar-tag" data-i18n="pillars.p2Tag">Word 原生 MathType OLE</div>
+            <h3 data-i18n="pillars.p2Title">双击原位编辑，完整保留 Equation.DSMT4</h3>
+            <p data-i18n="pillars.p2Desc"></p>
+            <ul class="check-list" id="pillarPoints2"></ul>
+          </article>
+
+          <article class="pillar-card">
+            <div class="pillar-tag" data-i18n="pillars.p3Tag">无头 CLI & stdio MCP</div>
+            <h3 data-i18n="pillars.p3Title">免开窗口的自动化检查、批改与 AI 协同</h3>
+            <p data-i18n="pillars.p3Desc"></p>
+            <ul class="check-list" id="pillarPoints3"></ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Real-device Comparison -->
+    <section class="section section-alt" id="comparison">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-eyebrow" data-i18n="comparison.eyebrow">排版效果实拍对比</p>
+          <h2 class="section-title" data-i18n="comparison.title">同一份 12 pt Word 文档，300 DPI 真机对照</h2>
+          <p class="section-desc" data-i18n="comparison.desc"></p>
+        </div>
+
+        <div class="compare-controls">
+          <div class="segmented" role="tablist" aria-label="Comparison display mode">
+            <button type="button" class="seg-btn is-active" data-compare-mode="slider" role="tab" aria-selected="true" data-i18n="comparison.modeSlider">交互对齐滑块</button>
+            <button type="button" class="seg-btn" data-compare-mode="3way" role="tab" aria-selected="false" data-i18n="comparison.mode3way">三方原图（纯开源）</button>
+            <button type="button" class="seg-btn" data-compare-mode="4way" role="tab" aria-selected="false" data-i18n="comparison.mode4way">四方原图（含自备字体）</button>
+          </div>
+
+          <div class="compare-subtoggle" id="compareTargetWrap">
+            <span class="subtoggle-label" data-i18n="comparison.rightTargetLabel">右侧对比对象：</span>
+            <button type="button" class="mini-pill is-active" data-compare-right="oss" data-i18n="comparison.targetOss">Equation Lab 纯开源</button>
+            <button type="button" class="mini-pill" data-compare-right="userfonts" data-i18n="comparison.targetUser">Equation Lab 自备原版字体</button>
+          </div>
+        </div>
+
+        <!-- Mode 1: Interactive Pixel-Aligned Slider -->
+        <div class="compare-panel" id="compareSliderPanel">
+          <div
+            class="ba-slider"
+            id="baSlider"
+            style="--pos: 50%;"
+            tabindex="0"
+            role="slider"
+            aria-label="Drag to compare Windows MathType 7.8 and Equation Lab"
+            aria-valuemin="5"
+            aria-valuemax="95"
+            aria-valuenow="50"
+          >
+            <img
+              class="ba-img ba-base"
+              id="baRightImg"
+              src="assets/compare-oss-grid.png"
+              alt="Equation Lab 300 DPI Word PDF rendering"
+              width="1349"
+              height="662"
+              draggable="false"
+            />
+            <div class="ba-overlay">
+              <img
+                class="ba-img"
+                src="assets/compare-mathtype-grid.png"
+                alt="Windows MathType 7.8 300 DPI Word PDF rendering"
+                width="1349"
+                height="662"
+                draggable="false"
+              />
+            </div>
+            <span class="ba-label ba-label-left" data-i18n="comparison.leftBadge">Windows MathType 7.8 原版</span>
+            <span class="ba-label ba-label-right" id="baRightLabel" data-i18n="comparison.rightBadgeOss">Equation Lab · 纯开源模式</span>
+            <div class="ba-handle" aria-hidden="true">
+              <div class="ba-line"></div>
+              <div class="ba-knob">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="9 18 3 12 9 6"></polyline>
+                  <polyline points="15 6 21 12 15 18"></polyline>
+                </svg>
+              </div>
+            </div>
+          </div>
+          <p class="compare-caption" data-i18n="comparison.sliderHint"></p>
+        </div>
+
+        <!-- Mode 2: Full 3-way Sheet -->
+        <div class="compare-panel" id="compare3WayPanel" hidden>
+          <figure class="sheet-figure">
+            <button type="button" class="img-zoom-trigger" data-zoom-src="assets/word-comparison-3way.png" aria-label="Zoom 3-way comparison">
+              <img src="assets/word-comparison-3way.png" alt="3-way Word layout comparison" width="2609" height="1463" loading="lazy" />
+            </button>
+            <figcaption data-i18n="comparison.caption3way"></figcaption>
+          </figure>
+        </div>
+
+        <!-- Mode 3: Full 4-way Sheet -->
+        <div class="compare-panel" id="compare4WayPanel" hidden>
+          <figure class="sheet-figure">
+            <button type="button" class="img-zoom-trigger" data-zoom-src="assets/word-comparison-4way.png" aria-label="Zoom 4-way comparison">
+              <img src="assets/word-comparison-4way.png" alt="4-way Word layout comparison" width="3297" height="1492" loading="lazy" />
+            </button>
+            <figcaption data-i18n="comparison.caption4way"></figcaption>
+          </figure>
+        </div>
+
+        <!-- Optional Local Fonts Callout -->
+        <div class="fonts-callout">
+          <div class="fonts-copy">
+            <h3 data-i18n="comparison.fontsTitle">本地自备原版字体（进程隔离，不污染系统字体册）</h3>
+            <p data-i18n="comparison.fontsDesc"></p>
+            <ol class="step-inline-list" id="fontsStepsList"></ol>
+            <p class="caveat-note" data-i18n="comparison.caveat"></p>
+          </div>
+          <div class="fonts-visual">
+            <button type="button" class="img-zoom-trigger" data-zoom-src="assets/user-fonts.png" aria-label="Zoom local fonts panel">
+              <img src="assets/user-fonts.png" alt="Local Fonts panel screenshot" width="912" height="896" loading="lazy" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Offline Formula Playground & Shortcuts -->
+    <section class="section" id="playground">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-eyebrow" data-i18n="playground.eyebrow">离线交互实验室</p>
+          <h2 class="section-title" data-i18n="playground.title">公式排版试玩 & MathType 经典快捷键速查</h2>
+          <p class="section-desc" data-i18n="playground.desc"></p>
+        </div>
+
+        <div class="playground-shell">
+          <!-- Preset Selector -->
+          <div class="preset-bar">
+            <span class="bar-label" data-i18n="playground.presetLabel">科研公式样例</span>
+            <div class="preset-pills" id="presetPills" role="tablist" aria-label="Formula presets"></div>
+          </div>
+
+          <div class="playground-grid">
+            <!-- Live Math Render Stage -->
+            <div class="math-stage-card">
+              <div class="stage-topbar">
+                <span class="stage-title" data-i18n="playground.previewHeader">离线实时数学排版预览（STIX Two Math）</span>
+                <div class="stage-controls">
+                  <label class="size-picker">
+                    <span data-i18n="playground.sizeLabel">字号预览</span>
+                    <select id="formulaSizeSelect" aria-label="Font size preview">
+                      <option value="1.15">10.5 pt</option>
+                      <option value="1.38" selected>12 pt</option>
+                      <option value="1.72">16 pt</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+
+              <div class="stage-info">
+                <div class="stage-formula-head">
+                  <strong id="presetTitle"></strong>
+                  <span class="badge-soft" id="presetBadge"></span>
+                </div>
+                <p id="presetDesc"></p>
+              </div>
+
+              <!-- Context-aware dynamic interactive toggles -->
+              <div class="stage-dynamic-controls" id="dynamicControls"></div>
+
+              <div class="math-paper" id="mathPaper">
+                <div class="math-render-row" id="mathRenderRow">
+                  <div class="math-output" id="mathOutput"></div>
+                  <div class="math-eq-num" id="mathEqNum" hidden></div>
+                </div>
+                <div class="math-ref-preview" id="mathRefPreview" hidden></div>
+              </div>
+
+              <div class="stage-footer">
+                <span class="mtef-chip" id="mtefMeta"></span>
+              </div>
+            </div>
+
+            <!-- Synchronized LaTeX & CLI Panel -->
+            <div class="code-side">
+              <div class="code-card">
+                <div class="code-head">
+                  <span data-i18n="playground.latexHeader">LaTeX 源码</span>
+                  <button type="button" class="copy-btn" id="copyLatexBtn" data-i18n="playground.copyLatex">复制 LaTeX</button>
+                </div>
+                <pre class="code-block"><code id="latexOutput"></code></pre>
+              </div>
+
+              <div class="code-card">
+                <div class="code-head">
+                  <span data-i18n="playground.cliHeader">无头 CLI 渲染命令</span>
+                  <button type="button" class="copy-btn" id="copyCliBtn" data-i18n="playground.copyCli">复制 CLI</button>
+                </div>
+                <pre class="code-block"><code id="cliOutput"></code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- MathType Classic Shortcuts Cheat Sheet -->
+        <div class="shortcuts-block">
+          <div class="shortcuts-head">
+            <div>
+              <h3 data-i18n="playground.shortcutsTitle">v0.9.5 MathType 经典快捷键速查卡</h3>
+              <p data-i18n="playground.shortcutsSub"></p>
+            </div>
+            <div class="shortcuts-toolbar">
+              <div class="filter-pills" id="shortcutFilters" role="tablist">
+                <button type="button" class="mini-pill is-active" data-sc-filter="all" data-i18n="playground.filterAll">全部</button>
+                <button type="button" class="mini-pill" data-sc-filter="struct" data-i18n="playground.filterStruct">结构</button>
+                <button type="button" class="mini-pill" data-sc-filter="greek" data-i18n="playground.filterGreek">希腊与风格</button>
+                <button type="button" class="mini-pill" data-sc-filter="view" data-i18n="playground.filterView">视图与导出</button>
+              </div>
+              <input
+                type="search"
+                id="shortcutSearch"
+                class="search-input"
+                placeholder="搜索快捷键或结构（如 分式、矩阵、⌃G）…"
+                aria-label="Search shortcuts"
+              />
+            </div>
+          </div>
+          <div class="shortcuts-grid" id="shortcutsGrid"></div>
+          <p class="empty-hint" id="shortcutsEmpty" hidden data-i18n="playground.noShortcutMatch"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Headless CLI / MCP / AI Clients -->
+    <section class="section section-alt" id="cli">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-eyebrow" data-i18n="cliSection.eyebrow">无头 CLI · MCP · AI 客户端</p>
+          <h2 class="section-title" data-i18n="cliSection.title">离开窗口，也能批量整理整篇论文</h2>
+          <p class="section-desc" data-i18n="cliSection.desc"></p>
+        </div>
+
+        <div class="cli-layout">
+          <div class="terminal-card">
+            <div class="terminal-tabs" role="tablist" aria-label="CLI and MCP snippets">
+              <button type="button" class="term-tab is-active" data-cli-tab="desktop" role="tab" aria-selected="true" data-i18n="cliSection.tabDesktop">检查与批量整理</button>
+              <button type="button" class="term-tab" data-cli-tab="standalone" role="tab" aria-selected="false" data-i18n="cliSection.tabStandalone">独立无头包安装</button>
+              <button type="button" class="term-tab" data-cli-tab="mcpJson" role="tab" aria-selected="false" data-i18n="cliSection.tabMcpJson">MCP JSON 配置</button>
+              <button type="button" class="term-tab" data-cli-tab="mcpToml" role="tab" aria-selected="false" data-i18n="cliSection.tabMcpToml">MCP TOML 配置</button>
+              <button type="button" class="term-tab" data-cli-tab="fonts" role="tab" aria-selected="false" data-i18n="cliSection.tabFonts">本地自备字体 CLI</button>
+            </div>
+            <div class="terminal-body">
+              <div class="terminal-actions">
+                <span class="terminal-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                <button type="button" class="copy-btn" id="copySnippetBtn" data-i18n="cliSection.copyBtn">复制命令</button>
+              </div>
+              <pre class="terminal-pre"><code id="cliSnippetCode"></code></pre>
+            </div>
+          </div>
+
+          <div class="prompt-box">
+            <div class="prompt-head">
+              <span data-i18n="cliSection.promptLabel">直接发给 AI 客户端试一句</span>
+              <button type="button" class="copy-btn" id="copyPromptBtn" data-i18n="cliSection.copyPrompt">复制提示词</button>
+            </div>
+            <blockquote id="aiPromptText" data-i18n="cliSection.promptText"></blockquote>
+            <div class="headless-downloads">
+              <a
+                class="btn btn-secondary btn-sm"
+                href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.5/equation-lab-headless-0.9.5-darwin-arm64.tar.gz"
+                data-i18n="cliSection.dlNative"
+              >下载 macOS ARM64 原生无头包</a>
+              <a
+                class="btn btn-ghost btn-sm"
+                href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.5/equation-lab-headless-0.9.5-portable.tar.gz"
+                data-i18n="cliSection.dlPortable"
+              >下载跨平台便携无头包（Linux / Windows / CI）</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="clients-card">
+          <h3 data-i18n="cliSection.clientsTitle">已适配 AI 客户端</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th data-i18n="cliSection.colClient">客户端</th>
+                  <th data-i18n="cliSection.colSetup">接入方式</th>
+                  <th data-i18n="cliSection.colInvoke">调用方式</th>
+                </tr>
+              </thead>
+              <tbody id="clientsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Docs & Interactive Troubleshooting Tree -->
+    <section class="section" id="docs">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-eyebrow" data-i18n="docs.eyebrow">文档中心与排查向导</p>
+          <h2 class="section-title" data-i18n="docs.title">4 步上手安装 & Word 插件交互自检树</h2>
+          <p class="section-desc" data-i18n="docs.desc"></p>
+        </div>
+
+        <!-- 4-step Install Guide -->
+        <div class="install-block">
+          <h3 class="sub-heading" data-i18n="docs.installTitle">快速安装四步走（macOS 14+ · Apple Silicon）</h3>
+          <div class="install-steps-grid" id="installStepsGrid"></div>
+        </div>
+
+        <!-- Interactive Troubleshooting Decision Tree -->
+        <div class="wizard-shell">
+          <div class="wizard-head">
+            <h3 data-i18n="docs.wizardTitle">交互式问题排查自检树</h3>
+            <p data-i18n="docs.wizardSub"></p>
+          </div>
+          <div class="wizard-grid">
+            <div class="wizard-symptoms" id="wizardSymptoms" role="tablist" aria-label="Troubleshooting symptoms"></div>
+            <div class="wizard-detail" id="wizardDetail" role="tabpanel">
+              <div class="wizard-detail-head">
+                <span class="badge-soft" id="wizardTag"></span>
+                <h4 id="wizardSymptomTitle"></h4>
+              </div>
+              <div class="wizard-section-label" data-i18n="docs.wizardActionLabel">推荐处理步骤</div>
+              <ol class="wizard-steps-list" id="wizardStepsList"></ol>
+              <div class="wizard-boundary">
+                <strong data-i18n="docs.wizardBoundaryLabel">注意与边界</strong>
+                <p id="wizardBoundaryText"></p>
+              </div>
+              <p class="wizard-diag-note" data-i18n="docs.wizardDiagHint"></p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Direct Docs Links + Dev Build -->
+        <div class="docs-bottom-grid">
+          <div class="doc-links-card">
+            <h3 data-i18n="docs.linksTitle">完整仓库文档直达</h3>
+            <div class="doc-links-list" id="docLinksList"></div>
+          </div>
+
+          <details class="dev-build-card">
+            <summary data-i18n="docs.devSummary">开发者从源码本地编译（Node.js 24 + Swift 6.2）</summary>
+            <div class="dev-build-body">
+              <div class="code-head">
+                <span>macOS · Xcode Command Line Tools</span>
+                <button type="button" class="copy-btn" id="copyDevBuildBtn" data-i18n="cliSection.copyBtn">复制命令</button>
+              </div>
+              <pre class="code-block"><code id="devBuildCode">npm ci
+swift build
+./scripts/build_and_run.sh</code></pre>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- Release Timeline -->
+    <section class="section section-alt" id="releases">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-eyebrow" data-i18n="releases.eyebrow">版本演进时间线</p>
+          <h2 class="section-title" data-i18n="releases.title">从首个公开版到 v0.9.5（build 132）的真实迭代</h2>
+          <p class="section-desc" data-i18n="releases.desc"></p>
+        </div>
+
+        <div class="release-toolbar">
+          <div class="filter-pills" id="releaseFilters" role="tablist">
+            <button type="button" class="mini-pill is-active" data-rel-filter="all" data-i18n="releases.filterAll">全部里程碑</button>
+            <button type="button" class="mini-pill" data-rel-filter="perf" data-i18n="releases.filterPerf">性能与并发</button>
+            <button type="button" class="mini-pill" data-rel-filter="parity" data-i18n="releases.filterParity">排版对齐</button>
+            <button type="button" class="mini-pill" data-rel-filter="workflow" data-i18n="releases.filterWorkflow">CLI / 效率</button>
+          </div>
+          <a
+            class="text-link"
+            href="https://github.com/Ne1ther/EquationLab/blob/main/docs/releases.md"
+            target="_blank"
+            rel="noopener"
+            data-i18n="releases.viewFull"
+          >查看完整更新记录（docs/releases.md）</a>
+        </div>
+
+        <div class="timeline" id="releaseTimeline"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <div class="brand">
+          <img src="assets/icon-256.png" alt="Equation Lab icon" width="28" height="28" class="brand-icon" />
+          <span class="brand-name">Equation Lab</span>
+          <span class="brand-ver">v0.9.5 · build 132</span>
+        </div>
+        <p data-i18n="footer.tagline"></p>
+        <p class="footer-rights" data-i18n="footer.rights"></p>
+      </div>
+
+      <div class="footer-links">
+        <strong data-i18n="footer.linksTitle">快速入口</strong>
+        <a href="https://github.com/Ne1ther/EquationLab/releases" target="_blank" rel="noopener" data-i18n="footer.releasesLink">GitHub Releases</a>
+        <a href="https://github.com/Ne1ther/EquationLab/issues" target="_blank" rel="noopener" data-i18n="footer.issuesLink">问题反馈 Issues</a>
+        <a href="https://github.com/Ne1ther/EquationLab/raw/main/docs/examples/equation-lab-30-formulas.docx" data-i18n="footer.sampleLink">30 公式示例 DOCX</a>
+        <a href="https://github.com/Ne1ther/EquationLab/blob/main/LICENSE" target="_blank" rel="noopener" data-i18n="footer.licenseLink">MIT License</a>
+        <a href="https://github.com/Ne1ther/EquationLab/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener" data-i18n="footer.noticesLink">第三方声明</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Accessible Image Lightbox -->
+  <div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="Image preview">
+    <button type="button" class="lightbox-close" id="lightboxClose" data-i18n="lightbox.close">关闭预览</button>
+    <img id="lightboxImg" src="" alt="" />
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
