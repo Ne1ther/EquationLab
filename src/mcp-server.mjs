@@ -44,6 +44,7 @@ const compactInline = flag('Use tighter padding for inline equations.');
 const index = { type: 'integer', minimum: 0, description: 'Zero-based equation index from inspect.' };
 const input = string('Path to a saved DOCX.', '\\.[dD][oO][cC][xX]$');
 const out = string('Unused DOCX output path. Existing files are never replaced.', input.pattern);
+const manuscript = '\\.([tT][eE][xX]|[mM][dD]|[mM][aA][rR][kK][dD][oO][wW][nN])$';
 const sourceSha256 = hash('Exact sourceSha256 from equationlab_inspect_document.');
 const transaction = {
   input, out, sourceSha256,
@@ -93,6 +94,12 @@ const tools = [
     ...transaction, format: string('Counter pattern with #E, e.g. (#C1.#E1).'), chapter: counter, section: counter,
   }, ['input', 'sourceSha256']),
   tool('audit', 'audit_docx', 'Audit a saved DOCX for bookmarks, cached field references and structural issues.', { input }, ['input']),
+  tool('migrate-tex', 'migrate_tex', 'Import a UTF-8 TeX or Markdown manuscript with editable MathType equations, numbers and Word REF fields.', {
+    input: string('Saved .tex, .md or .markdown file.', manuscript), out, dryRun: transaction.dryRun,
+  }, ['input']),
+  tool('export-tex', 'export_tex', 'Export DOCX body text and native equations with labels and references to TeX or Markdown.', {
+    input, out: string('Unused .tex, .md or .markdown output path.', manuscript),
+  }, ['input', 'out']),
 ];
 const publicTools = tools.map(({ command, ...definition }) => definition);
 
@@ -221,7 +228,7 @@ function session(queue) {
     const { arguments: args = {} } = params;
     const error = check(selected.inputSchema, args);
     if (error) return invalid(error);
-    if (['format', 'number'].includes(selected.command) && !args.dryRun && !args.out) {
+    if (['format', 'number', 'migrate-tex'].includes(selected.command) && !args.dryRun && !args.out) {
       return invalid('Give an unused out path or set dryRun to true.');
     }
     if (selected.command === 'edit' && !args.font && args.edits.some(item =>

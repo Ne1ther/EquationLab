@@ -517,9 +517,33 @@ async function changeDocument(command, { input, out, sourceSha256, ...opts }) {
   return { output: out, sourceSha256: digest, outputSha256: hash(buffer), ...report };
 }
 
+async function migrateDocument(command, { input, out, dryRun = false }) {
+  const importing = command === 'migrate-tex';
+  checkBoolean(dryRun, 'dryRun');
+  const sourcePath = importing ? input : out;
+  const extension = typeof sourcePath === 'string' && extname(sourcePath).toLowerCase();
+  if (!['.tex', '.md', '.markdown'].includes(extension)) usageError('Use a .tex, .md or .markdown source path');
+  const format = extension === '.tex' ? 'tex' : 'markdown';
+  if (importing) {
+    if (!dryRun || out !== undefined) await assertDistinctOutputPath(input, out);
+  } else if (dryRun || typeof input !== 'string' || extname(input).toLowerCase() !== '.docx') {
+    usageError('Use export-tex INPUT.docx --out NEW.tex|NEW.md');
+  }
+  const { migrateTex, exportTex } = await import('./tex-docx-migrate.mjs');
+  const bytes = importing ? await readBoundedFile(input, JSON_BYTES, 'Source exceeds 16 MiB') : await readDocxInput(input);
+  const { source, buffer, ...report } = importing
+    ? await migrateTex(new TextDecoder('utf-8', { fatal: true }).decode(bytes), { format, dryRun })
+    : await exportTex(bytes, { format });
+  report.sourceSha256 = hash(bytes);
+  if (dryRun) return report;
+  const result = buffer ?? Buffer.from(source);
+  await saveCopy(out, result);
+  return { ...report, output: out, outputSha256: hash(result) };
+}
+
 // Shared in-process API. Transport-specific parsing and output stay outside it.
 export async function execute(command, options = {}) {
-  if (!['validate', 'create', 'edit', 'render', 'convert', 'format', 'arrange-copy'].includes(command)) return runCommand(command, options);
+  if (!['validate', 'create', 'edit', 'render', 'convert', 'format', 'arrange-copy', 'migrate-tex'].includes(command)) return runCommand(command, options);
   return withFontGeneration(renderer.syncFontGeneration, async () => {
     const result = await runCommand(command, options);
     if (!result.output) checkFontGeneration();
@@ -552,6 +576,8 @@ async function runCommand(command, options) {
       case 'audit': return await auditDocx(options.input);
       case 'references': return getReferenceTargets(await auditDocx(options.input), { query: options.query });
       case 'create': return await withBatchRender(() => create(options));
+      case 'migrate-tex':
+      case 'export-tex': return await withBatchRender(() => migrateDocument(command, options));
       case 'edit':
       case 'format':
       case 'number':
@@ -588,6 +614,8 @@ const help = [
   '  number INPUT.docx [--out NEW.docx] [--format "(#C1.#E1)"] [--chapter N] [--section N]',
   '    format/number: --dry-run (no output required), --allow-skipped, --source-sha256 HASH',
   '  audit INPUT.docx | references INPUT.docx [QUERY]',
+  '  migrate-tex INPUT.tex|INPUT.md (--dry-run | --out NEW.docx)',
+  '  export-tex INPUT.docx --out NEW.tex|NEW.md',
   '  create SPEC.json NEW.docx | create NEW.docx SPEC.json',
   '  edit-batch | typography | numbering | arrange-copy   INPUT.docx SPEC.json NEW.docx',
   'Presets: ' + Object.keys(presets).join(', ') + '. Use --preset ID and --[no-]compact-inline with create/render.',
@@ -603,6 +631,7 @@ const accepted = {
   render: 'latex out stdout format dpi background quality ' + display,
   convert: 'latex out to dpi background quality ' + display,
   inspect: inspection, 'inspect-pptx': inspection,
+  'migrate-tex': 'out dry-run', 'export-tex': 'out',
   create: 'latex out stdin mode font ' + display,
   edit: 'out stdin index sha latex font source-sha256 compact-inline no-compact-inline',
   format: transactions + ' preset size font compact-inline list-presets',
@@ -736,6 +765,8 @@ async function parseCommand(command, flags, paths) {
       options = { input, query: second ?? flags.query };
       break;
     case 'audit':
+    case 'migrate-tex':
+    case 'export-tex':
     case 'format':
     case 'number':
       arity(1);
