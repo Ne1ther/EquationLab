@@ -7,6 +7,11 @@ function nativeSelectAllForKeyboard(){
 }
 window.nativeSelectAllForKeyboard=nativeSelectAllForKeyboard;
 const editorMacros={
+ allowbreak:{def:'\\hspace{0em}',args:0,expand:false},
+ dots:{def:'\\ldots',args:0,expand:false},
+ // Keep both arguments for the native parser, which accepts only a
+ // formula-wide \arraycolsep. MathLive does not execute TeX assignments.
+ setlength:{def:'\\hspace{0em}',args:2,expand:false},
  mtcmyk:{def:'#5',args:5,expand:false},
  mtspace:{def:'\\hspace{0.16em}',args:1,expand:false},
  mtpartition:{def:'#3',args:3,expand:false},

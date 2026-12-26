@@ -58,6 +58,12 @@
     if (typeof input !== 'string' || !input.includes('\\')) return input;
     let result = '', index = 0;
     while (index < input.length) {
+      // A legacy roman label is a declaration scoped to the surrounding
+      // group. MathLive needs a braced argument to keep all its letters.
+      if (input[index] === '{') {
+        const label = /^\{\s*\\rm\s+([A-Za-z0-9, ]+)\}/.exec(input.slice(index));
+        if (label) { result += '{\\mathrm{' + label[1] + '}}'; index += label[0].length; continue; }
+      }
       if (input[index] !== '\\') { result += input[index++]; continue; }
       const match = /^\\([A-Za-z]+)/.exec(input.slice(index));
       if (!match) { result += input.slice(index,index + 2); index += 2; continue; }

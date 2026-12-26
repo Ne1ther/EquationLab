@@ -105,7 +105,7 @@ function createConverter(integrals,cmykToHex){
         const singleSideBound=first==='21'&&(variation===0x10||variation===0x20);
         // A mathop around the named integral distinguishes an authored
         // single limit from a single bound on native T21.
-        const operator=integral&&doubleBound?integral:'\\mathop{'+(integral&&singleSideBound?integral:third)+'}';
+        const operator=glyph==='\\oplus'?'\\bigoplus':integral&&doubleBound?integral:'\\mathop{'+(integral&&singleSideBound?integral:third)+'}';
         return operator+(stacked?'\\limits':'\\nolimits')+limits(variation,below,above)+'{'+fourth+'}';
       }
       case 'mtdoublearrow':{

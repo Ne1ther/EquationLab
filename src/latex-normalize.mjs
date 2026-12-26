@@ -47,7 +47,11 @@ function normalize(text, depth) {
     if (token[0] !== '\\') result += mathLetter(token);
     else if (command === 'bm') result += '\\boldsymbol';
     else if (command === 'textbf') result += '\\mathbf';
-    else if (/^(?:[bB]igg?[lrm]?|textstyle)$/.test(command)) result += ' ';
+    // A single Word object has no internal line-break opportunities. Let
+    // native fences set their own spacing, but keep rejecting other negative
+    // kerns (in particular, x\!y must not silently become xy).
+    else if (/^(?:[bB]igg?[lrm]?|textstyle|allowbreak)$/.test(command)) result += ' ';
+    else if (command === '!' && /^\s*\\(?:left|[bB]igg?l)(?![A-Za-z])/.test(text.slice(tokens.lastIndex))) result += ' ';
     else if (command === 'middle' && /^\s*\|/.test(text.slice(tokens.lastIndex))) result += ' ';
     else if (['text','textrm','mtfont','operatorname','substack','pmod'].includes(command)) {
       const group = groupAt(text, tokens.lastIndex);
@@ -70,6 +74,6 @@ function normalize(text, depth) {
 export function normalizeLatex(input) {
   if (typeof input !== 'string') throw Error('Formula must be LaTeX text');
   if (input.length > 100000) throw Error('LaTeX input limit');
-  if (!/\\(?:bm|textbf|substack|pmod|[bB]ig|middle|textstyle)|[\u{1d400}-\u{1d7ff}]/u.test(input)) return input;
+  if (!/\\(?:bm|textbf|substack|pmod|[bB]ig|middle|textstyle|allowbreak|!)|[\u{1d400}-\u{1d7ff}]/u.test(input)) return input;
   return normalize(input, 0);
 }

@@ -276,3 +276,24 @@ test('Every enabled catalogue sample retains native template or EMB identity aft
  const catalog=JSON.parse(await readFile(new URL('../src/template-catalog.json',import.meta.url),'utf8'));
  for(const item of catalog.items.filter(i=>i.sourceStatus==='verified-local'&&(i.nativeDefinition||i.embellishment))){const state=parse(item.sample);context.window.syncEquationMacros(state.mf);const value=state.value();assert.doesNotMatch(value,/htmlData|equationlab-/,item.id);let ole;try{ole=makeOle(value);}catch(error){throw Error(`${item.id} ${value}: ${error.message}`);}const native=[];function walk(ns){for(const n of ns){native.push(n);if(n.children)walk(n.children);}}walk(inspectOle(ole).parsed.records);if(item.nativeDefinition)assert.ok(native.some(n=>n.type===3&&n.selector===item.selector&&n.variation===item.variation),item.originalToken);if(item.embellishment)assert.ok(native.some(n=>n.type===6&&n.embellishment===item.embellishment),item.originalToken);await renderNative(ole,{raster:false});}
 });
+
+test('production math macros accept paper notation without error atoms or changed native slots',async()=>{
+ const app=await readFile(new URL('../desktop/app.js',import.meta.url),'utf8');
+ const macros=vm.runInNewContext(app.slice(app.indexOf('const editorMacros='),app.indexOf('mf.macros='))+'editorMacros');
+ const production=context.window.prepareEquationMacros({...macros,...context.window.equationCatalogMacros});
+ for(const text of [
+  tex`\mathcal A=\{1,\allowbreak\dots,\allowbreak n\}\subset\mathbb R`,
+  tex`x_{\rm avg,k}+\bigoplus_{i\in I}f(a,b)`,
+  tex`\begin{aligned}&a=b\\&c=f\!\left(d\right)\end{aligned}`,
+  tex`\setlength{\arraycolsep}{3pt}\begin{bmatrix}x&y\\[2pt]u&v\end{bmatrix}`
+ ]){
+  const source=makeOle(text);
+  for(const input of [text,oleLatex(source)]){
+   const root=mathlive.equationTestParse(context.window.safeEquationMacroLatex(input),production);
+   assert.deepEqual(all(root).filter(n=>n.type==='error').map(n=>n.command),[],input);
+   context.window.syncEquationMacros({_mathfield:{model:{root}}});
+   const value=root.bodyToLatex({expandMacro:false});
+   assert.deepEqual(replaceOleLatex(source,value),source,value);
+  }
+ }
+});

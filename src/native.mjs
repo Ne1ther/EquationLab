@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import {integralMacroName,integralMacroVariation,integralGlyphs,integralLoopPosition} from './integral-templates.mjs';
 import {euclidZeroWidth,isEuclidZeroWidth,legacyGlyph,mathFontPosition,mtExtraPosition} from './legacy-glyphs.mjs';
 import {writeCompoundStorage} from './compound-storage.mjs';
-import {patchTypography} from './typography-native.mjs';
+import {patchTypography,readTypography} from './typography-native.mjs';
 import {defaultTextEncoding,eastAsianRunFont,eastAsianTextFont,extendedTextFont,isLegacyTextFont,textFontFallbacks} from './native-text-fonts.mjs';
 
 export const template = JSON.parse(readFileSync(new URL('./resources/ole-template.json', import.meta.url)));
@@ -229,7 +229,7 @@ Object.assign(glyphs,{
 });
 Object.assign(glyphs,{iddots:'⋰',measuredangle:'∡',sphericalangle:'∢',bigcirc:'○',nsupset:'⊅',wedgeq:'≙',digamma:'ϝ',Digamma:'Ϝ',lBrack:'⟦',rBrack:'⟧',llbracket:'⟦',rrbracket:'⟧',backprime:'‵',frown:'⌢',smile:'⌣'});
 export const supportedGlyphs=Object.freeze({...glyphs});
-const nativeMathGlyphs=new Set(['∬','∭','∐','∮','∯','∰','∲','∳',...Object.values(glyphs).filter(c=>!originalNativeGlyphs.has(c)&&c.charCodeAt(0)>127)]);
+const nativeMathGlyphs=new Set(['∬','∭','∐','∮','∯','∰','∲','∳','⨁',...Object.values(glyphs).filter(c=>!originalNativeGlyphs.has(c)&&c.charCodeAt(0)>127)]);
 const nativeGreekGlyphs=new Set(['ϰ','ϱ','ϵ']);
 // MTCode is 16-bit. Use the Letterlike code where one exists, otherwise
 // the Euclid private code. Both forms share the same resolved outline.
@@ -258,6 +258,7 @@ export function usesBundledMathOutline(code,font,encoding){
 const reverseGlyphs = Object.fromEntries(Object.entries(glyphs).map(([k,v])=>[v,`\\${k} `]));
 const functions = new Set(['sin','cos','tan','cot','sec','csc','arcsin','arccos','arctan','sinh','cosh','tanh','coth','log','ln','lg','exp','det','dim','ker','arg','gcd','hom','Pr']);
 const bigOperators = {
+ bigoplus:{selector:22,value:'⨁',sum:true},
  sum:{selector:16,value:'∑',sum:true},prod:{selector:17,value:'∏',sum:true},coprod:{selector:18,value:'∐',sum:true},bigcup:{selector:19,value:'∪',sum:true},bigcap:{selector:20,value:'∩',sum:true},
  int:{selector:15,value:'∫',variant:1},iint:{selector:15,value:'∬',variant:2},iiint:{selector:15,value:'∭',variant:3},oint:{selector:15,value:'∮',variant:5},oiint:{selector:15,value:'∯',variant:6},oiiint:{selector:15,value:'∰',variant:7},varointclockwise:{selector:15,value:'∲',variant:9},ointctrclockwise:{selector:15,value:'∳',variant:13}
 };
@@ -308,6 +309,14 @@ function parseLatex(input,compareInk=false) {
   else if (text.startsWith('$')&&text.endsWith('$')) text=text.slice(1,-1);
   if (text.length>100000) throw Error('LaTeX input limit');
   let p=0,depth=0;
+  // Only a formula-wide declaration can set the shared MATRIX preferences.
+  const declaration=/^\s*\\setlength\s*\{\s*\\arraycolsep\s*\}\s*\{([^{}]*)\}/.exec(text);
+  let matrixColumns,matrixGap,hasMatrix=false;
+  if(declaration){
+    matrixColumns=dimension32(declaration[1],2);
+    if(matrixColumns<0)throw Error('Negative matrix column spacing is unsupported');
+    p=declaration[0].length;
+  }
   function white(){while(p<text.length&&/\s/.test(text[p]))p++;}
   function control(){
     if(text[p++]!=='\\')throw Error('Expected LaTeX command');
@@ -317,6 +326,11 @@ function parseLatex(input,compareInk=false) {
   // A TeX argument without braces is ONE atom. Consuming its postfix here
   // incorrectly changes x_i^2 into x_{i^2}, or an integral's two limits into one.
   function group(){white();if(text[p]==='{'){p++;return seq('}');}return atom();}
+  function alphabetArgument(){
+    white();
+    if(/^[A-Za-z]$/.test(text[p]??''))return text[p++];
+    return textGroup();
+  }
   function textGroup(literal=false){
     white();if(text[p++]!=='{')throw Error('Text/style command requires a braced argument');
     let s='',level=1;
@@ -324,17 +338,22 @@ function parseLatex(input,compareInk=false) {
       if(c==='\\'){const next=text[p++];if(next===undefined||!/[{}%$#&_\\ ]/.test(next))throw Error('Unsupported command inside text argument');s+=next;}else s+=c;}
     throw Error('Unclosed text group');
   }
-  function parseRowSpacing(){
-    white();
-    if(text[p]!=='[')return undefined;
-    const end=text.indexOf(']',p+1);if(end<0)throw Error('Unclosed row spacing');
-    const raw=text.slice(p+1,end).trim(),match=/^([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(pt|bp|pc|in|cm|mm|dd|cc|sp)$/i.exec(raw);
-    if(!match)throw Error('Explicit row spacing requires an absolute TeX dimension');
+  function dimension32(raw,factor=1){
+    const match=/^([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(pt|bp|pc|in|cm|mm|dd|cc|sp)$/i.exec(raw.trim());
+    const name=factor===2?'matrix column spacing':'row spacing';
+    if(!match)throw Error('Explicit '+name+' requires an absolute TeX dimension');
     // Equation Native dimensions use PostScript points (1/72 inch), while TeX
     // pt is 1/72.27 inch. Keep TeX's physical units exact before quantizing to
     // MTEF's signed 1/32 point LINE field.
     const texPoint=72/72.27,points=Number(match[1])*({pt:texPoint,bp:1,pc:12*texPoint,in:72,cm:72/2.54,mm:72/25.4,dd:1.07*texPoint,cc:12*1.07*texPoint,sp:texPoint/65536}[match[2].toLowerCase()]);
-    const value=Math.round(points*32);if(!Number.isFinite(points)||value < -32768||value>32767)throw Error('Explicit row spacing exceeds the MTEF range');
+    const value=Math.round(points*factor*32);if(!Number.isFinite(points)||value < -32768||value>32767)throw Error('Explicit '+name+' exceeds the MTEF range');
+    return value;
+  }
+  function parseRowSpacing(){
+    white();
+    if(text[p]!=='[')return undefined;
+    const end=text.indexOf(']',p+1);if(end<0)throw Error('Unclosed row spacing');
+    const value=dimension32(text.slice(p+1,end));
     p=end+1;return value;
   }
   function delimiter(){
@@ -358,8 +377,17 @@ function parseLatex(input,compareInk=false) {
     }
     const cols=Math.max(...rows.map(r=>r.length));
     if(rows.length>31||cols>31)throw Error('MathType matrices support at most 31 rows and 31 columns');
-    if(rowSpacings.some(value=>value!==0)&&!['cases','gathered','aligned'].includes(env))throw Error('MATRIX cannot store line spacing. Use cases, gathered or aligned for custom row spacing');
     if(rowSpacings[rows.length-1])throw Error('Explicit row spacing requires a following row');
+    if(!['cases','gathered','aligned'].includes(env)){
+      hasMatrix=true;
+      if(declaration){
+        for(let i=0;i<rows.length-1;i++){
+          const gap=rowSpacings[i]??0;
+          if(matrixGap!==undefined&&gap!==matrixGap)throw Error('Native matrix row spacing must be uniform across the equation');
+          matrixGap=gap;
+        }
+      }else if(rowSpacings.some(value=>value!==0))throw Error('MATRIX cannot store line spacing. Use cases, gathered or aligned for custom row spacing');
+    }
     if(env==='cases'&&cols!==2)throw Error('Cases require exactly two columns');
     if(env==='aligned'&&cols!==2)throw Error('Aligned equations support one relation alignment point per row');
     if(columns&&columns.length!==cols)throw Error('Array column declaration does not match its cells');
@@ -497,11 +525,11 @@ function parseLatex(input,compareInk=false) {
       }
       if(command==='begin')return environment();
       if(command==='mathbb'){
-        const letters=textGroup();if(!/^[A-Z]+$/.test(letters))throw Error('Blackboard letters must be capital Latin letters');
+        const letters=alphabetArgument();if(!/^[A-Z]+$/.test(letters))throw Error('Blackboard letters must be capital Latin letters');
         return seqNode([...letters].map(value=>({kind:'char',value:capitalCode(0xf080,value.charCodeAt(0)-65)})));
       }
       if(command==='mathcal'||command==='mathscr'){
-        const letters=textGroup();
+        const letters=alphabetArgument();
         return seqNode([...letters].map(value=>{if(!scriptLetters[value])throw Error(`Script letter ${value} has no supported native character`);return {kind:'char',value:scriptLetters[value]};}));
       }
       if(command==='text'||command==='textrm')return {kind:'text',value:textGroup()};
@@ -535,6 +563,7 @@ function parseLatex(input,compareInk=false) {
     }
     if('}^_&#$%'.includes(c))throw Error(`Unexpected ${c}`);
     if(c==="'")return {kind:'char',value:'′'};
+    if(c==='⨁')return {kind:'bigop',command:'bigoplus'};
     if(c==='∬'||c==='∭')return {kind:'bigop',command:c==='∬'?'iint':'iiint'};
     const cp=c.codePointAt(0);
     if(cp>=0xd800&&cp<=0xdfff)throw Error('Non-BMP characters are unsupported');
@@ -551,6 +580,8 @@ function parseLatex(input,compareInk=false) {
       if(text.startsWith('\\nolimits',p)&&!/[A-Za-z]/.test(text[p+9]||'')){p+=9;limits=false;continue;}
       break;
     }
+    // MTEF custom operator templates require at least one limit.
+    if(n.kind==='bigop'&&n.command==='bigoplus'&&!sub&&!sup)return {kind:'char',value:'⨁'};
     if(n.kind==='bigop')return {...n,sub,sup,limits};
     if(n.kind==='limit'&&(limits===false||n.allowSideScripts&&limits===undefined&&!sub&&!sup)){
       n={kind:'function',value:n.value};limits=undefined;
@@ -591,11 +622,19 @@ function parseLatex(input,compareInk=false) {
       if(n.kind==='bigop'&&items[i+1]?.explicitGroup){
         n={...n,body:items[++i]};
       }else if(n.kind==='bigop'){
-        const body=[];let j=i+1;
+        const body=[];let j=i+1,nesting=0;
         for(;j<items.length;j++){
           const x=items[j],space=x.kind==='space'||x.kind==='seq'&&x.items.length>0&&x.items.every(c=>c.kind==='space');
-          if(space&&items[j+1]?.kind==='text')break;
-          if(x.kind==='char'&&/[+\-=,;<>]/.test(x.value)||x.kind==='char'&&['≤','≥','≠','≈','∈'].includes(x.value))break;body.push(x);
+          // Plain parentheses are individual CHARs, unlike \left...\right.
+          // Keep commas and signs inside f(x,y+z) in the operator's main slot.
+          if(!nesting&&space&&items[j+1]?.kind==='text')break;
+          const base=x.kind==='script'?x.base:x;
+          if(base.kind==='char'){
+            if(!nesting&&/[+\-=,;<>≤≥≠≈∈)\]]/.test(base.value))break;
+            if(base.value==='('||base.value==='[')nesting++;
+            if(base.value===')'||base.value===']')nesting--;
+          }
+          body.push(x);
         }
         n={...n,displayStyle:n.displayStyle||displayStyle,body:seqNode(bindOperators(body))};i=j-1;
       }
@@ -605,6 +644,14 @@ function parseLatex(input,compareInk=false) {
   }
   function seq(stop,opts={}){
     if(++depth>100)throw Error('LaTeX nesting limit');let items=[];const rows=[],rowSpacing=[];let closed=!stop;
+    // A leading declaration applies to the rest of its braced math group.
+    // Keep the closing brace as the boundary, including in script arguments.
+    white();
+    if(stop==='}'&&/^\\rm(?![A-Za-z])/.test(text.slice(p))){
+      control();
+      const body=seq('}');depth--;
+      return seqNode([{kind:'style',style:'mathrm',body}]);
+    }
     while(p<text.length){white();if(p===text.length)break;
       if(stop&&text[p]===stop){p++;closed=true;break;}
       if(opts.fence&&/^\\(?:mright|right)(?![A-Za-z])/.test(text.slice(p)))break;
@@ -621,7 +668,12 @@ function parseLatex(input,compareInk=false) {
     if(rows.length){rows.push([seqNode(bindOperators(items))]);if(rows.length>31)throw Error('Multiline equations support at most 31 rows');return seqNode([{kind:'matrix',env:'gathered',rows,cols:1,rowSpacing}]);}
     return seqNode(bindOperators(items));
   }
-  const result=seq();white();if(p!==text.length)throw Error('Unexpected trailing LaTeX');return result;
+  const result=seq();white();if(p!==text.length)throw Error('Unexpected trailing LaTeX');
+  if(declaration){
+    if(!hasMatrix)throw Error('A matrix is required for arraycolsep');
+    result.matrixSpacing={columns:matrixColumns,gap:matrixGap};
+  }
+  return result;
 }
 
 const uintRecord=n=>n<255?Buffer.from([n]):cat([255],u16(n));
@@ -974,6 +1026,11 @@ function emit(n,ctx,style){
   }
   if(n.kind==='bigop'){
     const op=bigOperators[n.command],sub=n.sub??(n.sup?seqNode([]):undefined),hasLimits=!!(sub||n.sup);
+    if(n.command==='bigoplus'){
+      // The operator slot is symbol-sized. Use the ordinary circled plus.
+      const stacked=n.limits!==false;
+      return emit({...n,kind:'custombigop',selector:stacked?22:21,variation:(stacked?64:0)|(n.sub?16:0)|(n.sup?32:0),operator:{kind:'char',value:'⊕'}},ctx,style);
+    }
     // In the stock constructor table, upper limits also enable the lower
     // slot. With no limits, only the SUM constructor has the stacking bit.
     const sum=hasLimits?n.limits??(ctx.displayStyle||!!op.sum):op.selector===16;
@@ -1059,6 +1116,20 @@ function emit(n,ctx,style){
     if((n.env==='aligned'||n.env==='gathered'||spacedCases)&&n.rowRules?.some(Boolean))throw Error('PILE cannot store horizontal rules (\\hline)');
     if(n.env==='aligned'){
       if(n.pileHalign!==undefined&&n.pileHalign!==4)throw Error('A non-relational PILE cannot store an alignment point');
+      // With an empty first column the anchor is the start of each line,
+      // even when the first relation appears much later (or not at all).
+      if(n.pileHalign===undefined&&n.rows.every(([lhs])=>emptyNode(lhs))&&
+         n.rows.some(([,rhs])=>!pileRelations.has(onlyChar(rhs.items[0])?.value))){
+        return pileRecord(n.rows.map(([,rhs])=>rhs),ctx,style,{rowSpacing:n.rowSpacing,halign:1,valign:n.valign??1});
+      }
+      // A continuation such as "a &= b \\ &\quad + c" has no relation to
+      // align on. Put the right column in a left-aligned, first-baseline pile.
+      const [first,...rest]=n.rows;
+      if(n.pileHalign===undefined&&rest.length&&!emptyNode(first[0])&&onlyChar(first[1].items[0])?.value==='='&&
+         rest.every(([lhs,rhs])=>emptyNode(lhs)&&rhs.items[0]?.kind==='space')){
+        const lines=n.rows.map(([,rhs])=>rhs);
+        return cat(emit(first[0],ctx,style),pileRecord(lines,ctx,style,{rowSpacing:n.rowSpacing,halign:1,valign:0}));
+      }
       const rows=n.rows.map(([lhs,rhs])=>({kind:'alignedRow',lhs,rhs}));
       return pileRecord(rows,ctx,style,{rowSpacing:n.rowSpacing,halign:4,valign:n.valign??1});
     }
@@ -1166,7 +1237,7 @@ function rebuildNative(sourceNative,latex,provenLegacy){
   const rawComments=nodes=>nodes.map(n=>data.subarray(n.start,n.end));
   const sizeLength=isSizeRecord(body[0])?1:0;
   const mtef=cat(bytes,...ctx.extras,body.subarray(0,sizeLength),...rawComments(preceding),body.subarray(sizeLength),...rawComments(following),[0]);
-  const h=Buffer.from(header);h.writeUInt32LE(mtef.length,8);return cat(h,mtef);
+  const h=Buffer.from(header);h.writeUInt32LE(mtef.length,8);return {native:cat(h,mtef),matrixSpacing:ast.matrixSpacing};
 }
 /** RULER record7 uses count then (type:uint8,position:uint16) entries.
  * Positions retain original 1/32 pt wire coordinates, not view pixels. */
@@ -1200,8 +1271,25 @@ export function patchRuler(ole,tabs){
  const edited=cat(next,ruler,data.subarray(end)),h=Buffer.from(header);h.writeUInt32LE(edited.length,8);
  const result=wrapNative(cat(h,edited),ole);parseNative(inspectOle(result).native);return result;
 }
-function wrapRebuilt(native,sourceOle){
- const result=wrapNative(native,sourceOle),{parsed}=parseNative(native);
+function wrapRebuilt({native,matrixSpacing},sourceOle){
+ let result=wrapNative(native,sourceOle);
+ const {parsed}=parseNative(native);
+ if(matrixSpacing){
+  const {columns,gap}=matrixSpacing;
+  const spaces={2:{unit:'pt',value:columns/32}};
+  if(gap){
+   // G1 stores the line pitch, not the extra TeX gap. Anchor to the
+   // factory 150% pitch so that pasting the same input twice is stable.
+   const {sizes,spaces:current}=readTypography(result);
+   const pitch=Math.round(Number(sizes[0].value)*48)+gap;
+   if(sizes[0].unit!=='pt'||pitch<=0||pitch>32767)throw Error('Matrix row spacing exceeds the MTEF range');
+   const row=current[1];
+   if(!(row?.unit==='%'&&Number(row.value)===150||row?.unit==='pt'&&Number(row.value)===pitch/32))
+    throw Error('Explicit matrix row spacing conflicts with custom native spacing');
+   spaces[1]={unit:'pt',value:pitch/32};
+  }
+  result=patchTypography(result,{spaces});
+ }
  // In the factory seed the East Asian slot is unused. Fixed double bars
  // need the Windows Text FE style even when Symbol has been customized.
  if(!parsed.records.find(r=>r.type===18)?.styles[11]?.font){
@@ -1303,6 +1391,8 @@ function colorLayout({body,definitions}){
 }
 
 function compareFormulaBodies(parsed,current,latex){
+  // The declaration affects EQN_PREFS even when no formula CHAR changes.
+  if(latex.includes('\\setlength'))return;
   try{
     const before=encodeFormulaBody(parsed,current),after=encodeFormulaBody(parsed,latex);
     if(!before.definitions.equals(after.definitions))return;
@@ -1962,9 +2052,9 @@ function rulerLatex(latex,ctx){
   if(!ctx.fontToken)return latex;
   const tabs=ctx.currentRuler?.tabs??[];return `\\elruler{${tabs.map(t=>t.position).join(',')}}{${tabs.map(t=>t.type).join(',')}}{${parts.length}}${parts.map(part=>`{${part}}`).join('')}`;
 }
-function renderLine(n,ctx){
+function renderLine(n,ctx,top=false){
   const local={...ctx,currentRuler:n.ruler??ctx.currentRuler};
-  const latex=renderNodes(n.children,local);
+  const latex=renderNodes(n.children,local,{top});
   return nudged(n,ctx.line?ctx.line(n,latex,local):rulerLatex(latex,local),ctx);
 }
 function trailingFunctionPrimes(node,ctx){
@@ -2038,7 +2128,7 @@ function renderNodes(nodes,ctx,{top=false}={}){
         continue;
       }
     }
-    if(n.type===1)out.push(renderLine(n,ctx));
+    if(n.type===1)out.push(renderLine(n,ctx,top));
     else if(n.type===2){
       const command=!ctx.fontToken&&localCommand(n);
       if(ctx.fontToken&&markedFunction(n)){
@@ -2169,6 +2259,15 @@ function renderNodes(nodes,ctx,{top=false}={}){
         if(at<0)previewError('Relationally aligned pile has no supported relation');
         return nudged(c,renderNodes(c.children.slice(0,at),local),ctx)+'&'+nudged(c,renderNodes(c.children.slice(at),local),ctx);
       });
+      // A standalone left pile can use ordinary aligned syntax on the
+      // canvas and clipboard. Nested piles keep their original metadata.
+      const leftAligned=top&&!ctx.fontToken&&!hasAlignment&&n.halign===1&&n.valign===1&&
+        lineRecords.some(c=>!isPileRelation(c.children[0]??{}));
+      if(leftAligned){
+        const content=rows.map((row,i)=>(i?nativeRowBreak(lineRecords,i-1):'')+'&'+row).join('');
+        out.push(editableColor(`\\begin{aligned}${content}\\end{aligned}`,local.inheritedColor,ctx));
+        continue;
+      }
       const env=n.halign===4||hasAlignment?'aligned':'gathered';
       // The renderer consumes exact native units. MathLive and clipboard
       // readers get ordinary row breaks with lossless bp dimensions.

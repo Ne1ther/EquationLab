@@ -9,6 +9,8 @@ import {makeNewOle} from '../src/new-formula.mjs';
 import {editFormulaOle,patchTypography,readTypography} from '../src/typography-native.mjs';
 import {createDocx,inspectDocx} from '../src/document.mjs';
 import {nativePdf,renderNative} from '../src/font-renderer.mjs';
+import {parseVectorSvg} from '../src/vector-pdf.mjs';
+import {publicEquationLatex} from '../src/public-latex.mjs';
 
 const mathliveDirectory=await mkdtemp(join(tmpdir(),'equationlab-native-complex-'));let mathlive;
 const previousHTMLElement=globalThis.HTMLElement;globalThis.HTMLElement=class {};
@@ -195,4 +197,93 @@ test('Laplace text annotation stays outside the integral body after native decod
  assert.ok(integral);const containsText=n=>n?.kind==='text'||n?.items?.some(containsText)||n?.body&&containsText(n.body);assert.equal(!!containsText(integral.body),false);
  assert.ok(items.some(n=>n.kind==='text'),'the Chinese explanation remains a separate trailing text item');
  const preview=await renderNative(ole,{raster:false});assert.ok(preview.width>50);assertPdf(await nativePdf(ole));
+});
+
+test('single-token alphabets and grouped roman labels keep the next variable and script separate',()=>{
+ const input=String.raw`\mathcal Ax_{\rm ref,k}+\mathbb R^2+\mathscr B`;
+ const explicit=String.raw`\mathcal{A}x_{\mathrm{ref,k}}+\mathbb{R}^2+\mathscr{B}`;
+ assert.deepEqual(makeNewOle(input),makeNewOle(explicit));
+ assert.throws(()=>makeNewOle(String.raw`\mathbb x`),/capital Latin/);
+ assert.throws(()=>makeNewOle(String.raw`x\rm ref`),/Unsupported/);
+ assert.throws(()=>makeNewOle(String.raw`x_{\rm ref`),/Unclosed group/);
+});
+
+test('break hints and tight fences use native spacing without joining commands or dropping arbitrary kerns',()=>{
+ const input=String.raw`\alpha\allowbreak x+\exp\!\left(-t^4\right)+g\!\bigl(x\bigr)`;
+ assert.deepEqual(makeNewOle(input),makeNewOle(String.raw`\alpha x+\exp\left(-t^4\right)+g(x)`));
+ for(const source of [String.raw`x\!y`,String.raw`x\!\leftarrow y`,String.raw`x\allowbreaks`,String.raw`\text{a\allowbreak b}`])
+  assert.throws(()=>makeNewOle(source),/Negative TeX spacing|Unsupported/);
+});
+
+test('aligned leading ampersands anchor unequal rows at the left and preserve the explicit row gap',async()=>{
+ const input=String.raw`\begin{aligned}&x=1\\[2bp]&x+z=0\end{aligned}`;
+ const ole=makeNewOle(input),pile=records(ole).find(n=>n.type===4);
+ assert.equal(pile.halign,1);
+ assert.deepEqual(pile.children.filter(n=>n.type===1).map(n=>n.lineSpacing),[undefined,64]);
+ assert.equal(publicEquationLatex(oleLatex(ole)),input);
+ assert.deepEqual(makeNewOle(oleLatex(ole)),ole);
+ const {vector}=parseVectorSvg((await renderNative(ole,{raster:false})).svg);
+ assert.equal(vector[0].matrix[4],vector[3].matrix[4]);
+ assert.ok(vector[3].matrix[5]>vector[0].matrix[5]);
+ const relational=makeNewOle(String.raw`\begin{aligned}&=x\\&=y\end{aligned}`);
+ assert.equal(records(relational).find(n=>n.type===4).halign,4);
+ assert.throws(()=>makeNewOle(String.raw`\begin{aligned}x&=1\\y&+2\end{aligned}`),/alignment point/);
+});
+
+test('direct sums use native custom operators and keep commas inside the main slot',async()=>{
+ for(const [placement,selector,variation] of [['_i',22,80],['^n',22,96],['_i^n',22,112],['\\nolimits_i^n',21,48]]){
+  const ole=makeNewOle('\\bigoplus'+placement+' f(x,y+z)+w');
+  const template=records(ole).find(n=>n.type===3);
+  assert.deepEqual([template.selector,template.variation],[selector,variation]);
+  const slots=template.children.filter(n=>n.type===1);
+  assert.equal(slots.length,4);
+  assert.equal(slots[3].children.find(n=>n.type===2).code,0x2295);
+  assert.match(oleLatex(ole),/\{f\(x,y\+z\)\}.*\+w$/);
+  assert.deepEqual(makeNewOle(oleLatex(ole)),ole);
+  const copied=publicEquationLatex(oleLatex(ole));
+  assert.match(copied,/^\\bigoplus/);
+  assert.deepEqual(makeNewOle(copied),ole);
+  assert.deepEqual((await renderNative(ole,{raster:false})).warnings,[]);
+ }
+ const unbounded=makeNewOle(String.raw`\bigoplus x`);
+ assert.equal(oleLatex(unbounded),'⨁x');
+ assert.deepEqual(makeNewOle(oleLatex(unbounded)),unbounded);
+ assert.deepEqual((await renderNative(unbounded,{raster:false})).warnings,[]);
+ assert.equal(oleLatex(makeNewOle(String.raw`\sum_i f(a,b)^2+z`)),String.raw`\sum_{i}{f(a,b)^{2}}+z`);
+});
+
+test('a block equation keeps matrix pitch, nested powers and a first-baseline continuation through DOCX',async()=>{
+ const input=String.raw`\setlength{\arraycolsep}{3.2pt}
+ \begin{aligned}q&=\begin{bmatrix}a&b\\[3pt]c&d\end{bmatrix}
+ \begin{bmatrix}u_i^4\\[3pt]v_{j_k}^4\end{bmatrix}\\
+ &\quad -g\!\left(u\odot v\right)+q_{\text{out}}\end{aligned}`;
+ const ole=makeNewOle(input),list=records(ole),pile=list.find(n=>n.type===4);
+ assert.deepEqual([pile.halign,pile.valign],[1,0]);
+ assert.equal(list.filter(n=>n.type===5).length,2);
+ assert.equal(list.filter(n=>n.type===2&&n.code===0x2299).length,1);
+ assert.deepEqual(readTypography(ole).spaces.slice(1,3),[{unit:'pt',value:'21'},{unit:'pt',value:'6.375'}]);
+ assert.deepEqual(replaceOleLatex(ole,input),ole);
+ const changed=replaceOleLatex(ole,input.replace('3.2pt','2bp'));
+ assert.equal(readTypography(changed).spaces[2].value,'4');
+ const decoded=oleLatex(ole);
+ assert.match(decoded,/v_\{j_\{k\}\}\^\{4\}/);
+ const edited=replaceOleLatex(ole,decoded.replace('u_{i}','u_{n}'));
+ assert.match(oleLatex(edited),/u_\{n\}/);
+ assert.deepEqual(readTypography(edited).spaces,readTypography(ole).spaces);
+ const p=await renderNative(edited,{raster:false});
+ assert.deepEqual(p.warnings,[]);
+ assertPdf(await nativePdf(edited,{forWord:true}));
+ const doc=await inspectDocx(await createDocx([{ole:edited}],{fragment:true}));
+ assert.deepEqual(doc.objects[0].ole,edited);
+ assert.equal(doc.objects[0].latex,oleLatex(edited));
+});
+
+test('matrix declarations reject local, conflicting and out-of-range dimensions',()=>{
+ const decl=String.raw`\setlength{\arraycolsep}{2bp}`;
+ const matrix=String.raw`\begin{bmatrix}a&b\\[2bp]c&d\end{bmatrix}`;
+ assert.throws(()=>makeNewOle(decl+matrix+matrix.replace('[2bp]','')),/uniform/);
+ assert.throws(()=>makeNewOle(decl+matrix,{spaces:{1:{unit:'%',value:160}}}),/conflicts/);
+ assert.throws(()=>makeNewOle(decl+'x'),/matrix is required/);
+ assert.throws(()=>makeNewOle('x+'+decl+matrix),/Unsupported/);
+ for(const bad of ['-1pt','2em','513bp','NaNpt'])assert.throws(()=>makeNewOle(decl.replace('2bp',bad)+matrix),/spacing/);
 });
