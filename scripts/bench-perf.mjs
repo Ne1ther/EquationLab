@@ -73,7 +73,7 @@ function formula(i){
 const rows=Array.from({length:count},(_,i)=>({latex:formula(i)}));
 const tex=rows.map(({latex})=>'Sample $'+latex+'$.').join('\n\n');
 const stages=[];
-const report={count,node:process.version,arch:process.arch,cores:availableParallelism(),
+const report={rssScope:'Node high-water mark including workers, excluding child helpers',count,node:process.version,arch:process.arch,cores:availableParallelism(),
   helper:hash(await readFile(await fontMetricsBinary())),tex:hash(tex),stages};
 async function measure(name,n,run){
   const before=nativeRendererStats();
@@ -85,6 +85,11 @@ async function measure(name,n,run){
   profile=null;
   const stats=nativeRendererStats(),delta=k=>stats[k]-before[k];
   const hits=delta('renderHits'),misses=delta('renderMisses');
+  // Worker threads do not inherit the probe loader. Include their timers.
+  if(stats.worker)for(const [key,counter] of [['mathJaxAndVector','mathJaxMs'],['helper','helperMs']]){
+    const extra=(stats.worker[counter]??0)-(before.worker[counter]??0);
+    if(extra)times[key]=(times[key]??0)+extra;
+  }
   const bytes=Buffer.isBuffer(result)?result:result?.bytes??result?.buffer;
   const stage={name,n,ms:round(ms),perItem:round(ms/n),peakMiB:round(process.resourceUsage().maxRSS/1024),
     bytes:bytes?.length,ipc:delta('helperRequests'),hits,misses,hitRate:hits+misses?round(hits/(hits+misses)):null,
@@ -117,11 +122,16 @@ await measure('previewCold',1,()=>paint(preview.slice(0,1)));
 await measure('previewHot',20,()=>paint(Array(20).fill(preview[0])));
 await measure('previewSeries',20,()=>paint(preview));
 await measure('previewRevisit',60,async()=>{for(let i=0;i<3;i++)await paint(preview);});
-report.pdfColdBytes=await measure('pdfCold',1,()=>pdf([makeNewOle(formula(2001))]));
-report.pdfHotBytes=await measure('pdfHot',20,()=>pdf(Array(20).fill(preview[0])));
+const pdfInput=makeNewOle(formula(2001));
+report.pdfColdBytes=await measure('pdfCold',1,()=>pdf([pdfInput]));
+report.pdfHotBytes=await measure('pdfHot',20,()=>pdf(Array(20).fill(pdfInput)));
 report.pdfSeriesBytes=await measure('pdfSeries',20,()=>pdf(preview));
 const created=await measure('create',count,()=>createDocx(rows,{fragment:true}));
 const zip=await JSZip.loadAsync(created);
+// Freeze both timestamps and the deflater used for the input XML. A faster
+// writer may encode identical parts differently on the two revisions.
+const main='word/document.xml';
+zip.file(main,await zip.file(main).async('nodebuffer'));
 fixSnapshotDates(zip);
 const save=()=>zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
 const input=await save();
@@ -137,6 +147,7 @@ async function edit(name,bytes,list){
 await edit('editAll',input,edits);
 const local=Array.from({length:20},(_,i)=>edits[Math.floor(i*count/20)]);
 await edit('edit20',input,local);
+await edit('editFresh20',input,local.map(e=>({...e,latex:formula(1500+e.index)})));
 const plan=await measure('typography',count,()=>preflightTypography(input,{typography:{fullSize:14}}));
 assert.equal(plan.summary.ready,count);
 let source=input;
@@ -145,6 +156,7 @@ for(const direction of ['native-to-omml','omml-to-native']){
   assert.equal(result.report.summary.converted,count,JSON.stringify(result.report.targets.find(t=>t.status==='skipped')));
   source=result.buffer;
 }
+// Test both the exact same content in another format and unseen formulas.
 const {summary}=await measure('tex',count,()=>migrateTex(tex));
 assert.equal(summary.inlineEquations+summary.displayEquations,count);
 
@@ -164,7 +176,10 @@ fixSnapshotDates(zip);
 const media=await save();
 report.media=hash(media);
 report.mediaBytes=media.length;
-await edit('media20',media,local);
+await edit('media20',media,local.map(e=>({...e,latex:formula(2500+e.index)})));
+const fresh=rows.map((_,i)=>'Sample $'+formula(3000+i)+'$.').join('\n\n');
+const migrated=await measure('texFresh',count,()=>migrateTex(fresh));
+assert.equal(migrated.summary.inlineEquations+migrated.summary.displayEquations,count);
 report.peakMiB=round(process.resourceUsage().maxRSS/1024);
 report.totalMs=round(stages.reduce((sum,row)=>sum+row.ms,0));
 console.log(JSON.stringify(report,null,2));

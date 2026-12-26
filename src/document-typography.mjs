@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto';
 import {XMLSerializer} from '@xmldom/xmldom';
 import {assertDocxCopyWritable,assertPreservingEdit,docxEquationSafetyReason,docxPartWriter,inspectDocx,isInlineEquationObject,storedWordPreviewMatches,verifyDocxOutput,NS} from './document.mjs';
 import {patchTypography,patchTypographyForPlan,prepareTypographyFonts} from './typography-native.mjs';
+import {renderRows} from './document-render.mjs';
 import {ByteCache} from './preview-images.mjs';
 import {makeNewOle} from './new-formula.mjs';
 import {docxPartName,docxRelationshipsPart,openDocxPackage,parseDocxXml,readDocxInput,resolveDocxPart} from './document-audit.mjs';
@@ -100,23 +101,22 @@ class PreviewCache {
  }
 }
 
-async function rawPreview(ole,nativeSha256,compactInline,cache,previous){
+async function rawPreview(ole,nativeSha256,compactInline,cache,previous,render){
  // The post-patch Native stream includes fonts, local sizes, spacing and
  // rulers. renderNative uses the default 8x PNG scale (including its pixel
  // cap) with no width/height override. Keep all renderer options in the key.
- const options={compactInline,raster:true};
+ // The plan has its own source-bound image cache.
+ const options={compactInline,raster:true,cacheRaster:false};
  const key=JSON.stringify({nativeSha256,...options,scale:8});
  const hit=cache.entries.peek(key);
  if(hit)return hit;
  const prior=previous?.entries.peek(key);
- if(prior){cache.add(key,prior);return prior;}
- const {renderNative}=await (renderer??=import('./font-renderer.mjs'));
- const {png,width,height,depth,warnings,previewNotice}=await renderNative(ole,options);
+ if(prior)return prior;
+ render??=(await (renderer??=import('./font-renderer.mjs'))).renderNative;
+ const {png,width,height,depth,warnings,previewNotice}=await render(ole,options);
  if(warnings?.length)throw Error('Preview has unresolved glyphs');
  if(!png?.length||![width,height,depth].every(Number.isFinite)||width<=0||height<=0)throw Error('Invalid regenerated equation preview');
- const raw={png,pngSha256:hash(png),width,height,depth,previewNotice};
- cache.add(key,raw);
- return raw;
+ return {key,png,pngSha256:hash(png),width,height,depth,previewNotice};
 }
 
 function unchanged(target,reason){
@@ -124,7 +124,7 @@ function unchanged(target,reason){
  target.reasonMessages={en:reason,zh:safeTargetReasons.get(reason)};
 }
 
-async function makePlan(bytes,options,{checkpoint,reuseDocument}={},{fontGeneration,prepared,previousPreviews,sourceSha256=hash(bytes)}={}){
+async function makePlan(bytes,options,{checkpoint,reuseDocument,signal}={},{fontGeneration,prepared,previousPreviews,sourceSha256=hash(bytes)}={}){
  keys(options,['indices','typography','preset','compactInline'],'batch typography options');
  if(options.compactInline!==undefined&&typeof options.compactInline!=='boolean')throw Error('Invalid compactInline option');
  const compactInline=options.compactInline===true;
@@ -149,9 +149,9 @@ async function makePlan(bytes,options,{checkpoint,reuseDocument}={},{fontGenerat
  // Never evict a prior entry before a later target gets to use it.
  const targets=[],cache=new PreviewCache(),patches=new ByteCache(500,4*1024*1024);
  if(checkpoint)await checkpoint();
- for(const index of normalizedOptions.indices){
+ async function prepare(index,i,render){
   const object=document.objects[index],target={index,part:object.part,olePart:object.path,beforeNativeSha256:object.nativeSha256??null,afterNativeSha256:null,status:'skipped',reason:null};
-  let rendering=false;
+  let rendering=false,raw;
   try{
    const reason=docxEquationSafetyReason(object);if(reason)throw Error(reason);
    const inline=compactInline&&isInlineEquationObject(object);
@@ -182,7 +182,7 @@ async function makePlan(bytes,options,{checkpoint,reuseDocument}={},{fontGenerat
     // Compact-only edits can reach the renderer without a readable
     // preference record. Preserve its per-container validation in that case.
     const identity=object.typographyError?target.afterNativeSha256+':'+hash(ole):target.afterNativeSha256;
-    const raw=await rawPreview(ole,identity,inline,cache,previousPreviews);
+    raw=await rawPreview(ole,identity,inline,cache,previousPreviews,render);
     if(raw.previewNotice)target.previewNotice=raw.previewNotice;
     // Both dimensions and baseline depth depend on THIS occurrence.
     const {widthTwips,heightTwips}=object.wordPreview??{};
@@ -200,6 +200,11 @@ async function makePlan(bytes,options,{checkpoint,reuseDocument}={},{fontGenerat
    target.status='skipped';target.afterNativeSha256=null;
    target.reasonMessages=targetReason(error,object,rendering);target.reason=target.reasonMessages.en;
   }
+  return {target,raw};
+ }
+ for await(const {target,raw} of renderRows(normalizedOptions.indices,prepare,{signal})){
+  // Cache eviction order is the plan order, independent of worker timing.
+  if(raw&&!cache.entries.has(raw.key))cache.add(raw.key,raw);
   targets.push(target);
   if(checkpoint)await checkpoint();
  }

@@ -28,7 +28,7 @@ if (values.help) {
 const engineFiles = [
   'bounded-input.mjs', 'cli-entry.mjs', 'cli.mjs', 'headless-cli.mjs', 'mcp-server.mjs', 'connection-diagnostics.mjs', 'formula-ocr.mjs',
   'compound-storage.mjs', 'document-audit.mjs', 'document-geometry.mjs', 'document-numbering-plan.mjs',
-  'document-relations.mjs', 'document-typography.mjs', 'document.mjs', 'eqp.mjs', 'font-renderer.mjs', 'formula-diagnostics.mjs',
+  'document-relations.mjs', 'document-render.mjs', 'document-render-worker.mjs', 'document-typography.mjs', 'document.mjs', 'eqp.mjs', 'font-renderer.mjs', 'formula-diagnostics.mjs',
   'integral-templates.mjs', 'latex-normalize.mjs', 'layout.mjs', 'legacy-glyphs.mjs', 'native-dimensions.mjs', 'native-layout.mjs',
   'native-spacing-tables.json', 'native-template-pieces.json', 'native-text-fonts.mjs', 'native.mjs',
   'new-formula.mjs', 'omml-convert.mjs', 'outline-clearance.mjs', 'ppt-document.mjs', 'preview-images.mjs', 'public-latex.mjs',

@@ -16,6 +16,8 @@ import {DOCX_BYTES} from './bounded-input.mjs';
 import {documentGeometry} from './document-geometry.mjs';
 import {equationPartCleanup} from './document-relations.mjs';
 import {documentPageTwips,fitStoredWordObjectPreview,hasExclusiveWordRun,storedWordGeometry,updateWordObjectPreview,wordObjectPreviewLimits,wordPreviewBox} from './word-preview.mjs';
+import {renderRows} from './document-render.mjs';
+import {currentRenderSignal} from './render-scheduler.mjs';
 import {ByteCache,isStoredPreviewCandidate,storedPreviewType} from './preview-images.mjs';
 
 let renderer,genericPreviewContext;
@@ -69,9 +71,9 @@ export function objectRun(n,p,typeId=`_EquationLab_t75_${n}`) {
 // JSZip 3.10.1 passes a CompressedObject straight through to the output
 // stream. Avoid constructing a JS deflater and its buffers per small part.
 // Leave large payloads and older Node versions on the streaming path.
-const smallPartLimit=256*1024;
-function packedBinary(bytes){
-  if(!zlib.crc32||!bytes.length||bytes.length>smallPartLimit)return bytes;
+const smallPartLimit=256*1024,xmlPartLimit=2*1024*1024;
+function packedBinary(bytes,limit=smallPartLimit){
+  if(!zlib.crc32||!bytes.length||bytes.length>limit)return bytes;
   const data=Buffer.from(zlib.deflateRawSync(bytes));
   return new CompressedObject(data.length,bytes.length,zlib.crc32(bytes),DEFLATE,data);
 }
@@ -82,14 +84,15 @@ function partCost(part){
 }
 
 function writeXml(zip,name,xml){
-  zip.file(name,xml.length>smallPartLimit?xml:packedBinary(Buffer.from(xml,'utf8')));
+  zip.file(name,xml.length>xmlPartLimit?xml:packedBinary(Buffer.from(xml,'utf8'),xmlPartLimit));
 }
 
-function readDocxPart(file,type,budget={remaining:DOCX_BYTES}){
-  const data=file._data;
+export function readDocxPart(file,type,budget={remaining:DOCX_BYTES}){
+  const data=file._data,limit=type==='string'?xmlPartLimit:smallPartLimit;
   if(data instanceof CompressedObject&&(data.compression===DEFLATE||data.compression===STORE)&&data.compressedContent instanceof Uint8Array&&
-     data.uncompressedSize>0&&data.uncompressedSize<=Math.min(smallPartLimit,budget.remaining)&&data.compressedSize<=smallPartLimit){
+     data.uncompressedSize>0&&data.uncompressedSize<=Math.min(limit,budget.remaining)&&data.compressedSize<=limit){
     const size=data.uncompressedSize;
+    if(data.compression===STORE&&data.compressedSize!==size)throw Error('Uncompressed DOCX part size mismatch');
     const bytes=data.compression===STORE?Buffer.from(data.compressedContent):zlib.inflateRawSync(data.compressedContent,{maxOutputLength:size,chunkSize:Math.max(size,64)});
     if(bytes.length!==size)throw Error('Uncompressed DOCX part size mismatch');
     budget.remaining-=size;
@@ -100,7 +103,7 @@ function readDocxPart(file,type,budget={remaining:DOCX_BYTES}){
 
 // Share only immutable, unscaled parts within a single operation. Each
 // occurrence still gets a separate relationship, shape, box and ZIP entry.
-async function equationParts(cache,ole,compactInline,alreadyValidated=false){
+async function equationParts(cache,ole,compactInline,alreadyValidated=false,render){
   const key=Number(compactInline)+':'+hash(ole);
   const hit=cache.get(key);
   if(hit)return hit;
@@ -110,22 +113,21 @@ async function equationParts(cache,ole,compactInline,alreadyValidated=false){
     nativePreservingLatex(inspected.parsed);
     nativeSha256=hash(inspected.native);
   }
-  const {renderNative}=await loadRenderer();
-  const {width,height,depth,png,previewNotice}=await renderNative(ole,{compactInline});
+  render??=(await loadRenderer()).renderNative;
+  const {width,height,depth,png,previewNotice}=await render(ole,{compactInline});
   const parts={width,height,depth,png:packedBinary(png),pngBytes:png.length,ole:packedBinary(ole),nativeSha256,previewNotice};
   if(!alreadyValidated)parts.pngSha256=hash(png);
   cache.set(key,parts,256+partCost(parts.ole)+partCost(parts.png));
   return parts;
 }
 
-export async function createDocx(equations,{fragment=false,references=[],initializeContext=true,numberingFamily='equationlab',insertionBody=false,compactInline=false,onPreviewNotice}={}) {
+export async function createDocx(equations,{fragment=false,references=[],initializeContext=true,numberingFamily='equationlab',insertionBody=false,compactInline=false,onPreviewNotice,signal=currentRenderSignal()}={}) {
   if(!['equationlab','mathtype'].includes(numberingFamily))throw Error('Invalid numbering family');
   if(!Array.isArray(equations)||equations.length>500)throw Error('需要最多 500 条公式');
   const zip = new JSZip(), paragraphs = [], relationships = [], anchors=[];
   const unstyled=new ByteCache(500,2*1024*1024),parts=new ByteCache(500,8*1024*1024);
   let count=0,context=null;
-  for(let i=0;i<equations.length;i++) {
-    const n=i+1,e=equations[i];
+  async function prepare(e,i,render){
     if(e.typography?.styles)await prepareTypographyFonts(e.typography);
     let ole;
     if(e.ole)ole=e.typography?patchTypography(e.ole,e.typography):e.ole;
@@ -141,7 +143,11 @@ export async function createDocx(equations,{fragment=false,references=[],initial
     if(layout.numberingFamily!==numberingFamily)throw Error('A Word document must use one numbering family');
     const useCompactInline=layout.mode==='inline'&&(e.compactInline??compactInline)===true;
     // makeNewOle already round-trips through oleLatex before returning.
-    const p=await equationParts(parts,ole,useCompactInline,!e.ole&&e.ruler===undefined);
+    const p=await equationParts(parts,ole,useCompactInline,!e.ole&&e.ruler===undefined,render);
+    return {e,i,layout,p};
+  }
+  for await(const {e,i,layout,p} of renderRows(equations,prepare,{signal})){
+    const n=i+1;
     if(p.previewNotice)onPreviewNotice?.(p.previewNotice,i);
     zip.file(`word/embeddings/oleObject${n}.bin`,p.ole); zip.file(`word/media/image${n}.png`,p.png);
     relationships.push(`<Relationship Id="rOle${n}" Type="${NS.r}/oleObject" Target="embeddings/oleObject${n}.bin"/>`,`<Relationship Id="rImg${n}" Type="${NS.r}/image" Target="media/image${n}.png"/>`);
@@ -165,7 +171,9 @@ export async function createDocx(equations,{fragment=false,references=[],initial
   // replace preferences in its destination document.
   const formats=new Set(equations.filter(e=>e.layout?.mode?.startsWith('numbered-')).map(e=>e.layout.numberFormat??'(#E1)'));
   const numberingFormat=initializeContext&&formats.size===1?[...formats][0]:null;
-  return packageDocument(zip,paragraphs,relationships,{fragment,numberingFormat,numberingFamily,insertionBody});
+  const buffer=await packageDocument(zip,paragraphs,relationships,{fragment,numberingFormat,numberingFamily,insertionBody});
+  signal?.throwIfAborted();
+  return buffer;
 }
 
 function packageDocument(zip,paragraphs,relationships,{fragment=true,numberingFormat=null,numberingFamily='equationlab',insertionBody=false}={}) {
@@ -536,13 +544,13 @@ function checkCompactInline(value){
 
 // Old documents carry no mode flag. Compare the original ink box at the
 // document's scale, before changing any characters, fonts or sizing.
-export async function compactInlineForEdit(object,compactInline){
+export async function compactInlineForEdit(object,compactInline,render){
  if(compactInline===false||!isInlineEquationObject(object))return false;
  if(compactInline===true)return true;
  if(!object.wordPreview?.oldFrame)return false;
  const {widthTwips,heightTwips,retainedPosition}=object.wordPreview;
  const {renderNative,alignWordPreviewBaseline}=await loadRenderer();
- const original=await renderNative(object.ole,{compactInline:true,raster:false});
+ const original=await (render??renderNative)(object.ole,{compactInline:true,raster:false});
  // Word can retain an older run position even after replacing the frame.
  if(frameMatchesStored(object,wordPreviewBox(original,{widthTwips,heightTwips})))return true;
  // A previous in-place PDF can also have extra space below the ink. This
@@ -881,7 +889,8 @@ export async function replaceDocxEquation(buffer,index,latex,{typography,ruler,c
 }
 
 /** Apply exact, independently bound equation edits in one package pass. */
-export async function editDocxBatch(buffer,edits,{compactInline}={}) {
+export async function editDocxBatch(buffer,edits,{compactInline,signal=currentRenderSignal()}={}) {
+  signal?.throwIfAborted();
   checkCompactInline(compactInline);
   if(!Array.isArray(edits)||edits.length===0)throw Error('Expected a nonempty equation edit list');
   const editIndices=new Set(edits.map(edit=>edit?.index));
@@ -917,7 +926,7 @@ export async function editDocxBatch(buffer,edits,{compactInline}={}) {
     return {object,transform,ruler,preserving:latex===undefined,compactInline:edit.compactInline??compactInline};
   });
   for(const {typography} of edits)if(typography?.styles)await prepareTypographyFonts(typography);
-  return updateDocxObjects(buffer,document,updates);
+  return updateDocxObjects(buffer,document,updates,signal);
 }
 
 // Both numbering writers must check all stories, including those without OLE
@@ -1105,9 +1114,17 @@ async function updateDocx(buffer,index,transform,ruler,compactInline,preserving=
 // OPC compares part names with ASCII case folding. Keep ZIP names and PartName
 // spelling intact and index them once, including overrides without a ZIP entry.
 export function docxPartWriter(zip,types){
+ // JSZip can forward DEFLATE entries directly. Match the original method
+ // for stored media too, without changing compression for newly written parts.
  const occupied=new Set(),overrides=new Map();
- for(const [name,entry] of Object.entries(zip.files)){
-  if(entry.dir)continue;
+ for(const [name,file] of Object.entries(zip.files)){
+  if(file.dir)continue;
+  const data=file._data;
+  if(data instanceof CompressedObject&&data.compression===STORE&&
+     data.compressedSize===data.uncompressedSize&&data.compressedContent.length===data.compressedSize&&
+     /\.(?:png|jpe?g|gif|webp|mp4|mov|zip)$/i.test(file.name)){
+   file.options.compression='STORE';
+  }
   const key=asciiLower(name);
   if(occupied.has(key))throw Error('Duplicate package part name');
   occupied.add(key);
@@ -1183,13 +1200,13 @@ export async function verifyDocxOutput(bytes,document,expected){
  }
 }
 
-async function updateDocxObjects(original,document,updates) {
+async function updateDocxObjects(original,document,updates,signal) {
   const {zip}=document,expected=new Map();
   const contentTypes=parseXml(await readDocxPart(zip.file('[Content_Types].xml'),'string'));
   const serializer=new XMLSerializer(),changedParts=new Map(),relStates=new Map(),results=[];
   const writer=docxPartWriter(zip,contentTypes);
   const parts=new ByteCache(500,8*1024*1024);
-  for(const {object:obj,transform,ruler,compactInline,preserving} of updates){
+  async function prepare({object:obj,transform,ruler,compactInline,preserving},index,render){
     if(obj.parseError)assertEditableFormula(obj);
     const reason=docxEquationSafetyReason(obj);
     if(reason)throw Error(reason);
@@ -1203,11 +1220,16 @@ async function updateDocxObjects(original,document,updates) {
     }
     const beforeNativeSha256=obj.nativeSha256,oleSame=ole.equals(obj.ole);
     const result={index:obj.index,status:'unchanged',beforeNativeSha256,afterNativeSha256:beforeNativeSha256};
-    results.push(result);
-    if(oleSame&&(compactInline===undefined||!isInlineEquationObject(obj)))continue;
+    if(oleSame&&(compactInline===undefined||!isInlineEquationObject(obj)))return {result};
     if(preserving)assertPreservingEdit(obj,ruler);
     else assertEditableFormula(obj);
-    const preview=await equationParts(parts,ole,await compactInlineForEdit(obj,compactInline));
+    const compact=await compactInlineForEdit(obj,compactInline,render);
+    const preview=await equationParts(parts,ole,compact,false,render);
+    return {result,obj,ole,oleSame,preview};
+  }
+  for await(const {result,obj,ole,oleSame,preview} of renderRows(updates,prepare,{signal})){
+    results.push(result);
+    if(!preview)continue;
     if(preview.previewNotice)result.previewNotice=preview.previewNotice;
     const {widthTwips,heightTwips}=obj.wordPreview??{};
     const box=wordPreviewBox(preview,{widthTwips,heightTwips});
@@ -1246,6 +1268,7 @@ async function updateDocxObjects(original,document,updates) {
   for(const [path,doc] of changedParts)writeXml(zip,path,serializer.serializeToString(doc));
   const bytes=await zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
   await verifyDocxOutput(bytes,document,expected);
+  signal?.throwIfAborted();
   return {bytes,results};
 }
 

@@ -1,9 +1,10 @@
 import {posix} from 'node:path';
 import {XMLSerializer} from '@xmldom/xmldom';
 import {DOCX_BYTES} from './bounded-input.mjs';
-import {docxRelationshipsPart, docxStories, openDocxPackage, parseDocxXml, readBoundedPart, resolveDocxPart} from './document-audit.mjs';
-import {assertDocxCopyWritable, docxPartWriter, hash, NS, objectRun} from './document.mjs';
+import {docxRelationshipsPart, docxStories, openDocxPackage, parseDocxXml, resolveDocxPart} from './document-audit.mjs';
+import {assertDocxCopyWritable, docxPartWriter, hash, NS, objectRun, readDocxPart} from './document.mjs';
 import {documentGeometry} from './document-geometry.mjs';
+import {renderRows} from './document-render.mjs';
 import {renderNative} from './font-renderer.mjs';
 import {normalizeLatex} from './latex-normalize.mjs';
 import {legacyGlyph} from './legacy-glyphs.mjs';
@@ -559,7 +560,7 @@ async function fromNative(node, story, zip, budget, row) {
   row.mode = placement.display ? 'display' : 'inline';
   const file = zip.file(path);
   if (!file) unsupported('oleObject','Missing embedded file');
-  const ole = await readBoundedPart(file,'nodebuffer',budget);
+  const ole = await readDocxPart(file,'nodebuffer',budget);
   const inspected = inspectOle(ole);
   row.nativeSha256 = hash(inspected.native);
   row.latex = nativeLatex(inspected.parsed);
@@ -569,7 +570,7 @@ async function fromNative(node, story, zip, budget, row) {
   return {run,math,image,path,imagePath};
 }
 
-async function toNative(node, display, row, limits) {
+async function toNative(node, display, row, limits, render = renderNative) {
   const sizes = new Set();
   row.latex = ommlToLatex(node,{warnings:row.warnings,sizes});
   if (sizes.size > 1) row.warnings.push('Mixed font sizes use the largest size as the MathType full size');
@@ -578,7 +579,7 @@ async function toNative(node, display, row, limits) {
   const ole = makeNewOle(row.latex, fullSize === 12 ? undefined : {fullSize});
   const inspected = inspectOle(ole);
   row.nativeSha256 = hash(inspected.native);
-  const preview = await renderNative(ole,{compactInline:!display});
+  const preview = await render(ole,{compactInline:!display});
   if (preview.previewNotice) row.warnings.push(preview.previewNotice.message ?? String(preview.previewNotice));
   const box = wordPreviewBox(preview,limits);
   if (box.width < preview.width - .001) row.warnings.push('Preview scaled to fit the page');
@@ -642,7 +643,7 @@ function checkGroup(group, measure, rows) {
 async function verifyCopy(buffer, changed, expected) {
   const budget = {remaining:DOCX_BYTES};
   const {zip,lookup} = await openDocxPackage(buffer,budget);
-  const read = async name => parseDocxXml(await readBoundedPart(zip.file(name),'string',budget));
+  const read = async name => parseDocxXml(await readDocxPart(zip.file(name),'string',budget));
   await read('[Content_Types].xml');
   for (const {part,relPart,mathCount,objectCount} of changed.values()) {
     const doc = await read(part);
@@ -655,7 +656,7 @@ async function verifyCopy(buffer, changed, expected) {
       const path = story.target(node,'oleObject'), data = expected.get(path);
       if (!data) continue;
       const image = story.target(find(node.parentNode,'imagedata',v)[0],'image');
-      const digest = async name => hash(await readBoundedPart(zip.file(name),'nodebuffer',budget));
+      const digest = async name => hash(await readDocxPart(zip.file(name),'nodebuffer',budget));
       if (data.imagePart !== image || data.ole !== await digest(path) || data.png !== await digest(image))
         throw Error('Native equation or preview failed readback');
       expected.delete(path);
@@ -666,14 +667,14 @@ async function verifyCopy(buffer, changed, expected) {
 
 /** Run the same parser, renderer and safety checks in preflight and apply.
  * The caller owns atomic publication. No source path is ever opened for writing. */
-export async function convertOmml(input, {direction, dryRun = false, allowSkipped = true, checkpoint} = {}) {
+export async function convertOmml(input, {direction, dryRun = false, allowSkipped = true, checkpoint, signal} = {}) {
   if (!['omml-to-native','native-to-omml'].includes(direction)) throw Error('Invalid OMML conversion direction');
   if (typeof dryRun !== 'boolean') throw Error('Invalid dryRun flag');
   const forward = direction === 'omml-to-native';
   const budget = {remaining:DOCX_BYTES};
   const {zip,mainPart,lookup,bytes,sourceSha256} = await openDocxPackage(input,budget);
   await assertDocxCopyWritable(zip,mainPart);
-  const read = async part => parseDocxXml(await readBoundedPart(zip.file(part),'string',budget));
+  const read = async part => parseDocxXml(await readDocxPart(zip.file(part),'string',budget));
   const writer = docxPartWriter(zip,await read('[Content_Types].xml'));
   const {parts,mainRelationships} = await docxStories(zip,mainPart,lookup,false,budget);
   const targets = [], changed = new Map(), expected = new Map();
@@ -695,8 +696,7 @@ export async function convertOmml(input, {direction, dryRun = false, allowSkippe
         for (const attr of ['id','ObjectID']) if (node.hasAttribute(attr)) ids.used.add(node.getAttribute(attr));
       }
     }
-    for (const group of groups) {
-      await checkpoint?.();
+    async function prepare(group, index, render) {
       const {node,members,display} = group;
       const rows = (members.length ? members : [node]).map((_,i) => ({
         index:targets.length+i, part, mode:display ? 'display' : 'inline', status:'ready', warnings:[]
@@ -708,7 +708,7 @@ export async function convertOmml(input, {direction, dryRun = false, allowSkippe
           const layout = checkGroup(group,measure,rows);
           align = layout.align;
           prepared = [];
-          for (const [i,math] of members.entries()) prepared.push(await toNative(math,display,rows[i],layout.limits));
+          for (const [i,math] of members.entries()) prepared.push(await toNative(math,display,rows[i],layout.limits,render));
         } else prepared = await fromNative(node,story,zip,budget,rows[0]);
       } catch (error) {
         if (error.code === 'DOCX_PART_LIMIT' || error.name === 'AbortError') throw error;
@@ -717,8 +717,14 @@ export async function convertOmml(input, {direction, dryRun = false, allowSkippe
           row.reason = (rows.length > 1 ? 'Display group preserved. ' : '') + error.message;
           row.unsupported = error.structure ?? error.code ?? 'conversion';
         }
-        continue;
+        return {group};
       }
+      return {group,prepared,align};
+    }
+    for await (const {group,prepared,align} of renderRows(groups,prepare,{parallel:forward,signal})) {
+      await checkpoint?.();
+      if (!prepared) continue;
+      const {node,members} = group;
       // Commit only fully prepared groups. Package/serialization failures
       // below this point abort the entire copy, never a partially edited ZIP.
       if (forward) {
@@ -754,5 +760,6 @@ export async function convertOmml(input, {direction, dryRun = false, allowSkippe
   for (const {part,partDoc} of changed.values()) writer.writeXml(part,serializer.serializeToString(partDoc));
   const buffer = await zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
   await verifyCopy(buffer,changed,expected);
+  signal?.throwIfAborted();
   return {buffer,report};
 }
