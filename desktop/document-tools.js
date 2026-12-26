@@ -81,7 +81,25 @@
   if(scope==='all')checkCopyTargets(context,result,copyObjects(context.source).map(item=>item.index),'nativeSha256');
   await show('numbering',result,context.binding,context);
  },false,{allowPreflightEditing:true});
+ // Choose a saved file independently so an OMML-only document needs no
+ // active MathType selection or live Word ticket.
+ window.nativeDocumentOmmlPlan=direction=>perform(async()=>{
+  const chosen=await native('chooseDocumentToolSource',{});
+  if(!chosen)return;
+  const binding={input:chosen.path,direction};
+  const result=await native('documentOmmlPreflight',binding);
+  await show('omml',result,binding,{sourceName:chosen.name});
+ });
  window.nativeApplyDocumentTool=()=>perform(async()=>{
+  if(currentReport?.kind==='omml'){
+   const {binding,result:{sourceSha256,planSha256,summary}}=currentReport;
+   if(!summary.ready)return false;
+   const result=await native('documentOmmlApply',{...binding,sourceSha256,planSha256});
+   if(!result)return;
+   currentReport=null;
+   await native('documentToolsResult',{kind:'saved',result});
+   return;
+  }
   const report=currentReport;if(!same(report)||report.kind==='audit')throw documentChanged();
   const plan=report.result,ready=(plan.summary??plan).ready;
   if(!(ready>0)&&(report.kind==='typography'?plan.presetChanged:plan.documentDefaultChanged)!==true)return false;

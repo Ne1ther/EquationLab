@@ -429,6 +429,17 @@ async function runRequest(request,execution) {
   const report=await auditDocx(snapshot,{mainStoryOnly});
   return action==='documentAudit'?report:getReferenceTargets(report,{query:payload.query});
  }
+ if(action==='documentOmmlPreflight'||action==='documentOmmlApply'){
+  const dryRun=action==='documentOmmlPreflight';
+  if(payload.ticket!==undefined||typeof payload.input!=='string'||!payload.input)throw Error('请选择已保存的 Word 文档');
+  if(!dryRun&&(!payload.sourceSha256||!payload.planSha256))throw Error('请重新预检文档');
+  const {execute}=await import('./headless-cli.mjs');
+  const result=await execute('convert-omml',{
+   input:payload.input,direction:payload.direction,dryRun,checkpoint:execution.checkpoint,
+   ...!dryRun?{out:payload.output,sourceSha256:payload.sourceSha256,planSha256:payload.planSha256,allowSkipped:true}:{}
+  });
+  return dryRun?result:{...result,...result.summary,path:result.output};
+ }
  if(action==='documentTypographyPreset')return {preset:await (await import('./document-typography.mjs')).readTypographyPreset((await checkedDocumentToolsSource(payload)).snapshot)};
  if(action==='documentTypographyPreflight')return (await import('./document-typography.mjs')).preflightTypography((await checkedDocumentToolsSource(payload)).snapshot,payload.options,{checkpoint:execution.checkpoint});
  if(action==='documentNumberingPreflight')return (await import('./document-numbering-plan.mjs')).preflightNumbering((await checkedDocumentToolsSource(payload)).snapshot,payload.options,{checkpoint:execution.checkpoint});

@@ -83,6 +83,7 @@ struct DocumentToolsSheet: View {
     private var english: Bool { bridge.language.usesEnglish }
     private var audit: Bool { bridge.documentToolKind == "audit" }
     private var saved: Bool { bridge.documentToolKind == "saved" }
+    private var isConversion: Bool { bridge.documentToolKind == "omml" }
     private var isNumberingPlan: Bool { bridge.documentToolKind == "numbering" }
     private var isTypographyPlan: Bool { bridge.documentToolKind == "typography" }
     private var result: [String: Any] { bridge.documentToolResult }
@@ -177,6 +178,7 @@ struct DocumentToolsSheet: View {
     private var sheetTitle: String {
         if saved { return label("副本已保存", "Copy saved") }
         if audit { return label("编号与引用检查", "Numbering and references") }
+        if isConversion { return result["direction"] as? String == "native-to-omml" ? "MathType → Word OMML" : "Word OMML → MathType" }
         if isNumberingPlan { return label("编号修改预检", "Numbering change preview") }
         if isCompactInlineOnly { return label("行内公式紧凑瘦身预检", "Compact inline equations preview") }
         if isTypographyPlan { return label("样式批量修改预检", "Typography change preview") }
@@ -401,6 +403,7 @@ struct DocumentToolsSheet: View {
     }
 
     private var scopeSummaryLabel: String {
+        if isConversion { return label("全文转换，跳过项保留原格式", "Whole file, skipped equations keep their format") }
         if isNumberingPlan {
             switch numberingScope {
             case "all": return label("作用范围：全部已有编号", "Scope: All existing numbered equations")
@@ -486,7 +489,11 @@ struct DocumentToolsSheet: View {
                 let ready = intValue("ready")
                 let skipped = intValue("skipped")
                 metricTile(label("可修改", "Ready"), value: ready, tint: ready > 0 ? .blue : .secondary)
-                metricTile(label("无需修改", "Unchanged"), value: intValue("unchanged"), tint: .secondary)
+                if isConversion {
+                    metricTile(label("排版提示", "Warnings"), value: intValue("warnings"), tint: .orange)
+                } else {
+                    metricTile(label("无需修改", "Unchanged"), value: intValue("unchanged"), tint: .secondary)
+                }
                 metricTile(label("已跳过", "Skipped"), value: skipped, tint: skipped > 0 ? .orange : .secondary)
                 if isNumberingPlan {
                     metricTextTile(
@@ -648,6 +655,14 @@ struct DocumentToolsSheet: View {
                 }
             }
 
+            if isConversion {
+                if let latex = row["latex"] as? String {
+                    Text(latex).font(.caption.monospaced()).lineLimit(2).textSelection(.enabled)
+                }
+                if let warnings = row["warnings"] as? [String], !warnings.isEmpty {
+                    Text(warnings.joined(separator: "\n")).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+                }
+            }
             if isTypographyPlan, let preserved = row["preservedLocalFormatting"] as? [String: Any] {
                 let styles = intValue("explicitStyles", in: preserved)
                 let sizes = intValue("localSizes", in: preserved)

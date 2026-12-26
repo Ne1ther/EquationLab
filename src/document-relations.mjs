@@ -42,13 +42,16 @@ export function equationPartCleanup(zip,types,ns){
  // Filter discarded nodes at serialization. Repeated DOM removeChild calls
  // would reindex all remaining sibling relationships after every removal.
  const owners=new Map(),discarded=new Set();
- function replace(object,node,type,id){
+ function retire(object,node,type){
   const {relPart,rels,partDoc}=object;
   const path=type==='image'?object.imagePath:object.path;
   if((type==='image'?/\.png$/i:/\.bin$/i).test(path)){
    if(!owners.has(relPart))owners.set(relPart,{rels,partDoc,old:new Map()});
    owners.get(relPart).old.set(node.getAttributeNS(ns.r,'id'),{type,path});
   }
+ }
+ function replace(object,node,type,id){
+  retire(object,node,type);
   node.setAttributeNS(ns.r,'r:id',id);
  }
  async function prune(){
@@ -89,5 +92,5 @@ export function equationPartCleanup(zip,types,ns){
   }
   return changedTypes;
  }
- return {replace,prune,nodeFilter:node=>discarded.has(node)?null:node};
+ return {replace,retire,prune,nodeFilter:node=>discarded.has(node)?null:node};
 }
