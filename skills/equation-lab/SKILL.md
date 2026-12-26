@@ -20,6 +20,8 @@ Prefer the local MCP tools when available. Otherwise run `equationlab` or this S
 | Change fonts, sizes or inline padding | `equationlab_format_docx` | `format` |
 | Reformat existing numbers | `equationlab_number_docx` | `number` |
 | Check bookmarks and fields | `equationlab_audit_docx` | `audit`, `references` |
+| Import TeX or Markdown with numbered equations | `equationlab_migrate_tex` | `migrate-tex` |
+| Export DOCX body text and MathType equations | `equationlab_export_tex` | `export-tex` |
 
 For an unsaved document, insertion at a specific cursor, editing a slide or recalculating fields, follow [live Word and PowerPoint](references/live-word.md). For engine discovery or `equationlab mcp`, see [setup](references/installing.md).
 
@@ -32,8 +34,13 @@ equationlab validate --latex '\frac{a}{b}'
 equationlab render --latex 'x_i' --compact-inline --out formula.svg
 printf '%s\n' '{"formulas":["x_i","y_i"]}' | equationlab create --stdin --preset gb-thesis --out draft.docx
 equationlab inspect draft.docx --query 'x_{i}'
+equationlab migrate-tex paper.tex --dry-run
+equationlab migrate-tex paper.tex --out manuscript.docx
+equationlab export-tex manuscript.docx --out revised.md
 equationlab format draft.docx --preset cjk-5 --compact-inline --dry-run
 ```
+
+For manuscript migration, use UTF-8 `.tex`, `.md` or `.markdown` files. The dry run lists labels, references and warnings before rendering. Import handles up to 500 equations, counting each numbered alignment row separately. Review unresolved references and unsupported commands. The importer does not execute TeX macros or load included files. Export reads the Word body and uses the output extension to select TeX or Markdown. Compile Chinese TeX output twice with XeLaTeX and CTeX to resolve references.
 
 Equation Lab does not bundle or distribute commercial fonts. On macOS you can [import your licensed Windows MathType fonts](references/installing.md#local-fonts-on-macos) for use inside the renderer without installing them system-wide.
 
