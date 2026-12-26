@@ -4,7 +4,7 @@
 
 检查面板读取当前载入的文档。批量处理先给出修改预览，再保存为新的 Word 文件。保存后在 Word 中打开副本，检查排版并更新编号与引用；当前打开的原文档保持原样。
 
-在 0.9.5（build 132）中，从 Word 进入批量处理时，先在 Word 保存文档，再按提示选择对应的 `.docx` 文件。样式和编号的只读预检期间，可以继续在源码或画布中输入并查看预览。保存、写副本和切换文档要等预检结束。报告沿用预检开始时的设置，之后如果又改了字号或编号格式，请关闭报告并重新预检。
+在 0.9.6（build 133）中，从 Word 进入批量处理时，先在 Word 保存文档，再按提示选择对应的 `.docx` 文件。样式和编号的只读预检期间，可以继续在源码或画布中输入并查看预览。保存、写副本和切换文档要等预检结束。报告沿用预检开始时的设置，之后如果又改了字号或编号格式，请关闭报告并重新预检。
 
 ## 检查编号与引用
 
@@ -148,7 +148,7 @@ Open **Document → Document checks and batch tools** in the inspector to review
 
 Checks read the loaded document. Batch tools preview changes and save a new Word file. Open the copy in Word, check its layout, and update numbering and references to use the result. The original open document stays as it is.
 
-In 0.9.5 (build 132), when starting a batch operation from Word, save the document in Word first and choose that `.docx` when prompted. You can keep typing on the canvas or in LaTeX and see previews during a read-only style or numbering check. Wait for the check to finish before saving or switching documents. Each report uses the settings captured at the start. Close the report and repeat the check if you changed those settings.
+In 0.9.6 (build 133), when starting a batch operation from Word, save the document in Word first and choose that `.docx` when prompted. You can keep typing on the canvas or in LaTeX and see previews during a read-only style or numbering check. Wait for the check to finish before saving or switching documents. Each report uses the settings captured at the start. Close the report and repeat the check if you changed those settings.
 
 ## Check numbering and references
 

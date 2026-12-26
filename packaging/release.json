@@ -1,6 +1,6 @@
 {
-  "version": "0.9.5",
-  "build": "132",
+  "version": "0.9.6",
+  "build": "133",
   "nodeVersion": "v24.21.0",
   "bundleIdentifier": "app.equationlab.mac",
   "minimumMacOS": "14.0",

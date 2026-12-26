@@ -1,4 +1,4 @@
-# 使用 Equation Lab 0.9.5 · build 132
+# 使用 Equation Lab 0.9.6 · build 133
 
 Word 的 Equation Lab 功能区可以插入、编辑、编号和引用公式。双击已有 MathType 公式会打开独立编辑窗口；左侧显示当前文档的公式，可以搜索和切换。
 
@@ -89,7 +89,7 @@ Word 功能区的“插入引用”打开可搜索的列表。通过编号和附
 
 ---
 
-# Using Equation Lab 0.9.5 · build 132
+# Using Equation Lab 0.9.6 · build 133
 
 Use the Word ribbon to insert, edit, number, and reference equations. Double-click a MathType equation to open its editor, then browse and search the document’s equations in the sidebar.
 

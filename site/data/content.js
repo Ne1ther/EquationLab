@@ -263,18 +263,18 @@ equationlab format paper.docx --preset mathtype --compact-inline --out paper-mt.
   },
   standalone: {
     zh: `# Apple Silicon Mac 独立无头包（需 Node.js 20+，无需安装桌面 App）
-mkdir -p ~/.local/share/equationlab-0.9.5
-curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.5/equation-lab-headless-0.9.5-darwin-arm64.tar.gz \\
-  | tar -xz --strip-components=1 -C ~/.local/share/equationlab-0.9.5
-export PATH="$HOME/.local/share/equationlab-0.9.5/bin:$PATH"
+mkdir -p ~/.local/share/equationlab-0.9.6
+curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.6/equation-lab-headless-0.9.6-darwin-arm64.tar.gz \\
+  | tar -xz --strip-components=1 -C ~/.local/share/equationlab-0.9.6
+export PATH="$HOME/.local/share/equationlab-0.9.6/bin:$PATH"
 
 equationlab doctor
 equationlab validate --latex 'x^2 + y^2 = r^2'`,
     en: `# Standalone macOS Apple Silicon headless archive (requires Node.js 20+)
-mkdir -p ~/.local/share/equationlab-0.9.5
-curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.5/equation-lab-headless-0.9.5-darwin-arm64.tar.gz \\
-  | tar -xz --strip-components=1 -C ~/.local/share/equationlab-0.9.5
-export PATH="$HOME/.local/share/equationlab-0.9.5/bin:$PATH"
+mkdir -p ~/.local/share/equationlab-0.9.6
+curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.6/equation-lab-headless-0.9.6-darwin-arm64.tar.gz \\
+  | tar -xz --strip-components=1 -C ~/.local/share/equationlab-0.9.6
+export PATH="$HOME/.local/share/equationlab-0.9.6/bin:$PATH"
 
 equationlab doctor
 equationlab validate --latex 'x^2 + y^2 = r^2'`,
@@ -366,12 +366,12 @@ export const TROUBLESHOOT_NODES = [
     steps: {
       zh: [
         '确认安装包下载自官方 GitHub Releases（Ne1ther/EquationLab）。',
-        '打开终端，对照同版本 SHA256SUMS.txt 核对 Equation-Lab-0.9.5.pkg 的 SHA-256 校验和。',
+        '打开终端，对照同版本 SHA256SUMS.txt 核对 Equation-Lab-0.9.6.pkg 的 SHA-256 校验和。',
         '若双击被 macOS 拦截，前往「系统设置 → 隐私与安全性」底部点击「仍要打开」放行安装包或 App。',
       ],
       en: [
         'Verify that the package came directly from official GitHub Releases (Ne1ther/EquationLab).',
-        'Compare the SHA-256 checksum of Equation-Lab-0.9.5.pkg against SHA256SUMS.txt from the same release.',
+        'Compare the SHA-256 checksum of Equation-Lab-0.9.6.pkg against SHA256SUMS.txt from the same release.',
         'If blocked on first launch, open System Settings → Privacy & Security and click Open Anyway.',
       ],
     },
@@ -432,13 +432,13 @@ export const TROUBLESHOOT_NODES = [
     tag: { zh: '双击编辑', en: 'Edit Flow' },
     steps: {
       zh: [
-        '先在「Equation Lab → 关于」核对当前是否为最新 v0.9.5（build 132）。',
+        '先在「Equation Lab → 关于」核对当前是否为最新 v0.9.6（build 133）。',
         '区分三类现象：功能区未加载 / 无法确认文档上下文 / 编辑器已打开但窗口在后方。',
         '若是「无法确认文档上下文」，先将 Word 文档保存到本地磁盘并重新点击左侧公式列表上方的「刷新」。',
         '在「Office 插件 → 检查连接」核验本地桥接状态；无需反复卸载重装。',
       ],
       en: [
-        'Check Equation Lab → About to make sure you are running v0.9.5 (build 132).',
+        'Check Equation Lab → About to make sure you are running v0.9.6 (build 133).',
         'Separate three distinct cases: missing ribbon, unconfirmed document context, or editor opened behind Word.',
         'For unconfirmed context, save the Word document locally and click Refresh above the sidebar equation list.',
         'Run Office Plugins → Check connection rather than repeatedly reinstalling.',
@@ -497,10 +497,36 @@ export const TROUBLESHOOT_NODES = [
 
 export const RELEASES = [
   {
+    version: '0.9.6',
+    build: 'build 133',
+    tag: 'v0.9.6',
+    latest: true,
+    categories: ['workflow', 'perf', 'parity'],
+    headline: {
+      zh: 'OMML ↔ MathType 双向批转、TeX/MD 整稿迁移、本地优先 OCR 与并行渲染提速',
+      en: 'Bidirectional OMML ↔ MathType conversion, TeX/MD migration, opt-in local OCR & parallel rendering',
+    },
+    highlights: {
+      zh: [
+        'Word 原生 OMML ↔ MathType OLE 双向批量转换：覆盖桌面文档工具、CLI（convert-omml）与 MCP，保留正文、编号域与书签',
+        'TeX / Markdown ↔ MathType DOCX 整稿迁移：CLI（migrate-tex / export-tex）与 MCP 支持行内/独立公式与交叉引用互转',
+        '本地优先公式截图 OCR（可选开启，默认不联网）：支持本机 CLI 与兼容接口，桌面端可直接粘贴/拖入截图并自动校验',
+        '大文档 4 线程受控并行渲染与未改媒体透传：综合提速 1.95×（18 MiB 大图局改 3.57×、重复预览 155×、全 part SHA-256 100% 一致）',
+      ],
+      en: [
+        'Bidirectional Word OMML ↔ MathType OLE batch conversion across Document Tools, CLI (convert-omml), and MCP',
+        'Whole-manuscript TeX/Markdown ↔ MathType DOCX migration (migrate-tex / export-tex) with cross-references',
+        'Opt-in local-first formula screenshot OCR (disabled by default) across desktop editor, CLI, MCP, and local API',
+        'Bounded 4-worker rendering for ≥120 equations and untouched-media passthrough: 1.95× overall speedup (3.57× media-heavy partial edits, 155× repeated previews)',
+      ],
+    },
+    pluginNote: { zh: '未改动 Word / PPT 原生组件，无需重装插件', en: 'Word / PPT native plugins unchanged' },
+  },
+  {
     version: '0.9.5',
     build: 'build 132',
     tag: 'v0.9.5',
-    latest: true,
+    latest: false,
     categories: ['perf', 'workflow', 'parity'],
     headline: {
       zh: '稳定性全面加固、并发大幅提速与 MathType 经典快捷键补齐',

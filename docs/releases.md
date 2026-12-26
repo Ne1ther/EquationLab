@@ -1,5 +1,25 @@
 # 版本记录
 
+## 0.9.6 · build133
+
+- **Word 原生 OMML ↔ MathType OLE 双向批量转换**。新增 `src/omml-convert.mjs`，打通 macOS 桌面「文档工具」面板、无头 CLI（`equationlab convert-omml`）与 MCP（`equationlab_convert_omml`）三条入口：支持针对已保存 `.docx` 副本进行只读预检（`--dry-run`）与原子另存双向批量转换，保留正文文字、公式编号域与书签，并输出逐条转换/降级报告；30 公式示例文档连续三轮往返转换零跳过并通过 ZIP / ECMA-376 XML Schema 与内部关系校验（注：个别旧版矩阵基线参数降级会在报告中明示，尚未覆盖全部 Windows Word / MathType 宿主打开细节）。
+- **整篇 TeX / Markdown ↔ MathType DOCX 双向迁移**。新增 `src/tex-docx-migrate.mjs`，在无头 CLI（`migrate-tex` / `export-tex`）与 MCP（`equationlab_migrate_tex` / `equationlab_export_tex`）支持 UTF-8 `.tex`、`.md` / `.markdown` 与含原生 MathType 公式的 `.docx` 互相迁移：支持行内与独立公式、编号对齐行、标签与 Word 交叉引用映射，预检会先列出未解析引用与不支持命令再落盘副本。
+- **本地优先公式截图 OCR（可选开启，默认不联网）**。新增 `src/formula-ocr.mjs`、`desktop/ocr-panel.js`、本地服务 `/api/ocr/*`、无头 CLI（`equationlab recognize`）与 MCP（`equationlab_recognize_formula_image`）：默认不启用任何外部后端，支持按需配置本机 `pix2tex` / `rapid-latex-ocr` 或本地 OpenAI 兼容视觉接口（如 Ollama / LM Studio），支持桌面端点击识别或直接粘贴/拖入公式截图，自动规整 LaTeX 并做原生往返校验；外网端点强制要求 HTTPS、环境变量放行与逐图显式确认，绝不静默外发截图。
+- **大文档并行渲染大幅提速与手稿排版保真修复**。
+  - **受控并行与缓存复用**：新增 `src/document-render.mjs` 与 `src/document-render-worker.mjs`，对 `≥ 120` 条公式的大文档自动启用最多 4 个空闲回收 Worker 并行渲染并保持文档写入有序；扩容布局缓存、复用已校验预览/PDF，并对未改动的大图片媒体直接原样透传压缩字节。在可复现基准脚本 `scripts/bench-perf.mjs` 实测中综合提速 **1.95×**（18 MiB 大图文档局改 **3.57×**、重复预览 **155×**），9 组 DOCX 解包全部 part 的 SHA-256 校验 **100% 一致**。
+  - **原生手稿记号保真**：修复多组手稿记号、算子操作数与对齐矩阵布局在原生公式往返中的丢失或重排问题，并补齐专项回归测试。
+- **双语项目官网与 GitHub Pages 工作流**。新增 `site/` 静态双语产品介绍页与 `.github/workflows/pages.yml` 自动部署工作流（仅随附开源 OFL `STIX Two Math` 字体，零商业字体）。本版未改动 Word / PowerPoint 原生组件，升级后无需重装插件。
+
+- **Bidirectional Word OMML ↔ native MathType OLE batch conversion.** Adds `src/omml-convert.mjs` across the macOS Document Tools sheet, headless CLI (`equationlab convert-omml`), and MCP (`equationlab_convert_omml`) for preflight (`--dry-run`) and atomic copy-based bidirectional conversion on saved `.docx` files. Preserves body text, numbering fields, and bookmarks with per-equation conversion/degradation reports; verified across 3 consecutive round-trip passes on the 30-equation sample with ZIP, ECMA-376 XML Schema, and relationship checks (any degraded legacy matrix baseline parameter is explicitly reported; live Windows Word/MathType host verification is not yet claimed for every edge case).
+- **Whole-manuscript TeX / Markdown ↔ MathType DOCX migration.** Adds `src/tex-docx-migrate.mjs` with CLI (`migrate-tex` / `export-tex`) and MCP (`equationlab_migrate_tex` / `equationlab_export_tex`) support for UTF-8 `.tex`, `.md`, and `.markdown` manuscripts, handling inline/display equations, numbered alignment rows, labels, and Word cross-references with dry-run diagnostics.
+- **Opt-in local-first formula screenshot OCR.** Adds `src/formula-ocr.mjs`, `desktop/ocr-panel.js`, local `/api/ocr/*` endpoints, CLI `recognize`, and MCP `equationlab_recognize_formula_image`. Disabled by default; supports user-configured local CLI engines (`pix2tex`, `rapid-latex-ocr`) or local OpenAI-compatible vision endpoints (e.g., Ollama, LM Studio) with paste/drop in the desktop editor and automatic LaTeX normalization/validation. Non-loopback endpoints require HTTPS, `EQUATIONLAB_OCR_ALLOW_REMOTE=1`, and per-image explicit consent.
+- **Large-document parallel rendering speedups & manuscript notation fidelity.**
+  - **Bounded parallelism & media passthrough**: adds `src/document-render.mjs` and `src/document-render-worker.mjs` (up to 4 idle-expiring workers for `≥ 120` equations with deterministic write order), expanded layout caches, verified preview/PDF reuse, and compressed-media passthrough for untouched images—achieving **1.95×** overall speedup in `scripts/bench-perf.mjs` (**3.57×** on 18 MiB media-heavy partial edits, **155×** on repeated previews) with **100%** per-part SHA-256 identity across 9 unpacked DOCX suites.
+  - **Manuscript fidelity**: preserves manuscript notation, operator operands, and aligned matrix layouts in native equations.
+- **Bilingual product site & GitHub Pages workflow.** Adds static bilingual product pages under `site/` (bundling only open-source OFL `STIX Two Math`) and `.github/workflows/pages.yml`. Word and PowerPoint native plugins are unchanged in this release.
+
+[下载 0.9.6 · Download 0.9.6](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.6)
+
 ## 0.9.5 · build132
 
 - **引擎、文档、字体与插件链路 30+ 项稳定性修复**。

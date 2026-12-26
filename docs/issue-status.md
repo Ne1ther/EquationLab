@@ -1,6 +1,6 @@
 # GitHub 反馈处理记录
 
-当前版本的安装和连接排查见 [0.9.5（build 132）安装指南](install.md)。以下记录截至 2026-10-31，当时的公开版本是 0.6.12（build 100）。表中结论只对应当时的复测。
+当前版本的安装和连接排查见 [0.9.6（build 133）安装指南](install.md)。以下记录截至 2026-10-31，当时的公开版本是 0.6.12（build 100）。表中结论只对应当时的复测。
 
 | Issue | 核对结果 | 当时的处理 |
 | --- | --- | --- |
@@ -21,7 +21,7 @@
 
 # GitHub issue status
 
-For 0.9.5 (build 132), see the [installation and troubleshooting guide](install.md). The notes below record the checks performed by October 31, 2026, when the public installer was 0.6.12 (build 100).
+For 0.9.6 (build 133), see the [installation and troubleshooting guide](install.md). The notes below record the checks performed by October 31, 2026, when the public installer was 0.6.12 (build 100).
 
 - **[#2](https://github.com/Ne1ther/EquationLab/issues/2):** This warning came from the older insertion flow. The installed 0.6.11 release passed an inline insert, edit, save and reopen test on our Mac, with the native `Equation.DSMT4` object intact. Creating new equations is supported. Reporter confirmation on the updated version is still pending.
 - **[#3](https://github.com/Ne1ther/EquationLab/issues/3):** The attached log identifies denied Office-folder access in `preinstall`, followed by installer error 112. The fix in 0.6.12 lets the full package install the app first and finish Word setup from the app after folder consent. Existing Word components are left intact until then. **This change ships in 0.6.12.**
