@@ -2517,3 +2517,11 @@ for(const target of [mf,$('latex')])target.addEventListener('focus',()=>{
  window.editorStructure?.refresh();
  requestWorkbenchSync();
 });
+window.mountFormulaOcr?.(native,()=>{
+ const target=selected,ticket=wordTicket,value=mf.value,generation=window.wordSessionGeneration;
+ return latex=>{
+  if(busy||wordNavigating||wordOutcomeUnknown||mf.readOnly||$('latex').readOnly||window.editorIsComposing?.()||
+   mf.closest('.editor-card')?.inert||target!==selected||ticket!==wordTicket||value!==mf.value||generation!==window.wordSessionGeneration)return false;
+  $('latex').value=latex;commitEditorInput($('latex'),'immediate');return true;
+ };
+});

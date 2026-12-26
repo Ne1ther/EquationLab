@@ -5,8 +5,11 @@ import {homedir} from 'node:os';
 import {isMainModule} from './cli-entry.mjs';
 import {APP_VERSION} from './version.mjs';
 import {MAX_CATALOGUE_REQUEST_BYTES} from './word-catalogue-limits.mjs';
+import {JSON_BYTES} from './bounded-input.mjs';
 
 export async function operation(path,body,options) {
+ if(path==='ocr/providers')return (await import('./formula-ocr.mjs')).ocrProviders();
+ if(path==='ocr/recognize')return (await import('./formula-ocr.mjs')).recognizeFormulaImage(body,{signal:options?.signal});
  if(path==='reload-fonts'){
   if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length)throw Error('Expected an empty JSON object');
   const [{reloadNativeFontRenderer},{pptWorkspace}]=await Promise.all([import('./font-renderer.mjs'),import('./ppt-workspace.mjs')]);
@@ -46,14 +49,17 @@ export function localServer({port=37952}={}) {
     const pptRequest=pptResultRequest||/^\/api\/ppt-(workspace-update|workspace-status|workspace-poll|document-open|document-thumbnails|equation-activate)$/.test(req.url);
     const ribbonRequest=/^\/api\/ribbon-(create|number|chapter)$/.test(req.url);
     const reloadFonts=req.url==='/api/reload-fonts';
-    if(!nativeRequest&&!pptRequest&&!ribbonRequest&&!reloadFonts){res.writeHead(404);return res.end();}
-    if(currentPort!==37952)throw Error('原生 Word 服务只在本机 37952 端口提供');
+    const ocrRequest=req.url==='/api/ocr/recognize';
+    if(!nativeRequest&&!pptRequest&&!ribbonRequest&&!reloadFonts&&!ocrRequest){res.writeHead(404);return res.end();}
+    if(!ocrRequest&&currentPort!==37952)throw Error('原生 Word 服务只在本机 37952 端口提供');
     // IncomingMessage closes on normal body completion, even for a live poll.
-    const controller=req.url==='/api/native-poll'?new AbortController():null;
+    const controller=ocrRequest||req.url==='/api/native-poll'?new AbortController():null;
     if(controller)res.once('close',()=>{if(!res.writableEnded)controller.abort();});
-    const limit=reloadFonts?1024:catalogueRequest?MAX_CATALOGUE_REQUEST_BYTES:pptResultRequest?96_000_000:(nativeRequest||pptRequest)?48_000_000:30_000_000;
+    const limit=ocrRequest?JSON_BYTES:reloadFonts?1024:catalogueRequest?MAX_CATALOGUE_REQUEST_BYTES:pptResultRequest?96_000_000:(nativeRequest||pptRequest)?48_000_000:30_000_000;
     let chunks=[],size=0;for await(const c of req){size+=c.length;if(size>limit)throw Error('请求过大');chunks.push(c);}
-    const body=JSON.parse(Buffer.concat(chunks).toString());
+    let body;
+    try{body=JSON.parse(Buffer.concat(chunks).toString());}
+    catch(error){if(!ocrRequest)throw error;throw Error('无效的 JSON 请求');}
     let result;
     try{result=await operation(req.url.replace(/^\/api\//,''),body,{signal:controller?.signal});}
     catch(error){
@@ -65,11 +71,16 @@ export function localServer({port=37952}={}) {
      throw error;
     }
     if(res.destroyed)return;
-    trace({stage:reloadFonts?'fonts':pptRequest?'ppt':nativeRequest?'native':'ribbon',operation:req.url,state:result.state||'opened'});
+    if(!ocrRequest)trace({stage:reloadFonts?'fonts':pptRequest?'ppt':nativeRequest?'native':'ribbon',operation:req.url,state:result.state||'opened'});
     res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify(result));
    }
    if(req.method!=='GET'){res.writeHead(405);return res.end();}
    const pathname=new URL(req.url,origin).pathname;
+   if(pathname==='/api/ocr/providers'){
+    if(req.headers.origin&&req.headers.origin!==origin){res.writeHead(403);return res.end();}
+    const result=await operation('ocr/providers');
+    res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify(result));
+   }
    if(pathname==='/api/health'){res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});return res.end(JSON.stringify({app:'Equation Lab',version:APP_VERSION}));}
    res.writeHead(404);return res.end();
   }catch(e){if(res.destroyed)return;res.writeHead(e.statusCode||400,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:e.message}));}

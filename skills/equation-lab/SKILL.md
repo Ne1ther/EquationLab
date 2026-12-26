@@ -13,6 +13,7 @@ Prefer the local MCP tools when available. Otherwise run `equationlab` or this S
 | Manage local fonts on macOS | CLI only | `fonts status`, `fonts import`, `fonts enable`, `fonts disable`, `fonts clear` |
 | Ignore local fonts for one command | CLI only | `--no-user-fonts` |
 | Verify a formula round trip | `equationlab_validate_formula` | `validate` |
+| Recognize a screenshot or cropped PDF region | `equationlab_recognize_formula_image` | `recognize` |
 | Export PDF, SVG, EPS, PNG, TIFF or JPEG | `equationlab_render_formula` | `render` |
 | Inventory a DOCX or read-only PPTX | `equationlab_inspect_document` | `inspect` or `inspect-pptx` |
 | Create editable formulas | `equationlab_create_docx` | `create` |
@@ -45,6 +46,25 @@ For manuscript migration, use UTF-8 `.tex`, `.md` or `.markdown` files. The dry 
 Equation Lab does not bundle or distribute commercial fonts. On macOS you can [import your licensed Windows MathType fonts](references/installing.md#local-fonts-on-macos) for use inside the renderer without installing them system-wide.
 
 Run `presets` for font details. Choose `gb-thesis` (12 pt), `cjk-5` (10.5 pt), `ieee` (10 pt) or `ppt` (20 pt). New inline equations default to compact boxes.
+
+## Formula screenshots
+
+Crop a single formula to PNG, JPEG or WebP first. The CLI reads a file up to 16 MiB or a base64 image data URL via `--stdin`. The local service accepts `POST /api/ocr/recognize` with the same JSON fields as MCP (`image` as a data URL, optional `provider`, `nativePreview` and `allowRemote`). JSON frames must fit in 16 MiB. Use `GET /api/ocr/providers` to check configuration without running a model. In the desktop LaTeX panel click OCR or paste/drop a screenshot. Its 5 MB message limit includes base64. Check the transcription before replacing the current formula.
+
+Set variables in the environment of the process that starts the CLI, MCP, local service or desktop app. Restart that process after changing them. Neither backend runs by default.
+
+```sh
+export EQUATIONLAB_OCR_COMMAND=pix2tex
+equationlab recognize formula.png --native-preview
+
+export EQUATIONLAB_OCR_BASE_URL=http://127.0.0.1:11434/v1
+export EQUATIONLAB_OCR_MODEL="$LOCAL_VISION_MODEL"
+equationlab recognize formula.png --provider openai-compatible
+```
+
+- `local-cli` is the default. Use an installed `pix2tex`, `rapid-latex-ocr` or an absolute path to a trusted executable that prints only LaTeX on stdout. Configure a JSON argument array with one standalone `{image}`, for example `EQUATIONLAB_OCR_ARGS='["--input","{image}"]'`. The default is `["{image}"]`. Use a trusted wrapper for other flags or output formats. Check the tool's own network behavior and install its model offline before handling private images.
+- For LM Studio use its local API base, for example `http://127.0.0.1:1234/v1`. Select an installed vision model. Supply `EQUATIONLAB_OCR_API_KEY` only through the launch environment if needed. Non-loopback endpoints require HTTPS, `EQUATIONLAB_OCR_ALLOW_REMOTE=1` and explicit consent for each image (`--allow-remote` or `allowRemote: true`). Never send a screenshot outside the machine without user consent.
+- `EQUATIONLAB_OCR_TIMEOUT_MS` defaults to 30000 (maximum 50000). Compare `rawLatex`, `normalizedLatex` and `diagnostics`. A successful native check verifies conversion, not recognition accuracy. With `nativePreview`, successful results include `nativeBase64` and `svg` inside `nativePreview`.
 
 ## Edit and verify a saved copy
 

@@ -367,6 +367,8 @@ async function assertEdit(object,edit,ruler){
 
 async function runRequest(request,execution) {
  const {action,payload={}}=request;
+ if(action==='ocrProviders')return {...(await import('./formula-ocr.mjs')).ocrProviders(),maxRequestBytes};
+ if(action==='ocrRecognize')return (await import('./formula-ocr.mjs')).recognizeFormulaImage(payload,{signal:execution.signal});
  if(action==='warmRenderer'){
   execution.signal?.throwIfAborted();
   const {warmNativeRenderer}=await import('./font-renderer.mjs');
@@ -920,7 +922,7 @@ if(await isMainModule(import.meta.url)){
     continue;
    }
    let timing;
-   const execution=control.has(request.action)||isThumbnailBatch?(async()=>{
+   const execution=control.has(request.action)||isThumbnailBatch||request.action==='ocrProviders'||request.action==='ocrRecognize'?(async()=>{
     const before=performance.now();let lastYield=-Infinity,queuedMs=0;
     const checkpoint=async()=>{if(performance.now()-lastYield>=8){await new Promise(resolve=>setImmediate(resolve));lastYield=performance.now();}};
     const scheduleThumbnail=isThumbnailBatch?task=>rendering.enqueue(task,{priority:isCachedThumbnail&&!request.payload?.visible?3:2,onTiming:value=>{queuedMs+=value.queuedMs;}}):undefined;

@@ -55,7 +55,7 @@ test('bin/equationlab mcp writes only JSON-RPC replies, with closed tool schemas
   const tools = replies[2].result.tools;
   assert.deepEqual(tools.map(t => t.name).sort(), [
     'audit_docx', 'create_docx', 'doctor', 'edit_docx', 'export_tex', 'format_docx', 'inspect_document', 'migrate_tex',
-    'number_docx', 'render_formula', 'validate_formula',
+    'number_docx', 'recognize_formula_image', 'render_formula', 'validate_formula',
   ].map(name => 'equationlab_' + name));
   for (const tool of tools) {
     assert.ok(tool.description);
