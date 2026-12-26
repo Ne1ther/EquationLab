@@ -810,6 +810,16 @@ struct FormatInspector: View {
             }
 
             VStack(spacing: 6) {
+                Menu {
+                    Button("Word OMML → MathType…") { bridge.invoke("nativeDocumentOmmlPlan", argument: "omml-to-native") }
+                    Button("MathType → Word OMML…") { bridge.invoke("nativeDocumentOmmlPlan", argument: "native-to-omml") }
+                } label: {
+                    toolLabel(label("选择 DOCX 转换公式…", "Convert equations in a DOCX…"), icon: "arrow.left.arrow.right", trailingChevron: true)
+                }
+                .menuStyle(.borderlessButton)
+                .modifier(WorkbenchMenuSurface(horizontalPadding: 9))
+                .disabled(availability == .busy || availability == .unconfirmedSave)
+
                 Button { bridge.invoke("nativeDocumentAudit") } label: {
                     toolLabel(label("检查编号与引用…", "Check numbering and references…"), icon: "checklist")
                 }

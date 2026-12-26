@@ -31,9 +31,9 @@ const engineFiles = [
   'document-relations.mjs', 'document-typography.mjs', 'document.mjs', 'eqp.mjs', 'font-renderer.mjs', 'formula-diagnostics.mjs',
   'integral-templates.mjs', 'latex-normalize.mjs', 'layout.mjs', 'legacy-glyphs.mjs', 'native-dimensions.mjs', 'native-layout.mjs',
   'native-spacing-tables.json', 'native-template-pieces.json', 'native-text-fonts.mjs', 'native.mjs',
-  'new-formula.mjs', 'outline-clearance.mjs', 'ppt-document.mjs', 'preview-images.mjs', 'public-latex.mjs',
+  'new-formula.mjs', 'omml-convert.mjs', 'outline-clearance.mjs', 'ppt-document.mjs', 'preview-images.mjs', 'public-latex.mjs',
   'radical-contour.mjs', 'render-context.mjs', 'render-scheduler.mjs', 'render-transaction.mjs', 'resources/ole-template.json', 'stix-fences.json', 'stix-integrals.json',
-  'template-catalog.json', 'typography-native.mjs', 'user-fonts.mjs', 'user-presets.mjs', 'vector-eps.mjs', 'vector-pdf.mjs', 'version.mjs', 'word-preview.mjs'
+  'template-catalog.json', 'tex-docx-migrate.mjs', 'typography-native.mjs', 'user-fonts.mjs', 'user-presets.mjs', 'vector-eps.mjs', 'vector-pdf.mjs', 'version.mjs', 'word-preview.mjs'
 ];
 
 async function installHelper(stage) {
@@ -95,7 +95,7 @@ async function installSources(stage, portable) {
   for (const file of engineFiles) {
     const source = join(root, 'src', file);
     const target = join(stage, 'src', file);
-    if (portable && ['document.mjs', 'document-typography.mjs', 'headless-cli.mjs', 'typography-native.mjs'].includes(file)) {
+    if (portable && ['document.mjs', 'document-typography.mjs', 'headless-cli.mjs', 'omml-convert.mjs', 'typography-native.mjs'].includes(file)) {
       const code = await readFile(source, 'utf8');
       assert.match(code, /['"]\.\/font-renderer\.mjs['"]/);
       await writeFile(target, code.replaceAll('./font-renderer.mjs', './portable-renderer.mjs'));

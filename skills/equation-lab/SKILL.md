@@ -18,6 +18,7 @@ Prefer the local MCP tools when available. Otherwise run `equationlab` or this S
 | Inventory a DOCX or read-only PPTX | `equationlab_inspect_document` | `inspect` or `inspect-pptx` |
 | Create editable formulas | `equationlab_create_docx` | `create` |
 | Replace selected formulas | `equationlab_edit_docx` | `edit` |
+| Convert Word OMML and MathType in a saved copy | `equationlab_convert_omml` | `convert-omml` |
 | Change fonts, sizes or inline padding | `equationlab_format_docx` | `format` |
 | Reformat existing numbers | `equationlab_number_docx` | `number` |
 | Check bookmarks and fields | `equationlab_audit_docx` | `audit`, `references` |
@@ -38,6 +39,8 @@ equationlab inspect draft.docx --query 'x_{i}'
 equationlab migrate-tex paper.tex --dry-run
 equationlab migrate-tex paper.tex --out manuscript.docx
 equationlab export-tex manuscript.docx --out revised.md
+equationlab convert-omml draft.docx --direction native-to-omml --dry-run
+equationlab convert-omml draft.docx --direction omml-to-native --out editable.docx
 equationlab format draft.docx --preset cjk-5 --compact-inline --dry-run
 ```
 
@@ -70,7 +73,7 @@ equationlab recognize formula.png --provider openai-compatible
 
 1. Inspect once. On long documents start with `--summary`, then filter or page. Check the location and LaTeX, since numbers and formulas can repeat.
 2. Use the same inventory's `sourceSha256` and each zero-based `index` plus `nativeSha256`. Send all replacements in one `edit --stdin` or `edit-batch` request. On conflict, inspect again and reselect the targets.
-3. For formatting or numbering use `dryRun` or `--dry-run`. Review skipped targets before allowing a partial result. Always choose a fresh output path.
+3. For conversion, formatting or numbering use `dryRun` or `--dry-run`. Review skipped targets before allowing a partial result. Always choose a fresh output path.
 4. Inspect the new copy. Check changed formulas and untouched Native hashes, then audit relevant bookmarks and references. Report the output path, changes, skips and verification limits. Word must recalculate cached fields.
 
 See [saved-file recipes](references/saved-docx.md) for request bodies, `convert`, native character edits, `typography`, `numbering` and layout changes.

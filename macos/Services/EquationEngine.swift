@@ -35,7 +35,7 @@ final class EquationEngine: @unchecked Sendable {
             let mayWrite = [
                 "wordSessionInsert", "wordSessionSave", "wordSessionCancel", "wordDocumentOpen",
                 "export", "edit", "save", "saveEdit", "saveBatch", "arrange", "exportGraphic",
-                "documentTypographyApply", "documentNumberingApply", "preferencesExport",
+                "documentTypographyApply", "documentNumberingApply", "documentOmmlApply", "preferencesExport",
                 "draftSave", "draftClear", "userPresetsImport", "userPresetsExport", "userPresetsSave", "userPresetsDelete",
                 "userFontsImport", "userFontsSetEnabled", "userFontsClear"
             ].contains(action)

@@ -471,6 +471,19 @@ async function edit(bytes, { edits, compactInline, font }) {
 async function transaction(bytes, command, opts) {
   const { allowSkipped, dryRun, chapter, section, format, size, font, ...options } = opts;
   checkBoolean(allowSkipped, 'allowSkipped');
+  if (command === 'convert-omml') {
+    checkBoolean(dryRun, 'dryRun');
+    if (!['omml-to-native', 'native-to-omml'].includes(options.direction)) usageError('Choose --direction omml-to-native or native-to-omml');
+    const { convertOmml } = await import('./omml-convert.mjs');
+    const result = await convertOmml(bytes, { direction: options.direction, dryRun, allowSkipped: allowSkipped ?? false, checkpoint: options.checkpoint });
+    if (options.planSha256 !== undefined && result.report.planSha256 !== options.planSha256) conflict('Conversion changed. Run preflight again.');
+    if (!dryRun && !result.buffer) {
+      const { summary } = result.report;
+      throw Object.assign(Error(`Skipped ${summary.skipped} target(s). No output was written. Review the report before using --allow-skipped.`),
+        { exitCode: 3, report: result.report });
+    }
+    return result;
+  }
   const numbering = command === 'number';
   if (numbering) {
     options.scope ??= 'all';
@@ -544,7 +557,7 @@ async function migrateDocument(command, { input, out, dryRun = false }) {
 
 // Shared in-process API. Transport-specific parsing and output stay outside it.
 export async function execute(command, options = {}) {
-  if (!['validate', 'create', 'edit', 'render', 'convert', 'format', 'arrange-copy', 'migrate-tex'].includes(command)) return runCommand(command, options);
+  if (!['validate', 'create', 'edit', 'render', 'convert', 'convert-omml', 'format', 'arrange-copy', 'migrate-tex'].includes(command)) return runCommand(command, options);
   return withFontGeneration(renderer.syncFontGeneration, async () => {
     const result = await runCommand(command, options);
     if (!result.output) checkFontGeneration();
@@ -581,6 +594,7 @@ async function runCommand(command, options) {
       case 'migrate-tex':
       case 'export-tex': return await withBatchRender(() => migrateDocument(command, options));
       case 'edit':
+      case 'convert-omml':
       case 'format':
       case 'number':
       case 'arrange-copy': return await withBatchRender(() => changeDocument(command, options));
@@ -608,6 +622,8 @@ const help = [
   '  render --latex TEX (--out FILE | --stdout [--format pdf|svg|eps|png|tiff|jpeg]) [--size PT] [--dpi 300] [--background transparent|white] [--quality 0.95]',
   '  convert --latex TEX --to mtef|ole --out FILE [--preset ID] [--size PT]',
   '  convert INPUT.bin --to latex|pdf|svg|eps|png|tiff|jpeg [--out FILE]',
+  '  convert-omml INPUT.docx --direction omml-to-native|native-to-omml (--dry-run | --out NEW.docx)',
+  '    [--source-sha256 HASH] [--allow-skipped] [--json]   (per-equation JSON report)',
   '  inspect FILE.docx|FILE.pptx [--summary | --index N | --query TEXT] [--slide N]',
   '    [--offset N] [--limit N] [--errors-only]       (also inspect-pptx FILE.pptx)',
   '  create --out NEW.docx (--stdin | --latex TEX) [--mode ' + modes.join('|') + '] [--preset NAME] [--size PT] [--font NAME]',
@@ -634,6 +650,7 @@ const accepted = {
   validate: 'latex stdin ' + display,
   recognize: 'stdin provider native-preview allow-remote',
   render: 'latex out stdout format dpi background quality ' + display,
+  'convert-omml': transactions + ' direction json',
   convert: 'latex out to dpi background quality ' + display,
   inspect: inspection, 'inspect-pptx': inspection,
   'migrate-tex': 'out dry-run', 'export-tex': 'out',
@@ -643,7 +660,7 @@ const accepted = {
   number: transactions + ' format chapter section',
   'edit-batch': 'source-sha256', typography: '', numbering: '', 'arrange-copy': '',
 };
-const switches = new Set(['stdin', 'stdout', 'summary', 'errors-only', 'compact-inline', 'no-compact-inline', 'allow-skipped', 'dry-run', 'list-presets', 'no-user-fonts', 'native-preview', 'allow-remote']);
+const switches = new Set(['json', 'stdin', 'stdout', 'summary', 'errors-only', 'compact-inline', 'no-compact-inline', 'allow-skipped', 'dry-run', 'list-presets', 'no-user-fonts', 'native-preview', 'allow-remote']);
 const integers = new Set(['slide', 'chapter', 'section', 'index', 'offset', 'limit', 'dpi']);
 
 function parseFlags(command, args) {
@@ -770,6 +787,7 @@ async function parseCommand(command, flags, paths) {
       options = { input, query: second ?? flags.query };
       break;
     case 'audit':
+    case 'convert-omml':
     case 'migrate-tex':
     case 'export-tex':
     case 'format':
@@ -870,7 +888,7 @@ export async function main([command, ...args]) {
     if (command === 'doctor' && !result.ok) process.exitCode = 1;
   } catch (error) {
     process.exitCode = error.exitCode ?? 1;
-    console.error(JSON.stringify({ ok: false, error: error.message, exitCode: process.exitCode }));
+    console.error(JSON.stringify({ ok: false, error: error.message, exitCode: process.exitCode, report: error.report }));
   } finally {
     if (override) {
       if (previous === undefined) delete process.env.EQUATIONLAB_USER_FONTS_ENABLED;

@@ -2274,10 +2274,17 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             run(id, action: action, payload: payload)
             return
         }
-        if ["export", "edit", "saveEdit", "save", "saveBatch", "arrange", "documentTypographyApply", "documentNumberingApply"].contains(action) {
+        if ["export", "edit", "saveEdit", "save", "saveBatch", "arrange", "documentTypographyApply", "documentNumberingApply", "documentOmmlApply"].contains(action) {
             let panel = NSSavePanel(); panel.allowedContentTypes = [UTType(filenameExtension: "docx")!]
             panel.nameFieldStringValue = language.usesEnglish ? (action == "export" ? "MathType equation.docx" : action == "arrange" ? "Equations arranged-copy.docx" : "Equations edited-copy.docx") : (action == "export" ? "MathType原生公式.docx" : action == "arrange" ? "公式已编排-副本.docx" : "公式已编辑-副本.docx")
-            panel.message = t("保存含原生 MathType 对象的 Word 文档")
+            if action == "documentOmmlApply" {
+                let target = payload["direction"] as? String == "native-to-omml" ? "OMML" : "MathType"
+                let name = (payload["input"] as? String).map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent } ?? "Equations"
+                panel.nameFieldStringValue = "\(name)-\(target).docx"
+                panel.message = language.usesEnglish ? "Choose a new file for the converted copy." : "请选择新文件保存公式转换副本。"
+            } else {
+                panel.message = t("保存含原生 MathType 对象的 Word 文档")
+            }
             runAfterFileSelection(panel, id: id, action: action, payload: payload, pathKey: "output")
             return
         }

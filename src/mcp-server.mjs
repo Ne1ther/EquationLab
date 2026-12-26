@@ -92,6 +92,9 @@ const tools = [
   tool('edit', 'edit_docx', 'Change formulas, fonts or inline padding in a new DOCX. Bind the source and every edit to one inspection.', {
     input, out, sourceSha256, font, edits: { type: 'array', minItems: 1, items: edit },
   }, ['input', 'out', 'sourceSha256', 'edits']),
+  tool('convert-omml', 'convert_omml', 'Convert Word OMML and embedded Equation.DSMT4 equations in a saved copy. Preflight first. Skipped formulas retain their original format.', {
+    ...transaction, direction: { type: 'string', enum: ['omml-to-native', 'native-to-omml'] },
+  }, ['input', 'direction', 'sourceSha256']),
   tool('format', 'format_docx', 'Preflight or write typography and inline padding changes. Choose at least one change.', {
     ...transaction, preset, size, compactInline, font, typography,
     indices: { type: 'array', minItems: 1, uniqueItems: true, items: index },
@@ -234,7 +237,7 @@ function session(queue) {
     const { arguments: args = {} } = params;
     const error = check(selected.inputSchema, args);
     if (error) return invalid(error);
-    if (['format', 'number', 'migrate-tex'].includes(selected.command) && !args.dryRun && !args.out) {
+    if (['format', 'number', 'migrate-tex', 'convert-omml'].includes(selected.command) && !args.dryRun && !args.out) {
       return invalid('Give an unused out path or set dryRun to true.');
     }
     if (selected.command === 'edit' && !args.font && args.edits.some(item =>
@@ -246,6 +249,7 @@ function session(queue) {
       return result(toolResult(protocol, await queue.run(selected.command, args)));
     } catch (cause) {
       const problem = { ok: false, error: cause.message, exitCode: cause.exitCode ?? 1 };
+      if (cause.report) problem.report = cause.report;
       if (/Native hash|Source changed/i.test(cause.message)) {
         problem.hint = 'Run equationlab_inspect_document again and confirm each target before reusing the new hashes.';
       } else if (cause.code === 'ENOENT') {
