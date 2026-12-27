@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.6"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
+  <a href="https://ne1ther.github.io/EquationLab/"><img src="https://img.shields.io/badge/Website-ne1ther.github.io-0f766e?style=flat-square" alt="Product Website"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-2f3437?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Office-Word%20%2B%20Optional%20PowerPoint-1f6feb?style=flat-square" alt="Word and optional PowerPoint for Mac">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License"></a>
@@ -17,6 +18,8 @@
 
 <p align="center">
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.6/Equation-Lab-0.9.6.pkg"><strong>⬇ Download v0.9.6 Installer (build 133)</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://ne1ther.github.io/EquationLab/"><strong>🌐 Website</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/EquationLab-0.9.4-demo-zh.mp4"><strong>▶ 34-second demo</strong></a>
   &nbsp;·&nbsp;
@@ -56,6 +59,7 @@ I built Equation Lab after switching to an Apple Silicon Mac. I wanted to keep w
 - **Presets.** New equations start in 12 pt Times New Roman. Choose an installed macOS font for each of the 12 style slots. Save your settings under a name or use the built-in MathType 7.8 Match preset. [New equation defaults](docs/new-formula-defaults.md)
 - **Numbers and references.** Use the Word ribbon to insert an inline, centered or left- or right-numbered equation. Set chapters, sections and number formats in **Document → Placement & numbering**. Search by number or nearby text to insert a reference. Click **Update Numbers** after adding or removing equations.
 - **Batch edits.** New inline equations use compact boxes by default. For existing documents, check numbers and references, tighten inline boxes or apply a named preset. Review the proposed changes before saving a Word copy. [Document tools](docs/document-tools.md)
+- **Convert, migrate, and OCR.** Preflight and batch-convert saved `.docx` copies between native Word OMML and MathType while preserving body text, numbering fields, and bookmarks. The CLI and MCP also migrate `.tex` / Markdown manuscripts to and from MathType DOCX, and include opt-in local-first screenshot OCR (off by default). [Website](https://ne1ther.github.io/EquationLab/) · [Skill guide](skills/equation-lab/SKILL.md)
 
 ---
 

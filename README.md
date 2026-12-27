@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.6"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
+  <a href="https://ne1ther.github.io/EquationLab/"><img src="https://img.shields.io/badge/Website-ne1ther.github.io-0f766e?style=flat-square" alt="Product Website"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-2f3437?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Office-Word%20%2B%20Optional%20PowerPoint-1f6feb?style=flat-square" alt="Word and optional PowerPoint for Mac">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License"></a>
@@ -17,6 +18,8 @@
 
 <p align="center">
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.6/Equation-Lab-0.9.6.pkg"><strong>⬇ 下载 v0.9.6 安装包（build 133）</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://ne1ther.github.io/EquationLab/"><strong>🌐 在线官网</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.4/EquationLab-0.9.4-demo-zh.mp4"><strong>▶ 34 秒实机演示</strong></a>
   &nbsp;·&nbsp;
@@ -56,6 +59,7 @@
 - **预设**　新公式默认用 Times New Roman 12 pt。全局 12 类样式可以分别选用已安装的 macOS 字体。常用设置可以命名保存，也可以直接用 MathType 原版匹配预设。[新公式默认设置](docs/new-formula-defaults.md)
 - **编号和引用**　在 Word 功能区插入行内、居中或带左侧或右侧编号的公式。到 **文档 → 位置与编号** 设置章、节和编号格式。插入引用时可按编号或附近文字搜索。增删公式后，点「更新编号」刷新序号和交叉引用。
 - **批量整理**　新建行内公式默认开启「行内紧凑防撑行」。旧文档可先检查编号和引用，再批量收紧行内公式的外框，或套用命名预设。核对预检结果后另存 Word 副本。[文档工具](docs/document-tools.md)
+- **转换、迁移与截图识别**　可对已保存的 `.docx` 副本做 Word 原生 OMML 与 MathType 双向批量转换，保留正文、编号域与书签；命令行和 MCP 还支持 `.tex` / Markdown 与 MathType DOCX 整稿互转，以及按需开启、默认不联网的本地公式截图 OCR。[在线官网](https://ne1ther.github.io/EquationLab/) · [Skill 说明](skills/equation-lab/SKILL.md)
 
 ---
 
