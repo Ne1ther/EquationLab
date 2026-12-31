@@ -263,18 +263,18 @@ equationlab format paper.docx --preset mathtype --compact-inline --out paper-mt.
   },
   standalone: {
     zh: `# Apple Silicon Mac 独立无头包（需 Node.js 20+，无需安装桌面 App）
-mkdir -p ~/.local/share/equationlab-0.9.6
-curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.6/equation-lab-headless-0.9.6-darwin-arm64.tar.gz \\
-  | tar -xz --strip-components=1 -C ~/.local/share/equationlab-0.9.6
-export PATH="$HOME/.local/share/equationlab-0.9.6/bin:$PATH"
+mkdir -p ~/.local/share/equationlab-0.9.7
+curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.7/equation-lab-headless-0.9.7-darwin-arm64.tar.gz \\
+  | tar -xz --strip-components=1 -C ~/.local/share/equationlab-0.9.7
+export PATH="$HOME/.local/share/equationlab-0.9.7/bin:$PATH"
 
 equationlab doctor
 equationlab validate --latex 'x^2 + y^2 = r^2'`,
     en: `# Standalone macOS Apple Silicon headless archive (requires Node.js 20+)
-mkdir -p ~/.local/share/equationlab-0.9.6
-curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.6/equation-lab-headless-0.9.6-darwin-arm64.tar.gz \\
-  | tar -xz --strip-components=1 -C ~/.local/share/equationlab-0.9.6
-export PATH="$HOME/.local/share/equationlab-0.9.6/bin:$PATH"
+mkdir -p ~/.local/share/equationlab-0.9.7
+curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.7/equation-lab-headless-0.9.7-darwin-arm64.tar.gz \\
+  | tar -xz --strip-components=1 -C ~/.local/share/equationlab-0.9.7
+export PATH="$HOME/.local/share/equationlab-0.9.7/bin:$PATH"
 
 equationlab doctor
 equationlab validate --latex 'x^2 + y^2 = r^2'`,
@@ -366,12 +366,12 @@ export const TROUBLESHOOT_NODES = [
     steps: {
       zh: [
         '确认安装包下载自官方 GitHub Releases（Ne1ther/EquationLab）。',
-        '打开终端，对照同版本 SHA256SUMS.txt 核对 Equation-Lab-0.9.6.pkg 的 SHA-256 校验和。',
+        '打开终端，对照同版本 SHA256SUMS.txt 核对 Equation-Lab-0.9.7.pkg 的 SHA-256 校验和。',
         '若双击被 macOS 拦截，前往「系统设置 → 隐私与安全性」底部点击「仍要打开」放行安装包或 App。',
       ],
       en: [
         'Verify that the package came directly from official GitHub Releases (Ne1ther/EquationLab).',
-        'Compare the SHA-256 checksum of Equation-Lab-0.9.6.pkg against SHA256SUMS.txt from the same release.',
+        'Compare the SHA-256 checksum of Equation-Lab-0.9.7.pkg against SHA256SUMS.txt from the same release.',
         'If blocked on first launch, open System Settings → Privacy & Security and click Open Anyway.',
       ],
     },
@@ -432,13 +432,13 @@ export const TROUBLESHOOT_NODES = [
     tag: { zh: '双击编辑', en: 'Edit Flow' },
     steps: {
       zh: [
-        '先在「Equation Lab → 关于」核对当前是否为最新 v0.9.6（build 133）。',
+        '先在「Equation Lab → 关于」核对当前是否为最新 v0.9.7（build 134）。',
         '区分三类现象：功能区未加载 / 无法确认文档上下文 / 编辑器已打开但窗口在后方。',
         '若是「无法确认文档上下文」，先将 Word 文档保存到本地磁盘并重新点击左侧公式列表上方的「刷新」。',
         '在「Office 插件 → 检查连接」核验本地桥接状态；无需反复卸载重装。',
       ],
       en: [
-        'Check Equation Lab → About to make sure you are running v0.9.6 (build 133).',
+        'Check Equation Lab → About to make sure you are running v0.9.7 (build 134).',
         'Separate three distinct cases: missing ribbon, unconfirmed document context, or editor opened behind Word.',
         'For unconfirmed context, save the Word document locally and click Refresh above the sidebar equation list.',
         'Run Office Plugins → Check connection rather than repeatedly reinstalling.',
@@ -497,10 +497,36 @@ export const TROUBLESHOOT_NODES = [
 
 export const RELEASES = [
   {
+    version: '0.9.7',
+    build: 'build 134',
+    tag: 'v0.9.7',
+    latest: true,
+    categories: ['perf', 'workflow'],
+    headline: {
+      zh: '全链路流畅度、⌘S 连续更新/写回撤回与 5K 高刷屏 GPU 合成瘦身',
+      en: 'End-to-end smoothness, ⌘S live updates/undo & 5K high-refresh GPU slimming',
+    },
+    highlights: {
+      zh: [
+        '原位增量刷新与后台提交：2,000 行单行变动跨桥 16.99 MB → 519 B（-75.8%）、主线程提交 -99.8%、首次跨行预览 -98.1%',
+        '写回体验四项升级：预览即预编译热缓存（提交 P50 -47.5%）、写回保留撤销栈与 20 步原字节「撤销上次更新」、⌘S 连续更新不踢出会话、可选停手自动同步',
+        '前台 GPU / WindowServer 合成瘦身：恢复 WKWebView 不透明合成、移除 5 处冗余实时毛玻璃与 8 处离屏阴影、清掉光标与拖选计时器泄漏',
+        '克制原生动效：侧栏骨架与 180 ms 淡入、预览交叉淡入、写回阶段进度细线，全部适配「减少动态效果」',
+      ],
+      en: [
+        'In-place incremental refresh & off-main-thread commits: 2,000-row delta 16.99 MB → 519 B (-75.8%), main-thread commit -99.8%, first cross-row preview -98.1%',
+        'Four writeback upgrades: preview-to-save warm cache (-47.5% P50), 20-step raw-byte Undo Last Update, ⌘S keep-editing live updates, and opt-in auto-sync',
+        'Foreground GPU & WindowServer slimming: opaque WKWebView compositing, 5 fewer live backdrop blurs, 8 fewer offscreen shadows, and fixed WebKit timer/caret leaks',
+        'Restrained native motion: sidebar skeletons, 180 ms thumbnail/preview crossfades, and writeback stage lines respecting Reduce Motion',
+      ],
+    },
+    pluginNote: { zh: '未改动 Word / PPT 原生组件，无需重装插件', en: 'Word / PPT native plugins unchanged' },
+  },
+  {
     version: '0.9.6',
     build: 'build 133',
     tag: 'v0.9.6',
-    latest: true,
+    latest: false,
     categories: ['workflow', 'perf', 'parity'],
     headline: {
       zh: 'OMML ↔ MathType 双向批转、TeX/MD 整稿迁移、本地优先 OCR 与并行渲染提速',

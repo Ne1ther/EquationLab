@@ -158,6 +158,7 @@ struct InspectorRenderSnapshot: Equatable {
     var arrangeAll = false
     var compactInlineBox = true
     var draftPromptsEnabled = false
+    var wordAutoSyncEnabled = false
     var wordDocumentLoading = false
     var wordDocumentLoadFailed = false
     var documentToolAvailability: DocumentToolAvailability = .noDocument
@@ -186,6 +187,7 @@ struct InspectorRenderSnapshot: Equatable {
         lhs.arrangeAll == rhs.arrangeAll &&
         lhs.compactInlineBox == rhs.compactInlineBox &&
         lhs.draftPromptsEnabled == rhs.draftPromptsEnabled &&
+        lhs.wordAutoSyncEnabled == rhs.wordAutoSyncEnabled &&
         lhs.wordDocumentLoading == rhs.wordDocumentLoading &&
         lhs.wordDocumentLoadFailed == rhs.wordDocumentLoadFailed &&
         lhs.documentToolAvailability == rhs.documentToolAvailability &&
@@ -282,6 +284,9 @@ struct EditorActionSnapshot: Equatable {
     var canFactoryReset = false
     var matchesMathTypeFactory = false
     var wordSessionActive = false
+    var canUpdateWordKeepingEditor = false
+    var canUndoWordUpdate = false
+    var wordLiveUpdating = false
     var language: InterfaceLanguage = .system
 }
 
@@ -418,6 +423,7 @@ struct StatusSnapshot: Equatable {
     let statusError, statusWarning, messageError, keyboardVisible, busy: Bool
     let selected: Int?
     let wordDocumentIdentity: String?
+    let wordSyncState: WordSyncState
 
     init(_ state: WorkbenchState, language: InterfaceLanguage = .system) {
         statusTitle = state.statusTitle
@@ -432,6 +438,7 @@ struct StatusSnapshot: Equatable {
         busy = state.busy
         selected = state.selected
         wordDocumentIdentity = state.wordDocumentIdentity
+        wordSyncState = state.wordSyncState
     }
 }
 
@@ -449,10 +456,40 @@ struct MenuAvailability: Equatable {
     var undo = false, redo = false
 }
 
+private extension WorkbenchState {
+    // The common editor patch is small. Walk its actual fields once instead
+    // of probing every document, inspector and template field on each key.
+    // A different shape or type takes the full, strict decoder path.
+    mutating func applyTypingFields(_ payload: [String: Any]) -> Bool {
+        for (key, value) in payload {
+            switch key {
+            case "latex", "statusTitle", "statusDetail":
+                guard let text = value as? String else { return false }
+                if key == "latex" { latex = text }
+                else if key == "statusTitle" { statusTitle = text }
+                else { statusDetail = text }
+            case "valid", "canExport", "statusError", "statusWarning", "canToggleFavorite", "currentEquationFavorited":
+                guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
+                switch key {
+                case "valid": valid = flag.boolValue
+                case "canExport": canExport = flag.boolValue
+                case "statusError": statusError = flag.boolValue
+                case "statusWarning": statusWarning = flag.boolValue
+                case "canToggleFavorite": canToggleFavorite = flag.boolValue
+                default: currentEquationFavorited = flag.boolValue
+                }
+            default: return false
+            }
+        }
+        return true
+    }
+}
+
 @MainActor
 final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate {
     weak var webView: WKWebView? {
         didSet {
+            if oldValue !== webView { workbenchSource &+= 1 }
             guard let webView, oldValue !== webView else { return }
             // Installed before loadFileURL, including on a fresh WebKit process.
             webView.configuration.userContentController.addUserScript(WKUserScript(
@@ -588,6 +625,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             arrangeAll: state.arrangeAll,
             compactInlineBox: state.compactInlineBox,
             draftPromptsEnabled: draftPromptsEnabled,
+            wordAutoSyncEnabled: wordAutoSyncEnabled,
             wordDocumentLoading: state.wordDocumentLoading,
             wordDocumentLoadFailed: state.wordDocumentLoadFailed,
             documentToolAvailability: DocumentToolAvailability(state: state),
@@ -630,6 +668,11 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
                                         ruler: state.ruler, rulerChanged: state.rulerChanged,
                                         disabled: state.readOnly || state.busy || state.selectedCharactersOnly, language: language))
         let hasLatex = state.latex.unicodeScalars.contains { !CharacterSet.equationEditorWhitespace.contains($0) }
+        // After a confirmed update, the editor can remain bound to a document
+        // and a formula hash even though Word has consumed the actual ticket.
+        let wordContent = state.activeHost == "word" && activeNativeHost == "word" &&
+            !wordSessionIsInsertion && state.fileCopyGeneration == nil
+        let keepEditing = wordContent && state.canUpdateWordKeepingEditor
         editorActionStore.updateIfNeeded(EditorActionSnapshot(
             hasLatex: hasLatex,
             canSaveEdit: state.canSaveEdit,
@@ -638,7 +681,11 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             busy: state.busy,
             canFactoryReset: state.canFactoryReset && !state.readOnly,
             matchesMathTypeFactory: state.matchesMathTypeFactory,
-            wordSessionActive: wordSessionActive,
+            wordSessionActive: wordSessionActive || keepEditing,
+            canUpdateWordKeepingEditor: keepEditing,
+            canUndoWordUpdate: wordContent && state.canUndoWordUpdate && !state.wordOutcomeUnknown &&
+                !state.wordDocumentUnavailable && !state.wordLiveUpdating && !state.busy,
+            wordLiveUpdating: state.wordLiveUpdating,
             language: language
         ))
         favoriteToggleStore.updateIfNeeded(FavoriteToggleRenderSnapshot(
@@ -652,7 +699,8 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     // Native edits and unknown fields always take the complete path.
     private static let editingKeys = SelectionStyleStore.detailKeys.union([
         "latex", "hasSelection", "canStyleFont", "canStyleColor", "canWrapSelection", "selectionStyle", "valid", "canExport", "statusTitle", "statusDetail", "statusWarning",
-        "statusError", "currentEquationFavorited", "canToggleFavorite", "matrix", "message", "keyboardVisible", "effectiveZoom", "ruler", "rulerChanged"
+        "statusError", "currentEquationFavorited", "canToggleFavorite", "matrix", "message", "keyboardVisible", "effectiveZoom", "ruler", "rulerChanged",
+        "canUpdateWordKeepingEditor", "canUndoWordUpdate", "wordSyncState", "wordLiveUpdating"
     ])
     private var editingPatch = false
     private var isolatedPatch = false
@@ -660,14 +708,57 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         "canUndo", "canRedo", "messageError", "userPresets", "activeCustomPreset", "wordDocumentRebindFailureReason"
     ])
 
-    func applyWorkbenchStatePayload(_ payload: [String: Any]) throws {
+    // Decode immutable wire data in order. Never move the live stores (or a
+    // copy of the state sharing their references) onto the worker. A scalar
+    // message behind a reset must cross the same queue, even if it is tiny.
+    private let workbenchDecoder = DispatchQueue(label: "app.equationlab.workbench.decode", qos: .userInitiated)
+    private var workbenchSource: UInt64 = 0
+    private var queuedFrames = 0
+
+    func receiveWorkbenchState(_ payload: [String: Any]) {
+        let collections = payload["collectionJSON"] != nil || payload["objectsDelta"] != nil ||
+            payload["objects"] != nil || payload["favoritesDelta"] != nil || payload["favorites"] != nil
+        if !collections && queuedFrames == 0 {
+            commitWorkbenchState(payload, prepared: .success(nil))
+            return
+        }
+        let source = workbenchSource
+        queuedFrames += 1
+        workbenchDecoder.async { [weak self] in
+            let result = Result { collections ? try WorkbenchCollections.decode(payload) : nil }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.queuedFrames -= 1
+                guard self.workbenchSource == source else { return }
+                self.commitWorkbenchState(payload, prepared: result)
+            }
+        }
+    }
+
+    private func commitWorkbenchState(_ payload: [String: Any], prepared: Result<WorkbenchCollections?, Error>) {
+        do { try applyWorkbenchStatePayload(payload, prepared: prepared.get()) }
+        catch {
+            invoke("nativeResetSidebar")
+            state.message = "工作台状态读取失败：\(error.localizedDescription)"
+            state.messageError = true
+        }
+    }
+
+    func applyWorkbenchStatePayload(_ payload: [String: Any], prepared: WorkbenchCollections? = nil) throws {
         guard !payload.isEmpty else { return }
         var next = state
+        if prepared == nil, next.applyTypingFields(payload) {
+            editingPatch = true
+            isolatedPatch = true
+            state = next
+            return
+        }
+        next = state
         let detailKeys = SelectionStyleStore.detailKeys
         var details = selectionStyleStore.snapshot
         let hasDetails = !detailKeys.isDisjoint(with: payload.keys)
         if hasDetails { try details.apply(payload) }
-        try next.apply(payload)
+        try next.apply(payload, prepared: prepared)
         if hasDetails {
             selectionStyleStore.updateIfNeeded(next, details: details)
             if payload.keys.allSatisfy(detailKeys.contains) { return }
@@ -680,11 +771,13 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         let imagesOnly = sidebarOnly && state.objects.withUnsafeBufferPointer { old in
             next.objects.withUnsafeBufferPointer { new in old.count == new.count && old.baseAddress == new.baseAddress }
         }
+        thumbnailPatch = imagesOnly
         editingPatch = imagesOnly || payload.keys.allSatisfy(Self.editingKeys.contains)
         isolatedPatch = editingPatch || payload.keys.allSatisfy(Self.localKeys.contains)
         state = next
     }
 
+    private var thumbnailPatch = false
     @WorkbenchStorage var state = WorkbenchState() {
         willSet {
             if !isolatedPatch { objectWillChange.send() }
@@ -693,6 +786,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             isolatedPatch = false
             let editingOnly = editingPatch
             editingPatch = false
+            if thumbnailPatch { thumbnailPatch = false; return }
             if oldValue.categories != state.categories { scheduleMenuLocalization() }
             if oldValue.valid != state.valid || oldValue.canExport != state.canExport {
                 EditorLifecycleLog.logger.info("validation valid=\(self.state.valid, privacy: .public) export_available=\(self.state.canExport, privacy: .public)")
@@ -750,6 +844,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     }
     static let showRulerDefaultsKey = "showEquationRuler"
     static let draftPromptsEnabledDefaultsKey = "draftPromptsEnabled"
+    static let wordAutoSyncEnabledDefaultsKey = "wordAutoSyncEnabled"
 
     static func defaultShowRuler(from defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: showRulerDefaultsKey) as? Bool ?? false
@@ -757,6 +852,12 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
 
     static func defaultDraftPromptsEnabled(from defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: draftPromptsEnabledDefaultsKey) as? Bool ?? false
+    }
+
+    static func defaultWordAutoSyncEnabled(from defaults: UserDefaults = .standard) -> Bool {
+        guard let flag = defaults.object(forKey: wordAutoSyncEnabledDefaultsKey) as? NSNumber,
+              CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
+        return flag.boolValue
     }
 
     @Published var showRuler = DesktopBridge.defaultShowRuler() {
@@ -770,6 +871,22 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             UserDefaults.standard.set(draftPromptsEnabled, forKey: Self.draftPromptsEnabledDefaultsKey)
             syncIsolatedStores()
         }
+    }
+    @Published private(set) var wordAutoSyncEnabled = DesktopBridge.defaultWordAutoSyncEnabled()
+    func setWordAutoSyncEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        // UserDefaults treats an integer 1 and true as equal when writing.
+        // Replace a malformed numeric value before persisting an explicit opt-in.
+        if let previous = defaults.object(forKey: Self.wordAutoSyncEnabledDefaultsKey) as? NSNumber,
+           CFGetTypeID(previous) != CFBooleanGetTypeID() {
+            defaults.removeObject(forKey: Self.wordAutoSyncEnabledDefaultsKey)
+        }
+        defaults.set(enabled, forKey: Self.wordAutoSyncEnabledDefaultsKey)
+        if enabled != wordAutoSyncEnabled { wordAutoSyncEnabled = enabled }
+        syncWordAutoSync()
+        syncIsolatedStores()
+    }
+    func syncWordAutoSync() {
+        webView?.evaluateJavaScript("window.nativeSetWordAutoSync?.(\(wordAutoSyncEnabled))", completionHandler: nil)
     }
     @Published var language = InterfaceLanguage(rawValue: UserDefaults.standard.string(forKey: "interfaceLanguage") ?? "system") ?? .system {
         didSet {
@@ -952,6 +1069,8 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         lastEndedNativeHost == "powerpoint" ? PowerPointHostInstallation.bundleIdentifier : "com.microsoft.Word"
     }
     var wordTicket: String?
+    private var backgroundWordTicket: String?
+    private var backgroundWordRequestPending = false
     private var editorReady = false
     private var wordSessionDelivered = false
     private var wordOpenStarted: CFAbsoluteTime?
@@ -1239,7 +1358,10 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     private var nativeService: Process?
     enum ServiceKickstart { case idle, running, succeeded }
     private var serviceKickstart: ServiceKickstart = .idle
-    var hasWordSessionOrRequest: Bool { wordSessionActive || wordDocumentRequestPending || deliveringWordTicket != nil || !pendingWordTickets.isEmpty }
+    private var hasWordBindingOrRequest: Bool {
+        wordSessionActive || wordDocumentRequestPending || deliveringWordTicket != nil || !pendingWordTickets.isEmpty
+    }
+    var hasWordSessionOrRequest: Bool { hasWordBindingOrRequest || state.wordLiveUpdating }
     func bundledNodeURL() -> URL? {
         guard let path = Bundle.main.object(forInfoDictionaryKey: "EquationLabNode") as? String else { return nil }
         return path.hasPrefix("/") ? URL(fileURLWithPath: path) : Bundle.main.resourceURL?.appendingPathComponent(path)
@@ -1465,8 +1587,9 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         defer {
             if editorReady && wasRechecking != needsWordFollowRecheck { updateWorkspacePollingSchedule() }
         }
-        if let pending = payload["wordDocumentRequestPending"] as? Bool, wordDocumentRequestPending != pending {
-            wordDocumentRequestPending = pending
+        if let pending = payload["wordDocumentRequestPending"] as? Bool {
+            backgroundWordRequestPending = pending && payload["keepEditing"] as? Bool == true
+            if wordDocumentRequestPending != pending { wordDocumentRequestPending = pending }
         }
         guard let active = payload["wordSession"] as? Bool else { return false }
         if active {
@@ -1478,7 +1601,13 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             if wordSessionIsInsertion != nextInsertion { wordSessionIsInsertion = nextInsertion }
             let nextHost = (payload["nativeHost"] as? String == "powerpoint") ? "powerpoint" : "word"
             if activeNativeHost != nextHost { activeNativeHost = nextHost }
-            if let ticket = payload["wordTicket"] as? String { wordTicket = ticket }
+            if let ticket = payload["wordTicket"] as? String {
+                if ticket != backgroundWordTicket { backgroundWordTicket = nil }
+                wordTicket = ticket
+                if nextHost == "word", !nextInsertion, payload["keepEditing"] as? Bool == true {
+                    backgroundWordTicket = ticket
+                }
+            }
         } else if payload["wordSessionEnded"] as? Bool == true {
             guard let ended = payload["endedWordTicket"] as? String,
                   ended == wordTicket || ended == deliveringWordTicket || pendingWordTickets.contains(ended) else { return false }
@@ -1494,6 +1623,7 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
                 if wordSessionActive { wordSessionActive = false }
                 if wordSessionIsInsertion { wordSessionIsInsertion = false }
                 wordTicket = nil
+                backgroundWordTicket = nil
                 wordSessionDelivered = false
                 if activeNativeHost != "word" { activeNativeHost = "word" }
             }
@@ -1502,12 +1632,13 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
             wordDocumentRequestIDs.removeValue(forKey: ended)
             pendingWordTickets.removeAll { $0 == ended }
             let replacing = (deliveringWordTicket != nil && deliveringWordTicket != ended) || !pendingWordTickets.isEmpty
-            return wasActive && !replacing && payload["wordSessionSwitching"] as? Bool != true
+            return wasActive && !replacing && payload["wordSessionSwitching"] as? Bool != true &&
+                payload["keepEditing"] as? Bool != true
         }
         return false
     }
     func shouldRevealWordDelivery(_ ticket: String, accepted: Bool) -> Bool {
-        accepted && wordSessionActive && wordTicket == ticket && pendingWordTickets.isEmpty
+        accepted && wordSessionActive && wordTicket == ticket && backgroundWordTicket != ticket && pendingWordTickets.isEmpty
     }
     func applyReadyWordTool(_ ticket: String) {
         guard wordSessionActive, wordTicket == ticket, let tool = wordToolIntents.removeValue(forKey: ticket) else { return }
@@ -1524,6 +1655,11 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         guard deliveringWordTicket == nil, !pendingWordTickets.isEmpty else { return nil }
         let ticket = pendingWordTickets.removeFirst()
         deliveringWordTicket = ticket
+        // WebKit can resolve nativeOpenWordSession before its active-ticket
+        // state reaches us. Only a request-bound reopen may bypass reveal.
+        if backgroundWordRequestPending, wordDocumentRequestIDs[ticket] != nil {
+            backgroundWordTicket = ticket
+        }
         return (ticket, wordDocumentRequestIDs[ticket])
     }
     func finishWordTicketDelivery(_ ticket: String) {
@@ -1588,7 +1724,9 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         guard waitingForResignHide else { return }
         waitingForResignHide = false
         pendingReturnHideGeneration &+= 1
-        guard !hasWordSessionOrRequest else { return }
+        // A normal Finish may have reopened in the background first. Its
+        // final progress frame can arrive after Word has already taken focus.
+        guard !hasWordBindingOrRequest else { return }
         (webView as? EquationWKWebView)?.markHidden()
         editorWindow?.orderOut(nil)
         updateWorkspacePollingSchedule()
@@ -1675,7 +1813,10 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         (webView as? EquationWKWebView)?.recordLifecycle("loaded")
         webView.appearance = appearance.nsAppearance
         (webView as? EquationWKWebView)?.syncAppearance(override: appearance.nsAppearance)
-        syncInterfaceLanguage(); deliverWordSession()
+        (webView as? EquationWKWebView)?.syncCaretActivity(force: true)
+        syncInterfaceLanguage()
+        syncWordAutoSync()
+        deliverWordSession()
         if refreshWordDocumentAfterLoad { refreshVisibleWordDocumentIfNeeded() }
         userFontsAction("userFontsStatus")
     }
@@ -1788,6 +1929,11 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
     }
     private func prepareToClose(quitAttempt: WordQuitPreparation.Attempt, _ completion: @escaping @MainActor (Bool) -> Void) {
         recordWindowEvent("close_requested", reason: wordSessionActive ? "word-session" : "standalone")
+        guard !state.wordLiveUpdating else {
+            state.message = t("请等待 Word 确认本次更新后再关闭。")
+            completion(false)
+            return
+        }
         guard hasWordSessionOrRequest else {
             webView?.evaluateJavaScript("window.nativeStopWordThumbnails?.()", completionHandler: nil)
             completion(true)
@@ -2039,8 +2185,8 @@ final class DesktopBridge: NSObject, ObservableObject, WKScriptMessageHandler, W
         }
         if action == "workbenchState" {
             guard let payload = body["payload"] as? [String: Any] else { return }
-            do { try applyWorkbenchStatePayload(payload) }
-            catch { invoke("nativeResetSidebar"); state.message = "工作台状态读取失败：\(error.localizedDescription)"; state.messageError = true }
+            guard message.webView === webView, message.frameInfo.isMainFrame else { return }
+            receiveWorkbenchState(payload)
             return
         }
         guard let id = body["id"] as? String else { return }

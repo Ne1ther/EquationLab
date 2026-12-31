@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.6"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.7"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
   <a href="https://ne1ther.github.io/EquationLab/"><img src="https://img.shields.io/badge/Website-ne1ther.github.io-0f766e?style=flat-square" alt="Product Website"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-2f3437?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Office-Word%20%2B%20Optional%20PowerPoint-1f6feb?style=flat-square" alt="Word and optional PowerPoint for Mac">
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.6/Equation-Lab-0.9.6.pkg"><strong>⬇ 下载 v0.9.6 安装包（build 133）</strong></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.7/Equation-Lab-0.9.7.pkg"><strong>⬇ 下载 v0.9.7 安装包（build 134）</strong></a>
   &nbsp;·&nbsp;
   <a href="https://ne1ther.github.io/EquationLab/"><strong>🌐 在线官网</strong></a>
   &nbsp;·&nbsp;
@@ -47,7 +47,7 @@
 > 需要 **Apple Silicon Mac 和 macOS 14 或更高版本**。默认安装 App 和 Word 插件，自带开源字体和运行时，无需另装 MathType。与 Office 联动需要相应的 Mac 桌面版。PowerPoint 插件可在「Office 插件」面板按需开启。
 
 > [!TIP]
-> **v0.9.6** 新增了 Word 原生 OMML ↔ MathType 双向批量转换、TeX/Markdown 与 DOCX 整稿互转、按需开启的本地优先公式截图 OCR，以及大文档受控并行渲染提速（综合 1.95×）。[查看更新记录](docs/releases.md)
+> **v0.9.7** 重点做了全链路顺滑度打磨：新增预览热缓存、写回后保留撤销栈与原字节「撤销上次更新」、`⌘S` 连续更新不踢出会话与可选停手自动同步；同时大幅压低侧栏刷新与前台 GPU / WindowServer 合成开销，高刷屏前台也不再拖慢系统动画。[查看更新记录](docs/releases.md)
 
 ---
 
@@ -122,7 +122,7 @@
 ## 快速上手
 
 1. 保存正在写的文档，完全退出 **Word** 和 **Equation Lab**。
-2. 从 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.6) 下载 `Equation-Lab-0.9.6.pkg`（可对照同版本 `SHA256SUMS.txt` 核对校验和）并双击安装。如只需命令行批处理或接 AI / MCP，也可以在同页面下载独立的无头版压缩包。
+2. 从 [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.7) 下载 `Equation-Lab-0.9.7.pkg`（可对照同版本 `SHA256SUMS.txt` 核对校验和）并双击安装。如只需命令行批处理或接 AI / MCP，也可以在同页面下载独立的无头版压缩包。
 3. 先打开 **Equation Lab**，按提示授予 Office 文件夹访问权限并完成 **安装 / 更新 Word 插件**。
 4. 重新打开 **Word**，顶部即出现 **Equation Lab** 功能区，可直接插入或双击编辑已有 MathType 公式。如需搭配 **PowerPoint**，可在右上角 **Office 插件** 面板阅读权限与风险说明后按需单独开启（详见 [安装与排查](docs/install.md)）。
 
@@ -137,15 +137,15 @@
 
 - **已安装桌面版**　在工具栏点 **AI → 打开接入中心…**。在「AI 与 Agent 接入中心」可以安装 `~/.local/bin/equationlab`、同步共享 Skill（`~/.agents/skills/equation-lab`）或复制 MCP 配置。
 - **独立下载**　需要 Node.js 20 或更高版本。
-  - [⬇ macOS Apple Silicon 原生无头包（含原生渲染与 6 格式导出）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.6/equation-lab-headless-0.9.6-darwin-arm64.tar.gz)
-  - [⬇ 跨平台便携无头包（Linux / Windows / CI 检查与批改）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.6/equation-lab-headless-0.9.6-portable.tar.gz)
+  - [⬇ macOS Apple Silicon 原生无头包（含原生渲染与 6 格式导出）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.7/equation-lab-headless-0.9.7-darwin-arm64.tar.gz)
+  - [⬇ 跨平台便携无头包（Linux / Windows / CI 检查与批改）](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.7/equation-lab-headless-0.9.7-portable.tar.gz)
 
 ```sh
 # 仅独立安装时需要这一步。以下以 Apple Silicon Mac 为例。
-mkdir -p ~/.local/share/equationlab-0.9.6
-curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.6/equation-lab-headless-0.9.6-darwin-arm64.tar.gz \
-  | tar -xz --strip-components=1 -C ~/.local/share/equationlab-0.9.6
-export PATH="$HOME/.local/share/equationlab-0.9.6/bin:$PATH"
+mkdir -p ~/.local/share/equationlab-0.9.7
+curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.7/equation-lab-headless-0.9.7-darwin-arm64.tar.gz \
+  | tar -xz --strip-components=1 -C ~/.local/share/equationlab-0.9.7
+export PATH="$HOME/.local/share/equationlab-0.9.7/bin:$PATH"
 
 # 把 paper.docx 换成自己的文件名，先检查，再预览修改。
 equationlab doctor

@@ -223,7 +223,7 @@ struct WorkbenchView: View {
                         }
                         .padding(.top, 24)
                         .padding(.trailing, 28)
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                        .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -4)))
                     }
                 }
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: recovery)
@@ -281,14 +281,13 @@ struct WorkbenchView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: shape)
+        .disabled(disabled)
+        .opacity(disabled ? 0.55 : 1)
         .background(amberTint.opacity(colorScheme == .dark ? 0.14 : 0.09), in: shape)
+        .background(Color(nsColor: .windowBackgroundColor), in: shape)
         .overlay {
             shape.strokeBorder(amberTint.opacity(colorScheme == .dark ? 0.36 : 0.28), lineWidth: 0.75)
         }
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.10), radius: 8, y: 3)
-        .disabled(disabled)
-        .opacity(disabled ? 0.55 : 1)
         .help(english
             ? "Stored on this Mac for 14 days; up to 10 recent editor drafts. Recovery never writes to Word automatically."
             : "仅在本机保留最近 10 份草稿，保存 14 天；恢复后不会自动写入 Word。")
@@ -309,12 +308,11 @@ struct WorkbenchView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(.ultraThinMaterial, in: shape)
         .background(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.09), in: shape)
+        .background(Color(nsColor: .windowBackgroundColor), in: shape)
         .overlay {
             shape.strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.75)
         }
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.08), radius: 6, y: 2)
     }
 }
 
@@ -342,8 +340,12 @@ private struct WorkbenchExportButton: View {
     @ObservedObject var actions: EditorActionStore
 
     var body: some View {
+        if !actions.snapshot.wordSessionActive { exportButton }
+    }
+
+    private var exportButton: some View {
         let exportReady = actions.snapshot.canExport && !actions.snapshot.busy
-        Button {
+        return Button {
             if actions.snapshot.canSaveEdit { bridge.action("click", ["id": "save-edit"]) }
             else { bridge.invoke("nativeExport") }
         } label: {
@@ -364,6 +366,12 @@ private struct WorkbenchExportButton: View {
         ))
         .fixedSize()
         .disabled(!exportReady)
+    }
+}
+
+extension WordSyncState {
+    static func badgeAnimation(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .easeOut(duration: 0.14)
     }
 }
 
@@ -437,6 +445,33 @@ struct WorkbenchStatusBar: View {
 
     private var displayedStatusText: String { bridge.t(status.snapshot.displayedStatusText) }
 
+    @ViewBuilder private var wordUpdateStatus: some View {
+        let sync = status.snapshot.wordSyncState
+        if let label = sync.label(automatic: bridge.wordAutoSyncEnabled) {
+            let tint: Color = sync == .paused ? .orange : (sync == .synced ? .green : .accentColor)
+            Text(bridge.t(label))
+                .font(.system(size: 11, weight: .medium))
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(tint.opacity(0.13), in: Capsule())
+                .contentTransition(reduceMotion ? .identity : .opacity)
+                .animation(WordSyncState.badgeAnimation(reduceMotion: reduceMotion), value: sync)
+        }
+        if actions.snapshot.canUndoWordUpdate {
+            Button { bridge.runWorkbenchCommand("undo-word-update") } label: {
+                Image(systemName: "arrow.uturn.backward.circle")
+                    .font(.system(size: 14, weight: .medium))
+                    .frame(width: 18)
+            }
+            .buttonStyle(WorkbenchButtonStyle(surface: true, horizontalPadding: 5))
+            .accessibilityLabel(bridge.t("撤销上次更新"))
+            .help(bridge.t("撤销上次更新"))
+            .fixedSize()
+        }
+    }
+
     var body: some View {
         let latexEmpty = !actions.snapshot.hasLatex
         let english = bridge.language.usesEnglish
@@ -459,6 +494,9 @@ struct WorkbenchStatusBar: View {
 
                 Text(displayedStatusText)
                     .font(.system(size: 11.5))
+                    .monospacedDigit()
+                    .contentTransition(reduceMotion ? .identity : .opacity)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: actions.snapshot.busy)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .foregroundStyle(status.snapshot.awaitingGreekLetter || hasAlert ? statusTint : Color.secondary)
@@ -466,6 +504,8 @@ struct WorkbenchStatusBar: View {
             .help(status.snapshot.awaitingGreekLetter || status.snapshot.formulaNotice != nil ? displayedStatusText : bridge.t(status.snapshot.statusDetail))
 
             Spacer(minLength: 10)
+
+            wordUpdateStatus
 
             ViewThatFits(in: .horizontal) {
                 quickActionsBar(showSecondaryLabels: true, latexEmpty: latexEmpty, english: english)

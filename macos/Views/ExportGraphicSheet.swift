@@ -442,11 +442,6 @@ private struct ExportFormatCard: View {
                     lineWidth: 0.5
                 )
             }
-            .shadow(
-                color: selected || hovering ? WorkbenchSurface.cardShadow(colorScheme) : .clear,
-                radius: selected ? 2.5 : 1.5,
-                y: 0.8
-            )
             .contentShape(shape)
         }
         .buttonStyle(.plain)

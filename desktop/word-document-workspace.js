@@ -133,34 +133,48 @@ window.createWordDocumentWorkspace = api => {
  }
  const resetUnavailable=()=>{wordDocumentUnavailable=false;unavailableIdentity=null;unavailableName='';};
  const clearUnavailable=()=>{if(!wordDocumentUnavailable&&!unavailableIdentity&&!unavailableName)return false;resetUnavailable();changed();return true;};
- const remember=(document,contentSaveIndex=null,formatSaveRevision=null,formatSaveIndex=null,formatSaveSnapshot=document?.documentSnapshot,hasUnconfirmedSave=false)=>{
-  if(!identityOf(document)||document.documentLoading||document.documentLoadFailed)return;
+ const remember=(document,{contentSaveIndex=null,formatSaveRevision=null,formatSaveIndex=null,
+  formatSaveSnapshot=document?.documentSnapshot,hasUnconfirmedSave=false,retainedRows=false}={})=>{
+  if(!identityOf(document)||!document.savedCatalogue&&(document.documentLoading||document.documentLoadFailed))return;
   if(knownRetired.has(document.documentIdentity)||wordDocumentUnavailable&&document.documentIdentity===unavailableIdentity)return;
-  // A confirmed content save already owns a shallow copy of the live row
-  // array, with the acknowledged row replaced and all loaded previews intact.
-  const contentOnly=Number.isInteger(contentSaveIndex);
+  // Save receipts own a shallow copy of the array with the edited row
+  // replaced. Never search an older capture for its invalidated preview.
+  const reuseRows=retainedRows||Number.isInteger(contentSaveIndex);
   // Legacy receipts can update the presentation. Reusing a Dock capture
   // still requires an independently comparable numbering revision.
   const confirmedContentSaveIndex=Number.isSafeInteger(document.documentNumberingRevision)?contentSaveIndex:null;
-  if(!contentOnly&&cached?.documentIdentity===document.documentIdentity){
+  if(!reuseRows&&cached?.documentIdentity===document.documentIdentity){
    // A fresh capture often has only the owner preview. Reuse images for
    // byte-identical formulas so completing the capture does not blank them.
    const imageHash=object=>object?.nativeSha256??object?.previewNativeSha256;
-   const images=new Map(cached.objects.filter(object=>imageHash(object)&&object.image&&!object.error).map(object=>[imageHash(object),object.image]));
+   let images;
    for(const object of document.objects){
+    if(object.image||!object.nativeSha256)continue;
     const previous=cached.objects[object.index];
-    if(!object.image&&object.error&&previous?.error&&document.documentSnapshot===cached.documentSnapshot&&
-       object.nativeSha256&&object.nativeSha256===previous.nativeSha256&&previous.image){
+    if(object.error){
      // A read-only preview may come from a specific Word object. Keep it
      // bound to that occurrence even when another row has the same native data.
+     if(previous?.error&&document.documentSnapshot===cached.documentSnapshot&&
+        object.nativeSha256===previous.nativeSha256&&previous.image)object.image=previous.image;
+    }else if(!previous?.error&&previous?.image&&imageHash(previous)===object.nativeSha256){
      object.image=previous.image;
-    }else if(!object.image&&!object.error&&images.has(object.nativeSha256)){
-     object.image=imageHash(previous)===object.nativeSha256&&previous.image||images.get(object.nativeSha256);
+    }else{
+     // Most refreshes preserve ordinal order. Only build a lookup when a
+     // formula moved, changed or still lacks its image at that position.
+     if(!images){
+      images=new Map();
+      for(const item of cached.objects)if(item.image&&!item.error&&imageHash(item))images.set(imageHash(item),item.image);
+     }
+     if(images.has(object.nativeSha256))object.image=images.get(object.nativeSha256);
     }
+    if(object.image)delete object.imageDeferred;
    }
   }
+  // The saved-file directory has actual hashes and positions but has not
+  // loaded all editor metadata. It may borrow images, never replace the cache.
+  if(document.savedCatalogue)return;
   cached={documentName:document.documentName,documentIdentity:document.documentIdentity,documentSnapshot:document.documentSnapshot,sourceSha256:document.sourceSha256,documentNumberingRevision:document.documentNumberingRevision,liveNumberingRevision:document.liveNumberingRevision,numberingRefreshNeeded:!!document.numberingRefreshNeeded,numberingReadbackPending:!!document.numberingReadbackPending,confirmedNumberingChange:!!document.confirmedNumberingChange,numberingSaveAwaitingRevision:!!document.numberingSaveAwaitingRevision,confirmedContentSaveIndex,formatSaveRevision,formatSaveIndex,formatSaveSnapshot,hasUnconfirmedSave:!!hasUnconfirmedSave,hasDocumentContext:true,
-   objects:contentOnly?document.objects:document.objects.map(object=>({...object}))};
+   objects:reuseRows?document.objects:document.objects.map(object=>({...object}))};
   return cached;
  };
  function rememberAfterCancel(document){
@@ -193,7 +207,7 @@ window.createWordDocumentWorkspace = api => {
   const stale=!document.savedNumberingLocal||typeof numbering.previewText!=='string'||!numbering.previewText;
   if(!stale&&change.numberingLocal===true)trackLocalNumberingSave(document,index,layout,change,numbering,cached.objects.length);
   remember({...cached,objects,documentNumberingRevision:revision,confirmedNumberingChange:!!stale,numberingSaveAwaitingRevision:!!stale,numberingRefreshNeeded:!!stale},
-   null,nextNumberingRevision(revision),index,change.documentSnapshot);
+   {formatSaveRevision:nextNumberingRevision(revision),formatSaveIndex:index,formatSaveSnapshot:change.documentSnapshot,retainedRows:true});
   if(cached&&Number.isInteger(index)&&index>=0&&index<cached.objects.length)cached.retainedSelectedIndex=index;
   return true;
  }
@@ -241,7 +255,8 @@ window.createWordDocumentWorkspace = api => {
    const formatSaveIndex=keepFormatBinding?cached.formatSaveIndex:null;
    const formatSaveSnapshot=keepFormatBinding?cached.formatSaveSnapshot:cached.documentSnapshot;
    const numberingSaveAwaitingRevision=cached.numberingSaveAwaitingRevision||!insertion&&originalNumberingChanged;
-   remember({...cached,objects,confirmedNumberingChange,numberingSaveAwaitingRevision,numberingRefreshNeeded},null,formatSaveRevision,formatSaveIndex,formatSaveSnapshot,true);
+   remember({...cached,objects,confirmedNumberingChange,numberingSaveAwaitingRevision,numberingRefreshNeeded},
+    {formatSaveRevision,formatSaveIndex,formatSaveSnapshot,hasUnconfirmedSave:true,retainedRows:true});
    if(cached)cached.retainedSelectedIndex=!insertion&&Number.isInteger(partialIndex)&&partialIndex>=0&&partialIndex<objects.length?partialIndex:null;
    savedPresentation=document;
    return;
@@ -277,12 +292,14 @@ window.createWordDocumentWorkspace = api => {
   // The previous publication can still be in flight when Dock reveals us.
   const formatSaveRevision=formatOnly?nextNumberingRevision(revision):null;
   const numberingSaveAwaitingRevision=!!(document.numberingSaveAwaitingRevision||!insertion&&!localNumbering&&(numbering||originalNumberingChanged));
-  const retained=remember({...document,objects,confirmedNumberingChange,numberingSaveAwaitingRevision,numberingRefreshNeeded},confirmedContentSave?index:null,formatSaveRevision,formatOnly?index:null,document.documentSnapshot,!confirmed);
+  const retained=remember({...document,objects,confirmedNumberingChange,numberingSaveAwaitingRevision,numberingRefreshNeeded},
+   {contentSaveIndex:confirmedContentSave?index:null,formatSaveRevision,formatSaveIndex:formatOnly?index:null,hasUnconfirmedSave:!confirmed});
   if(cached)cached.retainedSelectedIndex=!insertion&&Number.isInteger(index)&&index>=0&&index<objects.length?index:null;
   savedPresentation=document;
   if(confirmedContentSave)return retained;
  }
  function clearPending(){
+  pending?.resumeEdit?.(null);
   pending=null;preparedInsertionDraft=null;clearAutoRecovery();generation++;changed();
  }
  async function cancelPending(){
@@ -292,6 +309,7 @@ window.createWordDocumentWorkspace = api => {
  }
  function failure(request,text,{allowRecovery=true}={}){
   if(pending!==request)return;
+  request.resumeEdit?.(null);
   if(request.superseded){clearPending();return;}
   if(request.requestId)void api.native('wordDocumentCancel',{requestId:request.requestId}).catch(()=>{});
   if(!request.insertion&&!request.target&&!request.catalogTarget)failedDocumentIdentity=request.expectedIdentity??active?.identity??null;
@@ -475,15 +493,16 @@ window.createWordDocumentWorkspace = api => {
    pollDelay=Math.min(200,pollDelay*2);
   }
  }
- async function requestOpen(target=null,discardApproved=false,expectedIdentity=null,clearOnEmpty=false,documentIdentity=null,insertion=null,retrySavedTarget=false,catalogTarget=null,{autoRefresh=false,autoFollow=false,expectedActiveRevision,legacyOwner=null,fallbackDocument=false,recoveryAttempt=0,lastMessage=null,numberingRevision=null}={}){
+ async function requestOpen(target=null,discardApproved=false,expectedIdentity=null,clearOnEmpty=false,documentIdentity=null,insertion=null,retrySavedTarget=false,catalogTarget=null,{autoRefresh=false,autoFollow=false,expectedActiveRevision,legacyOwner=null,fallbackDocument=false,recoveryAttempt=0,lastMessage=null,numberingRevision=null,resumeEdit=null}={}){
   const nextGeneration=generation+1;
   const epoch=++officeEditingEpoch;
   await cancelPending();
   if(epoch!==officeEditingEpoch||generation!==nextGeneration||pending||target&&documentIdentity&&!canRetrySavedTarget(target))return false;
   if(!insertion&&!target&&!catalogTarget)failedDocumentIdentity=null;
-  let ready;const initialTicket=api.state().wordTicket??null;const request={generation,requestId:null,target,discardApproved,expectedIdentity,clearOnEmpty,documentIdentity,insertion,retrySavedTarget,catalogTarget,catalogue:catalogTarget?catalogueDuringDetach:null,
-   autoFollow,autoRefresh,expectedActiveRevision,legacyOwner,superseded:false,fallbackDocument,recoveryAttempt,lastMessage,numberingRevision,initialTicket,ready:new Promise(resolve=>{ready=resolve;})};pending=request;changed();
-  if(!(isAutomatic(request)&&recoveryAttempt>0))api.message(insertion?'正在准备 Word 插入位置…':catalogTarget?'正在读取选中的公式…':'正在读取 Word 文档…');
+  const catalogue=identityOf(catalogueDuringDetach)===(catalogTarget?.identity??target?.identity??expectedIdentity)?catalogueDuringDetach:null;
+  let ready;const initialTicket=api.state().wordTicket??null;const request={generation,requestId:null,target,discardApproved,expectedIdentity,clearOnEmpty,documentIdentity,insertion,retrySavedTarget,catalogTarget,catalogue,
+   autoFollow,autoRefresh,expectedActiveRevision,legacyOwner,superseded:false,fallbackDocument,recoveryAttempt,lastMessage,numberingRevision,resumeEdit,initialTicket,ready:new Promise(resolve=>{ready=resolve;})};pending=request;changed();
+  if(!resumeEdit&&!(isAutomatic(request)&&recoveryAttempt>0))api.message(insertion?'正在准备 Word 插入位置…':catalogTarget?'正在读取选中的公式…':'正在读取 Word 文档…');
   try{
    const destination=catalogTarget?{catalogTarget:{
     identity:catalogTarget.identity,snapshot:catalogTarget.snapshot,index:catalogTarget.index,count:catalogTarget.count,proof:catalogTarget.proof,
@@ -536,10 +555,12 @@ window.createWordDocumentWorkspace = api => {
   if(source?.host==='powerpoint'||source?.fileCopyGeneration!=null)return source;
   const transitioningCatalogue=pending?.catalogue||catalogueDuringDetach;
   if(wordDocumentUnavailable&&(identityOf(source)===unavailableIdentity||identityOf(cached)===unavailableIdentity||identityOf(transitioningCatalogue)===unavailableIdentity))return null;
-  if(source&&source===savedPresentation&&identityOf(source)===identityOf(cached))return cached;
+  if(source&&(source===savedPresentation||source.liveContent)&&identityOf(source)===identityOf(cached))return cached;
+  // A partially loaded ticket may already be displaying a complete cache.
+  // Keep projecting that same list while Word releases and reacquires it.
+  if(!source&&transitioningCatalogue)source=transitioningCatalogue;
   if(source?.savedCatalogue)return source;
   if(source?.catalogProof&&(identityOf(source)!==identityOf(cached)||source.documentTotal!==cached?.objects.length))return source;
-  if(!source&&transitioningCatalogue)return transitioningCatalogue;
   const waitingOnCachedDocument=!source&&pending?.expectedIdentity&&pending.expectedIdentity===identityOf(cached);
   const loadingSameDocument=(source?.documentLoading||source?.documentLoadFailed)&&identityOf(source)===identityOf(cached);
   if(cached?.objects.length&&(waitingOnCachedDocument||loadingSameDocument)){
@@ -712,7 +733,10 @@ window.createWordDocumentWorkspace = api => {
    if(dirty(state))return false;
    const sourceBefore=state.source,ticketBefore=state.wordTicket;
    observedIdentity=nextIdentity;
-   if(force){selecting=true;releaseSelection=true;changed();}
+   if(force){
+    if(ticketBefore&&(sourceBefore?.catalogProof||sourceBefore?.savedCatalogue)&&identityOf(sourceBefore)===nextIdentity)catalogueDuringDetach=sourceBefore;
+    selecting=true;releaseSelection=true;changed();
+   }
    if(ticketBefore&&!await detachClean(force)){observedIdentity=oldIdentity;return false;}
    if(statusGeneration!==generation)return false;
    const current=api.state();
@@ -728,7 +752,11 @@ window.createWordDocumentWorkspace = api => {
    if(identityOf(cached)!==nextIdentity)cached=null;
    changed();
    return requestOpen(null,force&&!!ticketBefore,nextIdentity,!!ticketBefore,nextIdentity,null,false,null,{autoFollow:!force,expectedActiveRevision});
-  })().catch(error=>{reportStatusError('未能检查 Word 当前文档：',error,force);return false;}).finally(()=>{statusFlight=null;if(releaseSelection)selecting=false;if(releaseSelection||activeMetadataChanged)changed();});
+  })().catch(error=>{reportStatusError('未能检查 Word 当前文档：',error,force);return false;}).finally(()=>{
+   statusFlight=null;
+   if(releaseSelection){selecting=false;catalogueDuringDetach=null;}
+   if(releaseSelection||activeMetadataChanged)changed();
+  });
   return statusFlight;
  }
  async function refreshCurrent(){
@@ -773,9 +801,13 @@ window.createWordDocumentWorkspace = api => {
    const changedDraft=dirty(api.state());
    if(changedDraft){const answer=await api.native('confirmWordSessionSwitch',{document:true,currentHost:inPowerPoint?'powerpoint':'word',incomingHost:'word'});if(!answer?.discard)return false;}
    if(generation!==beforeGeneration)return false;
-   status=await readStatus();if(generation!==beforeGeneration)return false;updateCatalog(status);
-   target=documents.find(item=>item.identity===identity);
-   if(!connected||!target||target.readOnly){api.message('目标 Word 文档已关闭或不可编辑，草稿已保留。',true);return false;}
+   // No asynchronous work has intervened for a clean editor. Recheck Word
+   // only after waiting on the discard prompt.
+   if(changedDraft){
+    status=await readStatus();if(generation!==beforeGeneration)return false;updateCatalog(status);
+    target=documents.find(item=>item.identity===identity);
+    if(!connected||!target||target.readOnly){api.message('目标 Word 文档已关闭或不可编辑，草稿已保留。',true);return false;}
+   }
    const before=api.state();
    if(before.busy||before.outcomeUnknown||pending||before.wordTicket!==state.wordTicket||
       before.source!==state.source||draft!==api.draftKey?.()||dirty(before)&&!changedDraft)return false;
@@ -909,6 +941,44 @@ window.createWordDocumentWorkspace = api => {
   visibleSource,
   get wordDocumentUnavailable(){return wordDocumentUnavailable;},
   get pending(){return pending!==null||selecting;},
+  get resumingEdit(){return !!pending?.resumeEdit;},
+  // A receipt identifies what to ask Word for, never an active write ticket.
+  // Keep draft ownership in the editor while the ordinary open is verified.
+  async reopenForUpdate(target){
+   if(pending||selecting||wordDocumentUnavailable||!validTarget(target)||knownRetired.has(target.identity)||
+      cached?.documentIdentity!==target.identity||cached.documentSnapshot!==target.snapshot||
+      cached.objects[target.index]?.nativeSha256!==target.nativeSha256||cached.numberingRefreshNeeded||
+      documents.some(item=>item.identity===target.identity&&item.readOnly))return null;
+   let resumeEdit;
+   const delivered=new Promise(resolve=>{resumeEdit=resolve;});
+   if(!await requestOpen(target,true,target.identity,false,null,null,false,null,{resumeEdit}))return null;
+   return delivered;
+  },
+  async receiveUpdateTicket(ticket,requestId){
+   const request=pending;
+   try{
+    if(!request?.resumeEdit||!requestId)throw Error();
+    await request.ready;
+    if(request!==pending||request.requestId!==requestId||request.incoming)throw Error();
+    request.incoming=true;
+    const document=await api.native('wordSessionRead',{ticket});
+    if(document?.wordTicket!==ticket||document.insertion||document.host==='powerpoint'||!document.hasDocumentContext||
+       !document.acknowledgement||document.documentSnapshot==null||!await this.prepareIncoming(document,requestId,ticket))throw Error();
+    // Delivery may complete in Swift before the awaiting save resumes.
+    // Publish only the checked ticket and suppress the normal window reveal.
+    await api.native('state',{wordSession:true,wordSessionIsInsertion:false,wordTicket:ticket,
+     wordDocumentRequestPending:false,keepEditing:true,nativeHost:'word'});
+    request.resumeEdit(document);
+    return true;
+   }catch{
+    if(request?.resumeEdit&&request.requestId===requestId){
+     if(pending===request)await cancelPending();
+     request.resumeEdit(null);
+    }
+    await api.native('wordSessionCancel',{ticket}).catch(()=>{});
+    return false;
+   }
+  },
   get switching(){return selecting||!!(pending&&!isAutomatic(pending));},
   get revealing(){return revealRequest!==null;},
   get hasDocument(){return cached!==null;},
@@ -1031,6 +1101,14 @@ window.createWordDocumentWorkspace = api => {
    if(state.busy||state.outcomeUnknown||pending||selecting||!object)return false;
    if(reload&&state.draftChanged)return false;
    if(!fallbackDocument)clearAutoRecovery();
+   // detachOfficeSession snapshots the outgoing live rows immediately before
+   // cancelling the ticket. Avoid cloning the document twice on every switch.
+   const rememberSelection=previous=>{
+    if(generation!==beforeGeneration||cached!==previous)return;
+    // A detached save receipt is single-use. Retire its authorization but
+    // keep the row array when this is the same detached presentation.
+    if(document!==cached||cached.formatSaveRevision===null)remember(document,{retainedRows:document===cached});
+   };
    const target={identity:document.documentIdentity,snapshot:snapshotForRow(document,index),index:retryOwner?document.documentPosition??index:index,nativeSha256:object.nativeSha256};
    if(!validTarget(target)){
     if(fallbackDocument&&typeof document?.documentIdentity==='string'&&document.documentIdentity.length>0&&!knownRetired.has(document.documentIdentity)){
@@ -1043,8 +1121,9 @@ window.createWordDocumentWorkspace = api => {
       const entry=documents.find(item=>item.identity===identity);
       const current=api.state();
       if(!fresh?.connected||fresh.active?.identity!==identity||fresh.retiredIdentities?.includes(identity)||entry?.readOnly!==false||current.source!==state.source||current.wordTicket!==state.wordTicket||current.busy||current.outcomeUnknown||current.draftChanged)return false;
-      if(document!==cached||cached.formatSaveRevision===null)remember(document);
+      const previous=cached;
       if(state.wordTicket&&!await api.detach())return false;
+      rememberSelection(previous);
       const detached=api.state();
       if(generation!==beforeGeneration||detached.wordTicket||detached.busy||detached.outcomeUnknown||dirty(detached))return false;
       return await requestOpen(null,true,identity,true,identity,null,false,null,{autoRefresh:true,expectedActiveRevision:activeRevisionOf(fresh)});
@@ -1062,12 +1141,14 @@ window.createWordDocumentWorkspace = api => {
     if(fallbackDocument&&(!foreground?.connected||followTargetChanged(foreground,{expectedIdentity:target.identity})))return false;
     let current=api.state();
     if(generation!==beforeGeneration||current.source!==state.source||current.wordTicket!==state.wordTicket||current.busy||current.outcomeUnknown||current.draftChanged&&!approved)return false;
-    if(document!==cached||cached.formatSaveRevision===null)remember(document);
+    if(state.wordTicket&&(document.savedCatalogue||reload&&document.catalogProof))catalogueDuringDetach=document;
+    const previous=cached;
     if(state.wordTicket&&!await api.detach())return false;
+    rememberSelection(previous);
     current=api.state();
     if(generation!==beforeGeneration||current.wordTicket||current.busy||current.outcomeUnknown||!state.wordTicket&&current.source!==state.source)return false;
     return await requestOpen(target,approved||reload,(retryOwner||fallbackDocument)?target.identity:null,false,null,null,retrySavedTarget,null,{autoRefresh:fallbackDocument,expectedActiveRevision:activeRevisionOf(foreground),fallbackDocument});
-   }finally{selecting=false;changed();}
+   }finally{catalogueDuringDetach=null;selecting=false;changed();}
   },
   async newFormula(){
    const before=api.state();
@@ -1099,6 +1180,7 @@ window.createWordDocumentWorkspace = api => {
       !automaticInterrupted(request)&&!numberingReadbackInterrupted(request);
     },
     bound(document){
+     if(current()&&request.incoming===document&&document.savedCatalogue)remember(document);
      // Enrichment starts before the first frame finishes. Drop only the
      // previous owner's marker and leave the request pending until accepted.
      if(!wordDocumentUnavailable||!current()||request.incoming!==document)return;
@@ -1150,7 +1232,9 @@ window.createWordDocumentWorkspace = api => {
    const target=request.target,object=document.objects?.[request.insertion?target?.index:document.activeIndex];
    if(request.catalogTarget&&(document.insertion||(document.documentPosition??document.activeIndex)!==request.catalogTarget.index||!/^[0-9a-f]{64}$/.test(object?.nativeSha256||'')||request.catalogTarget.nativeSha256&&object.nativeSha256!==request.catalogTarget.nativeSha256)){await cancelPending();throw Error('Word 返回的公式与所选目录行不一致。请刷新文档后再选。');}
    const previous=request.catalogue;
-   if(document.catalogProof&&previous?.catalogProof&&request.catalogTarget?.nativeSha256&&
+   const sameOwner=previous?.catalogProof&&previous.documentPosition===document.documentPosition&&
+    /^[a-f0-9]{64}$/.test(object?.nativeSha256??'')&&previous.objects?.[previous.activeIndex]?.nativeSha256===object.nativeSha256;
+   if(document.catalogProof&&previous?.catalogProof&&(request.catalogTarget?.nativeSha256||sameOwner)&&
     previous.documentIdentity===document.documentIdentity&&previous.documentTotal===document.documentTotal&&
     Number.isSafeInteger(document.documentNumberingRevision)&&previous.documentNumberingRevision===document.documentNumberingRevision){
     // Retain the rows already read while Word starts a new checked capture.

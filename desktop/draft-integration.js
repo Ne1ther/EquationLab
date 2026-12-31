@@ -24,7 +24,10 @@
   const typography=window.desktopTypographySnapshot?.()??patch;
   if(selected?.editorNumberingRequested&&knownLayout&&!layout.mode.startsWith('numbered-'))layout.mode='numbered-right';
   const base=source?.characterDraft;
-  const sourceBinding=source&&selected&&!selected.error?{path:base?.path??source.path,index:base?0:selected.index,nativeSha256:selected.nativeSha256}:null;
+  // The staging path belongs to the consumed ticket. Until the next
+  // verified capture, back up the complete editable formula independently.
+  const consumed=source?.liveContent||source===window.wordLive?.consumedSource;
+  const sourceBinding=source&&!consumed&&selected&&!selected.error?{path:base?.path??source.path,index:base?0:selected.index,nativeSha256:selected.nativeSha256}:null;
   return {draft:{latex:mf.value,mode:sourceBinding?mode:'rebuild',...typography?{typography}:{},...editingRuler!==undefined?{ruler:editingRuler}:{},...knownLayout?{layout}:{},replacements:Object.fromEntries([...$('character-editor').querySelectorAll('input')].map(el=>[el.dataset.offset,el.value])),outcomeUnknown},...sourceBinding?{source:sourceBinding}:{}};
  }
  window.hasRecoverableDraft=()=>draftChanges()!==null;

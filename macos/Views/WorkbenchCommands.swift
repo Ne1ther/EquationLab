@@ -230,14 +230,31 @@ struct ClassicShortcut {
 extension DesktopBridge {
     var canInsertStructure: Bool { state.canInsertStructure }
 
+    var saveCommandLabel: String {
+        if editorActionStore.snapshot.canUpdateWordKeepingEditor { return "更新到 Word（继续编辑）" }
+        guard wordSessionActive else { return "另存 Word 副本…" }
+        return wordSessionIsInsertion ? "完成并插入" : "更新公式"
+    }
+
     func canRunWorkbenchCommand(_ id: String) -> Bool {
         if let command = SelectionCommand.byID[id] { return command.isAvailable(in: state) }
         if SceneSizePreset(rawValue: id) != nil { return inspectorStore.snapshot.canApplySizePreset }
         switch id {
-        case "new": return !state.busy && !state.wordOutcomeUnknown
-        case "restore-draft": return state.draftRecovery.available && state.draftRecovery.restored != true && !state.busy && !state.wordOutcomeUnknown
-        case "open": return !state.busy && !wordSessionActive
-        case "save": return editorActionStore.snapshot.canExport && !state.busy && !state.wordOutcomeUnknown
+        case "new": return !state.busy && !state.wordLiveUpdating && !state.wordOutcomeUnknown
+        case "restore-draft": return state.draftRecovery.available && state.draftRecovery.restored != true && !state.busy && !state.wordLiveUpdating && !state.wordOutcomeUnknown
+        case "open": return !state.busy && !state.wordLiveUpdating && !editorActionStore.snapshot.wordSessionActive
+        case "save":
+            guard !state.busy && !state.wordOutcomeUnknown else { return false }
+            if editorActionStore.snapshot.canUpdateWordKeepingEditor {
+                // WebKit awaits validation of the latest draft, including when
+                // ⌘S arrives between a keystroke and its preview result.
+                return !state.readOnly && !state.wordDocumentUnavailable && editorActionStore.snapshot.hasLatex
+            }
+            return !state.wordLiveUpdating && editorActionStore.snapshot.canExport
+        case "undo-word-update": return editorActionStore.snapshot.canUndoWordUpdate
+        case "word-commit":
+            return editorActionStore.snapshot.wordSessionActive && editorActionStore.snapshot.canExport &&
+                !state.busy && !state.wordLiveUpdating && !state.wordOutcomeUnknown
         case "copyPNG", "exportGraphic": return editorActionStore.snapshot.canExport && !state.busy
         case "favorite": return favoriteToggleStore.snapshot.canToggleFavorite
         case "copyLatex": return editorActionStore.snapshot.hasLatex && !state.busy
@@ -266,9 +283,12 @@ extension DesktopBridge {
         case "restore-draft": invoke("nativeRestoreDraft")
         case "open": invoke("nativeOpen")
         case "save":
-            if wordSessionActive { invoke("nativeCommitWordSession") }
+            if editorActionStore.snapshot.canUpdateWordKeepingEditor { invoke("nativeUpdateWordKeepingEditor") }
+            else if wordSessionActive { invoke("nativeCommitWordSession") }
             else if state.canSaveEdit { action("click", ["id": "save-edit"]) }
             else { invoke("nativeExport") }
+        case "undo-word-update": invoke("nativeUndoLastWordUpdate")
+        case "word-commit": invoke("nativeCommitWordSession")
         case "fonts": inspectorTab = .style; showInspector = true
         case "spacing": inspectorTab = .spacing; showInspector = true
         case "document": inspectorTab = .document; showInspector = true
@@ -374,10 +394,10 @@ struct WorkbenchCommands: Commands {
             commandButton("open", "打开文件副本…").keyboardShortcut("o")
         }
         CommandGroup(replacing: .saveItem) {
-            commandButton("save", bridge.wordSessionActive ? wordSessionSaveLabel : "另存 Word 副本…")
+            commandButton("save", bridge.saveCommandLabel)
                 .keyboardShortcut("s")
             Button(bridge.t("导出 MathType Word…")) { bridge.invoke("nativeExport") }
-                .keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!actions.snapshot.canExport || bridge.state.busy || bridge.wordSessionActive)
+                .keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!actions.snapshot.canExport || bridge.state.busy || actions.snapshot.wordSessionActive)
         }
         CommandGroup(after: .saveItem) {
             Menu(bridge.t("导出公式图像")) {
@@ -601,12 +621,13 @@ struct WorkbenchCommands: Commands {
             Button(bridge.t("安装 / 更新 Word 插件…")) { bridge.installWordPlugin() }.disabled(bridge.installationRunning)
             Button(bridge.t("检查 Word 连接")) { bridge.verifyWordPlugin(showResult: true) }.disabled(bridge.installationRunning)
             Button(bridge.t("移除 Word 插件")) { bridge.uninstallWordPlugin() }.disabled(bridge.installationRunning)
-            if bridge.wordSessionActive {
+            Divider()
+            commandButton("undo-word-update", "撤销上次更新")
+            if actions.snapshot.wordSessionActive {
                 Divider()
-                Button(bridge.t(wordSessionSaveLabel)) {
-                    bridge.invoke("nativeCommitWordSession")
-                }.disabled(!actions.snapshot.canExport || bridge.state.busy || bridge.state.wordOutcomeUnknown)
-                Button(bridge.t(bridge.activeNativeHost == "powerpoint" ? "取消当前 PowerPoint 编辑" : "取消当前 Word 编辑")) { bridge.invoke("nativeCancelWordSession") }.disabled(bridge.state.busy)
+                commandButton("word-commit", wordSessionSaveLabel)
+                    .keyboardShortcut(.return, modifiers: .command)
+                Button(bridge.t(bridge.activeNativeHost == "powerpoint" ? "取消当前 PowerPoint 编辑" : "取消当前 Word 编辑")) { bridge.invoke("nativeCancelWordSession") }.disabled(bridge.state.busy || actions.snapshot.wordLiveUpdating)
             }
         }
         CommandGroup(replacing: .help) {
@@ -697,15 +718,12 @@ struct CommandSearch: View {
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @FocusState private var focused: Bool
-    private var saveCommandLabel: String {
-        guard bridge.wordSessionActive else { return "另存 Word 副本…" }
-        return bridge.wordSessionIsInsertion ? "完成并插入" : "更新公式"
-    }
     private var commands: [CommandSearchResults.Command] {
         let favorite = favorites.snapshot
         let general: [CommandSearchResults.Command] = [
             ("new", "新建独立草稿", "plus.circle"), ("open", "打开文件副本…", "folder"),
-            ("save", saveCommandLabel, "square.and.arrow.down"),
+            ("save", bridge.saveCommandLabel, "square.and.arrow.down"),
+            ("undo-word-update", "撤销上次更新", "arrow.uturn.backward"),
             ("restore-draft", "恢复草稿…", "clock.arrow.circlepath"),
             ("fonts", "字体、样式与字号", "textformat"), ("spacing", "定义 30 项原生间距", "arrow.left.and.right"),
             ("document", "Word 位置与编号", "doc.text"), ("keyboard", "数学键盘", "keyboard"),

@@ -1,5 +1,37 @@
 # 版本记录
 
+## 0.9.7 · build134
+
+- **刷新、切公式与主线程性能全面提速，搭配克制原生动效**。
+  - **原位增量刷新与跨路径快照复用**：同文档刷新保留已有目录并按原生字节摘要复用缩略图，2,000 行单行变动跨桥负载从 `16.99 MB` 降至 `519 B`、耗时降 **75.8%**（`27.27 ms → 6.61 ms`），插入回执后列表刷新降 **76.6%**；首次跨行 `editPreview` 复用双摘要校验的私有快照，消除重复 ZIP 解析，耗时从 `16.443 ms` 降至 `0.309 ms`（**-98.1%**）。
+  - **后台准备与输入隔离**：JSON 解析、行索引与图片摘要迁至串行后台队列，2,000 行重置主线程模型提交从 `6.821 ms` 降至 `0.016 ms`（**-99.8%**），12 张 PNG 增量主线程提交降 **85.4%**、冷解码降 **45.3%**；1,000 输入帧提速 **28.2%**，2,000 行编号刷新提速 **31.1%**，原有打字零重绘隔离保持 0 发布。
+  - **流畅动效（全部适配系统「减少动态效果」）**：侧栏空列表延迟 300 ms 显示柔和骨架占位（与成图等高）、选中与缩略图 `180 ms easeOut` 淡入；预览区旧图延迟 240 ms 轻淡、新图解码完成后 `180 ms` 交叉淡入消除闪白；更新/插入按钮保持等宽并显示阶段进度细线，状态栏数字改为等宽防抖动；检查器、恢复条与选区条补齐轻量微位移淡入。
+- **写回 Word 四大顺手升级（兼容现有 Word 原生组件 `0.0.47`，免重装插件）**。
+  - **预览即预编译热缓存**：新增 `src/word-save-cache.mjs`（4 项 / 12 MiB 上限，随 `fontGeneration` 与源哈希自动失效），在预览通过后低优先级预热写回用 `OLE + PDF + PNG`；20 对真实 CoreText 冷热实测显示提交 P50 由 `7.24 ms` 降至 `3.80 ms`（**-47.5%**），点击后 CoreText 渲染请求 **`40 次 → 0 次`**。
+  - **写回可撤回（保留撤销栈 + 20 步原字节回滚）**：写回 Word 成功后不再清空画布 `editorHistory`，同时在内存保留最多 20 次内容更新快照；通过状态栏 **「撤销上次更新」** 或 **Word** 菜单可严格校验目标哈希后用原始 Native 字节零重算还原 Word、画布与侧栏缩略图。
+  - **`⌘S` 连续原地更新与在途合并**：`⌘S`「更新到 Word（继续编辑）」留在当前公式不踢出会话、不丢光标、不锁画布，写回在途继续输入自动合并只补推最后一版，并原地更新侧栏当前行缩略图；`⌘↩` /「更新公式」保留原有完成并返回体验。
+  - **可选「停手自动同步到 Word」（默认关闭）**：在右侧 **文档** 检查器按需开启（偏好持久化，仅对已有 Word 公式内容编辑生效，插入/编号/IME 组字期间不误触发），停手约 `750 ms` 自动走热缓存+在途合并静默推送，空闲 0 轮询。
+- **前台 GPU 与 `WindowServer` 合成器深度瘦身（解决高刷屏拖慢整机系统动画）**。
+  - **恢复 `WKWebView` 不透明合成**：移除 `drawsBackground = false`，首次绘制前与明暗切换时把原生 `NSColor.windowBackgroundColor` 精准同步给 CSS `--native-surface`，明暗底色无缝一致且恢复 5K 编辑区不透明遮挡剔除。
+  - **移除 5 处冗余实时毛玻璃与 8 处离屏 `.shadow(...)`**：保留系统原生左侧栏质感，把顶部模板栏、右侧检查器、三处底栏与浮层胶囊改为不透明原生表面色 + 0.5–0.75 pt 精细描边与高光，清掉按钮/卡片上的空阴影 `.shadow(color: .clear)` 以及 CSS 多重 `box-shadow` / `superellipse` 遮罩；检查器 30 项间距控件改为按需挂载。
+  - **修复两条 WebKit 持续唤醒泄漏**：MathLive 无限闪烁光标改为闪烁 6 次后静止（失焦/隐藏/遮挡立即停闪），修复鼠标按下即创建的 32 ms 拖选滚动计时器泄漏（异常拖选后残留计时器 `2 → 0`）；5K 100 Hz 实机空闲实测 `WebKit.GPU` 唤醒归零（`0.0%` CPU / `0` 唤醒）。本版未改动 Word / PowerPoint 原生组件，升级后无需重装插件。
+
+- **Major refresh, switching & main-thread speedups paired with restrained native motion.**
+  - **In-place incremental refresh & cross-path snapshot reuse**: same-document refreshes retain the catalogue and reuse thumbnails by native digest, cutting 2,000-row single-line bridge payloads from `16.99 MB` to `519 B` (**-75.8%** time, `27.27 ms → 6.61 ms`) and post-insertion list publishes by **-76.6%**; first cross-row `editPreview` reuses dual-digest private snapshots to eliminate duplicate ZIP parsing (`16.443 ms → 0.309 ms`, **-98.1%**).
+  - **Off-main-thread prep & typing isolation**: moves JSON parsing, row indexing, and image digests onto a serial background queue—cutting 2,000-row main-thread model commits by **-99.8%** (`6.821 ms → 0.016 ms`), 12-PNG delta commits by **-85.4%**, and cold decoding by **-45.3%**, while accelerating 1,000 typing frames by **-28.2%** and 2,000-row numbering refreshes by **-31.1%** with zero sidebar/inspector/shelf redraws during typing.
+  - **Native motion (all respecting Reduce Motion)**: 300 ms delayed sidebar skeleton placeholders matching final row height, `180 ms easeOut` thumbnail & selection fades, `180 ms` preview crossfade after decode (eliminating blank flashes), constant-width writeback buttons with staged progress indicators, tabular numerals, and subtle `160 ms` transitions for inspector tabs, recovery banners, and selection controls.
+- **Four Word writeback & undo upgrades (fully compatible with existing Word helper `0.0.47`).**
+  - **Preview-to-save warm cache**: adds `src/word-save-cache.mjs` (4 entries / 12 MiB cap, invalidated on `fontGeneration` or source hash changes) to prewarm `OLE + PDF + PNG` at low priority after preview validation; 20 paired CoreText runs cut submit P50 from `7.24 ms` to `3.80 ms` (**-47.5%**) and post-click CoreText calls from `40` to **`0`**.
+  - **Preserved undo & 20-step raw-byte Undo Last Update**: keeps canvas `editorHistory` across Word saves and records up to 20 content-save snapshots; **Undo Last Update** (status bar & Word menu) verifies the live target hash before rolling back the exact original Native bytes without re-encoding and syncing canvas + sidebar thumbnail.
+  - **`⌘S` keep-editing live updates & in-flight coalescing**: `⌘S` pushes changes to Word without leaving the equation, clearing undo history, or locking the canvas; edits made mid-flight coalesce into a single follow-up push, while `⌘↩` / **Update equation** retains the return-to-Word flow.
+  - **Opt-in Auto-Sync on pause (off by default)**: toggleable in the **Document** inspector (persisted, existing Word content edits only, skipped during IME composition, insertions, or numbering changes) with ~750 ms debounce and zero idle polling.
+- **Foreground GPU & `WindowServer` compositor slimming for high-refresh 5K displays.**
+  - **Opaque `WKWebView` compositing**: removes `drawsBackground = false` and syncs native `NSColor.windowBackgroundColor` into `--native-surface` before first paint and on light/dark switches, keeping seamless tones while restoring opaque-region culling.
+  - **5 fewer live backdrop materials & 8 fewer offscreen `.shadow(...)` passes**: keeps system-native sidebar chrome while switching TemplateShelf, FormatInspector, footers, and floating capsules to crisp opaque native surfaces with 0.5–0.75 pt borders and highlights, removing `.shadow(color: .clear)` passes and heavy CSS multi-shadows / `superellipse` masks; mounts the 30 spacing controls on demand.
+  - **Eliminates two WebKit idle wakeup leaks**: caps MathLive caret blinking at 6 cycles (pausing immediately on blur/hide/occlusion) and fixes a leaked 32 ms drag-scroll timer (`2 → 0` leaked timers), bringing idle `WebKit.GPU` wakeups on a 5K 100 Hz display down to `0` (`0.0%` CPU). Word and PowerPoint native plugins are unchanged in this release.
+
+[下载 0.9.7 · Download 0.9.7](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.7)
+
 ## 0.9.6 · build133
 
 - **Word 原生 OMML ↔ MathType OLE 双向批量转换**。新增 `src/omml-convert.mjs`，打通 macOS 桌面「文档工具」面板、无头 CLI（`equationlab convert-omml`）与 MCP（`equationlab_convert_omml`）三条入口：支持针对已保存 `.docx` 副本进行只读预检（`--dry-run`）与原子另存双向批量转换，保留正文文字、公式编号域与书签，并输出逐条转换/降级报告；30 公式示例文档连续三轮往返转换零跳过并通过 ZIP / ECMA-376 XML Schema 与内部关系校验（注：个别旧版矩阵基线参数降级会在报告中明示，尚未覆盖全部 Windows Word / MathType 宿主打开细节）。

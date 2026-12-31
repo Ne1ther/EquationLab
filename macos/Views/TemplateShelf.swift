@@ -550,7 +550,7 @@ struct TemplateShelf: View, Equatable {
         .padding(.horizontal, 18)
         .padding(.top, 10)
         .padding(.bottom, 10)
-        .background(.regularMaterial)
+        .background(Color(nsColor: .windowBackgroundColor))
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(WorkbenchSurface.subtleSeparator(colorScheme))

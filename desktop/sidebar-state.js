@@ -31,6 +31,37 @@
    if(!document?.catalogProof)return (document?.objects||[]).map(object=>row(object,document,freshness));
    return Array.from({length:document.documentTotal},(_,id)=>catalogueRow(document,freshness,id));
   }
+  // A new Word capture revokes *every* previous reveal token. Send the new
+  // prefix once, but only if the existing tokens all describe ordinary OLE
+  // rows. Scoped numbering receipts and catalogue proofs remain explicit.
+  function canRebind(document){
+   const simpleSnapshot=value=>/^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/.test(value);
+   if(!revealBinding||!simpleSnapshot(current.documentSnapshot)||!simpleSnapshot(document.documentSnapshot))return false;
+   let found=false;
+   for(const {id,revealToken} of rows){
+    if(revealToken==null)continue;
+    const prefix=current.documentSnapshot+':'+id+':';
+    if(!revealToken.startsWith(prefix)||revealToken.length!==prefix.length+64||!/[a-f0-9]{64}$/.test(revealToken))return false;
+    found=true;
+   }
+   return found;
+  }
+  function sameRow(previous,next,revealToken){
+   return revealToken===next.revealToken&&previous.id===next.id&&previous.position===next.position&&
+    previous.label===next.label&&previous.detail===next.detail&&previous.detailEnglish===next.detailEnglish&&
+    previous.latex===next.latex&&previous.image===next.image&&previous.imageDeferred===next.imageDeferred&&
+    previous.readOnly===next.readOnly&&previous.numberText===next.numberText&&previous.numberStatus===next.numberStatus&&
+    previous.needsRefresh===next.needsRefresh&&previous.slideIndex===next.slideIndex&&
+    previous.slideOrdinal===next.slideOrdinal&&previous.slideEquationCount===next.slideEquationCount;
+  }
+  function rowPatch(previous,next){
+   // Insertion completion can re-enable every row's context menu. Only
+   // omit the image on the wire, never in the publisher's complete state.
+   if(!next.image||previous?.id!==next.id||previous.image!==next.image||
+      previous.imageDeferred!==next.imageDeferred||sameRow(previous,next,previous.revealToken))return next;
+   const {image,...metadata}=next;
+   return {...metadata,retainThumbnail:true};
+  }
   return {
    reset(){reset=true;},
    adoptContentSave(previous,document){
@@ -62,25 +93,34 @@
    },
    snapshot(document){
     const nextFreshness=document?.numberingRefreshNeeded?'stale':document?.documentLoading||document?.catalogProof?'loading':'snapshot';
-    const freshnessChanged=nextFreshness!==numberFreshness;
+    // A saved-file directory has per-row catalogue labels. Native's compact
+    // loading marker only covers pending/snapshot, so send those labels as-is.
+    const enteringCatalogue=document?.savedCatalogue&&!document.numberingRefreshNeeded&&nextFreshness!==numberFreshness;
+    const freshnessChanged=nextFreshness!==numberFreshness&&!enteringCatalogue;
+    let revealSnapshot;
     if(document!==current){
      thumbnails.clear();
-     // A save can replace the editor source with its cached copy. Preserve the
-     // row generation and existing images when the Word snapshot is the same.
-     const sameSnapshot=document?.documentIdentity&&document.documentIdentity===current?.documentIdentity
-      &&document.documentSnapshot!=null&&document.documentSnapshot===current.documentSnapshot
-      &&document.documentPosition===undefined&&current.documentPosition===undefined
+     const sameList=!reset&&document?.documentIdentity&&document.documentIdentity===current?.documentIdentity
+      &&document.documentSnapshot!=null&&current.documentSnapshot!=null
+      &&(document.documentPosition===undefined||document.savedCatalogue)&&(current.documentPosition===undefined||current.savedCatalogue)
       &&!document.catalogProof&&!current.catalogProof&&Array.isArray(document.objects)&&document.objects.length===rows.length
-      &&document.objects.every((object,index)=>object.index===rows[index].id);
-     if(!reset&&sameSnapshot){
+      &&document.objects.every((object,index)=>object.index===index&&rows[index].id===index);
+     const refreshed=sameList&&document.documentSnapshot!==current.documentSnapshot;
+     const fullWord=doc=>doc.hasDocumentContext===true&&doc.host!=='powerpoint'&&doc.fileCopyGeneration==null&&!doc.insertion;
+     if(sameList&&(!refreshed||fullWord(current)&&fullWord(document))){
+      if(refreshed&&canRebind(document))revealSnapshot=String(document.documentSnapshot);
       for(const [index,object] of document.objects.entries()){
-       const next=row(object,document,numberFreshness);
-       if(Object.keys(next).some(key=>next[key]!==rows[index][key]))dirty.add(index);
+       const previous=rows[index],next=row(object,document,numberFreshness);
+       const expected=revealSnapshot&&previous.revealToken
+        ?revealSnapshot+previous.revealToken.slice(String(current.documentSnapshot).length):previous.revealToken;
+       if(!sameRow(previous,next,expected))dirty.add(index);
+       else if(expected!==previous.revealToken)rows[index]=next;
       }
      }else reset=true;
      current=document;
     }
-    // A key can land between the image reply and the 16 ms bridge frame.
+    if(enteringCatalogue&&!reset)for(const item of rows)if(item.numberStatus!=='catalogue')dirty.add(item.id);
+    // A key can land between the image reply and the next bridge frame.
     // Only delay thumbnails. Edits and explicit list changes remain immediate.
     if(reset)thumbnails.clear();
     else if(thumbnailsReady()){
@@ -89,20 +129,28 @@
     }
     let delta=null;
     if(reset){rows=rowsFor(document,nextFreshness);epoch++;revision=1;delta={generation:origin+':'+epoch,baseRevision:0,revision,reset:rows};reset=false;dirty.clear();previewDirty.clear();}
-    else if(freshnessChanged||dirty.size||previewDirty.size){
+    else if(freshnessChanged||dirty.size||previewDirty.size||revealSnapshot){
      if(freshnessChanged)rows=rows.map(item=>{
       const status=numberStatus(nextFreshness,item.numberText);
       return item.numberStatus===status?item:{...item,numberStatus:status};
      });
-     const upserts=[];for(const index of dirty){const object=document?.objects[index];if(!object)continue;const id=document.catalogProof?document.documentPosition:object.index,next=row(object,document,nextFreshness,id),position=rows[index]?.id===id?index:rows.findIndex(item=>item.id===id);if(position>=0)rows[position]=next;else rows.push(next);upserts.push(next);}
+     const upserts=[];
+     for(const index of dirty){
+      const object=document?.objects[index];if(!object)continue;
+      const id=document.catalogProof?document.documentPosition:object.index,next=row(object,document,nextFreshness,id);
+      const position=rows[index]?.id===id?index:rows.findIndex(item=>item.id===id);
+      upserts.push(rowPatch(rows[position],next));
+      if(position>=0)rows[position]=next;else rows.push(next);
+     }
      dirty.clear();
      for(const index of previewDirty){
       const next=catalogueRow(document,nextFreshness,index),previous=rows[index];
-      if(previous&&Object.keys(next).every(key=>next[key]===previous[key]))continue;
-      rows[index]=next;upserts.push(next);
+      if(previous&&sameRow(previous,next,previous.revealToken))continue;
+      rows[index]=next;upserts.push(rowPatch(previous,next));
      }
      previewDirty.clear();
-     if(freshnessChanged||upserts.length)delta={generation:origin+':'+epoch,baseRevision:revision,revision:++revision,
+     if(freshnessChanged||upserts.length||revealSnapshot)delta={generation:origin+':'+epoch,baseRevision:revision,revision:++revision,
+      ...(revealSnapshot?{revealSnapshot}:{}),
       ...(freshnessChanged?{numberFreshness:nextFreshness}:{}),...(upserts.length?{upserts}:{})};
     }
     numberFreshness=nextFreshness;

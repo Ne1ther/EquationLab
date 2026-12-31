@@ -1,7 +1,28 @@
 /* Native preferences are independent of MathLive's editing font. */
 (()=>{
  function decodedPreviewSwap(image,visibility,makeImage=()=>new Image()){
-  let generation=0,displayed='';
+  let generation=0,displayed='',outgoing=null;
+  // Cache only small decoded, immutable previews. Never reuse validation
+  // results, document handles or permissions when navigating back to a row.
+  const recent=new Map();
+  function stopFade(){
+   outgoing?.remove();
+   outgoing=null;
+  }
+  function fadePrevious(url){
+   stopFade();
+   if(!displayed||displayed===url||!image.isConnected||!image.cloneNode||
+      image.ownerDocument?.hidden||globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches||
+      globalThis.isEditorTypingActive?.())return;
+   const old=image.cloneNode(false);
+   old.removeAttribute('id');old.alt='';old.setAttribute('aria-hidden','true');
+   old.className='preview-outgoing';
+   const done=()=>{if(outgoing===old)stopFade();};
+   old.addEventListener('animationend',done,{once:true});
+   old.addEventListener('animationcancel',done,{once:true});
+   outgoing=old;
+   image.before(old);
+  }
   function analyzePreviewInk(next){
    try{
     const canvas=document.createElement('canvas');
@@ -51,6 +72,8 @@
    return {paper:'#fff',darkInk:true,inkMode:'dark'};
   }
   function clear(){
+   stopFade();
+   recent.clear();
    displayed='';
    image.removeAttribute('src');
    if(image.parentElement?.dataset){delete image.parentElement.dataset.darkInk;delete image.parentElement.dataset.inkMode;}
@@ -60,19 +83,30 @@
   // and sample offscreen, even on failure leaving the old image untouched.
   async function prepare(url,stillCurrent=()=>true){
    if(!url)return clear;
-   const next=makeImage();next.decoding='async';next.src=url;
-   try{await next.decode();if(next.naturalWidth===0||next.naturalHeight===0)throw Error('Invalid image dimensions');}
-   catch{return clear;}
+   const cached=recent.get(url);
+   const next=cached?.image??makeImage();
+   if(!cached){
+    next.decoding='async';next.src=url;
+    try{await next.decode();if(next.naturalWidth===0||next.naturalHeight===0)throw Error('Invalid image dimensions');}
+    catch{return clear;}
+   }
    if(!stillCurrent())return null;
-   const {paper,darkInk,inkMode}=analyzePreviewInk(next);
+   const ink=cached?.ink??analyzePreviewInk(next);
+   const {paper,darkInk,inkMode}=ink;
    return ()=>{
+    if(url.length<=256*1024&&next.naturalWidth*next.naturalHeight<=256*1024){
+     recent.delete(url);recent.set(url,{image:next,ink});
+     if(recent.size>6)recent.delete(recent.keys().next().value);
+    }
+    fadePrevious(url);
     image.style.setProperty('--word-preview-natural-width',next.naturalWidth+'px');
     if(image.parentElement?.dataset){
      image.parentElement.dataset.darkInk=darkInk?'true':'false';
      image.parentElement.dataset.inkMode=inkMode;
     }
     if(!image.parentElement?.dataset?.backdrop)image.parentElement?.style.setProperty('--word-preview-paper',paper);
-    image.src=url;displayed=url;visibility(true);return true;
+    if(displayed!==url)image.src=url;
+    displayed=url;visibility(true);return true;
    };
   }
   async function swap(url,stillCurrent=()=>true){

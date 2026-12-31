@@ -55,3 +55,42 @@ test('Editor changes during image decode keep the previous image until a current
  p.pending[2].reject(Error('decode failed'));assert.equal(await failed,false);
  assert.equal(p.target.src,'first');assert.deepEqual(p.visibility,[true]);
 });
+
+test('Only a decoded current preview fades, with one outgoing layer and a reduced-motion bypass',async()=>{
+ let reduced=false,typing=false,decodes=0;
+ const layers=new Set(),parentElement={dataset:{backdrop:'light'}};
+ const image={parentElement,isConnected:true,src:'',style:{setProperty(){}},removeAttribute(){this.src='';},
+  cloneNode(){return {src:this.src,attributes:{},listeners:{},remove(){layers.delete(this);},
+   setAttribute(k,v){this.attributes[k]=v;},removeAttribute(){},addEventListener(event,fn){this.listeners[event]=fn;}};},
+  before(layer){layers.add(layer);}
+ };
+ const create=vm.runInNewContext('('+source.slice(source.indexOf('function decodedPreviewSwap('),source.indexOf('\n let base='))+')',{
+  matchMedia:query=>({matches:query==='(prefers-reduced-motion: reduce)'&&reduced}),isEditorTypingActive:()=>typing
+ });
+ const swap=create(image,()=>{},()=>({naturalWidth:60,naturalHeight:20,async decode(){decodes++;}}));
+ await swap('A');
+ const commit=await swap.prepare('B');
+ assert.equal(image.src,'A');assert.equal(layers.size,0,'a tentative capture cannot start the transition');
+ assert.equal(commit(),true);assert.equal(image.src,'B');
+ const old=[...layers][0];
+ assert.equal(old.src,'A');assert.equal(old.attributes['aria-hidden'],'true');
+ await swap('A');
+ assert.equal(decodes,2,'a recent preview can be reused after validation');
+ assert.equal(layers.size,1);assert.equal([...layers][0].src,'B');
+ old.listeners.animationend();assert.equal(layers.size,1,'a late animation must not remove a newer layer');
+ [...layers][0].listeners.animationcancel();assert.equal(layers.size,0);
+ reduced=true;await swap('C');assert.equal(layers.size,0);assert.equal(image.src,'C');
+ typing=true;reduced=false;await swap('D');assert.equal(layers.size,0);
+ await swap(null);await swap('A');assert.equal(decodes,5,'clearing a preview also releases the cache');
+});
+
+test('The preview cache evicts old entries and never retains oversized images',async()=>{
+ let decodes=0;
+ const target={style:{setProperty(){}},removeAttribute(){}};
+ const swap=factory(target,()=>{},()=>({naturalWidth:100,naturalHeight:30,async decode(){
+  decodes++;if(this.src==='large')this.naturalWidth=10000;
+ }}));
+ for(let i=0;i<7;i++)await swap(String(i));
+ await swap('0');assert.equal(decodes,8);
+ await swap('large');await swap('0');await swap('large');assert.equal(decodes,10);
+});

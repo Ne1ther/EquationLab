@@ -130,7 +130,10 @@ async function snapshot(value,signal){
  const key=createHash('sha256').update(value.encoding??'xml').update('\0').update(value.ooxml).digest('hex');
  let cached=documentSnapshots.get(key);
  const cacheHit=!!cached;
- if(!cached){
+ if(cached){
+  // Reopening the active document should not evict it ahead of colder stages.
+  documentSnapshots.delete(key);documentSnapshots.set(key,cached);
+ }else{
   // A cancellable enrichment must never terminate another session's parse.
   let pending=!signal&&pendingSnapshots.get(key);
   if(!pending){
@@ -402,12 +405,18 @@ async function sessionSource(native){
  zip.file('word/embeddings/equation.bin',wrapNative(native));
  zip.file('word/media/placeholder.png',Buffer.from(wordSessionPlaceholder,'base64'));
  fixSnapshotDates(zip);
- return zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
+ // Tiny, private, single-equation sources are read again immediately. Save
+ // the compression/decompression round trip while bounding extra disk use.
+ return zip.generateAsync({type:'nodebuffer',compression:native.length<=64*1024?'STORE':'DEFLATE'});
 }
 async function stageDocument(document,path){
  const options={mode:0o600,flag:'wx'};
- await writeFile(path,document.bytes,options);
- await writeFile(path+'.snapshot',document.projection,options);
+ // Finish both writes before publishing or cleaning up a failed attempt.
+ const writes=await Promise.allSettled([
+  writeFile(path,document.bytes,options),
+  writeFile(path+'.snapshot',document.projection,options)
+ ]);
+ for(const write of writes)if(write.status==='rejected')throw write.reason;
  document.fileId=await fileIdentity(path,true);
  document.path=path;
  wipeSnapshot(document);

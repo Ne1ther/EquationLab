@@ -88,3 +88,27 @@ test('Character-only editing also waits for the current preview before enabling 
  const submitted=e.calls.find(x=>x.action==='wordSessionSave').payload;
  assert.equal(e.image.src,JSON.stringify([submitted.latex,submitted.typography]));
 });
+
+test('Write stages reflect the receipt, reset after failure and never allow a second submission',async()=>{
+ const e=editor(),c=e.context,stages=[];
+ c.window.setWordWriteStage=stage=>stages.push(stage);
+ const checking=c.validate();await tick();await e.decode();await checking;
+ const unwrapped=c.native;
+ let reply,submissions=0;
+ c.native=async(action,payload)=>{
+  if(action==='wordSessionInsert'){submissions++;return {acknowledgement:true};}
+  if(action==='wordSessionStatus')return new Promise(resolve=>{reply=resolve;});
+  return unwrapped(action,payload);
+ };
+ const saving=c.window.nativeCommitWordSession();await tick();
+ const same=c.window.nativeCommitWordSession();await tick();
+ assert.deepEqual(stages,['check','submit','confirm']);
+ assert.equal(submissions,1);
+ reply({state:'failed',reason:'rejected'});
+ assert.equal(await saving,false);await same;
+ assert.deepEqual(stages,['check','submit','confirm',null]);
+ assert.equal(c.mf.value,reported);
+ c.native=unwrapped;
+ assert.equal(await c.window.nativeCommitWordSession(),true);
+ assert.deepEqual(stages.slice(-4),['check','submit','done',null]);
+});

@@ -1095,6 +1095,12 @@ test('Insertion submits the formula and layout, waits for Word acknowledgement, 
   return {};
  });
  await c.window.nativeOpenWordSession(ticket);c.mf.value=draft;c.changed();
+ vm.runInContext(sidebarSource,c);
+ const workspace=c.window.wordDocumentWorkspace;
+ const publisher=c.window.sidebarPublisher=c.window.createSidebarPublisher(workspace.revealBinding);
+ for(const row of c.source.objects)row.image='data:image/png;base64,iVBORw0KGgo'+'x'.repeat(8192)+row.index;
+ const initial=publisher.snapshot(c.source);
+ assert.ok(initial.objects.every(row=>row.revealToken===null));
  const commit=c.window.nativeCommitWordSession();await insertStarted.promise;
  assert.equal(c.busy,true);assert.equal(c.wordTicket,ticket);assert.equal(c.mf.value,draft);
  assert.equal(await c.window.nativeCancelWordSession(),false,'cancellation must remain blocked until Word resolves an in-flight insertion');
@@ -1108,6 +1114,17 @@ test('Insertion submits the formula and layout, waits for Word acknowledgement, 
 
  const retained=c.window.wordDocumentWorkspace.visibleSource(c.source);
  assert.equal(retained.documentSnapshot,documentSnapshot,'a successful insert leaves the last read-only Word snapshot visible');
+ const {delta,objects}=publisher.snapshot(retained);
+ assert.equal(delta.generation,initial.delta.generation);
+ assert.equal(delta.reset,undefined);
+ assert.equal(delta.upserts.length,3);
+ assert.equal(delta.numberFreshness,'stale');
+ assert.ok(delta.upserts.every(row=>row.retainThumbnail===true&&!Object.hasOwn(row,'image')&&
+  row.revealToken===workspace.revealBinding(retained,row.id)));
+ assert.ok(Buffer.byteLength(JSON.stringify(delta))<1600);
+ assert.ok(objects.every(row=>row.image===retained.objects[row.id].image));
+ publisher.reset();
+ assert.ok(publisher.snapshot(retained).delta.reset.every(row=>row.image&&!row.retainThumbnail));
  assert.equal(retained.objects.length,3,'the cached list stays at version N until Word sends a fresh document read');
  assert.equal(Object.hasOwn(retained,'path'),false);assert.equal(Object.hasOwn(retained,'activePath'),false);
  const refreshRequestId='c'.repeat(64),refreshStatus=deferred(),refreshStatusStarted=deferred(),updated=documentSnapshotFor(3,{snapshot:'word-document-snapshot-N-plus-1',extraObject:true});

@@ -100,9 +100,20 @@
   // WebKit can pause its process while the retained native window is hidden.
   // Re-measure after the page or app becomes visible again; this only updates
   // display sizing and the scrollbar, never the MathLive value or selection.
+  let windowActive=true;
+  function syncCaret(){
+   field.toggleAttribute?.('data-caret-active',windowActive&&!document.hidden&&document.activeElement===field&&document.hasFocus());
+  }
+  const stopCaret=()=>field.removeAttribute('data-caret-active');
+  window.nativeSetEditorActive=active=>{windowActive=active;syncCaret();};
+  field.addEventListener?.('focus',syncCaret);
+  field.addEventListener?.('blur',stopCaret);
+  window.addEventListener('focus',syncCaret);
+  window.addEventListener('blur',stopCaret);
+  syncCaret();
   window.addEventListener('pageshow',reveal);
   window.addEventListener('resize',refresh);
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden)reveal();});
+  document.addEventListener('visibilitychange',()=>{syncCaret();if(!document.hidden)reveal();});
   new ResizeObserver(refresh).observe(wrap);
   // MathLive can render after the host's input event/animation frame. Measure
   // its completed content too, without polling or observing caret animation.

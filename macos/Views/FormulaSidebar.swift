@@ -1,6 +1,14 @@
 import SwiftUI
 
 enum SidebarFormulaPresentation {
+    static func rowContent(_ item: SidebarFormula) -> SidebarFormula {
+        // The enclosing context menu needs a current Word snapshot token.
+        // The equatable row label must not redraw for token-only changes.
+        var content = item
+        content.revealToken = nil
+        return content
+    }
+
     static func ommlNotice(_ snapshot: SidebarRenderSnapshot) -> String? {
         guard snapshot.activeHost != "powerpoint", snapshot.objects.isEmpty, snapshot.wordDocumentTotal == 0,
               !snapshot.wordDocumentUnavailable, !snapshot.wordDocumentLoading, !snapshot.wordDocumentLoadFailed,
@@ -98,10 +106,67 @@ private struct SidebarDocumentSwitcherLabel: View {
     }
 }
 
+enum SidebarMotion {
+    static func fade(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .easeOut(duration: 0.18)
+    }
+}
+
+/// One quiet pulse for the empty document. Rows that already have readable
+/// content always keep that content in place while their images load.
+private struct SidebarSkeleton: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var visible = false
+
+    var body: some View {
+        GeometryReader { geometry in
+            let count = min(8, max(1, Int(geometry.size.height / 76)))
+            VStack(spacing: 8) {
+                ForEach(0..<count, id: \.self) { index in
+                    HStack(spacing: 8) {
+                        Capsule().frame(width: 20, height: 8)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Capsule().frame(width: index.isMultiple(of: 2) ? 45 : 62, height: 10)
+                            RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
+                                .frame(height: 45)
+                        }
+                    }
+                    .frame(height: 68)
+                }
+            }
+            .padding(.horizontal, 16)
+            .foregroundStyle(.secondary.opacity(0.15))
+            .opacity(visible ? 1 : 0)
+            .modifier(SidebarPulse(active: visible && !reduceMotion))
+        }
+        .clipped()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .task {
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            withAnimation(SidebarMotion.fade(reduceMotion: reduceMotion)) { visible = true }
+        }
+    }
+}
+
+private struct SidebarPulse: ViewModifier {
+    let active: Bool
+    func body(content: Content) -> some View {
+        if active {
+            content.phaseAnimator([false, true]) { view, bright in
+                view.opacity(bright ? 1 : 0.60)
+            } animation: { _ in .easeInOut(duration: 0.95) }
+        } else {
+            content
+        }
+    }
+}
+
 /// Tactile 24×24 refresh button with local hover/press state isolated from the sidebar list.
 private struct SidebarRefreshButton: View {
     let emphasizeWarning: Bool
     let disabled: Bool
+    let refreshing: Bool
     let action: () -> Void
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -127,7 +192,9 @@ private struct SidebarRefreshButton: View {
         }()
 
         Button(action: action) {
-            Image(systemName: "arrow.clockwise")
+            Image(systemName: refreshing ? "hourglass" : "arrow.clockwise")
+                .contentTransition(reduceMotion ? .identity : .opacity)
+                .animation(SidebarMotion.fade(reduceMotion: reduceMotion), value: refreshing)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(emphasizeWarning ? Color.orange : (activeHover ? Color.primary : Color.secondary))
                 .frame(width: 24, height: 22)
@@ -139,7 +206,7 @@ private struct SidebarRefreshButton: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-        .opacity(disabled ? 0.42 : 1)
+        .opacity(disabled && !refreshing ? 0.42 : 1)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.11), value: hovering)
         .onHover { hovering = $0 }
     }
@@ -321,7 +388,9 @@ struct FormulaSidebar: View {
                 item.readOnly || !item.latex.isEmpty || item.numberText != nil || item.image != nil
         }.count : allItems.count
         let selectedID = showingFavorites ? nil : snapshot.selected
-        let selectionIsLoaded = selectedID.map { id in allItems.contains { $0.id == id } } ?? false
+        let selectionIsLoaded = selectedID.map { id in
+            (allItems.indices.contains(id) && allItems[id].id == id) || allItems.contains { $0.id == id }
+        } ?? false
         let selectionIsInResults = isFiltering ? (selectedID.map { id in items.contains { $0.id == id } } ?? false) : selectionIsLoaded
 
         VStack(spacing: 0) {
@@ -431,7 +500,8 @@ struct FormulaSidebar: View {
                     let staleWarning = !isPowerPointDocument && hasStaleNumbers && !snapshot.wordDocumentLoading
                     SidebarRefreshButton(
                         emphasizeWarning: staleWarning,
-                        disabled: !canRefreshWorkspace
+                        disabled: !canRefreshWorkspace,
+                        refreshing: wordListLoading || snapshot.wordDocumentRebinding
                     ) {
                         if isPowerPointDocument {
                             bridge.invoke("nativeRefreshPowerPointPresentation")
@@ -457,7 +527,7 @@ struct FormulaSidebar: View {
             } else if !showingFavorites && !isPowerPointDocument && (!allItems.isEmpty || snapshot.wordDocumentContextMissing) {
                 freshnessBanner(allItems: allItems, hasStaleNumbers: hasStaleNumbers)
             }
-            if !allItems.isEmpty || isFiltering {
+            if !allItems.isEmpty || isFiltering || wordListLoading {
                 searchField(isFiltering: isFiltering)
             }
             if items.isEmpty {
@@ -482,7 +552,7 @@ struct FormulaSidebar: View {
                         } label: {
                             SidebarFormulaRowView(
                                 thumbnailIdentity: ObjectIdentifier(item.thumbnailStore),
-                                item: item,
+                                item: SidebarFormulaPresentation.rowContent(item),
                                 showingFavorites: showingFavorites,
                                 isPowerPointDocument: isPowerPointDocument,
                                 catalogPlaceholder: catalogPlaceholder,
@@ -516,7 +586,10 @@ struct FormulaSidebar: View {
                                 }
                             }
                         }
-                        .listRowBackground(rowSelectionBackground(for: item.id))
+                        .listRowBackground(
+                            rowSelectionBackground(for: item.id)
+                                .animation(SidebarMotion.fade(reduceMotion: reduceMotion), value: isSelected)
+                        )
                         .contextMenu {
                             Button(t(showingFavorites ? "使用此收藏" : item.readOnly ? "查看公式" : "编辑公式")) {
                                 guard !alreadyOpen else { return }
@@ -620,7 +693,7 @@ struct FormulaSidebar: View {
     @ViewBuilder
     private func emptyStateArea(allItems: [SidebarFormula], isFiltering: Bool) -> some View {
         if allItems.isEmpty && wordListLoading {
-            Spacer(minLength: 0)
+            SidebarSkeleton()
         } else {
             VStack(spacing: 0) {
                 Spacer(minLength: 12)
@@ -755,14 +828,20 @@ struct FormulaSidebar: View {
                 fieldShape
                     .strokeBorder(
                         searchFocused ? Color.accentColor.opacity(0.75) : WorkbenchSurface.hairlineBorder(colorScheme),
-                        lineWidth: searchFocused ? 1.0 : 0.6
+                        lineWidth: searchFocused ? 0.75 : 0.6
                     )
                     .allowsHitTesting(false)
             }
-            .shadow(
-                color: searchFocused ? Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.12) : .clear,
-                radius: 3
-            )
+            .overlay {
+                if !searchFocused {
+                    fieldShape.strokeBorder(
+                        LinearGradient(colors: [WorkbenchSurface.topSpecular(colorScheme), .clear],
+                                       startPoint: .top, endPoint: .center),
+                        lineWidth: 0.5
+                    )
+                    .allowsHitTesting(false)
+                }
+            }
 
             if colorScheme == .dark {
                 let isSoft = thumbnailSurface == .soft
@@ -1024,6 +1103,7 @@ struct FormulaSidebar: View {
             .padding(.horizontal, 14).padding(.bottom, 8)
         } else if pendingCount > 0 {
             Text(label("部分编号待载入（\(pendingCount) 项）；当前可继续编辑。", "\(pendingCount) equation numbers pending; editing stays available."))
+                .monospacedDigit()
                 .font(.caption2).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 14).padding(.bottom, 6)
@@ -1200,46 +1280,25 @@ private struct SidebarFormulaRowView: View, Equatable {
                         }
                     }
                     SidebarThumbnailObserver(store: item.thumbnailStore) {
+                        let placeholder = item.numberStatus == "catalogue"
+                            ? label("打开公式", "Open equation")
+                            : t(item.readOnly || !wordSessionActive ? "未能预览" : "正在生成预览")
                         if let imageDataURI = item.image, let cacheKey = item.resolvedImageCacheKey {
                             FormulaThumbnailAsyncView(
                                 dataURI: imageDataURI,
                                 cacheKey: cacheKey,
                                 latex: item.latex,
-                                placeholderText: item.numberStatus == "catalogue"
-                                    ? label("打开公式", "Open equation")
-                                    : t(item.readOnly || !wordSessionActive ? "未能预览" : "正在生成预览"),
+                                placeholderText: placeholder,
                                 colorScheme: colorScheme,
                                 surfacePreference: thumbnailSurface,
                                 selected: selected,
                                 reduceMotion: reduceMotion
                             )
+                            // A row id alone can be recycled by another document.
+                            .id(thumbnailIdentity)
                         } else {
-                            let fallbackShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
-                            HStack(spacing: 6) {
-                                Image(systemName: "function")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(.tertiary)
-                                if item.latex.isEmpty {
-                                    Text(item.numberStatus == "catalogue"
-                                        ? label("打开公式", "Open equation")
-                                        : t(item.readOnly || !wordSessionActive ? "未能预览" : "正在生成预览"))
-                                        .font(.caption)
-                                        .lineLimit(1)
-                                } else {
-                                    Text(item.latex)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .lineLimit(2)
-                                        .truncationMode(.tail)
-                                }
-                            }
-                            .padding(.horizontal, 8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .frame(height: 45)
-                            .foregroundStyle(.secondary)
-                            .background(WorkbenchSurface.recessedFill(colorScheme), in: fallbackShape)
-                            .overlay {
-                                fallbackShape.strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
-                            }
+                            SidebarThumbnailPlaceholder(latex: item.latex, title: placeholder,
+                                                        loading: item.imageDeferred && !item.needsRefresh)
                         }
                     }
                 }
@@ -1248,6 +1307,45 @@ private struct SidebarFormulaRowView: View, Equatable {
         .padding(.vertical, 2)
         .frame(maxWidth: .infinity, minHeight: showingFavorites ? 52 : 68, alignment: .leading)
         .contentShape(Rectangle())
+    }
+}
+
+private struct SidebarThumbnailPlaceholder: View {
+    let latex: String
+    let title: String
+    let loading: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
+        HStack(spacing: 6) {
+            Image(systemName: "function")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.tertiary)
+            if !latex.isEmpty {
+                Text(latex)
+                    .font(.system(size: 11, design: .monospaced))
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+            } else if loading {
+                Capsule()
+                    .fill(.secondary.opacity(0.16))
+                    .frame(maxWidth: 88, maxHeight: 8)
+                    .modifier(SidebarPulse(active: !reduceMotion))
+                    .accessibilityHidden(true)
+            } else {
+                Text(title).font(.caption).lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: 45)
+        .foregroundStyle(.secondary)
+        .background(WorkbenchSurface.recessedFill(colorScheme), in: shape)
+        .overlay {
+            shape.strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
+        }
     }
 }
 
@@ -1282,6 +1380,24 @@ enum SidebarProgressSmoother {
     }
 }
 
+private struct SidebarProgressSheen: View {
+    @State private var phase: CGFloat = -0.7
+
+    var body: some View {
+        GeometryReader { geometry in
+            LinearGradient(colors: [.clear, Color.white.opacity(0.36), .clear],
+                           startPoint: .leading, endPoint: .trailing)
+                .frame(width: max(24, geometry.size.width * 0.28))
+                .offset(x: phase * geometry.size.width)
+        }
+        .onAppear {
+            withAnimation(.linear(duration: 1.35).repeatForever(autoreverses: false)) {
+                phase = 1.1
+            }
+        }
+    }
+}
+
 private struct SidebarLoadProgressBanner: View {
     let title: String
     let availableCount: Int
@@ -1291,7 +1407,10 @@ private struct SidebarLoadProgressBanner: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var displayedProgress: Double = 0
-    @State private var shimmerPhase: CGFloat = -0.4
+    private struct Progress: Equatable {
+        let available, total: Int
+        let complete, reduceMotion: Bool
+    }
 
     private var countText: String { "\(availableCount) / \(totalCount)" }
 
@@ -1304,7 +1423,7 @@ private struct SidebarLoadProgressBanner: View {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(.green)
-                            .transition(.scale(scale: 0.72).combined(with: .opacity))
+                            .transition(reduceMotion ? .identity : .scale(scale: 0.90).combined(with: .opacity))
                     } else {
                         Circle().strokeBorder(.quaternary, lineWidth: 2)
                         Circle()
@@ -1322,6 +1441,7 @@ private struct SidebarLoadProgressBanner: View {
                 Text(title)
                     .lineLimit(1)
                     .contentTransition(reduceMotion ? .identity : .opacity)
+                    .animation(SidebarMotion.fade(reduceMotion: reduceMotion), value: title)
                 Spacer(minLength: 3)
                 if totalCount > 0 {
                     Text(countText)
@@ -1336,30 +1456,17 @@ private struct SidebarLoadProgressBanner: View {
             .padding(.horizontal, 8)
             .frame(height: 24)
 
-            GeometryReader { geo in
-                let fillWidth = max(complete ? geo.size.width : 4, geo.size.width * CGFloat(displayedProgress))
-                ZStack(alignment: .leading) {
-                    Capsule(style: .continuous)
-                        .fill(Color.primary.opacity(0.06))
-                    Capsule(style: .continuous)
-                        .fill(complete ? Color.green.opacity(0.85) : Color.accentColor.opacity(0.85))
-                        .frame(width: min(geo.size.width, fillWidth))
-                        .overlay {
-                            if !complete && !reduceMotion {
-                                LinearGradient(
-                                    colors: [.clear, Color.white.opacity(0.45), .clear],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                                .frame(width: max(24, geo.size.width * 0.28))
-                                .offset(x: shimmerPhase * geo.size.width)
-                            }
-                        }
-                        .clipShape(Capsule(style: .continuous))
-                }
-                .animation(reduceMotion ? nil : .interpolatingSpring(stiffness: 160, damping: 24), value: displayedProgress)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: complete)
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.06))
+                Capsule()
+                    .fill(complete ? Color.green.opacity(0.85) : Color.accentColor.opacity(0.85))
+                    .overlay {
+                        if !complete && !reduceMotion { SidebarProgressSheen() }
+                    }
+                    .clipShape(Capsule())
+                    .scaleEffect(x: complete ? 1 : max(0.025, displayedProgress), anchor: .leading)
             }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: complete)
             .frame(height: 2.5)
             .padding(.horizontal, 7)
             .padding(.bottom, 4)
@@ -1370,34 +1477,22 @@ private struct SidebarLoadProgressBanner: View {
         }
         .padding(.horizontal, 14)
         .padding(.bottom, 8)
-        .onAppear {
-            syncProgress(immediate: true)
-            startShimmerIfNeeded()
-        }
-        .onChange(of: availableCount) { _, _ in syncProgress(immediate: false) }
-        .onChange(of: totalCount) { _, _ in syncProgress(immediate: false) }
-        .onChange(of: complete) { _, _ in syncProgress(immediate: false) }
-        .task(id: complete) {
-            guard !complete else { return }
+        .task(id: Progress(available: availableCount, total: totalCount, complete: complete, reduceMotion: reduceMotion)) {
+            // Restart with the latest counts. A refresh can reuse a completed
+            // banner, so the previous 100% must not become the new baseline.
+            syncProgress(immediate: displayedProgress == 0 || (!complete && displayedProgress == 1))
+            guard !complete && !reduceMotion else { return }
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(160))
-                guard !Task.isCancelled else { break }
+                do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
                 let next = SidebarProgressSmoother.nextDisplayed(
                     current: displayedProgress,
                     availableCount: availableCount,
                     totalCount: totalCount,
-                    complete: complete,
+                    complete: false,
                     tickDelta: 0.12
                 )
-                if next > displayedProgress + 0.0005 {
-                    if reduceMotion {
-                        displayedProgress = next
-                    } else {
-                        withAnimation(.easeOut(duration: 0.22)) {
-                            displayedProgress = next
-                        }
-                    }
-                }
+                guard next > displayedProgress + 0.0005 else { return }
+                withAnimation(.easeOut(duration: 0.22)) { displayedProgress = next }
             }
         }
         .accessibilityElement(children: .ignore)
@@ -1421,14 +1516,6 @@ private struct SidebarLoadProgressBanner: View {
             }
         }
     }
-
-    private func startShimmerIfNeeded() {
-        guard !complete && !reduceMotion else { return }
-        shimmerPhase = -0.5
-        withAnimation(.linear(duration: 1.35).repeatForever(autoreverses: false)) {
-            shimmerPhase = 1.2
-        }
-    }
 }
 
 /// Renders a cached formula thumbnail immediately without main-thread lock contention.
@@ -1443,18 +1530,23 @@ struct FormulaThumbnailAsyncView: View {
     let selected: Bool
     let reduceMotion: Bool
 
-    @State private var decodedThumbnail: FormulaThumbnail?
-    @State private var decodedKey: NSString?
+    private struct Frame {
+        let key: NSString
+        let thumbnail: FormulaThumbnail
+    }
+    @State private var decoded: Frame?
     @State private var invalidKey: NSString?
     @State private var visible = false
     @Environment(\.locale) private var locale
     @State private var hovering = false
 
-    private var activeThumbnail: FormulaThumbnail? {
-        if let hit = FormulaImageCache.shared.cachedThumbnail(for: dataURI, cacheKey: cacheKey) {
-            return hit
-        }
-        return decodedKey == cacheKey ? decodedThumbnail : nil
+    private var activeFrame: Frame? {
+        guard invalidKey != cacheKey else { return nil }
+        // Hold the visible row's previous image until its replacement decodes.
+        // A different document or formula gets a new view identity above.
+        if let decoded { return decoded }
+        return FormulaImageCache.shared.cachedThumbnail(for: dataURI, cacheKey: cacheKey)
+            .map { Frame(key: cacheKey, thumbnail: $0) }
     }
 
     private func cardFill(for backdrop: FormulaThumbnailCardBackdrop) -> Color {
@@ -1500,8 +1592,9 @@ struct FormulaThumbnailAsyncView: View {
     }
 
     var body: some View {
-        Group {
-            if let thumbnail = activeThumbnail {
+        ZStack {
+            if let frame = activeFrame {
+                let thumbnail = frame.thumbnail
                 let style = cardStyle(for: thumbnail)
                 let cardShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
                 Group {
@@ -1531,35 +1624,18 @@ struct FormulaThumbnailAsyncView: View {
                 }
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
                 .onHover { hovering = $0 }
-                .transition(.opacity)
+                .opacity(frame.key == cacheKey ? 1 : 0.80)
+                .id(frame.key)
+                .transition(reduceMotion ? .identity : .opacity)
                 .accessibilityHidden(true)
             } else {
-                let fallbackShape = RoundedRectangle(cornerRadius: WorkbenchMetrics.cornerRadius, style: .continuous)
-                HStack(spacing: 6) {
-                    Image(systemName: "function")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.tertiary)
-                    if latex.isEmpty {
-                        Text(invalidKey == cacheKey
-                             ? (locale.identifier.hasPrefix("zh") ? "未能预览" : "Preview unavailable")
-                             : placeholderText)
-                            .font(.caption)
-                            .lineLimit(1)
-                    } else {
-                        Text(latex)
-                            .font(.system(size: 11, design: .monospaced))
-                            .lineLimit(2)
-                            .truncationMode(.tail)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: 45)
-                .foregroundStyle(.secondary)
-                .background(WorkbenchSurface.recessedFill(colorScheme), in: fallbackShape)
-                .overlay {
-                    fallbackShape.strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.5)
-                }
+                let failed = invalidKey == cacheKey
+                SidebarThumbnailPlaceholder(
+                    latex: latex,
+                    title: failed ? (locale.identifier.hasPrefix("zh") ? "未能预览" : "Preview unavailable") : placeholderText,
+                    loading: !failed
+                )
+                .transition(reduceMotion ? .identity : .opacity)
             }
         }
         .background {
@@ -1567,25 +1643,21 @@ struct FormulaThumbnailAsyncView: View {
                 visible = true
             } onHidden: {
                 visible = false
-                decodedThumbnail = nil
-                decodedKey = nil
+                decoded = nil
             }
         }
         .task(id: visible ? cacheKey : nil) {
-            guard visible, decodedKey != cacheKey, invalidKey != cacheKey else { return }
+            guard visible, decoded?.key != cacheKey, invalidKey != cacheKey else { return }
             let result = await FormulaImageCache.shared.visibleThumbnail(for: dataURI, key: cacheKey as String)
             guard !Task.isCancelled, visible else { return }
             switch result {
             case .cancelled, .busy: break
-            case .invalid: invalidKey = cacheKey
+            case .invalid:
+                decoded = nil
+                invalidKey = cacheKey
             case .ready(let ready):
-                decodedKey = cacheKey
-                if reduceMotion {
-                    decodedThumbnail = ready
-                } else {
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        decodedThumbnail = ready
-                    }
+                withAnimation(SidebarMotion.fade(reduceMotion: reduceMotion)) {
+                    decoded = Frame(key: cacheKey, thumbnail: ready)
                 }
             }
         }

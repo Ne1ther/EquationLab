@@ -207,6 +207,26 @@ test('a cold saved directory, idle verification and early target save use one fu
  await assert.rejects(call('wordSessionRead',{ticket,verifyOnly:true}),/expired/);
 });
 
+test('first cross-row editor preview reuses the verified directory without reopening its ZIP',async t=>{
+ const call=localService(t),input=body(25),archive=await JSZip.loadAsync(bytes);
+ archive.file('word/change.xml','<change reason="preview"/>',{createFolders:false});
+ input.document.ooxml=await archive.generateAsync({type:'base64',compression:'DEFLATE'});
+ const {ticket}=await nativeSessionOperation('native-open',input);
+ t.after(()=>close(ticket));
+ const first=await call('wordSessionRead',{ticket});
+ assert.equal(first.savedCatalogue,true);
+ const {document}=await call('wordSessionDocument',{ticket});
+ const {path,documentIdentity,documentSnapshot}=document,index=1,object=document.objects[index];
+ await call('wordSessionObject',{ticket,index,documentIdentity,documentSnapshot,nativeSha256:object.nativeSha256});
+ const before=documentSnapshotCacheStats(),load=t.mock.method(JSZip,'loadAsync');
+ const preview=()=>call('editPreview',{previewOnly:true,input:path,index,mode:'characters',replacements:{}});
+ assert.equal((await preview()).nativeSha256,object.nativeSha256);
+ assert.equal(load.mock.callCount(),0);
+ assert.equal(documentSnapshotCacheStats().misses,before.misses);
+ await writeFile(path,'changed');
+ await assert.rejects(preview(),/已变化/);
+});
+
 test('staging verifies the projection separately and rejects a changed DOCX even on direct completion',async t=>{
  const call=localService(t),input=body(0),archive=await JSZip.loadAsync(bytes);
  archive.file('word/change.xml','<change/>',{createFolders:false});

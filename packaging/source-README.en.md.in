@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.6"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.7"><img src="https://img.shields.io/github/v/release/Ne1ther/EquationLab?label=Release&style=flat-square&color=2d6cdf" alt="Latest Release"></a>
   <a href="https://ne1ther.github.io/EquationLab/"><img src="https://img.shields.io/badge/Website-ne1ther.github.io-0f766e?style=flat-square" alt="Product Website"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-2f3437?style=flat-square" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Office-Word%20%2B%20Optional%20PowerPoint-1f6feb?style=flat-square" alt="Word and optional PowerPoint for Mac">
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.6/Equation-Lab-0.9.6.pkg"><strong>⬇ Download v0.9.6 Installer (build 133)</strong></a>
+  <a href="https://github.com/Ne1ther/EquationLab/releases/download/v0.9.7/Equation-Lab-0.9.7.pkg"><strong>⬇ Download v0.9.7 Installer (build 134)</strong></a>
   &nbsp;·&nbsp;
   <a href="https://ne1ther.github.io/EquationLab/"><strong>🌐 Website</strong></a>
   &nbsp;·&nbsp;
@@ -47,7 +47,7 @@
 > Requires **an Apple Silicon Mac with macOS 14 or later**. The installer includes the app, Word plugin, open-source fonts and runtime. You can use it without MathType. Office integration requires the corresponding desktop app for Mac. Enable the optional PowerPoint plugin under Office Plugins.
 
 > [!TIP]
-> **v0.9.6** adds bidirectional Word OMML ↔ MathType batch conversion, TeX/Markdown ↔ DOCX manuscript migration, opt-in local-first formula screenshot OCR, and bounded parallel rendering for large documents (1.95× overall speedup). [Release notes](docs/releases.md)
+> **v0.9.7** focuses on end-to-end smoothness: adds preview-to-save warm caching, preserved undo history with raw-byte Undo Last Update, `⌘S` keep-editing live updates, and opt-in auto-sync—while slashing sidebar refresh and foreground GPU/WindowServer overhead so macOS system animations stay fluid on high-refresh 5K displays. [Release notes](docs/releases.md)
 
 ---
 
@@ -122,7 +122,7 @@ Only the rendering subprocess loads fonts from `~/Library/Application Support/Eq
 ## Quick start
 
 1. Save your open documents and quit both **Word** and **Equation Lab**.
-2. Download `Equation-Lab-0.9.6.pkg` from [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.6) (verify against `SHA256SUMS.txt`) and run the installer. If you only need CLI/MCP automation without the desktop UI, standalone native and portable headless tarballs are published on the same release page.
+2. Download `Equation-Lab-0.9.7.pkg` from [GitHub Releases](https://github.com/Ne1ther/EquationLab/releases/tag/v0.9.7) (verify against `SHA256SUMS.txt`) and run the installer. If you only need CLI/MCP automation without the desktop UI, standalone native and portable headless tarballs are published on the same release page.
 3. Open **Equation Lab** first, grant Office folder access if prompted, and run **Install / Update Word plugin**.
 4. Reopen **Word** to use the **Equation Lab** ribbon at the top, or double-click an existing MathType equation. To also enable **PowerPoint**, open the **Office Plugins** panel in the top-right toolbar and review its permissions and risks first (see [Install &amp; Troubleshooting](docs/install.md)).
 
@@ -137,15 +137,15 @@ The desktop app includes the `equationlab` CLI and a `stdio` MCP server. With th
 
 - **Desktop installation.** Choose **AI → Set Up Integrations…** to install `~/.local/bin/equationlab`, sync the shared Skill in `~/.agents/skills/equation-lab` or copy the MCP configuration.
 - **Standalone downloads.** Both archives require Node.js 20 or later.
-  - [⬇ macOS Apple Silicon native headless tarball (with native rendering &amp; 6-format export)](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.6/equation-lab-headless-0.9.6-darwin-arm64.tar.gz)
-  - [⬇ Cross-platform portable headless tarball (Linux / Windows / CI inspection &amp; batch edits)](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.6/equation-lab-headless-0.9.6-portable.tar.gz)
+  - [⬇ macOS Apple Silicon native headless tarball (with native rendering &amp; 6-format export)](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.7/equation-lab-headless-0.9.7-darwin-arm64.tar.gz)
+  - [⬇ Cross-platform portable headless tarball (Linux / Windows / CI inspection &amp; batch edits)](https://github.com/Ne1ther/EquationLab/releases/download/v0.9.7/equation-lab-headless-0.9.7-portable.tar.gz)
 
 ```sh
 # Standalone setup on an Apple Silicon Mac. Skip this step if you installed the CLI in the app.
-mkdir -p ~/.local/share/equationlab-0.9.6
-curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.6/equation-lab-headless-0.9.6-darwin-arm64.tar.gz \
-  | tar -xz --strip-components=1 -C ~/.local/share/equationlab-0.9.6
-export PATH="$HOME/.local/share/equationlab-0.9.6/bin:$PATH"
+mkdir -p ~/.local/share/equationlab-0.9.7
+curl -fsSL https://github.com/Ne1ther/EquationLab/releases/download/v0.9.7/equation-lab-headless-0.9.7-darwin-arm64.tar.gz \
+  | tar -xz --strip-components=1 -C ~/.local/share/equationlab-0.9.7
+export PATH="$HOME/.local/share/equationlab-0.9.7/bin:$PATH"
 
 # Replace paper.docx with the name of your document. Inspect it and preview the changes.
 equationlab doctor

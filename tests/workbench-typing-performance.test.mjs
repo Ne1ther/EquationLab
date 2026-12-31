@@ -734,3 +734,21 @@ test('PowerPoint workspace thumbnails yield during active typing and resume afte
  assert.equal(thumbCalls.length, 1);
  assert.ok(thumbCalls[0].payload.indices.includes(0) && thumbCalls[0].payload.indices.includes(1));
 });
+
+test('Workbench frames coalesce, survive backgrounding and ignore a late animation callback',()=>{
+ const timers=new Map(),frames=[],document={hidden:false};let published=0;
+ const context=vm.createContext({document,workbenchScheduled:false,
+  setTimeout(fn){timers.set(fn,fn);return fn;},clearTimeout(fn){timers.delete(fn);},
+  window:{workbenchAction:true,requestAnimationFrame(fn){frames.push(fn);return frames.length;}},
+  publishWorkbenchState(){published++;}
+ });
+ vm.runInContext(appSource.slice(appSource.indexOf('function requestWorkbenchSync()'),appSource.indexOf('function workbenchFields(')),context);
+ for(let i=0;i<20;i++)context.requestWorkbenchSync();
+ assert.equal(frames.length,1);assert.equal(timers.size,1);
+ frames[0]();assert.equal(timers.size,0);assert.equal(published,1);
+ context.requestWorkbenchSync();document.hidden=true;
+ [...timers.values()][0]();assert.equal(published,2);
+ context.requestWorkbenchSync();frames[1]();
+ assert.equal(frames.length,2);assert.equal(published,2);
+ [...timers.values()][0]();assert.equal(published,3);
+});

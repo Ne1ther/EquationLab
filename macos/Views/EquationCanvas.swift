@@ -74,6 +74,7 @@ final class EquationWKWebView: WKWebView {
     let lifecycleID = UUID().uuidString
     private var revealRefreshScheduled = false
     private var revealGate = RevealRefreshGate()
+    private var lastCaretActivity: Bool?
 
     func recordLifecycle(_ event: String) {
         EditorLifecycleLog.logger.info("\(event, privacy: .public) editor=\(self.lifecycleID, privacy: .public)")
@@ -81,6 +82,23 @@ final class EquationWKWebView: WKWebView {
 
     func markHidden() {
         revealGate.markHidden()
+        setCaretActivity(false)
+    }
+
+    // A retained WebKit document can keep its DOM focus after the window
+    // resigns key. Stop only the animation, leaving IME and selection intact.
+    func syncCaretActivity(force: Bool = false) {
+        let active = window.map {
+            $0.isKeyWindow && $0.isVisible && !$0.isMiniaturized &&
+                $0.occlusionState.contains(.visible) && NSApp.isActive
+        } ?? false
+        setCaretActivity(active, force: force)
+    }
+
+    private func setCaretActivity(_ active: Bool, force: Bool = false) {
+        guard force || lastCaretActivity != active else { return }
+        lastCaretActivity = active
+        evaluateJavaScript("window.nativeSetEditorActive?.(\(active))", completionHandler: nil)
     }
 
     override func selectAll(_ sender: Any?) {
@@ -101,10 +119,12 @@ final class EquationWKWebView: WKWebView {
         super.viewDidMoveToWindow()
         NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: NSApplication.didResignActiveNotification, object: nil)
 
         guard let window else {
-            revealGate.markHidden()
+            markHidden()
             return
         }
         if !window.isVisible || !window.occlusionState.contains(.visible) {
@@ -112,7 +132,10 @@ final class EquationWKWebView: WKWebView {
         }
         NotificationCenter.default.addObserver(self, selector: #selector(windowWasRevealed(_:)), name: NSWindow.didChangeOcclusionStateNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(windowBecameKey(_:)), name: NSWindow.didBecomeKeyNotification, object: window)
+        NotificationCenter.default.addObserver(self, selector: #selector(editorResignedFocus(_:)), name: NSWindow.didResignKeyNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(applicationBecameActive(_:)), name: NSApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(editorResignedFocus(_:)), name: NSApplication.didResignActiveNotification, object: nil)
+        syncCaretActivity()
     }
 
     deinit { NotificationCenter.default.removeObserver(self) }
@@ -121,6 +144,7 @@ final class EquationWKWebView: WKWebView {
     /// hidden or occluded state, deduplicating back-to-back activation events so
     /// already-visible windows do not flash or reflow needlessly.
     func refreshAfterReveal() {
+        syncCaretActivity()
         if let window, !window.isVisible || !window.occlusionState.contains(.visible) {
             revealGate.markHidden()
             return
@@ -144,8 +168,12 @@ final class EquationWKWebView: WKWebView {
             )
             guard case .refreshSurface(let dispatchResize) = decision else { return }
 
-            self.needsLayout = true
-            self.layoutSubtreeIfNeeded()
+            // A retained surface of the same size only needs a repaint.
+            // Forcing layout on every activation blocks the first frame.
+            if dispatchResize {
+                self.needsLayout = true
+                self.layoutSubtreeIfNeeded()
+            }
             self.setNeedsDisplay(self.bounds)
             self.layer?.setNeedsDisplay()
             let script = dispatchResize
@@ -159,34 +187,45 @@ final class EquationWKWebView: WKWebView {
     @objc private func windowWasRevealed(_ notification: Notification) { refreshAfterReveal() }
     @objc private func windowBecameKey(_ notification: Notification) { refreshAfterReveal() }
     @objc private func applicationBecameActive(_ notification: Notification) { refreshAfterReveal() }
+    @objc private func editorResignedFocus(_ notification: Notification) { setCaretActivity(false) }
 
-    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); syncAppearance() }
+    func prepareSurface(appearance target: NSAppearance?) {
+        appearance = target
+        // Keep WKWebView's opaque drawsBackground default. Use the same
+        // palette before first paint and on subsequent appearance changes.
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: updateSurface(for: target ?? effectiveAppearance),
+            injectionTime: .atDocumentStart, forMainFrameOnly: true
+        ))
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        syncAppearance()
+    }
+
     func syncAppearance(override appearanceOverride: NSAppearance? = nil) {
-        if appearanceOverride == nil, appearance != nil {
-            appearance = nil
-        }
-        let resolved: NSAppearance
-        if let appearanceOverride {
-            resolved = appearanceOverride
-        } else if let app = NSApp, app.appearance == nil {
-            resolved = app.effectiveAppearance
-        } else {
-            resolved = effectiveAppearance
-        }
+        evaluateJavaScript(updateSurface(for: appearanceOverride ?? effectiveAppearance), completionHandler: nil)
+    }
+
+    private func updateSurface(for resolved: NSAppearance) -> String {
         var colors: [String: String] = [:]
         resolved.performAsCurrentDrawingAppearance {
+            // WebKit stores the resolved color, not the dynamic AppKit color.
+            underPageBackgroundColor = NSColor.windowBackgroundColor.usingColorSpace(.sRGB) ?? .windowBackgroundColor
             for (name, color) in [("surface", NSColor.windowBackgroundColor), ("control", .controlBackgroundColor), ("selected", .controlColor), ("label", .labelColor), ("secondary", .secondaryLabelColor), ("separator", .separatorColor)] {
                 guard let rgb = color.usingColorSpace(.sRGB) else { continue }
-                colors["--native-" + name] = "rgba(\(Int(rgb.redComponent * 255)),\(Int(rgb.greenComponent * 255)),\(Int(rgb.blueComponent * 255)),\(rgb.alphaComponent))"
+                let channels = [rgb.redComponent, rgb.greenComponent, rgb.blueComponent].map { Int(($0 * 255).rounded()) }
+                colors["--native-" + name] = "rgba(\(channels[0]),\(channels[1]),\(channels[2]),\(rgb.alphaComponent))"
             }
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: colors), let json = String(data: data, encoding: .utf8) else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: colors), let json = String(data: data, encoding: .utf8) else { return "" }
         let appearance = resolved.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"
-        evaluateJavaScript("""
+        return """
             document.documentElement.dataset.appearance = '\(appearance)';
             for (const [key, value] of Object.entries(\(json))) document.documentElement.style.setProperty(key, value);
             window.syncPreviewBackdropControl?.();
-            """, completionHandler: nil)
+            """
     }
 }
 
@@ -205,9 +244,10 @@ struct EquationWebView: NSViewRepresentable {
         bridge.prewarmEngine()
         let configuration = WKWebViewConfiguration(); configuration.userContentController.add(bridge, name: "native")
         let web = EquationWKWebView(frame: .zero, configuration: configuration)
-        web.appearance = appearance.selection.nsAppearance
+        web.prepareSurface(appearance: appearance.selection.nsAppearance)
         web.recordLifecycle("created")
-        web.navigationDelegate = bridge; web.setValue(false, forKey: "drawsBackground"); bridge.webView = web
+        web.navigationDelegate = bridge
+        bridge.webView = web
         if let root = Bundle.main.resourceURL?.appendingPathComponent("web"), let file = Bundle.main.resourceURL?.appendingPathComponent("web/index.html") {
             web.loadFileURL(file, allowingReadAccessTo: root)
         }

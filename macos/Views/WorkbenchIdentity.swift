@@ -299,8 +299,6 @@ struct OfficeHostStackControl: View, Equatable {
                 }
             }
             .frame(width: 19, height: 19)
-            .shadow(color: (!isExpanded && isPrimary) ? Color.black.opacity(colorScheme == .dark ? 0.35 : 0.14) : .clear,
-                    radius: 2, x: 0, y: 1)
 
             if showDot && hostStatus != .idle {
                 Circle()

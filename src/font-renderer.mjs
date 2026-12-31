@@ -1322,9 +1322,11 @@ export function alignWordPreviewBaseline(rendered,wordLayout){
  return {...rendered,svg,height:nextHeight,depth:rendered.depth+desiredPad};
 }
 
-export async function nativePdf(ole,{forWord=false,wordLayout,thumbnail,compactInline=false}={}){
+export async function nativePdf(ole,{forWord=false,wordLayout,thumbnail,compactInline=false,signal=currentRenderSignal()}={}){
+ signal?.throwIfAborted();
  const generation=syncFontGeneration();
- const {preview:rawRendered,outlines,textGlyphs}=await renderNativeInternal(ole,{compactInline});
+ const {preview:rawRendered,outlines,textGlyphs}=await renderNativeInternal(ole,{compactInline,signal});
+ signal?.throwIfAborted();
  // Apply the imported picture's display scale to the new dimensions, not
  // its old absolute width. Keep the same vector viewport, so both the PDF
  // content and its MediaBox scale before baseline and page fitting.
@@ -1352,16 +1354,18 @@ export async function nativePdf(ole,{forWord=false,wordLayout,thumbnail,compactI
   }catch{} // Invalid optional thumbnail settings still allow a valid PDF.
  }
  const response=raster
-  ?await helperRequest({...request,thumbnail:raster}).catch(()=>helperRequest(request))
+  ?await helperRequest({...request,thumbnail:raster}).catch(()=>{signal?.throwIfAborted();return helperRequest(request);})
   :await helperRequest(request);
+ signal?.throwIfAborted();
  let png;
  if(thumbnail){
   try {
    // Older helpers ignore the extra field and return only the PDF.
    png=response.png&&raster?decodedPng(response,raster.width,raster.height,raster.scale)
-    :await rasterizeOutlines(outlines,rawRendered,thumbnail);
+    :await rasterizeOutlines(outlines,rawRendered,{...thumbnail,signal});
   }catch{} // A failed optional thumbnail never discards a valid PDF.
  }
+ signal?.throwIfAborted();
  checkGeneration(generation);
  const result={pdf:response.pdf,width:Math.max(1,Math.round(width*2540/72)),height:Math.max(1,Math.round(height*2540/72)),...png?{png}:{}};
  if(token&&typeof result.pdf==='string'&&result.pdf.length<=256*1024)paintCache.set(token,{...result},2*result.pdf.length+128);

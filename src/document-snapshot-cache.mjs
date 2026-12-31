@@ -44,30 +44,35 @@ export function encodeWordProjection(document,contentHash){
  // geometry exactly. Both processes use the same bundled Node runtime.
  return serialize({contentHash,document});
 }
-async function readWordProjection(path,contentHash,projectionSha256){
+async function readWordProjection(path){
  const projection=path+'.snapshot';
  await privateFileInfo(projection,'projection');
  // Also reject a link swapped in between lstat and open.
- const bytes=await readDocxFile(projection,privateRead);
- try{
-  if(digest(bytes)!==projectionSha256)throw Error('Word snapshot projection changed while reading');
-  const data=deserialize(bytes);
-  if(data.contentHash!==contentHash)throw Error('Word snapshot projection belongs to another document');
-  // Deserialized Buffer views can alias the wire buffer we wipe below.
-  for(const object of data.document.objects)object.ole=Buffer.from(object.ole);
-  return data.document;
- }finally{bytes.fill(0);}
+ return readDocxFile(projection,privateRead);
+}
+function decodeWordProjection(bytes,contentHash){
+ const data=deserialize(bytes);
+ if(data.contentHash!==contentHash)throw Error('Word snapshot projection belongs to another document');
+ // Deserialized Buffer views can alias the wire buffer wiped after the read.
+ for(const object of data.document.objects)object.ole=Buffer.from(object.ole);
+ return data.document;
 }
 
 // This is an accounting estimate for retained data, not a V8 heap measurement.
 // Includes approximate per-object/array/key overhead and UTF-16 string storage.
 export function estimateSnapshotBytes(value){
  if(value===null||value===undefined)return 0;
- if(Buffer.isBuffer(value))return 64+value.length;
  if(typeof value==='string')return 16+2*value.length;
  if(typeof value==='number'||typeof value==='boolean')return 8;
+ if(Buffer.isBuffer(value))return 64+value.length;
  if(Array.isArray(value))return 32+value.reduce((sum,item)=>sum+8+estimateSnapshotBytes(item),0);
- if(typeof value==='object')return 48+Object.entries(value).reduce((sum,[key,item])=>sum+16+estimateSnapshotBytes(key)+estimateSnapshotBytes(item),0);
+ if(typeof value==='object'){
+  // Count the property and its string key without allocating a [key, value]
+  // array for every field of every character in a long document.
+  let size=48;
+  for(const key in value)if(Object.hasOwn(value,key))size+=32+2*key.length+estimateSnapshotBytes(value[key]);
+  return size;
+ }
  throw Error('Cannot account for snapshot data');
 }
 
@@ -79,8 +84,13 @@ export function createDocumentSnapshotCache({inspect,readTypographyPreset=async(
  const entries=new Map(),files=new Map(),pendingPaths=new Map(),pendingContent=new Map(),previews=new Map(),pendingPreviews=new Map();
  let retainedBytes=0,hits=0,misses=0,previewRetainedBytes=0,previewHits=0,previewMisses=0;
  const touch=(key,entry)=>{entries.delete(key);entries.set(key,entry);};
- const rememberFile=(path,id,key,wordBound)=>{
-  files.delete(path);files.set(path,{id,key,wordBound});
+ const rememberFile=(path,id,key,wordBound,projectionSha256)=>{
+  const previous=files.get(path);
+  if(previous?.id===id&&previous.key===key){
+   projectionSha256??=previous.projectionSha256;
+   wordBound||=previous.wordBound;
+  }
+  files.delete(path);files.set(path,{id,key,wordBound,projectionSha256});
   while(files.size>maxFiles)files.delete(files.keys().next().value);
  };
  const evict=()=>{
@@ -91,7 +101,7 @@ export function createDocumentSnapshotCache({inspect,readTypographyPreset=async(
   if(await fileIdentity(path,wordBound)!==id)throw Error('Document changed while reading');
   return bytes;
  }
- async function parse(bytes,key,{checkpoint,projectionSha256,path,contentHash}){
+ async function parse(bytes,key,{checkpoint,projection,contentHash}){
   let entry=entries.get(key);
   if(entry){hits++;touch(key,entry);return entry.document;}
   let promise=pendingContent.get(key);
@@ -99,7 +109,7 @@ export function createDocumentSnapshotCache({inspect,readTypographyPreset=async(
    misses++;
    promise=(async()=>{
     let document;
-    if(projectionSha256)document=await readWordProjection(path,contentHash,projectionSha256);
+    if(projection)document=decodeWordProjection(projection,contentHash);
     else{
      const inspected=await inspect(bytes,{checkpoint});
      let preset;try{preset=await readTypographyPreset(inspected);}catch{preset=null;}
@@ -116,21 +126,27 @@ export function createDocumentSnapshotCache({inspect,readTypographyPreset=async(
   entry=entries.get(key);if(entry)touch(key,entry);
   return document;
  }
- async function get(path,{checkpoint,binding}={}){
+ async function get(path,{checkpoint,binding,preferWordProjection=false}={}){
+  // Only an editor preview may borrow this stage's previously verified binding.
+  // Ordinary file reads and writes must never pick up a private projection.
+  if(!binding&&preferWordProjection){
+   const known=files.get(path);
+   if(known?.projectionSha256)binding={sourceSha256:known.key,projectionSha256:known.projectionSha256};
+  }
   const expected=binding?.sourceSha256??binding?.savedSha256;
   const check=key=>{
    if(expected!=null&&key!==expected)throw Error('Word 保存目标已变化，请重新打开文档');
   };
   const wordBound=Boolean(binding),id=await fileIdentity(path,wordBound),previous=files.get(path);
   const projectionSha256=expected&&binding?.projectionSha256;
-  const cacheKey=hash=>projectionSha256?JSON.stringify([hash,path,id,projectionSha256]):hash;
+  const cacheKey=hash=>projectionSha256?JSON.stringify([hash,projectionSha256]):hash;
   if(previous?.id===id){
    check(previous.key);
-   const key=cacheKey(previous.key),entry=entries.get(key);
+   const key=cacheKey(previous.key),entry=(!projectionSha256||projectionSha256===previous.projectionSha256)&&entries.get(key);
    if(entry){hits++;touch(key,entry);rememberFile(path,id,previous.key,wordBound);return {document:entry.document,contentHash:previous.key};}
   }
-  // A private read may not follow a file-copy symlink. The shared operation
-  // knows nothing of a caller's expected digest or companion projection.
+  // Private reads may not follow a file-copy symlink. Callers share only
+  // the bytes and calculated digests, never their validation result.
   const inflightKey=JSON.stringify([path,id,wordBound]);
   let pending=pendingPaths.get(inflightKey);
   if(!pending){
@@ -141,11 +157,22 @@ export function createDocumentSnapshotCache({inspect,readTypographyPreset=async(
   try{
    const {bytes,contentHash}=await pending.read;
    check(contentHash);
-   const document=await parse(bytes,cacheKey(contentHash),{checkpoint,path,projectionSha256,contentHash});
+   // Every new path/identity must prove BOTH digests before it can reuse an
+   // already decoded projection. Share the read, never a caller's expectation.
+   if(projectionSha256){
+    pending.projectionRead??=readWordProjection(path).then(data=>{
+     pending.projection=data;
+     return digest(data);
+    });
+    if(await pending.projectionRead!==projectionSha256)throw Error('Word snapshot projection changed while reading');
+   }
+   const document=await parse(bytes,cacheKey(contentHash),{checkpoint,projection:projectionSha256?pending.projection:null,contentHash});
    if(await fileIdentity(path,wordBound)!==id)throw Error('Document changed while inspecting');
-   rememberFile(path,id,contentHash,wordBound);
+   rememberFile(path,id,contentHash,wordBound,projectionSha256);
    return {document,contentHash};
-  }finally{if(!--pending.users)pendingPaths.delete(inflightKey);}
+  }finally{
+   if(!--pending.users){pending.projection?.fill(0);pendingPaths.delete(inflightKey);}
+  }
  }
  function contentKey(hash){
   if(entries.has(hash))return hash;

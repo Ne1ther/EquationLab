@@ -44,6 +44,30 @@ test('a private projection must match both digests, preserves geometry and does 
  await assert.rejects(load(),/已变化/);
 });
 
+test('two stages can share decoded Word data only after independent validation of both files',async t=>{
+ const w=await workspace(t),bytes=Buffer.from('document');
+ const digest=data=>createHash('sha256').update(data).digest('hex'),sourceSha256=digest(bytes);
+ const projection=encodeWordProjection(projectDocumentSnapshot(fixture(Buffer.from('private')),null),sourceSha256);
+ const binding={sourceSha256,projectionSha256:digest(projection)};
+ const cache=createDocumentSnapshotCache({inspect:fixture});
+ await w.write('a',bytes);await w.write('a.snapshot',projection);
+ const first=await cache.get(w.path('a'),{binding}),size=cache.stats().retainedBytes;
+ await w.write('b',bytes);await w.write('b.snapshot','bad projection');
+ await assert.rejects(cache.get(w.path('b'),{binding}),/projection changed/);
+ await w.write('b.snapshot',projection);
+ const next=await cache.get(w.path('b'),{binding});
+ assert.strictEqual(next.document,first.document);
+ assert.equal(cache.stats().retainedBytes,size);
+ assert.equal(cache.stats().entries,1);
+ const preview=()=>cache.get(w.path('b'),{preferWordProjection:true});
+ assert.strictEqual((await preview()).document,first.document);
+ assert.equal((await cache.get(w.path('b'))).document.objects[0].latex,'document');
+ assert.strictEqual((await preview()).document,first.document);
+ await w.write('replacement','changed');await rename(w.path('replacement'),w.path('b'));
+ await assert.rejects(preview(),/已变化/);
+ assert.equal((await cache.get(w.path('b'))).document.objects[0].latex,'changed');
+});
+
 test('a private projection rejects a symlink even when the target matches both digests',async t=>{
  const w=await workspace(t),bytes=Buffer.from('bound document');
  const digest=data=>createHash('sha256').update(data).digest('hex'),sourceSha256=digest(bytes);
@@ -99,6 +123,14 @@ test('a Word-bound DOCX replaced by a symlink between lstat and open fails with 
  finally{mock.mock.restore();syncBuiltinESMExports();}
  assert.equal(cache.stats().files,0);
  assert.equal(cache.stats().entries,0);
+});
+
+test('snapshot accounting counts each own enumerable key once, including UTF-16 keys',()=>{
+ const item=Object.create({inherited:1});
+ Object.defineProperty(item,'hidden',{value:1});
+ item['𝑥']=[Buffer.alloc(16),'α',true];
+ const array=32+3*8+(64+16)+(16+2)+8;
+ assert.equal(estimateSnapshotBytes(item),48+16+(16+4)+array);
 });
 
 test('projection keeps independent metadata and OLE without DOM, ZIP or media',()=>{

@@ -59,6 +59,31 @@ test('eight uncached thumbnails use one full native read and eight lightweight c
  assert.equal(verified,9,'even an entirely cached batch checks its generation at delivery');
 });
 
+test('overlapping and queued file thumbnail batches draw identical native bytes only once',{timeout:5000},async t=>{
+ const {nativeRendererStats}=await import('../src/font-renderer.mjs');
+ const path=join(await workspace(t),'doc.docx');
+ await fs.writeFile(path,await createDocx([{latex:'x_{942}+3'}]));
+ const {sourceSha256}=await desktopRequest({action:'inspect',payload:{path,thumbnails:false}});
+ const allQueued=deferred(),painted=deferred();
+ let count=0;
+ const scheduleThumbnail=async task=>{
+  const position=++count;
+  if(position===3)allQueued.resolve();
+  await allQueued.promise;
+  if(position===3)await painted.promise;
+  try{return await task();}finally{painted.resolve();}
+ };
+ const renders=()=>{const {renderHits,renderMisses}=nativeRendererStats();return renderHits+renderMisses;};
+ const before=renders();
+ const results=await Promise.all(Array.from({length:3},()=>desktopRequest({
+  action:'fileCopyThumbnails',payload:{path,sourceSha256,indices:[0,0]}
+ },{scheduleThumbnail})));
+ assert.equal(renders()-before,1);
+ assert.equal(results[0].images.length,1);
+ assert.match(results[0].images[0].image,/^data:image\/png;base64,/);
+ assert.deepEqual(results[0],results[1]);assert.deepEqual(results[0],results[2]);
+});
+
 test('stored previews coalesce across verified paths, isolate buffers, and retry failed extractions',{timeout:5000},async t=>{
  const dir=await workspace(t),a=join(dir,'a'),b=join(dir,'b');
  await Promise.all([fs.writeFile(a,'same'),fs.writeFile(b,'same')]);

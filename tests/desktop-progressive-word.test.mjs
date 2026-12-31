@@ -195,6 +195,17 @@ function thumbnailVisibilityTest(reply) {
  return {show,source,requests,showBatch:items=>context.window.nativeWordThumbnailVisibility(JSON.stringify(items))};
 }
 
+test('One native visibility frame queues one deduplicated batch without another frame delay',async()=>{
+ const batches=[];
+ const e=thumbnailVisibilityTest(async indices=>{batches.push(indices);});
+ const row=(index,visible=true)=>({index,visible,path:e.source.path,documentIdentity:e.source.documentIdentity});
+ e.showBatch([row(7),row(8),row(8),row(9),row(7,false)]);
+ assert.deepEqual(batches,[[8,9]]);
+ await settle();
+ assert.equal(e.source.objects[8].image,'image-8');
+ assert.equal(e.source.objects[7].image,undefined);
+});
+
 test('A source reopened at the same path ignores stale visibility events and delayed images',async()=>{
  const makeSource=generation=>({
   path:'copy.docx',sourceSha256:String(generation).repeat(64),fileCopyGeneration:generation,

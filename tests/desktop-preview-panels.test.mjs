@@ -108,6 +108,30 @@ globalThis.ready = (async () => {
     await swap(contrast('<rect x="5" y="5" width="30" height="20" fill="' + color + '"/>' + additional));
     readout.contrast.push(getComputedStyle(paper).backgroundColor);
   }
+  // The fixture has no window. Simulate foreground visibility for the
+  // transition, without changing the system's accessibility setting.
+  Object.defineProperty(document,'hidden',{value:false,configurable:true});
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const previous = svg(80,33), next = svg(98,24);
+  let decodes = 0;
+  const preview = decodedPreviewSwap(image, () => {}, () => {
+    const candidate = new Image(), decode = candidate.decode.bind(candidate);
+    candidate.decode = () => { decodes++; return decode(); };
+    return candidate;
+  });
+  for (let index=0;index<12;index++) await preview(index%2 ? next : previous);
+  const layer = paper.querySelector('.preview-outgoing');
+  readout.transition = {
+    decodes, reduce, current: image.src === next,
+    count: paper.querySelectorAll('.preview-outgoing').length,
+    outgoing: layer && [layer.getAttribute('aria-hidden'),getComputedStyle(layer).position,
+      getComputedStyle(layer).animationDuration, getComputedStyle(image).animationName]
+  };
+  const original = window.matchMedia;
+  window.matchMedia = () => ({matches:true});
+  await preview(previous);
+  readout.reduced = [paper.querySelectorAll('.preview-outgoing').length, image.src === previous];
+  window.matchMedia = original;
 })();
 globalThis.readout = () => readout;
 </script>`;
@@ -126,6 +150,11 @@ globalThis.readout = () => readout;
   assert.ok(result.zooms.every(sample => sample.startsVisible && sample.endVisible));
   assert.deepEqual(restored, normal);
   assert.deepEqual(result.small,[80,160]);
+  assert.equal(result.transition.decodes,2);
+  assert.equal(result.transition.current,true);
+  assert.equal(result.transition.count,result.transition.reduce?0:1);
+  if(!result.transition.reduce)assert.deepEqual(result.transition.outgoing,['true','absolute','0.18s','preview-enter']);
+  assert.deepEqual(result.reduced,[0,true]);
   assert.deepEqual(result.contrast,['rgb(37, 39, 42)','rgb(255, 255, 255)','rgb(119, 119, 119)']);
   assert.deepEqual(result.appearances, {
     light:{paper:'rgb(255, 255, 255)', editSurface:'rgb(255, 255, 255)', editInk:'rgb(32, 33, 36)'},

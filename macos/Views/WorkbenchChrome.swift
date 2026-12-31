@@ -61,7 +61,6 @@ enum WorkbenchSurface {
 struct WorkbenchCardSurface: ViewModifier {
     var cornerRadius: CGFloat = WorkbenchMetrics.cardCornerRadius
     var elevated = false
-    var shadow = false
     @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
@@ -73,7 +72,10 @@ struct WorkbenchCardSurface: ViewModifier {
             )
             .overlay {
                 shape
-                    .strokeBorder(WorkbenchSurface.hairlineBorder(colorScheme), lineWidth: 0.6)
+                    .strokeBorder(
+                        elevated ? WorkbenchSurface.strongBorder(colorScheme) : WorkbenchSurface.hairlineBorder(colorScheme),
+                        lineWidth: elevated ? 0.75 : 0.6
+                    )
                     .allowsHitTesting(false)
             }
             .overlay {
@@ -88,11 +90,6 @@ struct WorkbenchCardSurface: ViewModifier {
                     )
                     .allowsHitTesting(false)
             }
-            .shadow(
-                color: shadow ? WorkbenchSurface.cardShadow(colorScheme) : .clear,
-                radius: elevated ? 3 : 2,
-                y: 1
-            )
     }
 }
 
@@ -212,7 +209,6 @@ struct WorkbenchEmptyStateCard<Actions: View>: View {
                     .foregroundStyle(tint)
             }
             .frame(width: tileSize, height: tileSize)
-            .shadow(color: WorkbenchSurface.cardShadow(colorScheme), radius: 2.5, y: 1)
             .accessibilityHidden(true)
 
             VStack(spacing: 4) {
@@ -358,13 +354,6 @@ struct WorkbenchButtonStyle: ButtonStyle {
                         )
                     }
                 }
-                .shadow(
-                    color: (style.surface || (style.selected && style.filledSelection)) && enabled && !configuration.isPressed
-                        ? WorkbenchSurface.cardShadow(colorScheme)
-                        : .clear,
-                    radius: style.selected && style.filledSelection ? 2.5 : 1.5,
-                    y: 0.75
-                )
                 .contentShape(shape)
                 .scaleEffect(enabled && configuration.isPressed && !reduceMotion ? 0.972 : 1)
                 .opacity(enabled ? 1 : 0.42)
@@ -380,7 +369,7 @@ struct WorkbenchFooter: ViewModifier {
     func body(content: Content) -> some View {
         content
             .frame(height: WorkbenchMetrics.footerHeight)
-            .background(.bar)
+            .background(Color(nsColor: .windowBackgroundColor))
             .overlay(alignment: .top) {
                 Rectangle()
                     .fill(WorkbenchSurface.subtleSeparator(colorScheme))
@@ -450,11 +439,6 @@ struct WorkbenchMenuSurface: ViewModifier {
                     )
                 }
             }
-            .shadow(
-                color: !borderless && enabled ? WorkbenchSurface.cardShadow(colorScheme) : .clear,
-                radius: 1.5,
-                y: 0.75
-            )
             .opacity(enabled ? 1 : 0.45)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.11), value: hovering)
             .onHover { hovering = $0 }
@@ -528,10 +512,9 @@ private struct WorkbenchConfirmationFlash: ViewModifier {
 extension View {
     func workbenchCard(
         cornerRadius: CGFloat = WorkbenchMetrics.cardCornerRadius,
-        elevated: Bool = false,
-        shadow: Bool = false
+        elevated: Bool = false
     ) -> some View {
-        modifier(WorkbenchCardSurface(cornerRadius: cornerRadius, elevated: elevated, shadow: shadow))
+        modifier(WorkbenchCardSurface(cornerRadius: cornerRadius, elevated: elevated))
     }
 
     func workbenchOneShotSheen(

@@ -27,6 +27,7 @@ final class FormulaThumbnailVisibilityView: NSView {
             if !enabled {
                 release()
                 stopObserving()
+                stopObservingWindow()
             }
         }
     }
@@ -35,6 +36,8 @@ final class FormulaThumbnailVisibilityView: NSView {
     var onHidden: (() -> Void)?
     private weak var clip: NSClipView?
     private var observation: NSObjectProtocol?
+    private weak var observedWindow: NSWindow?
+    private var windowObservation: NSObjectProtocol?
     private var scheduled = false
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -50,6 +53,7 @@ final class FormulaThumbnailVisibilityView: NSView {
             self.scheduled = false
             guard self.enabled else { return }
             self.observeClip()
+            self.observeWindow()
             self.checkVisibility()
         }
     }
@@ -65,8 +69,24 @@ final class FormulaThumbnailVisibilityView: NSView {
         clip = current
         if let current {
             current.postsBoundsChangedNotifications = true
-            observation = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: current, queue: .main) { [weak self] _ in self?.checkVisibility() }
+            // Momentum scrolling can emit several notifications in one layout.
+            observation = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: current, queue: .main) { [weak self] _ in self?.scheduleCheck() }
         }
+    }
+    private func stopObservingWindow() {
+        if let windowObservation { NotificationCenter.default.removeObserver(windowObservation) }
+        windowObservation = nil
+        observedWindow = nil
+    }
+    private func observeWindow() {
+        guard observedWindow !== window else { return }
+        stopObservingWindow()
+        guard let window else { return }
+        observedWindow = window
+        // A retained window can reappear without a new List layout.
+        windowObservation = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+        ) { [weak self] _ in self?.scheduleCheck() }
     }
     private func checkVisibility() {
         guard enabled, window?.isVisible == true, !isHiddenOrHasHiddenAncestor,
@@ -76,5 +96,8 @@ final class FormulaThumbnailVisibilityView: NSView {
         onVisible?()
     }
     func release() { if requested { requested = false; onHidden?() } }
-    deinit { if let observation { NotificationCenter.default.removeObserver(observation) } }
+    deinit {
+        if let observation { NotificationCenter.default.removeObserver(observation) }
+        if let windowObservation { NotificationCenter.default.removeObserver(windowObservation) }
+    }
 }

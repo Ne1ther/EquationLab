@@ -197,6 +197,19 @@ enum WordDocumentReadState: String, Decodable, Equatable {
     case loading, failed, empty
 }
 
+enum WordSyncState: String, Decodable, Equatable {
+    case idle, syncing, synced, paused
+
+    func label(automatic: Bool) -> String? {
+        switch self {
+        case .idle: nil
+        case .syncing: automatic ? "自动同步中…" : "同步中…"
+        case .synced: "已同步"
+        case .paused: "同步已暂停"
+        }
+    }
+}
+
 struct DraftRecoveryState: Decodable, Equatable {
     var available = false
     var restored: Bool? = nil
@@ -232,7 +245,7 @@ struct SidebarFormula: Identifiable, Decodable, Equatable {
     var detail: String = ""
     var detailEnglish: String? = nil
     var latex: String = ""
-    private(set) var thumbnailStore: SidebarThumbnailStore
+    fileprivate(set) var thumbnailStore: SidebarThumbnailStore
     var image: String? {
         get { thumbnailStore.asset.image }
         set { thumbnailStore = SidebarThumbnailStore(newValue, deferred: imageDeferred) }
@@ -249,12 +262,20 @@ struct SidebarFormula: Identifiable, Decodable, Equatable {
     var revealToken: String? = nil
     private var imageCacheKey: NSString? { thumbnailStore.asset.key }
 
-    private enum CodingKeys: String, CodingKey {
-        case id, title, label, detail, detailEnglish, latex, image, imageDeferred, needsRefresh, readOnly, position, numberText, numberStatus, slideIndex, slideOrdinal, slideEquationCount, revealToken
+    fileprivate enum CodingKeys: String, CodingKey {
+        case id, title, label, detail, detailEnglish, latex, image, imageDeferred, retainThumbnail, needsRefresh, readOnly, position, numberText, numberStatus, slideIndex, slideOrdinal, slideEquationCount, revealToken
     }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        // Only an upsert checked against a live generation may inherit a bitmap.
+        guard try values.decodeIfPresent(Bool.self, forKey: .retainThumbnail) != true else {
+            throw CocoaError(.coderInvalidValue)
+        }
+        try self.init(values: values)
+    }
+
+    fileprivate init(values: KeyedDecodingContainer<CodingKeys>) throws {
         id = try values.decode(Int.self, forKey: .id)
         title = try values.decodeIfPresent(String.self, forKey: .title)
         label = try values.decodeIfPresent(String.self, forKey: .label) ?? ""
@@ -303,8 +324,9 @@ struct SidebarFormula: Identifiable, Decodable, Equatable {
         return imageCacheKey ?? FormulaImageCache.cacheKey(for: image)
     }
     static func == (lhs: SidebarFormula, rhs: SidebarFormula) -> Bool {
-        lhs.imageCacheKey == rhs.imageCacheKey &&
-        lhs.imageDeferred == rhs.imageDeferred && sameMetadata(lhs, rhs)
+        (lhs.thumbnailStore === rhs.thumbnailStore ||
+            (lhs.imageCacheKey == rhs.imageCacheKey && lhs.imageDeferred == rhs.imageDeferred)) &&
+            sameMetadata(lhs, rhs)
     }
 
     static func sameMetadata(_ lhs: SidebarFormula, _ rhs: SidebarFormula) -> Bool {
@@ -338,13 +360,48 @@ private enum SidebarNumberFreshness: String, Decodable {
     }
 }
 
+// Build the lookup while decoding, before the rows reach SwiftUI. Most
+// documents have contiguous ids and don't need a lookup table at all.
+private struct SidebarReset: Decodable {
+    let rows: [SidebarFormula]
+    let offsets: [Int: Int]
+    let hasStaleNumbers: Bool
+
+    init(from decoder: Decoder) throws {
+        let rows = try decoder.singleValueContainer().decode([SidebarFormula].self)
+        var offsets = [Int: Int]()
+        for (index, row) in rows.enumerated() where row.id != index {
+            guard !(rows.indices.contains(row.id) && rows[row.id].id == row.id),
+                  offsets.updateValue(index, forKey: row.id) == nil else {
+                throw CocoaError(.coderInvalidValue)
+            }
+        }
+        self.rows = rows
+        self.offsets = offsets
+        hasStaleNumbers = rows.contains { $0.numberStatus == "stale" }
+    }
+}
+
+private struct SidebarUpsert: Decodable {
+    let row: SidebarFormula
+    let retainThumbnail: Bool
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: SidebarFormula.CodingKeys.self)
+        retainThumbnail = try values.decodeIfPresent(Bool.self, forKey: .retainThumbnail) ?? false
+        guard !retainThumbnail || !values.contains(.image) else { throw CocoaError(.coderInvalidValue) }
+        row = try SidebarFormula(values: values)
+    }
+}
+
 private struct SidebarDelta: Decodable {
     let generation: String
     let baseRevision: Int
     let revision: Int
-    let reset: [SidebarFormula]?
-    let upserts: [SidebarFormula]?
+    let reset: SidebarReset?
+    let upserts: [SidebarUpsert]?
     let numberFreshness: SidebarNumberFreshness?
+    let revealSnapshot: String?
 }
 
 private struct FavoriteDelta: Decodable {
@@ -354,15 +411,47 @@ private struct FavoriteDelta: Decodable {
     let upserts: [SidebarFormula]
 }
 
+// Decode only new values here. In particular, never read the currently
+// displayed stores or publish an @Published asset from a worker queue.
+// Revision checks and the final transaction stay with WorkbenchState.apply.
+struct WorkbenchCollections {
+    fileprivate var values: [String: Any] = [:]
+
+    static func decode(_ payload: [String: Any]) throws -> Self {
+        let encoded = payload["collectionJSON"] as? [String: String]
+        let decoder = JSONDecoder()
+        var result = Self()
+        func read<T: Decodable>(_ key: String, _ type: T.Type) throws {
+            let data: Data
+            if let json = encoded?[key] {
+                data = Data(json.utf8)
+            } else if let raw = payload[key] {
+                data = try JSONSerialization.data(withJSONObject: raw, options: [.fragmentsAllowed])
+            } else { return }
+            result.values[key] = try decoder.decode(type, from: data)
+        }
+        try read("objectsDelta", SidebarDelta.self)
+        try read("objects", [SidebarFormula].self)
+        try read("favorites", [SidebarFormula].self)
+        try read("favoritesDelta", FavoriteDelta.self)
+        try read("templates", [FormulaTemplate].self)
+        try read("categories", [String].self)
+        for key in ["fonts", "sizes", "extraSizes", "spaces", "layout"] {
+            try read(key, [EditorField].self)
+        }
+        return result
+    }
+}
+
 final class FormulaThumbnail {
     let image: NSImage
     let pixelSize: CGSize
     let backdrop: FormulaThumbnailBackdrop
     let inkClassification: FormulaThumbnailInkClassification
 
-    init(image: NSImage) {
+    init(image: NSImage, decodedBitmap: CGImage? = nil) {
         self.image = image
-        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+        guard let cg = decodedBitmap ?? image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             pixelSize = image.size
             backdrop = .light
             inkClassification = .opaque
@@ -442,12 +531,15 @@ final class FormulaImageCache {
         init(_ dataURI: String) { self.dataURI = dataURI }
     }
 
-    private let decodeQueue: DispatchQueue
+    private let decodeQueue = OperationQueue()
     private let lock = NSLock()
     private var pendingKeys = [String: DecodeJob]()
 
-    init(decodeQueue: DispatchQueue = DispatchQueue(label: "app.equationlab.formula-image-cache", qos: .utility)) {
-        self.decodeQueue = decodeQueue
+    init(decodeQueue: DispatchQueue? = nil) {
+        self.decodeQueue.name = "app.equationlab.formula-image-cache"
+        self.decodeQueue.qualityOfService = .userInitiated
+        self.decodeQueue.maxConcurrentOperationCount = 2
+        self.decodeQueue.underlyingQueue = decodeQueue
     }
 
     // Cryptographic SHA-256 over the full data URI ensures compact cache keys
@@ -479,7 +571,7 @@ final class FormulaImageCache {
         ]
         guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
         let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-        return (FormulaThumbnail(image: image), cg.bytesPerRow * cg.height + data.count)
+        return (FormulaThumbnail(image: image, decodedBitmap: cg), cg.bytesPerRow * cg.height + data.count)
     }
 
     func image(key: String) -> NSImage? {
@@ -531,7 +623,7 @@ final class FormulaImageCache {
         pendingKeys[key] = job
         lock.unlock()
         // Dropping the last off-screen listener releases the URI immediately.
-        decodeQueue.async { [self, weak job] in
+        decodeQueue.addOperation { [self, weak job] in
             guard let job, lock.withLock({
                 guard pendingKeys[key] === job else { return false }
                 job.started = true
@@ -581,7 +673,7 @@ final class FormulaImageCache {
             batch.enter()
             requestThumbnail(item.dataURI, key: item.cacheKey as String, listener: UUID()) { _ in batch.leave() }
         }
-        if let completion { batch.notify(queue: decodeQueue, execute: completion) }
+        if let completion { batch.notify(queue: .global(qos: .utility), execute: completion) }
     }
 
     func removeAllObjects() {
@@ -708,8 +800,14 @@ struct WorkbenchState: Decodable {
     var selectedFormulaMessages: [String: String]?
     var canRebuildSelectedFormula: Bool { selected != nil && !selectedCharactersOnly }
     var wordInsertionEquation: Int? = nil
+    // Whole-list operations know the answer before publishing. Direct row
+    // edits still need the fallback, including edits through objects[index].
+    private var incomingStaleness: Bool?
     var objects: [SidebarFormula] = [] {
-        didSet { hasStaleNumbers = objects.contains(where: { $0.numberStatus == "stale" }) }
+        didSet {
+            hasStaleNumbers = incomingStaleness ?? objects.contains(where: { $0.numberStatus == "stale" })
+            incomingStaleness = nil
+        }
     }
     var hasStaleNumbers = false
     private var sidebarOffsets: [Int: Int] = [:]
@@ -744,6 +842,10 @@ struct WorkbenchState: Decodable {
     var valid = false
     var canExport = false
     var wordOutcomeUnknown = false
+    var canUpdateWordKeepingEditor = false
+    var canUndoWordUpdate = false
+    var wordLiveUpdating = false
+    var wordSyncState: WordSyncState = .idle
     var wordDocumentUnavailable = false
     var wordDocumentLoading = false
     var wordDocumentLoadFailed = false
@@ -773,21 +875,22 @@ struct WorkbenchState: Decodable {
     var canRedo = false
     var matrix: MatrixContext? = nil
 
-    mutating func apply(_ payload: [String: Any]) throws {
+    mutating func apply(_ payload: [String: Any], prepared: WorkbenchCollections? = nil) throws {
         // WKScriptMessage already bridges scalar values. NSNumber can cast both
         // 0 and 1 to Bool, so retain the wire format's strict type checks.
         let encoded = payload["collectionJSON"] as? [String: String]
-        let decoder = JSONDecoder()
         func value<T: Decodable>(_ key: String, _ type: T.Type) throws -> T? {
             if let json = encoded?[key] {
-                return try decoder.decode(type, from: Data(json.utf8))
+                if let decoded = prepared?.values[key] as? T { return decoded }
+                return try JSONDecoder().decode(type, from: Data(json.utf8))
             }
             guard let raw = payload[key] else { return nil }
+            if let decoded = prepared?.values[key] as? T { return decoded }
             if type == String.self, let string = raw as? T { return string }
             if (type == Bool.self || type == Int.self), let number = raw as? NSNumber,
                (CFGetTypeID(number) == CFBooleanGetTypeID()) == (type == Bool.self),
                let scalar = number as? T { return scalar }
-            return try decoder.decode(type, from: JSONSerialization.data(withJSONObject: raw, options: [.fragmentsAllowed]))
+            return try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: raw, options: [.fragmentsAllowed]))
         }
         let previousIdentity = wordDocumentIdentity, previousPath = documentPath
         if let v = try value("activeHost", String.self) { activeHost = v }
@@ -830,12 +933,13 @@ struct WorkbenchState: Decodable {
         if let change = try value("objectsDelta", SidebarDelta.self) {
             if let reset = change.reset {
                 if change.generation != sidebarGeneration || change.revision > sidebarRevision {
-                    guard change.baseRevision == 0, change.revision > 0,
-                          Set(reset.map(\.id)).count == reset.count else { throw CocoaError(.coderInvalidValue) }
-                    sidebarOffsets = Dictionary(uniqueKeysWithValues: reset.enumerated().compactMap { offset, row in
-                        row.id == offset ? nil : (row.id, offset)
-                    })
-                    objects = reset; sidebarGeneration = change.generation; sidebarRevision = change.revision
+                    guard change.baseRevision == 0, change.revision > 0, change.upserts == nil,
+                          change.revealSnapshot == nil else { throw CocoaError(.coderInvalidValue) }
+                    sidebarOffsets = reset.offsets
+                    incomingStaleness = reset.hasStaleNumbers
+                    objects = reset.rows
+                    sidebarGeneration = change.generation
+                    sidebarRevision = change.revision
                 }
             } else if change.generation == sidebarGeneration && change.revision > sidebarRevision {
                 guard change.baseRevision == sidebarRevision, change.revision == sidebarRevision + 1 else { throw CocoaError(.coderInvalidValue) }
@@ -843,11 +947,32 @@ struct WorkbenchState: Decodable {
                 // Stage image changes until the entire patch has passed validation.
                 var rows = objects
                 var metadataChanged = false
-                for row in upserts {
+                // A verified new Word snapshot can leave every equation in
+                // place. Re-bind old menu targets before applying new rows.
+                if let snapshot = change.revealSnapshot {
+                    guard !snapshot.isEmpty, !snapshot.contains(":") else { throw CocoaError(.coderInvalidValue) }
+                    for index in rows.indices {
+                        guard let token = rows[index].revealToken, !token.isEmpty else { continue }
+                        guard let colon = token.firstIndex(of: ":") else { throw CocoaError(.coderInvalidValue) }
+                        if token[..<colon] != snapshot {
+                            rows[index].revealToken = snapshot + token[colon...]
+                            metadataChanged = true
+                        }
+                    }
+                }
+                for upsert in upserts {
+                    var row = upsert.row
                     let index = sidebarOffsets[row.id] ?? row.id
                     guard rows.indices.contains(index), rows[index].id == row.id else { throw CocoaError(.coderInvalidValue) }
+                    if upsert.retainThumbnail {
+                        guard rows[index].image?.isEmpty == false,
+                              rows[index].imageDeferred == row.imageDeferred else { throw CocoaError(.coderInvalidValue) }
+                        row.thumbnailStore = rows[index].thumbnailStore
+                    }
                     if SidebarFormula.sameMetadata(rows[index], row) {
-                        thumbnailUpdates.append((rows[index].thumbnailStore, row.thumbnailStore.asset))
+                        if !upsert.retainThumbnail {
+                            thumbnailUpdates.append((rows[index].thumbnailStore, row.thumbnailStore.asset))
+                        }
                     } else {
                         rows[index] = row
                         metadataChanged = true
@@ -858,10 +983,16 @@ struct WorkbenchState: Decodable {
                         let status = freshness.numberStatus(for: rows[index])
                         if rows[index].numberStatus != status {
                             rows[index].numberStatus = status
+                            metadataChanged = true
                         }
                     }
                 }
-                if metadataChanged || change.numberFreshness != nil { objects = rows }
+                if metadataChanged {
+                    if let freshness = change.numberFreshness {
+                        incomingStaleness = freshness == .stale && !rows.isEmpty
+                    }
+                    objects = rows
+                }
                 sidebarRevision = change.revision
             }
         }
@@ -922,6 +1053,10 @@ struct WorkbenchState: Decodable {
         if let v = try value("valid", Bool.self) { valid = v }
         if let v = try value("canExport", Bool.self) { canExport = v }
         if let v = try value("wordOutcomeUnknown", Bool.self) { wordOutcomeUnknown = v }
+        if let v = try value("canUpdateWordKeepingEditor", Bool.self) { canUpdateWordKeepingEditor = v }
+        if let v = try value("canUndoWordUpdate", Bool.self) { canUndoWordUpdate = v }
+        if let v = try value("wordLiveUpdating", Bool.self) { wordLiveUpdating = v }
+        if let v = try value("wordSyncState", WordSyncState.self) { wordSyncState = v }
         if let v = try value("wordDocumentUnavailable", Bool.self) { wordDocumentUnavailable = v }
         if let v = try value("busy", Bool.self) { busy = v }
         if let v = try value("mode", String.self) { mode = v }

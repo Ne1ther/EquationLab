@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 const code=await readFile(new URL('../desktop/word-document-workspace.js',import.meta.url),'utf8');
+const sidebarCode=await readFile(new URL('../desktop/sidebar-state.js',import.meta.url),'utf8');
+function publisher(workspace){
+ const context=vm.createContext({window:{}});vm.runInContext(sidebarCode,context);
+ return context.window.createSidebarPublisher(workspace.revealBinding);
+}
 const requestId='a'.repeat(64),ticket='b'.repeat(64),digest='c'.repeat(64);
 const document=()=>({hasDocumentContext:true,documentIdentity:'word:1:2',documentSnapshot:17,documentName:'测试.docx',path:'/expired/snapshot.docx',activePath:'/expired/owner.docx',wordTicket:ticket,insertion:true,objects:[{index:0,latex:'x+1',nativeSha256:digest},{index:1,latex:'y+2',nativeSha256:'d'.repeat(64)}]});
 const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
@@ -70,6 +75,37 @@ test('reload keeps the cached rows visible while reading an independently bound 
  assert.equal(workspace.visibleSource(fresh),fresh);
 });
 
+test('Refreshing a partial Word catalogue keeps the visible directory until the new owner is verified',async()=>{
+ for(const variant of ['same owner','changed owner','changed revision']){
+  const e=setup(),source={...document(),insertion:false,documentLoading:true,documentTotal:12,documentPosition:0,
+   activeIndex:0,documentNumberingRevision:4,catalogProof:'receipt',objects:[document().objects[0]],
+   catalogueRows:[{latex:'x+1',nativeSha256:digest},{latex:'y+2',nativeSha256:'d'.repeat(64)}]};
+  e.state.source=source;e.state.wordTicket=ticket;e.workspace.accepted(source);
+  e.behavior(async action=>action==='wordWorkspaceStatus'?workspaceStatus(12,source.documentIdentity,source.documentName):undefined);
+  assert.equal(await e.workspace.refreshCurrent(),true);
+  assert.equal(e.workspace.visibleSource(null),source);
+  const incoming={...source,documentSnapshot:18,catalogProof:'new',catalogueRows:undefined,
+   documentNumberingRevision:variant==='changed revision'?5:4,
+   objects:[{...source.objects[0],nativeSha256:variant==='changed owner'?'e'.repeat(64):digest}]};
+  assert.equal(await e.workspace.prepareIncoming(incoming,requestId),true);
+  assert.equal(incoming.retainedCatalogueRows?.[1].latex,variant==='same owner'?'y+2':undefined);
+  assert.equal(incoming.catalogueRows,undefined);
+ }
+});
+
+test('Switching from a projected Word catalogue never replaces cached images with the partial source',async()=>{
+ const e=setup(),cached={...document(),insertion:false,documentNumberingRevision:4};
+ cached.objects[0].image='thumbnail';
+ e.workspace.remember(cached);
+ const partial={...cached,documentSnapshot:18,documentLoading:true,documentTotal:2,documentPosition:0,
+  activeIndex:0,catalogProof:'receipt',objects:[{...cached.objects[0],image:null}]};
+ e.state.source=partial;e.state.wordTicket=ticket;e.workspace.accepted(partial);
+ const projected=e.workspace.visibleSource(partial);
+ assert.equal(projected.objects[0].image,'thumbnail');
+ assert.equal(await e.workspace.select(1),true);
+ assert.equal(e.workspace.visibleSource(null),projected);
+});
+
 test('Retrying a failed full capture reopens the current owner by its actual Word position',async()=>{
  const e=setup(),partial={...document(),insertion:false,activeIndex:0,documentPosition:2,
   documentTotal:112,documentLoadFailed:true,objects:[{index:0,nativeSha256:digest}]};
@@ -99,6 +135,94 @@ test('A fresh capture of the same Word document reuses only previews with matchi
  const other={...incoming,documentIdentity:'word:other',objects:[{index:0,nativeSha256:digest}]};
  workspace.remember(other);
  assert.equal(other.objects[0].image,undefined);
+});
+
+test('A warm Word reload advances reveal tokens atomically and sends only the changed equation',async()=>{
+ const e=setup(),sidebar=publisher(e.workspace);
+ const image='data:image/png;base64,iVBORw0KGgo'+'x'.repeat(8192);
+ const original={...document(),insertion:false,documentNumberingRevision:4,documentTotal:256,
+  objects:Array.from({length:256},(_,index)=>({index,nativeSha256:index.toString(16).padStart(64,'0'),latex:'x_'+index,image:image+index}))};
+ e.workspace.remember(original);
+ const first=sidebar.snapshot(original),menu=first.objects[7];
+ const partial={...original,documentSnapshot:18,documentLoading:true,documentPosition:7,activeIndex:0,objects:[{...original.objects[7],index:0}]};
+ const loading=sidebar.snapshot(e.workspace.visibleSource(partial));
+ assert.equal(loading.delta.reset,undefined);
+ assert.equal(loading.delta.upserts,undefined);
+ assert.equal(loading.objects.length,256);
+ assert.equal(loading.objects[7].image,image+'7');
+ const fresh={...original,documentSnapshot:18,objects:original.objects.map(item=>({...item,image:null,imageDeferred:true}))};
+ fresh.objects[33].nativeSha256=digest;
+ fresh.objects[33].latex='y';
+ e.workspace.remember(fresh);e.state.source=fresh;
+ const {delta,objects}=sidebar.snapshot(fresh);
+ assert.equal(delta.generation,first.delta.generation);
+ assert.equal(delta.baseRevision,loading.delta.revision);
+ assert.equal(delta.reset,undefined);
+ assert.equal(delta.revealSnapshot,'18');
+ assert.deepEqual(Array.from(delta.upserts,row=>row.id),[33]);
+ assert.ok(Buffer.byteLength(JSON.stringify(delta))<1024);
+ assert.equal(objects[33].image,null);
+ assert.equal(objects[33].imageDeferred,true);
+ assert.equal(objects[7].image,image+'7');
+ assert.equal(objects[7].imageDeferred,undefined);
+ assert.ok(objects.every(row=>row.revealToken===e.workspace.revealBinding(fresh,row.id)));
+ assert.equal(await e.workspace.reveal(7,original.documentIdentity,menu.revealToken),false);
+ assert.equal(e.calls.length,0,'old menu cannot address the new snapshot');
+ sidebar.invalidate(original,[7],{thumbnail:true});
+ assert.equal(sidebar.snapshot(fresh).delta,null);
+ const same={...fresh,documentSnapshot:19};
+ const rebound=sidebar.snapshot(same).delta;
+ assert.equal(rebound.revealSnapshot,'19');
+ assert.equal(rebound.upserts,undefined);
+ assert.equal(rebound.reset,undefined);
+ const other={...same,documentIdentity:'word:other'};
+ assert.equal(sidebar.snapshot(other).delta.reset.length,256);
+ assert.equal(sidebar.snapshot({...other,objects:[]}).delta.reset.length,0);
+});
+
+test('Word tokens with a scoped prefix or a changed target never inherit an unsafe binding',()=>{
+ const {workspace}=setup();
+ for(const variant of ['mixed','separator','new separator','lost hash']){
+  const sidebar=publisher(workspace);
+  const source={...document(),insertion:false};
+  if(variant==='mixed')Object.assign(source,{formatSaveRevision:4,formatSaveIndex:0,formatSaveSnapshot:15});
+  if(variant==='separator')source.documentSnapshot='prefix:17';
+  sidebar.snapshot(source);
+  const next={...document(),insertion:false,documentSnapshot:variant==='new separator'?'prefix:18':18};
+  if(variant==='lost hash')next.objects[0].nativeSha256=null;
+  const {delta,objects}=sidebar.snapshot(next);
+  assert.equal(delta.revealSnapshot,variant==='lost hash'?'18':undefined,variant);
+  assert.equal(delta.upserts.length,variant==='lost hash'?1:2,variant);
+  assert.ok(objects.every(row=>row.revealToken===workspace.revealBinding(next,row.id)),variant);
+ }
+});
+
+test('Saved-file directory borrows exact images without replacing the verified list or losing catalogue labels',()=>{
+ const {workspace}=setup(),sidebar=publisher(workspace),source={...document(),insertion:false};
+ for(const row of source.objects)row.image='preview-'+row.index;
+ workspace.remember(source);
+ const initial=sidebar.snapshot(source),cache=workspace.visibleSource(null);
+ const directory={...source,documentSnapshot:18,documentPosition:0,activeIndex:0,documentTotal:2,
+  savedCatalogue:true,documentLoading:true,objects:source.objects.map(row=>({...row,image:null}))};
+ directory.objects[1].nativeSha256='e'.repeat(64);
+ workspace.accepted(directory);
+ assert.equal(workspace.visibleSource(null),cache);
+ const partial=sidebar.snapshot(workspace.visibleSource(directory));
+ assert.equal(partial.delta.generation,initial.delta.generation);
+ assert.equal(partial.delta.reset,undefined);
+ assert.equal(partial.delta.numberFreshness,undefined);
+ assert.equal(partial.delta.upserts[0].retainThumbnail,true);
+ assert.equal(partial.objects[0].image,'preview-0');
+ assert.equal(partial.objects[1].image,null);
+ assert.ok(partial.objects.every(row=>row.numberStatus==='catalogue'));
+ const full={...source,documentSnapshot:18,objects:directory.objects.map(row=>({...row,image:null}))};
+ workspace.remember(full);
+ const refreshed=sidebar.snapshot(full);
+ assert.equal(refreshed.delta.generation,initial.delta.generation);
+ assert.equal(refreshed.delta.numberFreshness,'snapshot');
+ assert.equal(refreshed.objects[0].image,'preview-0');
+ assert.equal(refreshed.objects[1].image,null);
+ assert.ok(refreshed.objects.every(row=>row.numberStatus==='snapshot'));
 });
 
 test('Read-only original images stay with their own row in the same Word snapshot',()=>{
@@ -576,6 +700,26 @@ test('Ended insertion keeps display metadata, then Dock refresh accepts a new N+
  const after={...document(),insertion:false,activeIndex:2,documentSnapshot:18,objects:[...before.objects,{index:2,latex:'z+3',nativeSha256:'e'.repeat(64)}]};
  e.behavior(action=>action==='wordWorkspaceStatus'?workspaceStatus(1,after.documentIdentity):undefined);
  assert.equal(await e.workspace.prepareIncoming(after,requestId),false);e.workspace.accepted(after);assert.equal(e.workspace.pending,false);assert.equal(e.workspace.visibleSource(null).objects.length,3);assert.equal(e.workspace.visibleSource(null).documentSnapshot,18);
+});
+
+test('A metadata patch without an OLE hash can retain only an identical image and deferred state',()=>{
+ const {workspace}=setup(),sidebar=publisher(workspace),source={...document(),insertion:false};
+ for(const row of source.objects){row.image='preview-'+row.index;row.nativeSha256=null;}
+ sidebar.snapshot(source);
+ const next={...source,documentSnapshot:18,objects:source.objects.map(row=>({...row,latex:'new '+row.index}))};
+ next.objects[1].imageDeferred=true;
+ const patch=sidebar.snapshot(next).delta;
+ assert.equal(patch.revealSnapshot,undefined);
+ assert.equal(patch.upserts[0].retainThumbnail,true);
+ assert.ok(!Object.hasOwn(patch.upserts[0],'image'));
+ assert.equal(patch.upserts[1].retainThumbnail,undefined);
+ assert.equal(patch.upserts[1].image,'preview-1');
+ next.objects[0].image=null;next.objects[1].image='replacement';
+ sidebar.invalidate(next,[0,1]);
+ const update=sidebar.snapshot(next).delta;
+ assert.equal(update.upserts[0].image,null);
+ assert.equal(update.upserts[1].image,'replacement');
+ assert.ok(update.upserts.every(row=>!row.retainThumbnail));
 });
 
 test('A default number format does not stale cached rows, but a new numbering revision does',async()=>{
@@ -1314,9 +1458,22 @@ test('Choosing a nonactive document binds a fresh request to that identity, not 
  const e=setup(),old={...document(),documentIdentity:'word:A',insertion:false};e.state.source=old;e.state.wordTicket=ticket;e.workspace.accepted(old);
  e.behavior(async action=>action==='wordWorkspaceStatus'?catalogStatus():undefined);
  assert.equal(await e.workspace.chooseDocument('word:B'),true);
+ assert.equal(e.calls.filter(call=>call.action==='wordWorkspaceStatus').length,1,'no redundant read in a clean switch');
  assert.equal(JSON.stringify(e.calls.find(x=>x.action==='wordDocumentOpen').payload),JSON.stringify({documentIdentity:'word:B'}));
  assert.equal(await e.workspace.chooseDocument('word:A'),false,'pending requests cannot overlap');
  await assert.rejects(e.workspace.prepareIncoming({...old,documentIdentity:'word:C'},requestId),/当前文档已变化/);
+});
+test('Switching Word equations snapshots live thumbnails just once before releasing the previous ticket',async()=>{
+ const e=setup(),source={...document(),insertion:false};
+ e.state.source=source;e.state.wordTicket=ticket;e.workspace.accepted(source);
+ let copies=0;
+ Object.defineProperty(source.objects[0],'application',{enumerable:true,get(){copies++;return 'MathType';}});
+ source.objects[0].image='late preview';
+ const detach=e.api.detach;
+ e.api.detach=async()=>{e.workspace.remember(source);return detach();};
+ assert.equal(await e.workspace.select(1),true);
+ assert.equal(copies,1);
+ assert.equal(e.workspace.visibleSource(null).objects[0].image,'late preview');
 });
 test('Document selection preserves drafts on decline or if the chosen document closes during confirmation',async()=>{
  for(const closes of [false,true]){

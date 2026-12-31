@@ -18,6 +18,38 @@ export async function buildMathLiveEditor({root,mathliveDirectory,output}){
  const pointerEnd='    function endPointerTracking() {\n      PointerTracker.stop();';
  const pointerDrag='      const fieldBounds = field.getBoundingClientRect();\n      scrollRight = x > fieldBounds.right;';
  if(source.split(pointerEnd).length!==2||source.split(pointerDrag).length!==2)throw Error('MathLive pointer tracking hook mismatch');
+ // The caret pseudo-elements live inside MathLive's shadow tree. Let the
+ // focused host opt in to a finite animation, including in text/LaTeX mode.
+ const blink='animation: ML__caret-blink 1.05s step-end forwards infinite;';
+ if(source.split(blink).length!==4)throw Error('MathLive caret hook mismatch');
+ // Upstream starts an interval before it knows whether the press hit a
+ // selectable atom. Only an actual drag beyond the field needs a clock.
+ const intervalStart=source.indexOf('    const scrollInterval = setInterval(');
+ const intervalEnd=source.indexOf(pointerEnd,intervalStart);
+ const scrollLeft='      scrollLeft = x < fieldBounds.left;';
+ const startTracking='          PointerTracker.start(field, evt, onPointerMove, endPointerTracking);';
+ if(intervalStart<0||intervalEnd<intervalStart||source.split(scrollLeft).length!==2||source.split(startTracking).length!==2)throw Error('MathLive drag scroll hook mismatch');
+ const dragScroll=`    let scrollInterval;
+    function stopDragScroll() {
+      clearInterval(scrollInterval);
+      scrollInterval = undefined;
+    }
+    function updateDragScroll() {
+      if (!scrollLeft && !scrollRight) return stopDragScroll();
+      if (scrollInterval !== undefined) return;
+      scrollInterval = setInterval(() => {
+        if (document.hidden || !field.isConnected || !that.hasFocus()) return stopDragScroll();
+        const left = field.scrollLeft;
+        field.scroll({ top: 0, left: left + (scrollLeft ? -16 : 16) });
+        if (field.scrollLeft === left) stopDragScroll();
+      }, 32);
+    }
+`;
+ const watchDrag=`
+          const signal = PointerTracker.controller.signal;
+          signal.addEventListener("abort", stopDragScroll, { once: true });
+          window.addEventListener("blur", stopDragScroll, { signal });
+          field.addEventListener("lostpointercapture", stopDragScroll, { signal });`;
  const clipboardWrite='      const latex = model.getValue(exportRange, format);\n      navigator.clipboard.writeText(latex).then(';
  const clipboardEvent='        ev.clipboardData.setData("application/x-latex", latex);';
  if(source.split(clipboardWrite).length!==2||source.split(clipboardEvent).length!==2)throw Error('MathLive LaTeX clipboard hook mismatch');
@@ -56,6 +88,10 @@ export async function buildMathLiveEditor({root,mathliveDirectory,output}){
  const adapter=await readFile(join(root,'desktop','radical-rendering.js'),'utf8');
  const prelude=publicLatexBrowserScript()+contour.replace('export function radicalContour(','globalThis.equationRadicalContour=function radicalContour(')+'\n;\n'+adapter+'\n';
  const bundle=prelude+source.replace(marker,'  globalThis.installEquationRadicalRenderer(SurdAtom.prototype);\n\n'+marker)
+  .replaceAll(blink,'animation: var(--equation-caret-animation, none);')
+  .replace(source.slice(intervalStart,intervalEnd),dragScroll)
+  .replace(scrollLeft,scrollLeft+'\n      updateDragScroll();')
+  .replace(startTracking,startTracking+watchDrag)
   .replace(renderMarker,renderMarker+'\n'+revealHook)
   .replace(pointerEnd,matrixPointerEnd)
   .replace(pointerDrag,'      dragged = true;\n'+pointerDrag)

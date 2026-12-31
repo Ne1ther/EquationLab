@@ -252,7 +252,11 @@ struct FormatInspector: View {
     @ObservedObject private var store: InspectorRenderStore
     @ObservedObject private var navigation: InspectorNavigationState
     @Environment(\.colorScheme) private var colorScheme
-    @State private var mountedTabs: Set<InspectorTab> = [.style]
+    // Keep the pending color edit and numbering draft alive after first use.
+    // Spacing rows bind directly to the bridge and need only a scroll position.
+    @State private var mountedTabs: Set<InspectorTab> = []
+    @State private var spacingScrollID: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showAllFonts = false
     @State private var showExtraSizes = false
     @State private var numberingFormatInvalid = false
@@ -300,15 +304,15 @@ struct FormatInspector: View {
                                 }
                             }
                         }
-                        if mountedTabs.contains(.spacing) || navigation.selectedTab == .spacing {
-                            tabContainer(for: .spacing) {
-                                ScrollView {
-                                    LazyVStack(alignment: .leading, spacing: 12) {
-                                        spacingSections
-                                    }
-                                    .padding(14)
+                        if navigation.selectedTab == .spacing {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    spacingSections
                                 }
+                                .padding(14)
                             }
+                            .scrollPosition(id: $spacingScrollID, anchor: .top)
+                            .transition(reduceMotion ? .identity : .asymmetric(insertion: .opacity, removal: .identity))
                         }
                         if mountedTabs.contains(.document) || navigation.selectedTab == .document {
                             tabContainer(for: .document) {
@@ -322,6 +326,7 @@ struct FormatInspector: View {
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: navigation.selectedTab)
 
                     HStack(spacing: 8) {
                         Button {
@@ -348,11 +353,9 @@ struct FormatInspector: View {
                 }
             }
         }
-        .background(.regularMaterial)
+        .background(Color(nsColor: .windowBackgroundColor))
         .background { InspectorFocusAnchor(bridge: bridge).allowsHitTesting(false) }
-        .onAppear { mountedTabs.insert(navigation.selectedTab) }
-        .onChange(of: navigation.selectedTab) { _, tab in
-            mountedTabs.insert(tab)
+        .onChange(of: navigation.selectedTab) { _, _ in
             // If an input inside the previously visible tab held focus, clear
             // its field editor after the hidden tab disables so it cannot steal
             // keystrokes or Tab navigation.
@@ -371,7 +374,10 @@ struct FormatInspector: View {
         let isSelected = navigation.selectedTab == tab
         return content()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onAppear { mountedTabs.insert(tab) }
             .opacity(isSelected ? 1 : 0)
+            .offset(y: isSelected || reduceMotion ? 0 : 3)
+            .transition(reduceMotion ? .identity : .opacity)
             .allowsHitTesting(isSelected)
             .accessibilityHidden(!isSelected)
             .disabled(!isSelected)
@@ -694,6 +700,22 @@ struct FormatInspector: View {
             documentTools(availability).id(documentToolsAnchor)
             InspectorCopyExportSection(bridge: bridge)
             InspectorSection("编辑提醒", icon: "bell.badge", tint: .orange, language: snapshot.language) {
+                HStack(spacing: 8) {
+                    Text(t("停手自动同步到 Word")).font(.caption)
+                    Spacer(minLength: 4)
+                    Toggle(t("停手自动同步到 Word"), isOn: Binding(
+                        get: { snapshot.wordAutoSyncEnabled },
+                        set: { bridge.setWordAutoSyncEnabled($0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                }
+                Text(t("仅更新已有公式的内容。插入和编号更改仍需手动确认。"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Divider()
                 HStack(alignment: .center, spacing: 8) {
                     Text(t("草稿与未保存提醒"))
                         .font(.caption)
@@ -1239,9 +1261,10 @@ private struct InspectorSection<Content: View>: View {
     private var stackBody: some View {
         if lazy {
             LazyVStack(alignment: .leading, spacing: 9) {
-                header
+                header.id(title)
                 content
             }
+            .scrollTargetLayout()
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             VStack(alignment: .leading, spacing: 9) {
